@@ -345,8 +345,8 @@ async function handle(op, args) {
       return getTab(args.tabId);
     case "tabs.opener":
       return getOpener(args.tabId);
-    case "downloads.watch":
-      return watchDownload(args.watchId, args.tabId);
+    case "downloads.start":
+      return startDownload(args.watchId, args.tabId, args.url);
     case "downloads.status":
       return downloadStatus(args.watchId);
     case "downloads.release":
@@ -396,48 +396,34 @@ async function getOpener(tabId) {
 
 const downloadWatches = new Map();
 
-async function watchDownload(watchId, tabId) {
-  if (typeof watchId !== "string" || !watchId || !Number.isInteger(tabId)) throw new Error("Invalid download watch");
-  const tab = await getTab(tabId);
-  assertWebURL(tab.url);
-  await cdp(tabId, "Page.enable", {});
-  if ([...downloadWatches.values()].some(watch => watch.tabId === tabId)) throw new Error("This tab already has a download watch");
-  downloadWatches.set(watchId, { tabId, since: Date.now(), started: null, complete: false, outcome: null });
-  return {};
+async function startDownload(watchId, tabId, url) {
+  if (typeof watchId !== "string" || !watchId || !Number.isInteger(tabId)) throw new Error("Invalid download request");
+  if (downloadWatches.has(watchId)) throw new Error("Download request already exists");
+  const target = assertWebURL(url);
+  const watch = { since: Date.now(), id: null };
+  downloadWatches.set(watchId, watch);
+  try {
+    assertWebURL((await getTab(tabId)).url);
+    if (downloadWatches.get(watchId) !== watch) throw new Error("Download request cancelled");
+    watch.id = await chrome.downloads.download({ url: target, conflictAction: "uniquify" });
+    return {};
+  } catch (error) {
+    if (downloadWatches.get(watchId) === watch) downloadWatches.delete(watchId);
+    throw error;
+  }
 }
 
 async function downloadStatus(watchId) {
   const watch = downloadWatches.get(watchId);
   if (!watch) throw new Error("Download observation expired");
-  if (watch.outcome) return { state: watch.outcome };
-  if (!watch.started) return { state: "pending" };
-  // Chrome's download API supplies the actual renamed path, but has no CDP GUID.
-  // Require a tab-scoped start and a unique matching browser record.
-  const items = (await chrome.downloads.search({ startedAfter: new Date(watch.since - 1).toISOString() }))
-    .filter(item => item.url === watch.started.url || item.finalUrl === watch.started.url);
-  if (items.length > 1) return { state: "ambiguous" };
-  const item = items[0];
+  if (watch.id === null) return { state: "pending" };
+  const [item] = await chrome.downloads.search({ id: watch.id });
   if (!item || item.state === "in_progress") return { state: "pending" };
   if (item.state === "interrupted") return { state: item.error === "USER_CANCELED" ? "cancelled" : "interrupted" };
-  if (!watch.complete) return { state: "pending" };
   return item.state === "complete" && item.exists && item.filename
     ? { state: "complete", path: item.filename }
     : { state: "interrupted" };
 }
-
-chrome.debugger.onEvent.addListener((source, method, params) => {
-  for (const watch of downloadWatches.values()) {
-    if (source.tabId !== watch.tabId) continue;
-    if (method === "Page.downloadWillBegin" && typeof params?.url === "string" && typeof params?.guid === "string") {
-      if (watch.started && watch.started.guid !== params.guid) watch.outcome = "ambiguous";
-      else watch.started = { url: params.url, guid: params.guid };
-    }
-    if (method === "Page.downloadProgress" && watch.started && params?.guid === watch.started.guid) {
-      if (params.state === "canceled") watch.outcome ??= "cancelled";
-      if (params.state === "completed") watch.complete = true;
-    }
-  }
-});
 
 function assertWebURL(url) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url.trim())) {

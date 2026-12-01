@@ -445,9 +445,10 @@ export interface SearchSource { title: string; url: string; snippet: string; }
 
 export type { ComputerControlActivity, ComputerControlState, ComputerControlAction, ComputerDiagnostics } from "./computer-control.js";
 
-export type WorkspaceGitGroup = "staged" | "unstaged";
+export type WorkspaceGitGroup = "staged" | "unstaged" | "conflict";
 export type WorkspaceGitInput = { kind: "status" } | { kind: "diff"; path: string; group: WorkspaceGitGroup };
 export type WorkspaceGitView =
   | { kind: "no-repo" }
-  | { kind: "status"; entries: { index: string; worktree: string; path: string }[]; truncated: boolean }
+  | { kind: "status"; entries: { index: string; worktree: string; path: string; conflict: boolean; worktreeUnverified: boolean }[]; truncated: boolean }
+  | { kind: "unverifiable" }
   | { kind: "diff"; patch: string; truncated: boolean };

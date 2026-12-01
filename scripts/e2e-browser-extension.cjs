@@ -198,12 +198,12 @@ app.whenReady().then(async () => {
     });
     const popup = await agent.perform({ action: "use_tab", tabId: popupTab });
     check("接管真实弹窗，浏览器保留 opener", /Confirm login/.test(popup.text));
-    await agent.perform({ action: "click", index: 1 });
+    const confirmed = await agent.perform({ action: "click", index: 1 });
     const opener = await until("登录回跳", async () => {
       const result = await agent.perform({ action: "extract" });
       return result.text.includes("Signed in successfully") ? result : undefined;
     });
-    check("弹窗关闭后自动回到原页，登录只提交一次", /login-task/.test(opener.text) && tasks.counts.submissions === 1);
+    check("弹窗关闭后自动回到原页，登录只提交一次", /login-task/.test(opener.text) && tasks.counts.submissions === 1 && !confirmed.failed, confirmed.text.split("\n")[0]);
 
     await agent.perform({ action: "navigate", url: `${base}/download-task` });
     const firstResult = await agent.perform({ action: "download", index: 1 });

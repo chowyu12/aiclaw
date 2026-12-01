@@ -3,7 +3,7 @@ const { app, BrowserWindow, session } = require("electron");
 const { strict: assert } = require("node:assert");
 const { once } = require("node:events");
 const { createServer } = require("node:http");
-const { mkdtempSync, readFileSync } = require("node:fs");
+const { mkdtempSync, readFileSync, rmSync } = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { browserTasks, downloadReceipt } = require("./browser-test-fixture.cjs");
@@ -74,16 +74,47 @@ app.whenReady().then(async () => {
     assert.match(returned.text, /Signed in successfully/);
     assert.equal(tasks.counts.submissions, 1);
     assert.equal(BrowserWindow.getAllWindows().length, 1);
-    await navigate("/login-task");
-    await browser.perform({ action: "click", index: 1 });
-    const popupWindow = BrowserWindow.getAllWindows().find(win => win.webContents.getURL().endsWith("/login-popup"));
-    const closed = once(popupWindow, "closed");
-    popupWindow.close();
-    await closed;
-    const stale = await browser.perform({ action: "click", index: 1 });
-    assert.match(stale.text, /Returned to its opener/);
-    assert.equal(BrowserWindow.getAllWindows().length, 1, "a stale popup click must not hit the opener");
+    async function closeLoginPopup() {
+      await navigate("/login-task");
+      await browser.perform({ action: "click", index: 1 });
+      const win = BrowserWindow.getAllWindows().find(win => win.webContents.getURL().endsWith("/login-popup"));
+      const closed = once(win, "closed");
+      win.close();
+      await closed;
+    }
+    for (const request of [
+      { action: "click", index: 1 },
+      { action: "batch", steps: [{ action: "click", index: 1 }] },
+      { action: "download", index: 1 },
+    ]) {
+      await closeLoginPopup();
+      const stale = await browser.perform(request);
+      assert.equal(stale.failed, true, stale.text);
+      assert.match(stale.text, /Returned to its opener.*not executed/);
+      assert.equal(BrowserWindow.getAllWindows().length, 1, "a stale popup action must not hit the opener");
+    }
+    await closeLoginPopup();
+    const unverified = await browser.perform({ action: "verify", condition: { kind: "text_contains", value: "Signed in successfully", timeout_ms: 120 } });
+    assert.equal(unverified.failed, true, unverified.text);
+    assert.match(unverified.text, /Verification timed out/);
+    await closeLoginPopup();
+    const missedWait = await browser.perform({ action: "wait", condition: { kind: "text_contains", value: "Signed out", timeout_ms: 120 } });
+    assert.equal(missedWait.failed, false, missedWait.text);
+    assert.match(missedWait.text, /Wait matched/);
     assert.equal(tasks.counts.submissions, 1);
+
+    await navigate("/login-siblings");
+    const sibling = await browser.perform({ action: "click", index: 1 });
+    assert.match(sibling.text, /页面：sibling-b/);
+    const siblingWindow = BrowserWindow.getAllWindows().find(win => win.webContents.getURL().endsWith("/sibling-b"));
+    const siblingClosed = once(siblingWindow, "closed");
+    siblingWindow.close();
+    await siblingClosed;
+    const actual = await browser.perform({ action: "snapshot" });
+    assert.match(actual.text, /Returned to its opener/);
+    assert.match(actual.text, /页面：Actual opener/);
+    assert.ok(BrowserWindow.getAllWindows().some(win => win.webContents.getURL().endsWith("/sibling-a")));
+    await browser.close();
 
     const downloadSession = session.fromPartition("persist:agent-browser");
     const downloadDir = mkdtempSync(join(tmpdir(), "aiclaw-workflow-downloads-"));
@@ -108,6 +139,31 @@ app.whenReady().then(async () => {
       assert.equal(tasks.counts.downloads, 3);
     } finally {
       downloadSession.off("will-download", setSavePath);
+      rmSync(downloadDir, { recursive: true, force: true });
+    }
+
+    const raceDir = mkdtempSync(join(tmpdir(), "aiclaw-workflow-download-race-"));
+    await navigate("/download-race");
+    const page = windowScript();
+    const assigned = [];
+    const separatePaths = (_event, item, source) => {
+      const filename = source === page ? "other.txt" : "requested.txt";
+      assigned.push(filename);
+      item.setSavePath(join(raceDir, filename));
+    };
+    downloadSession.on("will-download", separatePaths);
+    try {
+      const unsupported = await browser.perform({ action: "download", index: 1 });
+      assert.equal(unsupported.failed, true);
+      assert.match(unsupported.text, /No download was started/);
+      assert.deepEqual(assigned, []);
+      page.downloadURL(url + "/delayed-report");
+      const receipt = downloadReceipt((await browser.perform({ action: "download", index: 2 })).text);
+      assert.deepEqual(receipt, { filename: "requested.txt", path: join(raceDir, "requested.txt") });
+      assert.deepEqual(assigned.sort(), ["other.txt", "requested.txt"]);
+    } finally {
+      downloadSession.off("will-download", separatePaths);
+      rmSync(raceDir, { recursive: true, force: true });
     }
 
     await navigate();
@@ -185,6 +241,44 @@ app.whenReady().then(async () => {
   await turns.finish(turn.sessionId, turn.turnId);
   assert.deepEqual((await pending).map(result => result.status), ["rejected", "rejected"]);
   assert.equal(BrowserWindow.getAllWindows().length, 0);
+  let statusStarted;
+  const pendingStatus = new Promise(resolve => { statusStarted = resolve; });
+  let statusTimeout;
+  let released = false;
+  const bridge = {
+    async request(op, args, timeoutMs) {
+      if (op === "tabs.create") return { tabId: 1 };
+      if (op === "cdp") {
+        const value = args.params.expression.includes('el.closest("a[href]")')
+          ? url + "/download-report"
+          : { title: "Fixture", url, elements: [], snapshotId: "fixture" };
+        return { result: { value } };
+      }
+      if (op === "downloads.status") {
+        statusTimeout = timeoutMs;
+        statusStarted();
+        return new Promise(() => {});
+      }
+      if (op === "downloads.release") {
+        released = true;
+        assert.ok(timeoutMs > 0 && timeoutMs <= 20_000);
+        return new Promise(() => {});
+      }
+      return {};
+    },
+  };
+  const extTurns = new TurnBrowsers(() => "extension", bridge);
+  extTurns.start(turn.sessionId, turn.turnId);
+  await extTurns.perform({ ...turn, action: "navigate", url });
+  const downloading = extTurns.perform({ ...turn, action: "download", index: 1 });
+  const cancelledTurn = assert.rejects(downloading, { name: "AbortError" });
+  await pendingStatus;
+  await Promise.race([
+    extTurns.finish(turn.sessionId, turn.turnId),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("Download cancellation waited for stalled extension RPC")), 1000)),
+  ]);
+  await cancelledTurn;
+  assert.ok(released && statusTimeout > 0 && statusTimeout <= 20_000);
   console.log("Browser workflows verified in Chromium: popup return, download receipts, batching, verification, stale targets, navigation, and turn cancellation.");
 }).then(() => {
   clearTimeout(watchdog);

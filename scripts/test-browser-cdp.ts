@@ -118,13 +118,13 @@ test("扩展只清理创建时记录的本轮标签，跨 worker 重启也不按
   await assert.rejects(restarted("tabs.cleanup", {}), /Missing browser tab owner/);
 });
 
-test("download receipts require a completed event from the watched tab and a unique browser record", async () => {
+test("download receipt follows the browser download ID even when another download has the same URL", async () => {
   const noop = () => {};
   const event = { addListener: noop, removeListener: noop };
-  type RecordItem = { url: string; state: string; exists: boolean; filename: string };
-  type DebugEvent = (source: { tabId: number }, event: string, params: Record<string, unknown>) => void;
-  let onDebugEvent: DebugEvent = noop;
-  const records: RecordItem[] = [];
+  const url = "https://fixture.example/download";
+  const saved = { url, exists: true, filename: "/Downloads/report (1).txt", state: "complete" };
+  const records = new Map([[50, { ...saved, filename: "/Downloads/report.txt" }]]);
+  const starts: unknown[] = [];
   const chrome = {
     action: { setBadgeText: noop, setBadgeBackgroundColor: noop },
     alarms: { create: noop, onAlarm: event },
@@ -135,32 +135,23 @@ test("download receipts require a completed event from the watched tab and a uni
       onChanged: event,
     },
     tabs: { get: async (id: number) => ({ id, url: "https://fixture.example/" }), onRemoved: event },
-    downloads: { search: async () => records },
-    debugger: {
-      attach: async () => {},
-      sendCommand: async () => ({}),
-      onDetach: event,
-      onEvent: { addListener: (fn: DebugEvent) => { onDebugEvent = fn; } },
+    downloads: {
+      download: async (options: unknown) => { starts.push(options); return 51; },
+      search: async ({ id }: { id: number }) => records.has(id) ? [records.get(id)] : [],
     },
+    debugger: { onDetach: event },
   };
   const context = { chrome, setInterval: noop };
   runInNewContext(readFileSync(new URL("../apps/browser-extension/background.js", import.meta.url), "utf8"), context);
   const call = (op: string, args: Record<string, unknown>) =>
     runInNewContext(`handle(${JSON.stringify(op)}, ${JSON.stringify(args)})`, context) as Promise<{ state?: string; path?: string }>;
   const watchId = "watch";
-  const url = "https://fixture.example/download";
-  await call("downloads.watch", { watchId, tabId: 1 });
-  const saved = { url, exists: true, filename: "/Downloads/report (1).txt", state: "complete" };
-  records.push(saved);
-  onDebugEvent({ tabId: 2 }, "Page.downloadWillBegin", { url, guid: "other" });
-  onDebugEvent({ tabId: 2 }, "Page.downloadProgress", { guid: "other", state: "completed" });
+  await call("downloads.start", { watchId, tabId: 1, url });
+  await assert.rejects(call("downloads.start", { watchId, tabId: 1, url }), /already exists/);
+  assert.deepEqual(starts.map(value => JSON.stringify(value)), [JSON.stringify({ url, conflictAction: "uniquify" })]);
   assert.equal((await call("downloads.status", { watchId })).state, "pending");
-  onDebugEvent({ tabId: 1 }, "Page.downloadWillBegin", { url, guid: "owned" });
-  assert.equal((await call("downloads.status", { watchId })).state, "pending");
-  onDebugEvent({ tabId: 1 }, "Page.downloadProgress", { guid: "owned", state: "completed" });
+  records.set(51, saved);
   assert.equal((await call("downloads.status", { watchId })).path, saved.filename);
-  records.push({ ...saved, filename: "/Downloads/report (2).txt" });
-  assert.equal((await call("downloads.status", { watchId })).state, "ambiguous");
   await call("downloads.release", { watchId });
   await assert.rejects(call("downloads.status", { watchId }), /expired/);
 });

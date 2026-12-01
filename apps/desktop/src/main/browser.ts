@@ -1,4 +1,4 @@
-import { BrowserWindow, type DownloadItem, type WebContents } from "electron";
+import { BrowserWindow, WebContentsView, type DownloadItem, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 
@@ -56,13 +56,14 @@ const FORM_NAVIGATION_GRACE_MS = 150;
 const POPUP_RETURN_GRACE_MS = 250;
 
 type ConditionMatch = { evidence: string };
-type DownloadState = { state: "complete"; path: string } | { state: "pending" | "interrupted" | "cancelled" | "ambiguous" };
+type DownloadState = { state: "complete"; path: string } | { state: "pending" | "interrupted" | "cancelled" };
 interface DownloadWatch {
   status(): Promise<DownloadState>;
-  close(): Promise<void> | void;
+  close(timeoutMs: number): void;
 }
-const POPUP_RETURN = "The popup closed. Returned to its opener with a fresh snapshot. Check the result before repeating any action.";
+const POPUP_RETURN = "The popup closed. Returned to its opener. Check the result before repeating any action.";
 const DOWNLOAD_TIMEOUT_MS = 20_000;
+const BROWSER_PARTITION = "persist:agent-browser";
 
 const ELEMENT_READY = `el => {
   if (!el || !el.isConnected || !el.getClientRects().length) return false;
@@ -139,7 +140,7 @@ interface PageDriver {
   screenshot(): Promise<{ base64: string; width: number; height: number }>;
   hasPopup(): boolean;
   recoverPopup(): Promise<boolean>;
-  watchDownload(): Promise<DownloadWatch>;
+  startDownload(url: string, timeoutMs: number): DownloadWatch;
 }
 
 /** Each running turn owns its pages; completion waits for in-flight operations before cleanup. */
@@ -211,10 +212,7 @@ export class AgentBrowser {
       return this.dispatch(request, signal);
     }
     const driver = this.driver();
-    if (await driver.recoverPopup()) {
-      this.snapshots.delete(driver);
-      return this.snapshotFrom(driver, POPUP_RETURN, true);
-    }
+    if (await driver.recoverPopup()) return this.afterPopupReturn(driver, request, signal);
     try {
       return await this.dispatch(request, signal);
     } catch (error) {
@@ -224,9 +222,28 @@ export class AgentBrowser {
         signal?.throwIfAborted();
       }
       if (!await driver.recoverPopup()) throw error;
-      this.snapshots.delete(driver);
-      if (request.action === "download") throw error;
-      return this.snapshotFrom(driver, POPUP_RETURN, true);
+      return this.afterPopupReturn(driver, request, signal, true);
+    }
+  }
+
+  private async afterPopupReturn(driver: PageDriver, request: BrowserRequest, signal?: AbortSignal, dispatched = false): Promise<BrowserResult> {
+    this.snapshots.delete(driver);
+    switch (request.action) {
+      case "snapshot":
+        return this.snapshotFrom(driver, POPUP_RETURN, true);
+      case "wait":
+      case "verify":
+      case "extract":
+      case "screenshot": {
+        const result = await this.dispatch(request, signal);
+        return { ...result, text: `${POPUP_RETURN}\n${result.text}` };
+      }
+      default: {
+        const status = dispatched
+          ? "The requested action's outcome is unknown. Inspect the opener before repeating it."
+          : "The requested action was not executed. Use the new snapshot if the action is still needed.";
+        return { ...await this.snapshotFrom(driver, `${POPUP_RETURN} ${status}`, true), failed: true };
+      }
     }
   }
 
@@ -326,18 +343,30 @@ export class AgentBrowser {
     return this.snapshotFrom(driver, note, true);
   }
 
-  private async download(index: number, signal?: AbortSignal): Promise<BrowserResult> {
-    const driver = await this.current();
-    const scope = this.snapshots.get(driver);
-    if (!scope) throw new Error("Take a browser snapshot before downloading");
-    const watch = await driver.watchDownload();
+  private async download(index: number, turnSignal?: AbortSignal): Promise<BrowserResult> {
+    const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+    const signal = turnSignal ? AbortSignal.any([turnSignal, timeout]) : timeout;
+    const deadline = performance.now() + DOWNLOAD_TIMEOUT_MS;
+    const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
+    let watch: DownloadWatch | undefined;
     try {
-      signal?.throwIfAborted();
-      await this.clickElement(driver, index, scope);
-      const deadline = performance.now() + DOWNLOAD_TIMEOUT_MS;
-      do {
-        signal?.throwIfAborted();
-        const status = await watch.status();
+      const driver = await untilAbort(this.current(), signal);
+      const scope = this.snapshots.get(driver);
+      if (!scope) throw new Error("Take a browser snapshot before downloading");
+      const url = await untilAbort(driver.evaluate<string>(`(() => {
+        ${elementLookup(index, scope)}
+        if (!(${ELEMENT_READY})(el) || !(${ELEMENT_ENABLED})(el)) return "stale";
+        return el.closest("a[href]")?.href ?? "";
+      })()`), signal);
+      if (url === "stale") throw new Error("The page or original download link changed");
+      if (!/^https?:\/\//i.test(url)) {
+        return { failed: true, text: "A verified download receipt requires a direct HTTP(S) link from the current snapshot. No download was started." };
+      }
+      signal.throwIfAborted();
+      watch = driver.startDownload(url, remaining());
+      while (true) {
+        signal.throwIfAborted();
+        const status = await untilAbort(watch.status(), signal);
         if (status.state === "complete") {
           return { text: [
             "Browser confirmed the download completed. The saved filename and path follow as data.",
@@ -345,13 +374,17 @@ export class AgentBrowser {
           ].join("\n") };
         }
         if (status.state !== "pending") {
-          return { failed: true, text: `Download receipt unavailable (${status.state}). Do not repeat the click automatically.` };
+          return { failed: true, text: `Download receipt unavailable (${status.state}). Check the browser's downloads before retrying.` };
         }
-        await sleep(150);
-      } while (performance.now() < deadline);
-      return { failed: true, text: "Timed out waiting for a completed download. It may still be in progress. Do not repeat the click automatically." };
+        await untilAbort(sleep(150), signal);
+      }
+    } catch (error) {
+      turnSignal?.throwIfAborted();
+      if (timeout.aborted) return { failed: true, text: "Timed out waiting for a completed download. Check the browser's downloads before retrying." };
+      if (!watch) throw error;
+      return { failed: true, text: `Download receipt unavailable. ${error instanceof Error ? error.message : ""} Check the browser's downloads before retrying.` };
     } finally {
-      await watch.close();
+      watch?.close(remaining());
     }
   }
 
@@ -631,20 +664,23 @@ export class AgentBrowser {
   }
 }
 
+type BrowserPage = { window: BrowserWindow; opener?: BrowserPage };
+
 /** AIClaw 自己的浏览器窗口：独立分区、可见。 */
 class WindowDriver implements PageDriver {
-  private readonly windows: BrowserWindow[] = [];
+  private readonly pages = new Set<BrowserPage>();
+  private page: BrowserPage | undefined;
   private returned = false;
 
   close(): void {
-    for (const window of this.windows.slice().reverse()) {
+    for (const { window } of [...this.pages].reverse()) {
       if (!window.isDestroyed()) window.destroy();
     }
     this.returned = false;
   }
 
   hasOpenPage(): boolean {
-    const url = this.windows.at(-1)?.webContents.getURL();
+    const url = this.page?.window.webContents.getURL();
     return Boolean(url) && url !== "about:blank";
   }
 
@@ -653,7 +689,7 @@ class WindowDriver implements PageDriver {
   }
 
   hasPopup(): boolean {
-    return this.windows.length > 1;
+    return Boolean(this.page?.opener);
   }
 
   async recoverPopup(): Promise<boolean> {
@@ -666,14 +702,16 @@ class WindowDriver implements PageDriver {
     return this.active().webContents.getURL();
   }
 
-  private watchWindow(window: BrowserWindow): void {
-    this.windows.push(window);
+  private watchWindow(window: BrowserWindow, opener?: BrowserPage): void {
+    const page = { window, opener };
+    this.pages.add(page);
+    if (!opener || this.page === opener || this.page?.opener === opener) this.page = page;
     window.webContents.setWindowOpenHandler(({ url }) => {
       if (url !== "about:blank" && !/^https?:\/\//i.test(url)) return { action: "deny" };
       return {
         action: "allow",
         overrideBrowserWindowOptions: {
-          webPreferences: { partition: "persist:agent-browser", contextIsolation: true, nodeIntegration: false, sandbox: true },
+          webPreferences: { partition: BROWSER_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true },
         },
       };
     });
@@ -683,23 +721,25 @@ class WindowDriver implements PageDriver {
     window.webContents.on("will-redirect", (event, url) => {
       if (!/^https?:\/\//i.test(url)) event.preventDefault();
     });
-    window.webContents.on("did-create-window", child => this.watchWindow(child));
+    window.webContents.on("did-create-window", child => this.watchWindow(child, page));
     window.on("closed", () => {
-      const index = this.windows.indexOf(window);
-      if (index === this.windows.length - 1 && index > 0) this.returned = true;
-      if (index >= 0) this.windows.splice(index, 1);
+      this.pages.delete(page);
+      if (this.page !== page) return;
+      let target = page.opener;
+      while (target && !this.pages.has(target)) target = target.opener;
+      this.page = target;
+      this.returned = Boolean(target);
     });
   }
 
   private ensure(): BrowserWindow {
-    const current = this.windows.at(-1);
-    if (current) return current;
+    if (this.page) return this.page.window;
     const window = new BrowserWindow({
       width: 1200,
       height: 860,
       title: tr("AIClaw 浏览器"),
       show: true,
-      webPreferences: { partition: "persist:agent-browser", contextIsolation: true, nodeIntegration: false, sandbox: true },
+      webPreferences: { partition: BROWSER_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true },
     });
     this.watchWindow(window);
     return window;
@@ -710,27 +750,38 @@ class WindowDriver implements PageDriver {
     return this.ensure();
   }
 
-  async watchDownload(): Promise<DownloadWatch> {
-    const contents = this.active().webContents;
+  startDownload(url: string): DownloadWatch {
+    this.active();
+    // Only this request can initiate a download from the dedicated contents.
+    const { webContents: contents } = new WebContentsView({
+      webPreferences: { partition: BROWSER_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true },
+    });
     const session = contents.session;
     let status: DownloadState = { state: "pending" };
     let item: DownloadItem | undefined;
     const done = (_event: Electron.Event, state: "completed" | "cancelled" | "interrupted") => {
-      if (status.state === "ambiguous") return;
       const path = state === "completed" ? item?.getSavePath() : undefined;
       status = path ? { state: "complete", path } : { state: state === "cancelled" ? state : "interrupted" };
     };
     const started = (_event: Electron.Event, download: DownloadItem, source: WebContents) => {
       if (source !== contents) return;
-      if (item) { status = { state: "ambiguous" }; return; }
+      session.off("will-download", started);
       item = download;
       item.once("done", done);
     };
-    session.on("will-download", started);
-    return {
-      status: async () => status,
-      close: () => { session.off("will-download", started); item?.off("done", done); },
+    const close = () => {
+      session.off("will-download", started);
+      item?.off("done", done);
+      if (!contents.isDestroyed()) contents.close();
     };
+    session.on("will-download", started);
+    try {
+      contents.downloadURL(url);
+    } catch (error) {
+      close();
+      throw error;
+    }
+    return { status: async () => status, close };
   }
 
   async load(url: string): Promise<void> {
@@ -889,19 +940,25 @@ class ExtensionDriver implements PageDriver {
     return true;
   }
 
-  async watchDownload(): Promise<DownloadWatch> {
+  startDownload(url: string, timeoutMs: number): DownloadWatch {
     const bridge = this.connection();
     const watchId = randomUUID();
-    const tabId = this.tabId;
-    try {
-      await bridge.request("downloads.watch", { watchId, tabId });
-    } catch (error) {
+    const deadline = performance.now() + timeoutMs;
+    let closed = false;
+    const started = bridge.request("downloads.start", { watchId, tabId: this.tabId, url }, timeoutMs).catch((error: unknown) => {
       if (String(error).includes("扩展不认识")) throw new Error("Update and reload the AIClaw browser extension to use download receipts.");
       throw error;
-    }
+    });
     return {
-      status: () => bridge.request<DownloadState>("downloads.status", { watchId }),
-      close: async () => { await bridge.request("downloads.release", { watchId }).catch(() => {}); },
+      status: async () => {
+        await started;
+        if (closed) throw new Error("Download observation ended");
+        return bridge.request<DownloadState>("downloads.status", { watchId }, Math.max(1, Math.ceil(deadline - performance.now())));
+      },
+      close: remaining => {
+        closed = true;
+        void bridge.request("downloads.release", { watchId }, remaining).catch(() => {});
+      },
     };
   }
 
@@ -979,7 +1036,11 @@ class ExtensionDriver implements PageDriver {
     const deadline = Date.now() + LOAD_TIMEOUT_MS;
     const graceDeadline = Date.now() + graceMs;
     while (Date.now() < deadline) {
-      const tab = await this.connection().request<{ status?: string }>("tabs.get", { tabId: this.tabId });
+      const tab = await this.connection().request<{ status?: string }>("tabs.get", { tabId: this.tabId }).catch(error => {
+        if (this.hasPopup() && String(error).includes("No tab")) return null;
+        throw error;
+      });
+      if (!tab) return;
       if (tab.status === "loading") {
         await sleep(200);
         continue;
@@ -1063,6 +1124,18 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
         clearTimeout(timer);
         reject(error);
       },
+    );
+  });
+}
+
+function untilAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener("abort", abort); resolve(value); },
+      error => { signal.removeEventListener("abort", abort); reject(error); },
     );
   });
 }

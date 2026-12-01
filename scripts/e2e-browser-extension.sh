@@ -30,7 +30,11 @@ sed -i '' "s/^const PORT = 17891;/const PORT = $port;/" "$extension/background.j
   --disable-extensions-except="$extension" --remote-debugging-port=9339 \
   --no-first-run --no-default-browser-check about:blank >"$profile/browser.log" 2>&1 &
 pid=$!
-cleanup() { kill "$pid" 2>/dev/null || true; sleep 1; rm -rf "$profile"; }
+cleanup() {
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  rm -rf "$profile"
+}
 trap cleanup EXIT
 
 for _ in $(seq 1 40); do

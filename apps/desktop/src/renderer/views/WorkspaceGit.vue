@@ -8,15 +8,17 @@ const view = ref<WorkspaceGitView>();
 const loading = ref(false);
 const failed = ref(false);
 const selected = ref<{ path: string; group: WorkspaceGitGroup }>();
-const diff = ref<Extract<WorkspaceGitView, { kind: "diff" }>>();
+const diff = ref<Extract<WorkspaceGitView, { kind: "diff" | "unverifiable" }>>();
 const diffFailed = ref(false);
 let previewRequest = 0;
 const groups = computed(() => {
   const entries = view.value?.kind === "status" ? view.value.entries : [];
   return [
-    { id: "staged", label: "已暂存", files: entries.filter(file => file.index !== " " && file.index !== "?") },
-    { id: "unstaged", label: "未暂存", files: entries.filter(file => file.worktree !== " " && file.worktree !== "?") },
+    { id: "staged", label: "已暂存", files: entries.filter(file => !file.conflict && file.index !== " " && file.index !== "?") },
+    { id: "unstaged", label: "未暂存", files: entries.filter(file => !file.conflict && !file.worktreeUnverified && file.worktree !== " " && file.worktree !== "?") },
     { id: "untracked", label: "未跟踪", files: entries.filter(file => file.index === "?" && file.worktree === "?") },
+    { id: "conflict", label: "冲突待解决", files: entries.filter(file => file.conflict) },
+    { id: "unverified", label: "工作区差异待确认", files: entries.filter(file => !file.conflict && file.worktreeUnverified) },
   ] as const;
 });
 
@@ -49,7 +51,7 @@ async function preview(path: string, group: WorkspaceGitGroup) {
   try {
     const result = await window.aiclaw.files.git(props.sessionId, { kind: "diff", path, group });
     if (request !== previewRequest) return;
-    if (result.kind === "diff") diff.value = result;
+    if (result.kind === "diff" || result.kind === "unverifiable") diff.value = result;
     else diffFailed.value = true;
   } catch {
     if (request === previewRequest) diffFailed.value = true;
@@ -73,17 +75,19 @@ async function preview(path: string, group: WorkspaceGitGroup) {
         <div v-for="group in groups" v-show="group.files.length" :key="group.id" class="git-group">
           <strong>{{ t(group.label) }} · {{ group.files.length }}</strong>
           <template v-for="file in group.files" :key="file.path">
-            <span v-if="group.id === 'untracked'" class="git-file" :title="file.path">{{ file.path }}</span>
+            <span v-if="group.id === 'untracked' || group.id === 'unverified'" class="git-file"
+              :title="group.id === 'unverified' ? t('此文件使用 Git 内容过滤器，无法确认工作区差异') : file.path">{{ file.path }}</span>
             <button v-else type="button" class="git-file" :title="file.path"
               :aria-pressed="selected?.path === file.path && selected.group === group.id" @click="preview(file.path, group.id)">
               <span>{{ file.path }}</span>
-              <small>{{ group.id === 'staged' ? file.index : file.worktree }}</small>
+              <small>{{ group.id === 'conflict' ? file.index + file.worktree : group.id === 'staged' ? file.index : file.worktree }}</small>
             </button>
             <div v-if="selected?.path === file.path && selected.group === group.id">
               <p v-if="diffFailed" role="status">{{ t("无法读取 Git 差异") }}</p>
-              <template v-else-if="diff">
+              <p v-else-if="diff?.kind === 'unverifiable'">{{ t("此文件使用 Git 内容过滤器，无法确认工作区差异") }}</p>
+              <template v-else-if="diff?.kind === 'diff'">
                 <pre v-if="diff.patch" tabindex="0">{{ diff.patch }}</pre>
-                <p v-else>{{ t("该文件当前没有差异") }}</p>
+                <p v-else>{{ t(group.id === "conflict" ? "当前冲突没有可显示的文本差异" : "该文件当前没有差异") }}</p>
                 <p v-if="diff.truncated">{{ t("差异较长，已截断") }}</p>
               </template>
               <p v-else>{{ t("加载中…") }}</p>

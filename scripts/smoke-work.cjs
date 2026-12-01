@@ -87,7 +87,12 @@ app.whenReady().then(async()=>{
  handle('workspaceGit',(_e,sessionId,input)=>{
   gitReads.push({sessionId,...input});
   if(input.kind==='diff')return {kind:'diff',patch:'-before\n+after\n',truncated:false};
-  return {kind:'status',entries:[{index:'M',worktree:'M',path:'src/staged-and-edited.go'},{index:'?',worktree:'?',path:'new.txt'}],truncated:false};
+  return {kind:'status',entries:[
+    {index:'M',worktree:'M',path:'src/staged-and-edited.go'},
+    {index:'?',worktree:'?',path:'new.txt'},
+    {index:'U',worktree:'U',path:'both.txt',conflict:true},
+    {index:' ',worktree:'M',path:'filtered.dat',worktreeUnverified:true},
+  ],truncated:false};
  });
  handle('workspaceFiles',(_e,input)=>{browseReads.push(input);return {root:'/tmp/smoke',truncated:false,entries:input.query?[{name:'example.sql',path:'src/example.sql',absolutePath:'/tmp/smoke/example.sql',directory:false}]:input.path?[{name:'example.sql',path:'src/example.sql',absolutePath:'/tmp/smoke/example.sql',directory:false}]:[{name:'src',path:'src',absolutePath:'/tmp/smoke/src',directory:true},{name:'report.md',path:'report.md',absolutePath:'/tmp/smoke/report.md',directory:false}]};});
  let updatePreparations=0,prepareHold=false,finishPrepare;handle('updatePrepare',()=>{updatePreparations++;if(prepareHold)return new Promise(resolve=>{finishPrepare=resolve;});return {ready:false,version:'99.0.0',detail:''};});
@@ -1536,12 +1541,19 @@ app.whenReady().then(async()=>{
  check('Git workspace review starts collapsed and does not read status until expanded',gitReads.length===0&&await js("!document.querySelector('.workspace-git details').open"));
  await js("document.querySelector('.workspace-git summary').click()");
  check('Git status groups staged, unstaged and untracked files separately from recorded changes',await wait(
-  "document.querySelectorAll('.workspace-git .git-group strong').length===3 && [...document.querySelectorAll('.workspace-git .git-group strong')].map(node=>node.textContent.trim()).join('|')==='已暂存 · 1|未暂存 · 1|未跟踪 · 1' && !document.querySelector('.file-changes').open"
+  "[...document.querySelectorAll('.workspace-git .git-group strong')].filter(node=>node.checkVisibility()).map(node=>node.textContent.trim()).join('|')==='已暂存 · 1|未暂存 · 1|未跟踪 · 1|冲突待解决 · 1|工作区差异待确认 · 1' && !document.querySelector('.file-changes').open"
  )&&gitReads[0]?.sessionId==='s');
  await js("document.querySelector('.workspace-git .git-group:nth-of-type(2) button').click()");
  check('Git review reads the selected staged patch for the current chat',await wait(
   "document.querySelector('.workspace-git pre')?.textContent.includes('+after')"
  )&&gitReads.at(-1)?.group==='staged'&&gitReads.at(-1)?.path==='src/staged-and-edited.go');
+ check('Git conflicts and unverified worktree changes do not appear in normal groups',await js(
+  "document.querySelectorAll('.workspace-git button[title=\"both.txt\"]').length===1 && !document.querySelector('.workspace-git button[title=\"filtered.dat\"]')"
+ ));
+ await js("document.querySelector('.workspace-git button[title=\"both.txt\"]').click()");
+ check('Git conflict preview requests the combined diff',await wait(
+  "document.querySelector('.workspace-git pre')?.textContent.includes('+after')"
+ )&&gitReads.at(-1)?.group==='conflict'&&gitReads.at(-1)?.path==='both.txt');
  await js("document.querySelector('.workspace-git summary').click()");
  await js("document.querySelector('.source-item').closest('section').querySelector('.show-all').click()");
  check('sources expand to include referenced chats and only unique safe search links',await js("!!document.querySelector('.source-item[title=\"Referenced workspace\"]') && document.querySelectorAll('.source-link').length===2"));

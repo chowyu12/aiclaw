@@ -53,7 +53,7 @@ func (s *Session) registerBrowserTools() error {
 		{
 			name: "browser_navigate",
 			description: "Open a URL (http/https) in the browser. Once it loads, returns the page title and a numbered list of interactive elements; " +
-				"then act on them by number with browser_click / browser_type. When the user's own browser is in use, the page opens in a background AIClaw tab " +
+				"then act on them by number. For a download requiring a saved path or receipt, use browser_download on the link. When the user's own browser is in use, the page opens in a background AIClaw tab " +
 				"and doesn't switch away from the page the user is looking at.",
 			schema: schemaOf(map[string]any{
 				"url": map[string]any{"type": "string", "description": "Full URL, including https://"},
@@ -85,14 +85,14 @@ func (s *Session) registerBrowserTools() error {
 		},
 		{
 			name:        "browser_click",
-			description: "Click one element from the numbered list. Returns the updated snapshot with visible page text. If login opens a separate tab in the external browser, use browser_tabs and browser_use_tab to select it. If a popup closes, use the returned opener snapshot to verify the result without repeating the submission. If it answers the task, reply directly.",
+			description: "Click one element from the numbered list for page interactions. For a file download that needs a saved path or receipt, call browser_download instead. Returns the updated snapshot with visible page text. If login opens a separate tab in the external browser, use browser_tabs and browser_use_tab to select it. If a popup closes, use the returned opener snapshot to verify the result without repeating the submission. If it answers the task, reply directly.",
 			schema:      indexSchema(),
 			effect:      tools.EffectWrite,
 			build:       indexAction(protocol.BrowserClick),
 		},
 		{
 			name:        "browser_download",
-			description: "Click a numbered download control exactly once and wait for a receipt with the actual saved filename and path. Use this for user-requested downloads. If the receipt is unavailable, do not click again automatically.",
+			description: "Use this for file downloads that require the actual local filename or path. Download a numbered direct HTTP(S) link exactly once and wait for the browser's receipt. Script-only buttons and forms cannot supply a verified receipt. If the receipt is unavailable, check the browser downloads before retrying.",
 			schema:      indexSchema(),
 			effect:      tools.EffectWrite,
 			build:       indexAction(protocol.BrowserDownload),
