@@ -85,10 +85,17 @@ func (s *Session) registerBrowserTools() error {
 		},
 		{
 			name:        "browser_click",
-			description: "Click one element from the numbered list. Returns the updated snapshot with visible page text. If it answers the task, reply directly.",
+			description: "Click one element from the numbered list. Returns the updated snapshot with visible page text. If login opens a separate tab in the external browser, use browser_tabs and browser_use_tab to select it. If a popup closes, use the returned opener snapshot to verify the result without repeating the submission. If it answers the task, reply directly.",
 			schema:      indexSchema(),
 			effect:      tools.EffectWrite,
 			build:       indexAction(protocol.BrowserClick),
+		},
+		{
+			name:        "browser_download",
+			description: "Click a numbered download control exactly once and wait for a receipt with the actual saved filename and path. Use this for user-requested downloads. If the receipt is unavailable, do not click again automatically.",
+			schema:      indexSchema(),
+			effect:      tools.EffectWrite,
+			build:       indexAction(protocol.BrowserDownload),
 		},
 		{
 			name:        "browser_type",

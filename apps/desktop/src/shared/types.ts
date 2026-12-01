@@ -444,3 +444,10 @@ export interface BrowserBridgeView {
 export interface SearchSource { title: string; url: string; snippet: string; }
 
 export type { ComputerControlActivity, ComputerControlState, ComputerControlAction, ComputerDiagnostics } from "./computer-control.js";
+
+export type WorkspaceGitGroup = "staged" | "unstaged";
+export type WorkspaceGitInput = { kind: "status" } | { kind: "diff"; path: string; group: WorkspaceGitGroup };
+export type WorkspaceGitView =
+  | { kind: "no-repo" }
+  | { kind: "status"; entries: { index: string; worktree: string; path: string }[]; truncated: boolean }
+  | { kind: "diff"; patch: string; truncated: boolean };

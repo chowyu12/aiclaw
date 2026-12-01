@@ -216,6 +216,7 @@ export function formatExtract(url: string, text: string): string {
 
 export interface TabInfo {
   tabId: number;
+  openerTabId?: number;
   title: string;
   url: string;
   /** 用户正在看的那个。 */
@@ -242,6 +243,7 @@ export function formatTabs(tabs: TabInfo[], current: number | null): string {
       tab.tabId === current ? tr("正在操作") : "",
       tab.active ? tr("用户正在看") : "",
       tab.agent ? tr("AIClaw 开的") : "",
+      current !== null && tab.openerTabId === current ? "opened by current tab" : "",
     ].filter(Boolean);
     const title = tab.title.replace(/\s+/g, " ").slice(0, 80) || tr("（无标题）");
     const suffix = marks.length ? tr("（{marks}）", { marks: marks.join(tr("，")) }) : "";

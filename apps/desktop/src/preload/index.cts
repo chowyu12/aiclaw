@@ -165,6 +165,8 @@ const api = {
     listAttachments: (sessionId: string): Promise<{ id: string; name: string; size: number }[]> => ipcRenderer.invoke(IPC.attachmentList, sessionId),
     saveAttachment: (sessionId: string, id: string): Promise<void> => ipcRenderer.invoke(IPC.attachmentSaveOriginal, sessionId, id),
     stageAttachment: (name: string, data: Uint8Array, sessionId: string): Promise<{ id: string; name: string; size: number; sha256: string; claimToken: string }> => ipcRenderer.invoke(IPC.attachmentStage, { name, data, sessionId }),
+    git: (sessionId: string, input: import("../shared/types.js").WorkspaceGitInput): Promise<import("../shared/types.js").WorkspaceGitView> =>
+      ipcRenderer.invoke(IPC.workspaceGit, sessionId, input),
     browse: (sessionId: string, path = "", query = "") => ipcRenderer.invoke(IPC.workspaceFiles, { sessionId, path, query }),
     /** 打开模型在对话里提到的一个路径。主进程会校验，渲染层不碰文件系统。 */
     revealWorkspace: (path: string) => ipcRenderer.invoke(IPC.workspaceReveal, path),

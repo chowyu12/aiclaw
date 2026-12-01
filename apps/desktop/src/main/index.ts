@@ -25,6 +25,7 @@ import { fetchReleaseNotes } from "./release-notes.js";
 import { DiagnosticsLog, buildReport, buildDiagnosticsArchive } from "./diagnostics.js";
 import { LogFile } from "./logfile.js";
 import { workspaceFiles } from "./workspace-files.js";
+import { workspaceGit } from "./workspace-git.js";
 import { readTextPreview } from "./file-preview.js";
 import { readMemoryDocument, saveMemoryDocument } from "./memory-files.js";
 import { existingWorkspaceFiles, openFromChat, revealWorkspace } from "./open-file.js";
@@ -573,6 +574,10 @@ function registerIpc(): void {
     if (!session) throw new Error(tr("找不到预览文件所属的会话。"));
     return session.workdir;
   }
+  ipcMain.handle(IPC.workspaceGit, async (_event, sessionId: string, input: import("../shared/types.js").WorkspaceGitInput) => {
+    if (typeof sessionId !== "string" || !sessionId || !input) throw new Error(tr("Git 工作区不可读取。"));
+    return workspaceGit(await fileWorkspace(sessionId), input, [store.dataDir]);
+  });
   ipcMain.handle(IPC.fileExistingOutputs, async (_event, sessionId: string, paths: string[]) =>
     sessionId ? existingWorkspaceFiles(paths, { base: await fileWorkspace(sessionId), protectedPaths: [store.dataDir] }) : [],
   );

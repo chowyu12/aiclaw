@@ -540,6 +540,7 @@ export interface BrowserRequestParams {
     | "wait"
     | "verify"
     | "click"
+    | "download"
     | "type"
     | "select"
     | "scroll"

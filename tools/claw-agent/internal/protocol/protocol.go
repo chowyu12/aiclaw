@@ -177,6 +177,7 @@ const (
 	BrowserWait       BrowserAction = "wait"
 	BrowserVerify     BrowserAction = "verify"
 	BrowserClick      BrowserAction = "click"
+	BrowserDownload   BrowserAction = "download"
 	BrowserType       BrowserAction = "type"
 	BrowserSelect     BrowserAction = "select"
 	BrowserScroll     BrowserAction = "scroll"

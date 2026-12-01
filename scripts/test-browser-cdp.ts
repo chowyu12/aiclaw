@@ -85,7 +85,7 @@ test("扩展只清理创建时记录的本轮标签，跨 worker 重启也不按
       onRemoved: event,
     },
     tabGroups: { update: async () => {} },
-    debugger: { onDetach: event },
+    debugger: { onDetach: event, onEvent: event },
   };
   function worker() {
     const context = { chrome, setInterval: () => 0, setTimeout: (fn: () => void) => setTimeout(fn, 0), clearTimeout };
@@ -116,6 +116,53 @@ test("扩展只清理创建时记录的本轮标签，跨 worker 重启也不按
   assert.equal([...tabs.values()].filter(tab => tab.windowId === 1).length, 1, "keep a blank tab so the browser window stays open");
   assert.equal([...tabs.values()][0].url, "about:blank");
   await assert.rejects(restarted("tabs.cleanup", {}), /Missing browser tab owner/);
+});
+
+test("download receipts require a completed event from the watched tab and a unique browser record", async () => {
+  const noop = () => {};
+  const event = { addListener: noop, removeListener: noop };
+  type RecordItem = { url: string; state: string; exists: boolean; filename: string };
+  type DebugEvent = (source: { tabId: number }, event: string, params: Record<string, unknown>) => void;
+  let onDebugEvent: DebugEvent = noop;
+  const records: RecordItem[] = [];
+  const chrome = {
+    action: { setBadgeText: noop, setBadgeBackgroundColor: noop },
+    alarms: { create: noop, onAlarm: event },
+    runtime: { onStartup: event, onInstalled: event, onMessage: event },
+    storage: {
+      local: { get: async () => ({ pairDeclinedAt: Date.now() }) },
+      session: { set: async () => {} },
+      onChanged: event,
+    },
+    tabs: { get: async (id: number) => ({ id, url: "https://fixture.example/" }), onRemoved: event },
+    downloads: { search: async () => records },
+    debugger: {
+      attach: async () => {},
+      sendCommand: async () => ({}),
+      onDetach: event,
+      onEvent: { addListener: (fn: DebugEvent) => { onDebugEvent = fn; } },
+    },
+  };
+  const context = { chrome, setInterval: noop };
+  runInNewContext(readFileSync(new URL("../apps/browser-extension/background.js", import.meta.url), "utf8"), context);
+  const call = (op: string, args: Record<string, unknown>) =>
+    runInNewContext(`handle(${JSON.stringify(op)}, ${JSON.stringify(args)})`, context) as Promise<{ state?: string; path?: string }>;
+  const watchId = "watch";
+  const url = "https://fixture.example/download";
+  await call("downloads.watch", { watchId, tabId: 1 });
+  const saved = { url, exists: true, filename: "/Downloads/report (1).txt", state: "complete" };
+  records.push(saved);
+  onDebugEvent({ tabId: 2 }, "Page.downloadWillBegin", { url, guid: "other" });
+  onDebugEvent({ tabId: 2 }, "Page.downloadProgress", { guid: "other", state: "completed" });
+  assert.equal((await call("downloads.status", { watchId })).state, "pending");
+  onDebugEvent({ tabId: 1 }, "Page.downloadWillBegin", { url, guid: "owned" });
+  assert.equal((await call("downloads.status", { watchId })).state, "pending");
+  onDebugEvent({ tabId: 1 }, "Page.downloadProgress", { guid: "owned", state: "completed" });
+  assert.equal((await call("downloads.status", { watchId })).path, saved.filename);
+  records.push({ ...saved, filename: "/Downloads/report (2).txt" });
+  assert.equal((await call("downloads.status", { watchId })).state, "ambiguous");
+  await call("downloads.release", { watchId });
+  await assert.rejects(call("downloads.status", { watchId }), /expired/);
 });
 
 test("system browser detection matches supported application names without treating unsupported apps as Edge", () => {

@@ -37,7 +37,7 @@ func TestBrowserToolsOnlyWhenEnabled(t *testing.T) {
 	}
 	on := browserSession(t, &fakeModel{}, protocol.ApprovalBypass, true)
 	names := strings.Join(on.Tools(), ",")
-	for _, want := range []string{"browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_extract", "browser_screenshot"} {
+	for _, want := range []string{"browser_navigate", "browser_snapshot", "browser_click", "browser_download", "browser_type", "browser_extract", "browser_screenshot"} {
 		if !strings.Contains(names, want) {
 			t.Errorf("缺 %s：%v", want, on.Tools())
 		}
@@ -80,6 +80,31 @@ func TestAlwaysPolicyAsksForEveryBrowserStep(t *testing.T) {
 	}
 	if len(emitter.browser) != 0 {
 		t.Error("被拒绝后不该到宿主")
+	}
+}
+
+func TestBrowserDownloadReturnsHostReceiptAndHonorsStrictApproval(t *testing.T) {
+	for _, approve := range []bool{true, false} {
+		model := &fakeModel{script: []string{
+			sseToolCalls([3]string{"download", "browser_download", `{"index":7}`}),
+			sseText("Done."),
+		}}
+		session := browserSession(t, model, protocol.ApprovalAlways, true)
+		emitter := &recordingEmitter{approve: approve, browserOK: true, browserResult: protocol.BrowserResult{Text: "Browser confirmed the download completed."}}
+		session.RunTurn(context.Background(), "download", "Download the report", nil, nil, emitter)
+		if len(emitter.approvals) != 1 {
+			t.Fatalf("strict policy should ask once: %+v", emitter.approvals)
+		}
+		if approve {
+			if len(emitter.browser) != 1 || emitter.browser[0].Action != protocol.BrowserDownload || emitter.browser[0].Index != 7 {
+				t.Fatalf("expected one download with the selected index: %+v", emitter.browser)
+			}
+			if !emitter.find(protocol.NotifyItemCompleted, "Browser confirmed the download completed.") {
+				t.Fatal("tool result omitted the host receipt")
+			}
+		} else if len(emitter.browser) != 0 {
+			t.Fatalf("denied download reached the host: %+v", emitter.browser)
+		}
 	}
 }
 

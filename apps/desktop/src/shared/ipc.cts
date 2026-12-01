@@ -116,6 +116,7 @@ export const IPC = {
   diagnosticsExport: "diagnostics:export",
   diagnosticsRead: "diagnostics:read",
   workspaceFiles: "workspace:files",
+  workspaceGit: "workspace:git",
   workspaceReveal: "workspace:reveal",
   fileOpen: "file:open",
   filePreview: "file:preview",

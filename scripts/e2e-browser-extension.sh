@@ -21,6 +21,8 @@ profile="$(mktemp -d -t aiclaw-e2e-browser)"
 # 扩展复制一份、换一个端口：本机正在用的 AIClaw 开了「我的浏览器」时占着 17891，
 # 测试不能去连它。manifest 里的 key 不变，所以扩展 ID 不变，Origin 校验照样生效。
 port=27999
+mkdir -p "$profile/Default" "$profile/downloads"
+node -e 'const fs=require("node:fs");fs.writeFileSync(process.argv[1]+"/Default/Preferences",JSON.stringify({download:{default_directory:process.argv[1]+"/downloads",directory_upgrade:true,prompt_for_download:false},profile:{default_content_setting_values:{automatic_downloads:1}}}))' "$profile"
 extension="$profile/extension"
 cp -R "$PWD/apps/browser-extension" "$extension"
 sed -i '' "s/^const PORT = 17891;/const PORT = $port;/" "$extension/background.js"
@@ -37,4 +39,4 @@ for _ in $(seq 1 40); do
 done
 
 electron="$(node -e 'console.log(require("electron"))')"
-AICLAW_BRIDGE_PORT=$port "$electron" scripts/e2e-browser-extension.cjs 2>&1 | grep -vE '^\[[0-9]+:[0-9]+/' || true
+AICLAW_BRIDGE_PORT=$port "$electron" scripts/e2e-browser-extension.cjs 2>&1 | grep -vE '^\[[0-9]+:[0-9]+/'

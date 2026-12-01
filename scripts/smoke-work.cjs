@@ -83,6 +83,12 @@ app.whenReady().then(async()=>{
  handle('memorySave',(_e,input)=>{memorySaves.push(input);if(memoryConflict)throw Error('记忆已被其他操作修改，请刷新后再编辑。');if(input.scope==='global')editedGlobal=input.content;else editedWorkspaces.set(input.sessionId,input.content);return {path:input.scope==='global'?'/fixture/.aiclaw/memory.md':'/other/smoke/.aiclaw/memory.md',content:input.content,exists:true,error:''};});
  handle('usageSummary',(_e,days)=>{usageReads.push(days);if(usageFails)throw Error('fixture usage unavailable');const now=new Date(),day=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');return {since:Date.now()-364*86400000,firstAt:Date.now()-86400000,totals:{input:1200,output:300,total:1500,modelCalls:2,modelFailed:0,toolCalls:1,toolFailed:0,sessions:1},days:[{day,input:1200,output:300,modelCalls:2,toolCalls:1}],models:[],tools:[],skills:[],sessions:[]};});
  handle('sessionContext',(_e,id)=>{contextReads.push(id);if(resumeGate?.id===id&&resumeGate.pending){beforeRestoreContextReads.push(id);throw Error('restore the session first');}return contextFixture;});
+ const gitReads=[];
+ handle('workspaceGit',(_e,sessionId,input)=>{
+  gitReads.push({sessionId,...input});
+  if(input.kind==='diff')return {kind:'diff',patch:'-before\n+after\n',truncated:false};
+  return {kind:'status',entries:[{index:'M',worktree:'M',path:'src/staged-and-edited.go'},{index:'?',worktree:'?',path:'new.txt'}],truncated:false};
+ });
  handle('workspaceFiles',(_e,input)=>{browseReads.push(input);return {root:'/tmp/smoke',truncated:false,entries:input.query?[{name:'example.sql',path:'src/example.sql',absolutePath:'/tmp/smoke/example.sql',directory:false}]:input.path?[{name:'example.sql',path:'src/example.sql',absolutePath:'/tmp/smoke/example.sql',directory:false}]:[{name:'src',path:'src',absolutePath:'/tmp/smoke/src',directory:true},{name:'report.md',path:'report.md',absolutePath:'/tmp/smoke/report.md',directory:false}]};});
  let updatePreparations=0,prepareHold=false,finishPrepare;handle('updatePrepare',()=>{updatePreparations++;if(prepareHold)return new Promise(resolve=>{finishPrepare=resolve;});return {ready:false,version:'99.0.0',detail:''};});
  let finishUpdate,updateInstalls=0;handle('updateInstall',()=>{updateInstalls++;return new Promise(resolve=>{finishUpdate=resolve;});});
@@ -1527,6 +1533,16 @@ app.whenReady().then(async()=>{
  check('resizing within the wide layout respects manual close',await wait(`innerWidth===1440 && ${detailsClosed}`));
  await clickDetails();
  check('details show only the current task, recorded changes and deduplicated sources',await wait("document.querySelector('.scheduled-detail')?.textContent.includes('Daily detail task') && !document.querySelector('.session-details').textContent.includes('Other detail task') && document.querySelector('.changed-file') && document.querySelectorAll('.source-link').length===1 && document.querySelector('.source-item')?.title==='source.pdf'"));
+ check('Git workspace review starts collapsed and does not read status until expanded',gitReads.length===0&&await js("!document.querySelector('.workspace-git details').open"));
+ await js("document.querySelector('.workspace-git summary').click()");
+ check('Git status groups staged, unstaged and untracked files separately from recorded changes',await wait(
+  "document.querySelectorAll('.workspace-git .git-group strong').length===3 && [...document.querySelectorAll('.workspace-git .git-group strong')].map(node=>node.textContent.trim()).join('|')==='已暂存 · 1|未暂存 · 1|未跟踪 · 1' && !document.querySelector('.file-changes').open"
+ )&&gitReads[0]?.sessionId==='s');
+ await js("document.querySelector('.workspace-git .git-group:nth-of-type(2) button').click()");
+ check('Git review reads the selected staged patch for the current chat',await wait(
+  "document.querySelector('.workspace-git pre')?.textContent.includes('+after')"
+ )&&gitReads.at(-1)?.group==='staged'&&gitReads.at(-1)?.path==='src/staged-and-edited.go');
+ await js("document.querySelector('.workspace-git summary').click()");
  await js("document.querySelector('.source-item').closest('section').querySelector('.show-all').click()");
  check('sources expand to include referenced chats and only unique safe search links',await js("!!document.querySelector('.source-item[title=\"Referenced workspace\"]') && document.querySelectorAll('.source-link').length===2"));
  await js("document.querySelector('.scheduled-tasks summary').click()");

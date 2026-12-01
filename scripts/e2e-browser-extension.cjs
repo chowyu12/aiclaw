@@ -13,6 +13,8 @@
 const { app } = require("electron");
 const http = require("node:http");
 const fs = require("node:fs");
+const { browserTasks, downloadReceipt } = require("./browser-test-fixture.cjs");
+const tasks = browserTasks();
 const path = require("node:path");
 
 const REPO = path.join(__dirname, "..");
@@ -38,6 +40,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>E2E 表单
 function serve() {
   return new Promise((resolve) => {
     const server = http.createServer((request, response) => {
+      if (tasks.handle(request, response)) return;
       const url = new URL(request.url, "http://x");
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       if (url.pathname === "/result") {
@@ -186,6 +189,43 @@ app.whenReady().then(async () => {
 
     const back = await agent.perform({ action: "back" });
     check("后退", /E2E 表单/.test(back.text), back.text.split("\n")[0]);
+
+    await agent.perform({ action: "navigate", url: `${base}/login-task` });
+    await agent.perform({ action: "click", index: 1 });
+    const popupTab = await until("登录弹窗", async () => {
+      const result = await agent.perform({ action: "tabs" });
+      return Number(/\[(\d+)\] Login popup/.exec(result.text)?.[1]) || undefined;
+    });
+    const popup = await agent.perform({ action: "use_tab", tabId: popupTab });
+    check("接管真实弹窗，浏览器保留 opener", /Confirm login/.test(popup.text));
+    await agent.perform({ action: "click", index: 1 });
+    const opener = await until("登录回跳", async () => {
+      const result = await agent.perform({ action: "extract" });
+      return result.text.includes("Signed in successfully") ? result : undefined;
+    });
+    check("弹窗关闭后自动回到原页，登录只提交一次", /login-task/.test(opener.text) && tasks.counts.submissions === 1);
+
+    await agent.perform({ action: "navigate", url: `${base}/download-task` });
+    const firstResult = await agent.perform({ action: "download", index: 1 });
+    const secondResult = await agent.perform({ action: "download", index: 1 });
+    const first = downloadReceipt(firstResult.text);
+    const second = downloadReceipt(secondResult.text);
+    check("扩展回执返回实际保存文件，重复文件名保留两份",
+      Boolean(first && second && first.filename === "receipt.txt" && first.path !== second.path &&
+        fs.readFileSync(first.path, "utf8") === "AIClaw receipt fixture\n" &&
+        fs.readFileSync(second.path, "utf8") === "AIClaw receipt fixture\n" && tasks.counts.downloads === 2),
+      [first?.filename ?? firstResult.text, second?.filename ?? secondResult.text].join(", "));
+
+    await agent.perform({ action: "navigate", url: `${base}/cancel-task` });
+    const pendingDownload = agent.perform({ action: "download", index: 1 });
+    const cancelURL = JSON.stringify(`${base}/download-slow`);
+    await until("慢下载已取消", () => inExtensionPage(`chrome.downloads.search({url:${cancelURL}, state:"in_progress"}).then(async items => {
+      if (!items.length) return false;
+      await chrome.downloads.cancel(items[0].id);
+      return true;
+    })`));
+    const cancelled = await pendingDownload;
+    check("扩展取消下载不生成成功回执", cancelled.failed && !downloadReceipt(cancelled.text) && /cancelled/.test(cancelled.text), cancelled.text);
 
     // 重新加载扩展（用户升级后点「重新加载」就是这样）：几个入口会同时去连。
     // 早先它们并发建出两条连接、互相冲掉握手状态，一条超时被断开后扩展把好好的配对码

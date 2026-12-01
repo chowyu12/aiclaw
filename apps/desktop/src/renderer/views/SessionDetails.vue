@@ -9,6 +9,7 @@ import { fileDiff } from "../file-diff";
 import { reportedFilePaths } from "../markdown";
 import { groupTurns, turnSources } from "../turns";
 import SessionAgents from "./SessionAgents.vue";
+import WorkspaceGit from "./WorkspaceGit.vue";
 
 const props = defineProps<{ sessionId: string }>();
 const emit = defineEmits<{ close: [] }>();
@@ -192,6 +193,8 @@ function openSource(source: typeof sources.value[number]): void {
           </button>
         </details>
       </section>
+
+      <WorkspaceGit v-if="workspace" :key="sessionId + workspace" :session-id="sessionId" />
 
       <SessionAgents :session-id="sessionId" />
 

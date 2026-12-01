@@ -1,10 +1,13 @@
 /** Real Chromium regression for workflows, with a local fixture and no model calls. */
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, session } = require("electron");
 const { strict: assert } = require("node:assert");
+const { once } = require("node:events");
 const { createServer } = require("node:http");
-const { mkdtempSync } = require("node:fs");
+const { mkdtempSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
+const { browserTasks, downloadReceipt } = require("./browser-test-fixture.cjs");
+const tasks = browserTasks();
 
 app.setPath("userData", mkdtempSync(join(tmpdir(), "aiclaw-browser-workflow-")));
 app.on("window-all-closed", () => {});
@@ -37,11 +40,14 @@ const fixture = `<!doctype html>
     }, 130);
   };
 </script>`;
-const server = createServer((request, response) => response.writeHead(200, { "Content-Type": "text/html" }).end(
+const server = createServer((request, response) => {
+  if (tasks.handle(request, response)) return;
+  response.writeHead(200, { "Content-Type": "text/html" }).end(
   request.url === "/auto-submit"
     ? '<form method="post" action="/auto-result"><select aria-label="Author" onchange="this.form.submit()"><option>Old</option><option>New</option></select></form>'
     : fixture,
-));
+  );
+});
 const watchdog = setTimeout(() => app.exit(1), 30_000);
 
 app.whenReady().then(async () => {
@@ -56,6 +62,54 @@ app.whenReady().then(async () => {
     { action: "click", index: 3 },
   ];
   try {
+    await navigate("/login-task");
+    const popup = await browser.perform({ action: "click", index: 1 });
+    assert.match(popup.text, /Login popup/);
+    assert.match(popup.text, /Confirm login/);
+    const returned = await browser.perform({
+      action: "batch", steps: [{ action: "click", index: 1 }],
+      condition: { kind: "text_contains", selector: "#result", value: "Signed in successfully" },
+    });
+    assert.match(returned.text, /Returned to its opener/);
+    assert.match(returned.text, /Signed in successfully/);
+    assert.equal(tasks.counts.submissions, 1);
+    assert.equal(BrowserWindow.getAllWindows().length, 1);
+    await navigate("/login-task");
+    await browser.perform({ action: "click", index: 1 });
+    const popupWindow = BrowserWindow.getAllWindows().find(win => win.webContents.getURL().endsWith("/login-popup"));
+    const closed = once(popupWindow, "closed");
+    popupWindow.close();
+    await closed;
+    const stale = await browser.perform({ action: "click", index: 1 });
+    assert.match(stale.text, /Returned to its opener/);
+    assert.equal(BrowserWindow.getAllWindows().length, 1, "a stale popup click must not hit the opener");
+    assert.equal(tasks.counts.submissions, 1);
+
+    const downloadSession = session.fromPartition("persist:agent-browser");
+    const downloadDir = mkdtempSync(join(tmpdir(), "aiclaw-workflow-downloads-"));
+    const names = ["receipt.txt", "receipt (1).txt", null];
+    const setSavePath = (_event, item) => {
+      const name = names.shift();
+      if (name) item.setSavePath(join(downloadDir, name));
+      else setImmediate(() => item.cancel());
+    };
+    downloadSession.on("will-download", setSavePath);
+    try {
+      await navigate("/download-task");
+      for (const filename of ["receipt.txt", "receipt (1).txt"]) {
+        const receipt = downloadReceipt((await browser.perform({ action: "download", index: 1 })).text);
+        assert.deepEqual(receipt, { filename, path: join(downloadDir, filename) });
+        assert.equal(readFileSync(receipt.path, "utf8"), "AIClaw receipt fixture\n");
+      }
+      const cancelled = await browser.perform({ action: "download", index: 1 });
+      assert.equal(cancelled.failed, true);
+      assert.match(cancelled.text, /cancelled/);
+      assert.equal(downloadReceipt(cancelled.text), undefined);
+      assert.equal(tasks.counts.downloads, 3);
+    } finally {
+      downloadSession.off("will-download", setSavePath);
+    }
+
     await navigate();
     const result = await browser.perform({
       action: "batch", steps, condition: { kind: "text_contains", selector: "#result", value: "hello / New" },
@@ -131,7 +185,7 @@ app.whenReady().then(async () => {
   await turns.finish(turn.sessionId, turn.turnId);
   assert.deepEqual((await pending).map(result => result.status), ["rejected", "rejected"]);
   assert.equal(BrowserWindow.getAllWindows().length, 0);
-  console.log("Browser workflows verified in Chromium: batching, readiness, verification, stale targets, navigation, and turn cancellation.");
+  console.log("Browser workflows verified in Chromium: popup return, download receipts, batching, verification, stale targets, navigation, and turn cancellation.");
 }).then(() => {
   clearTimeout(watchdog);
   server.close();

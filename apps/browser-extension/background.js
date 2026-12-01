@@ -343,6 +343,15 @@ async function handle(op, args) {
       return backTab(args.tabId);
     case "tabs.get":
       return getTab(args.tabId);
+    case "tabs.opener":
+      return getOpener(args.tabId);
+    case "downloads.watch":
+      return watchDownload(args.watchId, args.tabId);
+    case "downloads.status":
+      return downloadStatus(args.watchId);
+    case "downloads.release":
+      downloadWatches.delete(args.watchId);
+      return {};
     case "cdp":
       return cdp(args.tabId, args.method, args.params ?? {});
     case "detach":
@@ -356,6 +365,7 @@ async function handle(op, args) {
 function describe(tab) {
   return {
     tabId: tab.id,
+    openerTabId: tab.openerTabId,
     windowId: tab.windowId,
     title: tab.title ?? "",
     url: tab.url ?? "",
@@ -373,6 +383,61 @@ async function getTab(tabId) {
   const tab = await chrome.tabs.get(tabId);
   return { ...describe(tab), status: tab.status };
 }
+
+async function getOpener(tabId) {
+  const tab = await getTab(tabId);
+  if (tab.openerTabId !== undefined) return tab.openerTabId;
+  // Standalone popups may have a DevTools opener without a tab-strip opener.
+  const { targetInfo } = await cdp(tabId, "Target.getTargetInfo", {});
+  if (!targetInfo?.openerId) return null;
+  const targets = await chrome.debugger.getTargets();
+  return targets.find(target => target.id === targetInfo.openerId)?.tabId ?? null;
+}
+
+const downloadWatches = new Map();
+
+async function watchDownload(watchId, tabId) {
+  if (typeof watchId !== "string" || !watchId || !Number.isInteger(tabId)) throw new Error("Invalid download watch");
+  const tab = await getTab(tabId);
+  assertWebURL(tab.url);
+  await cdp(tabId, "Page.enable", {});
+  if ([...downloadWatches.values()].some(watch => watch.tabId === tabId)) throw new Error("This tab already has a download watch");
+  downloadWatches.set(watchId, { tabId, since: Date.now(), started: null, complete: false, outcome: null });
+  return {};
+}
+
+async function downloadStatus(watchId) {
+  const watch = downloadWatches.get(watchId);
+  if (!watch) throw new Error("Download observation expired");
+  if (watch.outcome) return { state: watch.outcome };
+  if (!watch.started) return { state: "pending" };
+  // Chrome's download API supplies the actual renamed path, but has no CDP GUID.
+  // Require a tab-scoped start and a unique matching browser record.
+  const items = (await chrome.downloads.search({ startedAfter: new Date(watch.since - 1).toISOString() }))
+    .filter(item => item.url === watch.started.url || item.finalUrl === watch.started.url);
+  if (items.length > 1) return { state: "ambiguous" };
+  const item = items[0];
+  if (!item || item.state === "in_progress") return { state: "pending" };
+  if (item.state === "interrupted") return { state: item.error === "USER_CANCELED" ? "cancelled" : "interrupted" };
+  if (!watch.complete) return { state: "pending" };
+  return item.state === "complete" && item.exists && item.filename
+    ? { state: "complete", path: item.filename }
+    : { state: "interrupted" };
+}
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  for (const watch of downloadWatches.values()) {
+    if (source.tabId !== watch.tabId) continue;
+    if (method === "Page.downloadWillBegin" && typeof params?.url === "string" && typeof params?.guid === "string") {
+      if (watch.started && watch.started.guid !== params.guid) watch.outcome = "ambiguous";
+      else watch.started = { url: params.url, guid: params.guid };
+    }
+    if (method === "Page.downloadProgress" && watch.started && params?.guid === watch.started.guid) {
+      if (params.state === "canceled") watch.outcome ??= "cancelled";
+      if (params.state === "completed") watch.complete = true;
+    }
+  }
+});
 
 function assertWebURL(url) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url.trim())) {
@@ -521,6 +586,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // 空闲一段时间就断开调试，让「正在调试」提示条消失；下次用到时再接上。
 setInterval(() => {
   const now = Date.now();
+  for (const [id, watch] of downloadWatches) {
+    if (now - watch.since > 60_000) downloadWatches.delete(id);
+  }
   for (const [tabId, at] of attached) {
     if (now - at > IDLE_DETACH_MS) void detach(tabId);
   }

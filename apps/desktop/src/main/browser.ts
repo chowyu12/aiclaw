@@ -1,5 +1,6 @@
-import { BrowserWindow } from "electron";
+import { BrowserWindow, type DownloadItem, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
 
 import { tr } from "../shared/i18n.js";
 import { notConnected, type ExtensionBridge } from "./browser-bridge.js";
@@ -7,6 +8,8 @@ import { cdpKey, pngSize } from "./browser-cdp.js";
 import {
   EXTRACT_SCRIPT,
   INDEX_SCRIPT,
+  UNTRUSTED_OPEN,
+  UNTRUSTED_CLOSE,
   formatExtract,
   formatSnapshot,
   formatTabs,
@@ -50,8 +53,16 @@ const DEFAULT_OBSERVATION_MS = 1000;
 const MAX_CONDITION_MS = 8000;
 const MAX_BATCH_STEPS = 8;
 const FORM_NAVIGATION_GRACE_MS = 150;
+const POPUP_RETURN_GRACE_MS = 250;
 
 type ConditionMatch = { evidence: string };
+type DownloadState = { state: "complete"; path: string } | { state: "pending" | "interrupted" | "cancelled" | "ambiguous" };
+interface DownloadWatch {
+  status(): Promise<DownloadState>;
+  close(): Promise<void> | void;
+}
+const POPUP_RETURN = "The popup closed. Returned to its opener with a fresh snapshot. Check the result before repeating any action.";
+const DOWNLOAD_TIMEOUT_MS = 20_000;
 
 const ELEMENT_READY = `el => {
   if (!el || !el.isConnected || !el.getClientRects().length) return false;
@@ -126,6 +137,9 @@ interface PageDriver {
   /** 点击 / 提交后等页面稳定。 */
   settle(graceMs?: number): Promise<void>;
   screenshot(): Promise<{ base64: string; width: number; height: number }>;
+  hasPopup(): boolean;
+  recoverPopup(): Promise<boolean>;
+  watchDownload(): Promise<DownloadWatch>;
 }
 
 /** Each running turn owns its pages; completion waits for in-flight operations before cleanup. */
@@ -176,6 +190,7 @@ export class AgentBrowser {
   private readonly tab: ExtensionDriver;
   private readonly backend: () => BrowserBackend;
   private readonly snapshots = new WeakMap<PageDriver, string>();
+  private readonly returnedDuringWait = new WeakSet<PageDriver>();
 
   /**
    * @param backend 现查用哪个后端：用户在设置页里换了，下一步就生效。
@@ -192,6 +207,30 @@ export class AgentBrowser {
 
   /** 执行一步。 */
   async perform(request: BrowserRequest, signal?: AbortSignal): Promise<BrowserResult> {
+    if (request.action === "tabs" || request.action === "use_tab" || request.action === "navigate") {
+      return this.dispatch(request, signal);
+    }
+    const driver = this.driver();
+    if (await driver.recoverPopup()) {
+      this.snapshots.delete(driver);
+      return this.snapshotFrom(driver, POPUP_RETURN, true);
+    }
+    try {
+      return await this.dispatch(request, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (driver.hasPopup() && /Render frame was disposed|Object has been destroyed|Target closed/i.test(String(error))) {
+        await sleep(POPUP_RETURN_GRACE_MS);
+        signal?.throwIfAborted();
+      }
+      if (!await driver.recoverPopup()) throw error;
+      this.snapshots.delete(driver);
+      if (request.action === "download") throw error;
+      return this.snapshotFrom(driver, POPUP_RETURN, true);
+    }
+  }
+
+  private async dispatch(request: BrowserRequest, signal?: AbortSignal): Promise<BrowserResult> {
     switch (request.action) {
       case "navigate":
         return this.navigate(request.url ?? "");
@@ -209,6 +248,8 @@ export class AgentBrowser {
       }
       case "click":
         return this.click(request.index ?? -1);
+      case "download":
+        return this.download(request.index ?? -1, signal);
       case "type":
         return this.type(request.index ?? -1, request.text ?? "", request.submit === true);
       case "select":
@@ -266,6 +307,12 @@ export class AgentBrowser {
   }
 
   private async snapshotFrom(driver: PageDriver, note = "", includeText = false, evidence?: string): Promise<BrowserResult> {
+    const returned = this.returnedDuringWait.delete(driver);
+    if (await driver.recoverPopup() || returned) {
+      this.snapshots.delete(driver);
+      note = note ? `${note} ${POPUP_RETURN}` : POPUP_RETURN;
+      includeText = true;
+    }
     const raw = await driver.evaluate<RawSnapshot>(`${INDEX_SCRIPT}(${includeText})`);
     if (raw.snapshotId) this.snapshots.set(driver, raw.snapshotId);
     return { text: formatSnapshot(raw, note, evidence) };
@@ -273,9 +320,39 @@ export class AgentBrowser {
 
   private async click(index: number): Promise<BrowserResult> {
     const driver = await this.current();
-    const note = await this.clickElement(driver, index);
-    await driver.settle();
+    const popup = driver.hasPopup();
+    const note = await this.clickElement(driver, index, this.snapshots.get(driver));
+    await driver.settle(popup ? POPUP_RETURN_GRACE_MS : undefined);
     return this.snapshotFrom(driver, note, true);
+  }
+
+  private async download(index: number, signal?: AbortSignal): Promise<BrowserResult> {
+    const driver = await this.current();
+    const scope = this.snapshots.get(driver);
+    if (!scope) throw new Error("Take a browser snapshot before downloading");
+    const watch = await driver.watchDownload();
+    try {
+      signal?.throwIfAborted();
+      await this.clickElement(driver, index, scope);
+      const deadline = performance.now() + DOWNLOAD_TIMEOUT_MS;
+      do {
+        signal?.throwIfAborted();
+        const status = await watch.status();
+        if (status.state === "complete") {
+          return { text: [
+            "Browser confirmed the download completed. The saved filename and path follow as data.",
+            UNTRUSTED_OPEN, JSON.stringify({ filename: basename(status.path), path: status.path }), UNTRUSTED_CLOSE,
+          ].join("\n") };
+        }
+        if (status.state !== "pending") {
+          return { failed: true, text: `Download receipt unavailable (${status.state}). Do not repeat the click automatically.` };
+        }
+        await sleep(150);
+      } while (performance.now() < deadline);
+      return { failed: true, text: "Timed out waiting for a completed download. It may still be in progress. Do not repeat the click automatically." };
+    } finally {
+      await watch.close();
+    }
   }
 
   private async clickElement(driver: PageDriver, index: number, scope?: string, last = true): Promise<string> {
@@ -306,8 +383,9 @@ export class AgentBrowser {
 
   private async type(index: number, text: string, submit: boolean): Promise<BrowserResult> {
     const driver = await this.current();
+    const popupSubmit = submit && driver.hasPopup();
     const note = await this.typeElement(driver, index, text, submit);
-    await driver.settle();
+    await driver.settle(popupSubmit ? POPUP_RETURN_GRACE_MS : undefined);
     return this.snapshotFrom(driver, note);
   }
 
@@ -448,11 +526,11 @@ export class AgentBrowser {
   }
 
   private async waitFor(driver: PageDriver, condition: BrowserCondition, fallback: number, signal?: AbortSignal): Promise<ConditionMatch | undefined> {
-    return this.poll<ConditionMatch>(driver, conditionExpression(condition), condition.timeout_ms ?? fallback, signal);
+    return this.poll<ConditionMatch>(driver, conditionExpression(condition), condition.timeout_ms ?? fallback, signal, true);
   }
 
   private async poll<T extends true | ConditionMatch = true>(
-    driver: PageDriver, expression: string, timeout: number, signal?: AbortSignal,
+    driver: PageDriver, expression: string, timeout: number, signal?: AbortSignal, observeOpener = false,
   ): Promise<T | undefined> {
     const deadline = performance.now() + timeout;
     do {
@@ -467,6 +545,7 @@ export class AgentBrowser {
       } catch (error) {
         signal?.throwIfAborted();
         if (error instanceof SyntaxError || error instanceof ReferenceError) throw error;
+        if (observeOpener && await driver.recoverPopup()) this.returnedDuringWait.add(driver);
         // A navigation can temporarily destroy its JS context; check the condition again.
       }
       const remaining = deadline - performance.now();
@@ -499,8 +578,9 @@ export class AgentBrowser {
 
   private async key(name: string): Promise<BrowserResult> {
     const driver = await this.current();
+    const popup = driver.hasPopup();
     await driver.pressKey(name.trim());
-    await driver.settle();
+    await driver.settle(popup ? POPUP_RETURN_GRACE_MS : undefined);
     return this.snapshot(tr("已按 {key}。", { key: name }));
   }
 
@@ -553,15 +633,18 @@ export class AgentBrowser {
 
 /** AIClaw 自己的浏览器窗口：独立分区、可见。 */
 class WindowDriver implements PageDriver {
-  private window: BrowserWindow | null = null;
+  private readonly windows: BrowserWindow[] = [];
+  private returned = false;
 
   close(): void {
-    if (this.window && !this.window.isDestroyed()) this.window.destroy();
-    this.window = null;
+    for (const window of this.windows.slice().reverse()) {
+      if (!window.isDestroyed()) window.destroy();
+    }
+    this.returned = false;
   }
 
   hasOpenPage(): boolean {
-    const url = this.window && !this.window.isDestroyed() ? this.window.webContents.getURL() : "";
+    const url = this.windows.at(-1)?.webContents.getURL();
     return Boolean(url) && url !== "about:blank";
   }
 
@@ -569,36 +652,85 @@ class WindowDriver implements PageDriver {
     return this.hasOpenPage();
   }
 
+  hasPopup(): boolean {
+    return this.windows.length > 1;
+  }
+
+  async recoverPopup(): Promise<boolean> {
+    const returned = this.returned;
+    this.returned = false;
+    return returned;
+  }
+
   async url(): Promise<string> {
-    return this.ensure().webContents.getURL();
+    return this.active().webContents.getURL();
+  }
+
+  private watchWindow(window: BrowserWindow): void {
+    this.windows.push(window);
+    window.webContents.setWindowOpenHandler(({ url }) => {
+      if (url !== "about:blank" && !/^https?:\/\//i.test(url)) return { action: "deny" };
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: {
+          webPreferences: { partition: "persist:agent-browser", contextIsolation: true, nodeIntegration: false, sandbox: true },
+        },
+      };
+    });
+    window.webContents.on("will-navigate", (event, url) => {
+      if (!/^https?:\/\//i.test(url) && url !== "about:blank") event.preventDefault();
+    });
+    window.webContents.on("will-redirect", (event, url) => {
+      if (!/^https?:\/\//i.test(url)) event.preventDefault();
+    });
+    window.webContents.on("did-create-window", child => this.watchWindow(child));
+    window.on("closed", () => {
+      const index = this.windows.indexOf(window);
+      if (index === this.windows.length - 1 && index > 0) this.returned = true;
+      if (index >= 0) this.windows.splice(index, 1);
+    });
   }
 
   private ensure(): BrowserWindow {
-    if (this.window && !this.window.isDestroyed()) return this.window;
+    const current = this.windows.at(-1);
+    if (current) return current;
     const window = new BrowserWindow({
       width: 1200,
       height: 860,
       title: tr("AIClaw 浏览器"),
       show: true,
-      webPreferences: {
-        partition: "persist:agent-browser",
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        // 网页不该弹窗；要开新页就在本窗口里开。
-        javascript: true,
-      },
+      webPreferences: { partition: "persist:agent-browser", contextIsolation: true, nodeIntegration: false, sandbox: true },
     });
-    window.webContents.setWindowOpenHandler(({ url }) => {
-      // 新窗口一律在本窗口里打开：模型只操作这一个窗口，弹出去的它看不见。
-      if (/^https?:/i.test(url)) void window.loadURL(url);
-      return { action: "deny" };
-    });
-    window.on("closed", () => {
-      this.window = null;
-    });
-    this.window = window;
+    this.watchWindow(window);
     return window;
+  }
+
+  private active(): BrowserWindow {
+    if (this.returned) throw new Error(POPUP_RETURN);
+    return this.ensure();
+  }
+
+  async watchDownload(): Promise<DownloadWatch> {
+    const contents = this.active().webContents;
+    const session = contents.session;
+    let status: DownloadState = { state: "pending" };
+    let item: DownloadItem | undefined;
+    const done = (_event: Electron.Event, state: "completed" | "cancelled" | "interrupted") => {
+      if (status.state === "ambiguous") return;
+      const path = state === "completed" ? item?.getSavePath() : undefined;
+      status = path ? { state: "complete", path } : { state: state === "cancelled" ? state : "interrupted" };
+    };
+    const started = (_event: Electron.Event, download: DownloadItem, source: WebContents) => {
+      if (source !== contents) return;
+      if (item) { status = { state: "ambiguous" }; return; }
+      item = download;
+      item.once("done", done);
+    };
+    session.on("will-download", started);
+    return {
+      status: async () => status,
+      close: () => { session.off("will-download", started); item?.off("done", done); },
+    };
   }
 
   async load(url: string): Promise<void> {
@@ -612,12 +744,12 @@ class WindowDriver implements PageDriver {
   }
 
   async evaluate<T>(expression: string): Promise<T> {
-    return (await this.ensure().webContents.executeJavaScript(expression, true)) as T;
+    return (await this.active().webContents.executeJavaScript(expression, true)) as T;
   }
 
   /** 合成一次按键：keyDown + char + keyUp。 */
   async pressKey(name: string): Promise<void> {
-    const window = this.ensure();
+    const window = this.active();
     const keyCode = KEY_NAMES[name.toLowerCase()] ?? name;
     window.webContents.sendInputEvent({ type: "keyDown", keyCode });
     if (keyCode.length === 1) window.webContents.sendInputEvent({ type: "char", keyCode });
@@ -626,7 +758,7 @@ class WindowDriver implements PageDriver {
   }
 
   async back(): Promise<boolean> {
-    const window = this.ensure();
+    const window = this.active();
     if (!window.webContents.navigationHistory.canGoBack()) return false;
     const loaded = onceLoaded(window);
     window.webContents.navigationHistory.goBack();
@@ -642,14 +774,16 @@ class WindowDriver implements PageDriver {
       await new Promise<void>(resolve => {
         const finish = () => {
           clearTimeout(timer);
-          window.webContents.off("did-start-loading", finish);
+          if (!window.isDestroyed()) window.webContents.off("did-start-loading", finish);
+          window.off("closed", finish);
           resolve();
         };
         const timer = setTimeout(finish, graceMs);
         window.webContents.once("did-start-loading", finish);
+        window.once("closed", finish);
       });
     }
-    if (window.webContents.isLoadingMainFrame()) {
+    if (!window.isDestroyed() && window.webContents.isLoadingMainFrame()) {
       await withTimeout(onceLoaded(window), LOAD_TIMEOUT_MS, tr("页面加载超时（30 秒）")).catch(() => undefined);
     }
   }
@@ -657,10 +791,10 @@ class WindowDriver implements PageDriver {
   async screenshot(): Promise<{ base64: string; width: number; height: number }> {
     // 页面刚加载完时合成器可能还没出第一帧，capturePage 拿到的是空图（CI 的虚拟显示上
     // 常见，实际使用中也会碰到）。空的就等一下再截，最多三次。
-    let image = await this.ensure().webContents.capturePage();
+    let image = await this.active().webContents.capturePage();
     for (let attempt = 0; attempt < 3 && image.isEmpty(); attempt++) {
       await sleep(300);
-      image = await this.ensure().webContents.capturePage();
+      image = await this.active().webContents.capturePage();
     }
     const { width, height } = image.getSize();
     return { base64: image.toPNG().toString("base64"), width, height };
@@ -676,6 +810,7 @@ class WindowDriver implements PageDriver {
  */
 class ExtensionDriver implements PageDriver {
   private tabId: number | null = null;
+  private readonly openers = new Map<number, number>();
   private readonly usedTabs = new Set<number>();
   private readonly owner = randomUUID();
   private created = false;
@@ -703,6 +838,7 @@ class ExtensionDriver implements PageDriver {
       await Promise.all([...this.usedTabs].map(tabId => bridge.request("detach", { tabId })));
     } finally {
       this.usedTabs.clear();
+      this.openers.clear();
       if (this.created) await bridge.request("tabs.cleanup", { owner: this.owner });
     }
   }
@@ -713,11 +849,60 @@ class ExtensionDriver implements PageDriver {
 
   async use(tabId: number): Promise<void> {
     const tabs = await this.list();
-    if (!tabs.some((tab) => tab.tabId === tabId)) {
+    const tab = tabs.find(tab => tab.tabId === tabId);
+    if (!tab) {
       throw new Error(tr("没有编号为 {tabId} 的网页标签页，先 browser_tabs 看一眼。", { tabId }));
+    }
+    if (!this.usedTabs.has(tabId) && this.usedTabs.size > 0) {
+      const opener = tab.openerTabId ?? await this.connection().request<number | null>("tabs.opener", { tabId }).catch(() => null);
+      if (opener !== null && this.usedTabs.has(opener)) this.openers.set(tabId, opener);
     }
     this.tabId = tabId;
     this.usedTabs.add(tabId);
+  }
+
+  hasPopup(): boolean {
+    return this.tabId !== null && this.openers.has(this.tabId);
+  }
+
+  async recoverPopup(): Promise<boolean> {
+    if (this.tabId === null) return false;
+    const opener = this.openers.get(this.tabId);
+    if (opener === undefined) return false;
+    const bridge = this.connection();
+    try {
+      await bridge.request("tabs.get", { tabId: this.tabId });
+      return false;
+    } catch (error) {
+      if (!String(error).includes("No tab")) throw error;
+    }
+    this.openers.delete(this.tabId);
+    this.tabId = null;
+    try {
+      const tab = await bridge.request<TabInfo>("tabs.get", { tabId: opener });
+      if (!/^https?:\/\//i.test(tab.url)) return false;
+    } catch (error) {
+      if (!String(error).includes("No tab")) throw error;
+      return false;
+    }
+    this.tabId = opener;
+    return true;
+  }
+
+  async watchDownload(): Promise<DownloadWatch> {
+    const bridge = this.connection();
+    const watchId = randomUUID();
+    const tabId = this.tabId;
+    try {
+      await bridge.request("downloads.watch", { watchId, tabId });
+    } catch (error) {
+      if (String(error).includes("扩展不认识")) throw new Error("Update and reload the AIClaw browser extension to use download receipts.");
+      throw error;
+    }
+    return {
+      status: () => bridge.request<DownloadState>("downloads.status", { watchId }),
+      close: async () => { await bridge.request("downloads.release", { watchId }).catch(() => {}); },
+    };
   }
 
   async hasPage(): Promise<boolean> {
@@ -728,7 +913,7 @@ class ExtensionDriver implements PageDriver {
     } catch (error) {
       if (String(error).includes("No tab")) {
         // 用户把那个标签页关了：下次 navigate 重新开一个。
-        this.tabId = null;
+        if (!this.openers.has(this.tabId)) this.tabId = null;
         return false;
       }
       throw error;
@@ -747,6 +932,7 @@ class ExtensionDriver implements PageDriver {
         return;
       } catch (error) {
         if (!String(error).includes("No tab")) throw error;
+        this.openers.delete(this.tabId);
         this.tabId = null;
       }
     }
@@ -848,12 +1034,16 @@ const KEY_NAMES: Record<string, string> = {
 function onceLoaded(window: BrowserWindow): Promise<void> {
   return new Promise((resolve) => {
     const done = (): void => {
-      window.webContents.off("did-finish-load", done);
-      window.webContents.off("did-fail-load", done);
+      if (!window.isDestroyed()) {
+        window.webContents.off("did-finish-load", done);
+        window.webContents.off("did-fail-load", done);
+      }
+      window.off("closed", done);
       resolve();
     };
     window.webContents.once("did-finish-load", done);
     window.webContents.once("did-fail-load", done);
+    window.once("closed", done);
   });
 }
 
