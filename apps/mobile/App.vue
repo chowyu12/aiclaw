@@ -58,10 +58,10 @@ onMounted(()=>action(async()=>{
 }))
 async function save(){
   if(new URL(endpoint.value).protocol!=='https:')throw Error('请输入 HTTPS 服务地址')
-  await rpc('provider/create',{name:model.value.trim(),type:'openai-compatible',baseUrl:endpoint.value.trim(),models:[model.value.trim()],apiKey:key.value,enabled:true})
+  const created=await rpc('provider/create',{name:model.value.trim(),type:'openai-compatible',apiProtocol:'chat-completions',baseUrl:endpoint.value.trim(),models:[model.value.trim()],apiKey:key.value,enabled:true})
   key.value=''
   providers.value=(await rpc('provider/list')).providers
-  provider.value=providers.value.find(p=>p.baseUrl===endpoint.value.trim() && p.models.includes(model.value.trim()))?.id || providers.value[0].id
+  provider.value=created.id
   settings.value=false
 }
 async function submit(){
