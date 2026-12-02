@@ -353,3 +353,6 @@ progress {
 .file-card[data-file-inline] .file-name { font-size: inherit; font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
 .file-card[data-file-inline] .file-open-trigger { padding: 0 2px; border: 0; background: transparent; font-size: 0; }
 .file-card[data-file-inline] .file-open-trigger > span { font-size: 12px; }
+
+button.image-preview { display: block; max-width: 100%; padding: 0; border: 0; background: transparent; line-height: 0; cursor: zoom-in; }
+.prose img { cursor: zoom-in; }

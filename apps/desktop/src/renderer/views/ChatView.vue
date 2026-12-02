@@ -17,6 +17,7 @@ import {
   inlineDocument,
   attachmentDisplayText,
   readImage,
+  pastedImagePath,
   type Attachment,
   type AudioAttachment,
   type ImageAttachment,
@@ -212,7 +213,7 @@ function insertAtCursor(text: string): void {
 
 // ---------- @ 引用会话 ----------
 //
-// 打 @ 弹出会话列表（标题命中的在前，然后是正文搜索命中的），↑↓ 选、Enter / Tab 确定、
+// 打 @ 弹出会话列表（按显示标题匹配，同分保留最近会话顺序），↑↓ 选、Enter / Tab 确定、
 // Esc 关掉。选中插入「@标题 」并记下绑定；发送时只交还留在正文里的那几个。
 
 const bindings = computed({ get: () => draftFor(store.sessionId).bindings, set: value => { draftFor(store.sessionId).bindings = value; } });
@@ -267,7 +268,6 @@ async function loadSkillCatalog(): Promise<void> {
 
 function closeSuggestions(): void {
   slash.value = null; mention.value = null; addPicker.value = null; skillRequest++;
-  clearTimeout(mentionSearch);
 }
 
 function updateSuggestions(): void {
@@ -307,14 +307,12 @@ function onSkillKey(event: KeyboardEvent): boolean {
 }
 
 watch(() => store.sessionId, () => { closeSuggestions(); addOpen.value = false; presetsOpen.value = false; });
-onUnmounted(() => { skillRequest++; clearTimeout(mentionSearch); });
+onUnmounted(() => { skillRequest++; });
 const mention = ref<{ start: number; query: string } | null>(null);
 const mentionIndex = ref(0);
-const mentionHits = ref<SessionSummaryView[]>([]);
-let mentionSearch: ReturnType<typeof setTimeout> | undefined;
 
 const mentionList = computed(() =>
-  mention.value ? mentionCandidates(mention.value.query, store.sessions, mentionHits.value, store.sessionId) : [],
+  mention.value ? mentionCandidates(mention.value.query, store.sessions, store.sessionId, t("未命名会话")) : [],
 );
 
 /** 光标动了（打字、点击、方向键）就重新看一次是不是在打 @。 */
@@ -328,26 +326,13 @@ function setMention(found: typeof mention.value): void {
   mention.value = found;
   if (!changed) return;
   mentionIndex.value = 0;
-  clearTimeout(mentionSearch);
-  mentionHits.value = [];
-  const query = found?.query.trim() ?? "";
-  if (!query) return;
-  // 正文搜索打一次内核的 LIKE：防抖，打字期间只有最后一次有用。
-  mentionSearch = setTimeout(async () => {
-    try {
-      const hits = (await window.aiclaw.session.search(query)) as SessionSummaryView[];
-      if (mention.value?.query.trim() === query) mentionHits.value = hits;
-    } catch {
-      // 搜不到就只按标题匹配
-    }
-  }, 150);
 }
 
 function pickMention(session: SessionSummaryView): void {
   const element = input.value;
   const current = mention.value;
   if (!element || !current) return;
-  const title = mentionTitle(session.title);
+  const title = mentionTitle(session.title || t("未命名会话"));
   const { text, start, end } = insertionRange(current.start, element);
   const next = applyMention(text, start, end, title);
   rememberDraftEdit();
@@ -494,12 +479,48 @@ async function accept(files: FileList | File[] | null | undefined): Promise<void
   }
 }
 
-function onPaste(event: ClipboardEvent): void {
+async function onPaste(event: ClipboardEvent): Promise<void> {
   const files = Array.from(event.clipboardData?.files ?? []);
-  if (files.length === 0) return;
-  // 有文件时才拦：否则粘文字也被吃掉了。
-  event.preventDefault();
-  void accept(files);
+  if (files.length) {
+    event.preventDefault();
+    await accept(files);
+    return;
+  }
+
+  const text = event.clipboardData?.getData("text/plain") ?? "";
+  const path = pastedImagePath(text);
+  const field = input.value;
+  const sessionId = store.sessionId;
+  const target = draftFor(sessionId);
+  if (!path || !field || target.pendingAttachments) return;
+
+  // Let the native paste insert its text and record undo. Remove exactly that
+  // span only after a valid image is ready, even if the user switches chats.
+  const start = field.selectionStart;
+  const pastedPrefix = target.text.slice(0, start) + text;
+  target.pendingAttachments++;
+  target.attachmentError = "";
+  try {
+    const media = await actions.readMedia(path, sessionId);
+    if (media.kind !== "image") return;
+    const [, type, data] = /^data:(image\/[\w+-]+);base64,(.+)$/.exec(media.dataUrl) ?? [];
+    if (!type || !data) return;
+    const name = path.split(/[\\/]/).pop()!;
+    const verdict = classifyFile({ name, type, size: Math.floor(data.replace(/=+$/, "").length * 3 / 4) },
+      target.attachments.filter(item => item.kind === "image").length);
+    if (verdict.accept === "no") { target.attachmentError = verdict.reason; return; }
+    const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0));
+    const image = await readImage(new File([bytes], name, { type }));
+    if (!target.text.startsWith(pastedPrefix)) return;
+    const adjust = (offset: number) => offset <= start ? offset : Math.max(start, offset - text.length);
+    const left = adjust(field.selectionStart), right = adjust(field.selectionEnd);
+    target.text = target.text.slice(0, start) + target.text.slice(pastedPrefix.length);
+    target.attachments.push(image);
+    await nextTick();
+    if (sessionId === store.sessionId && field === input.value) field.setSelectionRange(left, right);
+  } catch {
+    // Missing, protected or undecodable paths remain ordinary pasted text.
+  } finally { target.pendingAttachments--; }
 }
 
 function onDrop(event: DragEvent): void {
@@ -934,12 +955,9 @@ const forking = ref(false);
             <div class="msg user">
               <div class="bubble">
                 <div v-if="(turn.user.images ?? []).length > 0" class="shots">
-                  <img
-                    v-for="(shot, index) in turn.user.images"
-                    :key="index"
-                    :src="shot"
-                    :alt="t(`附带的图片`)"
-                  />
+                  <button v-for="(shot, index) in turn.user.images" :key="index" type="button" class="image-preview" :aria-label="t('查看大图')">
+                    <img :src="shot" :alt="t('附带的图片')" />
+                  </button>
                 </div>
                 {{ attachmentDisplayText(turn.user.text) }}
               </div>
@@ -1115,7 +1133,7 @@ const forking = ref(false);
                  放在下面会被工具条挤成「设置」的样子。 -->
             <div v-if="attachments.length > 0" class="chips">
               <div v-for="(item, index) in attachments" :key="index" class="attach">
-                <img v-if="item.kind === 'image'" :src="item.preview" alt="" />
+                <button v-if="item.kind === 'image'" type="button" class="image-preview" :aria-label="t('查看大图')"><img :src="item.preview" :alt="item.name" /></button>
                 <span v-else-if="item.kind === 'audio'" class="attach-icon">🎙</span>
                 <span class="attach-name">{{ attachmentLabel(item) }}</span>
                 <button class="attach-x" :title="t(`移除`)" @click="removeAttachment(index)">×</button>
@@ -1215,7 +1233,7 @@ const forking = ref(false);
                   {{ policy?.label ?? t("审批") }}
                 </button>
                 <div v-if="policyOpen" class="menu" @click.stop>
-                  <p class="menu-note">{{ t("切换对后续轮次生效；当前执行保持原策略。") }}</p>
+                  <p class="menu-note">{{ t("收紧权限从下一次工具操作生效，放宽权限从下一轮生效。") }}</p>
                   <button
                     v-for="profile in store.profiles"
                     :key="profile.id"

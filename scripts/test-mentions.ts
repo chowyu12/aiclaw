@@ -47,13 +47,12 @@ test("发送时只交还留在正文里的，按 id 去重、最多 16 个", () 
   assert.equal(activeReferences(text, many).length, MAX_REFERENCES);
 });
 
-test("候选：标题命中的在前，然后是正文命中的，去掉当前会话", () => {
-  const sessions = [
-    { id: "a", title: "周报整理" },
-    { id: "b", title: "发版" },
-    { id: "cur", title: "周报当前" },
-  ];
-  const hits = [{ id: "b", title: "发版" }, { id: "c", title: "别的" }];
-  assert.deepEqual(mentionCandidates("周报", sessions, hits, "cur").map((s) => s.id), ["a", "b", "c"]);
-  assert.deepEqual(mentionCandidates("", sessions, hits, "cur").map((s) => s.id), ["a", "b"], "没打字时列最近的，不混正文搜索");
+test("session mentions rank displayed titles and keep recent matches within each rank", () => {
+  const sessions = ["今天发布失败复盘", "发布复核", "发复小结", "发复", "发复", "其他"].map((title, i) => ({ id: String(i), title }));
+  const candidates = (q: string) => mentionCandidates(q, [...sessions, sessions[0]!], "4").map(s => s.id);
+  assert.deepEqual(candidates("发复"), ["3", "2", "0", "1"]);
+  assert.deepEqual(candidates("复发"), []);
+  assert.deepEqual(candidates(""), ["0", "1", "2", "3", "5"]);
+  assert.deepEqual(mentionCandidates("UntIT", [{id:"1",title:""}], "", "Untitled"), [{id:"1",title:""}]);
+  assert.deepEqual(mentionCandidates("发布", sessions, "", "新会话", 1).map(s => s.id), ["1"]);
 });

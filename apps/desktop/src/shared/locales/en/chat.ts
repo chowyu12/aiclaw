@@ -275,6 +275,7 @@ export const chat: Record<string, string> = {
   "生成文件": "Generated files",
   "打开文件 {name}": "Open file {name}",
   "图片无法显示": "Unable to display image",
+  "原始尺寸": "Original size",
   "查看大图": "View full image",
   "关闭图片预览": "Close image preview",
   "模型": "Model",
@@ -409,7 +410,7 @@ export const chat: Record<string, string> = {
 
   // ---------- 通用 ----------
   "未知错误": "Unknown error",
-  "切换对后续轮次生效；当前执行保持原策略。": "Changes apply to subsequent turns; the running turn keeps its original permissions.",
+  "收紧权限从下一次工具操作生效，放宽权限从下一轮生效。": "Stricter permissions apply to the next tool operation. Looser permissions apply on the next turn.",
   "权限正在更新，请稍后再试": "Permissions are updating. Please try again shortly.",
   "常用提示词": "Prompt presets",
   "管理常用提示词": "Manage prompt presets",

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { actions, store } from "./store";
+import ImageViewer from "./views/ImageViewer.vue";
 import ChatView from "./views/ChatView.vue";
 import SessionSidebar from "./views/SessionSidebar.vue";
 import ActivityRail from "./views/ActivityRail.vue";
@@ -33,6 +34,7 @@ function openSide(): void {
   const target = store.sessions.find(session => session.id !== store.sessionId && !session.archivedAt);
   if (target) void actions.openSideSession(target.id);
 }
+const imageViewer = ref<InstanceType<typeof ImageViewer>>();
 const configured = computed(() => Boolean(store.config?.providerId && store.config.model));
 const detailsWidth = window.matchMedia("(min-width: 1280px)");
 const wideEnough = ref(detailsWidth.matches);
@@ -128,7 +130,7 @@ onMounted(() => {
       </div>
 
 
-      <div class="content">
+      <div class="content" @click="imageViewer?.openFrom($event)">
         <template v-if="store.view === 'chat'">
           <ChatView :configured="configured" />
           <SideConversation v-if="store.sideSessionId" />
@@ -138,6 +140,7 @@ onMounted(() => {
         </template>
         <SettingsShell v-else />
       </div>
+      <ImageViewer v-if="store.view === 'chat'" ref="imageViewer" :key="JSON.stringify([store.sessionId, store.sideSessionId])" />
     </main>
 
     <ApprovalDialog

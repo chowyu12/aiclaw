@@ -216,9 +216,10 @@ func runCommand(ctx context.Context, raw json.RawMessage, env *Env) (result stri
 	// Legacy on-write keeps its rule-based behavior; always asks for every command.
 	//
 	// detail 带完整命令与目录，不截断：用户要判断的就是这一行。
+	policy := env.currentPolicy()
 	effect := EffectExec
 	reason := args.Reason
-	if risk := riskyReason(command); risk == "" && env.Policy != protocol.ApprovalAlways && env.Policy != protocol.ApprovalAuto {
+	if risk := riskyReason(command); risk == "" && policy != protocol.ApprovalAlways && policy != protocol.ApprovalAuto {
 		effect = EffectRead
 	} else if risk != "" {
 		if reason == "" {
@@ -228,7 +229,7 @@ func runCommand(ctx context.Context, raw json.RawMessage, env *Env) (result stri
 		}
 	}
 	manual, err := env.authorize(
-		ctx, effect, protocol.ApprovalExec,
+		ctx, policy, effect, protocol.ApprovalExec,
 		i18n.D("执行命令"), command+"\n"+i18n.D("（在 {dir} 下执行）", "dir", cwd), reason, "",
 	)
 	if err != nil {
@@ -260,7 +261,7 @@ func runCommand(ctx context.Context, raw json.RawMessage, env *Env) (result stri
 
 	// 用户点过「允许」的不进沙箱：那正是审批的含义——他看着这条命令批准了它，
 	// 再拦一道只会让「我明明同意了它却失败」。没问过的那些才套沙箱。
-	sandboxed := (effect == EffectRead || (env.Policy == protocol.ApprovalAuto && !manual)) && env.Sandbox && SandboxAvailable()
+	sandboxed := (effect == EffectRead || (policy == protocol.ApprovalAuto && !manual)) && env.Sandbox && SandboxAvailable()
 	cmd := shellCommand(execCtx, command)
 	if sandboxed {
 		cmd = sandboxedShellCommand(execCtx, command, env)

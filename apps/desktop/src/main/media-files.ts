@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, resolve } from "node:path";
 
+import { classifyOpen, protectedLocations } from "./open-file-rules.js";
 import { tr } from "../shared/i18n.js";
 
 /**
@@ -72,12 +73,12 @@ export function readMedia(
 
   // 凭据目录一律拒绝，与工具那边同一条线：读到之后可以顺着任何一个对外的
   // 通道送出去，而「显示一张图」没有任何理由碰那里。
-  for (const guarded of options.protectedPaths) {
-    const root = resolve(guarded);
-    if (path === root || path.startsWith(root + "/")) {
-      throw new Error(tr("这个目录里的文件不能显示"));
-    }
-  }
+  const protectedPaths = protectedLocations(home, options.protectedPaths).flatMap(root => existsSync(root) ? [resolve(root), realpathSync(root)] : [resolve(root)]);
+  const check = (candidate: string) => {
+    const verdict = classifyOpen(candidate, { home, protectedPaths, executable: false });
+    if (verdict.action === "refuse") throw new Error(verdict.reason);
+  };
+  check(path);
 
   const extension = extname(path).toLowerCase();
   const image = IMAGE_EXTENSIONS.get(extension);
@@ -88,7 +89,9 @@ export function readMedia(
     throw new Error(tr("不支持内联显示 {type}", { type: extension || tr("这种文件") }));
   }
 
-  const info = statSync(path);
+  const real = realpathSync(path);
+  check(real);
+  const info = statSync(real);
   if (!info.isFile()) throw new Error(tr("这不是一个文件"));
   if (info.size > MAX_INLINE_BYTES) {
     throw new Error(tr("文件太大（{size} MB），在访达里打开看吧", { size: (info.size / (1 << 20)).toFixed(1) }));
@@ -97,7 +100,7 @@ export function readMedia(
   const type = image ?? audio!;
   return {
     kind: image ? "image" : "audio",
-    dataUrl: `data:${type};base64,${readFileSync(path).toString("base64")}`,
+    dataUrl: `data:${type};base64,${readFileSync(real).toString("base64")}`,
   };
 }
 

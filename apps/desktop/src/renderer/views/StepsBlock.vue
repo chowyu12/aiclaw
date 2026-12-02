@@ -123,18 +123,15 @@ function llmSubline(step: Turn["steps"][number]): string {
         </summary>
         <pre v-if="step.detail" class="step-detail">{{ step.detail }}</pre>
         <div v-for="(content, index) in step.content?.filter(item => item.type === 'image' && item.url.startsWith('data:image/')) ?? []" :key="index" class="artifact">
-          <img :src="content.url" :alt="content.hint || 'Tool image'" />
+          <button type="button" class="image-preview" :aria-label="t('查看大图')"><img :src="content.url" :alt="content.hint || 'Tool image'" /></button>
         </div>
 
         <!-- 产出物：生成的图直接画出来、语音给个播放器。只显示不算完——
              点一下能在访达里打开，用户要的往往是那个文件本身。 -->
         <div v-for="path in step.artifacts ?? []" :key="path" class="artifact">
-          <img
-            v-if="media[path]?.kind === 'image'"
-            :src="media[path]!.dataUrl"
-            :alt="path"
-            @click="actions.openFile(path)"
-          />
+          <button v-if="media[path]?.kind === 'image'" type="button" class="image-preview" :aria-label="t('查看大图')">
+            <img :src="media[path]!.dataUrl" :alt="path" />
+          </button>
           <audio v-else-if="media[path]?.kind === 'audio'" :src="media[path]!.dataUrl" controls />
           <p v-else-if="media[path]?.error" class="artifact-note bad">{{ media[path]!.error }}</p>
           <p v-else-if="media[path]" class="artifact-note">{{ t("正在读取…") }}</p>

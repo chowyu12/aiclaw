@@ -152,3 +152,17 @@ func TestAutoReviewFailureFallsBackAndCannotBypassHardGuards(t *testing.T) {
 		t.Fatal("cancelled review opened human approval", err)
 	}
 }
+
+func TestLiveTighteningWhileAutoReviewerIsRunning(t *testing.T) {
+	env, asked := newEnv(t, protocol.ApprovalBypass, false)
+	policy := protocol.ApprovalAuto
+	env.LivePolicy = func() protocol.ApprovalPolicy { return policy }
+	env.Review = func(context.Context, protocol.ApprovalRequestParams) (bool, error) {
+		policy = protocol.ApprovalAlways
+		return true, nil
+	}
+	_, err := call(t, fullRegistry(t), "run_command", `{"command":"echo hello"}`, env)
+	if err == nil || len(*asked) != 1 {
+		t.Fatalf("tightened command approval: err=%v, requests=%d", err, len(*asked))
+	}
+}

@@ -86,11 +86,13 @@ func (s *Session) RunTurn(
 	s.emitter = emitter
 	s.turnCount++
 	s.mu.Unlock()
+	policy := s.admitTurnPolicy()
 
 	defer func() {
 		cancel()
 		s.mu.Lock()
 		s.cancelTurn = nil
+		s.turnPolicy = nil
 		s.currentTurn = ""
 		s.emitter = nil
 		s.UpdatedAt = time.Now()
@@ -131,7 +133,7 @@ func (s *Session) RunTurn(
 	}
 
 	s.addGoalContext()
-	usage, err := s.loop(ctx, turnID, emitter)
+	usage, err := s.loop(ctx, turnID, emitter, policy)
 	if s.codeCells != nil {
 		if running := s.codeCells.FinishTurn(); running > 0 && err == nil {
 			err = errors.New("The turn ended with uncollected running code-mode cells. They were canceled; inspect current state before repeating side effects.")
@@ -363,9 +365,24 @@ func (s *Session) drainPending(ctx context.Context, turnID string, emitter Emitt
 	}
 }
 
-// turnEnv captures permission policy and paths under the session lock. Code-mode
-// calls retain this environment; only explicit session directory grants stay live.
-func (s *Session) turnEnv(turnID string, emitter Emitter) *tools.Env {
+// Capture the permission floor before turn/started, including turns that spend
+// time resolving audio or references before their first tool call.
+func (s *Session) admitTurnPolicy() *protocol.ApprovalPolicy {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	policy := s.config.ApprovalPolicy
+	s.turnPolicy = nil
+	switch policy {
+	case protocol.ApprovalBypass, protocol.ApprovalAuto, protocol.ApprovalAlways:
+		s.turnPolicy = &policy
+	}
+	return &policy
+}
+
+// Native and nested Code Mode calls share the turn's approval floor.
+func (s *Session) toolEnv(turnID string, emitter Emitter, policy *protocol.ApprovalPolicy) *tools.Env {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	env := &tools.Env{
@@ -378,7 +395,7 @@ func (s *Session) turnEnv(turnID string, emitter Emitter) *tools.Env {
 		Grant:          s.Grant,
 		Shells:         s.shells,
 		SaveOutput:     s.saveToolOutput,
-		Policy:         s.config.ApprovalPolicy,
+		Policy:         *policy,
 		Approve:        emitter.RequestApproval,
 		SessionID:      s.ID,
 		TurnID:         turnID,
@@ -395,14 +412,21 @@ func (s *Session) turnEnv(turnID string, emitter Emitter) *tools.Env {
 			env.AddSecret(name, value)
 		}
 	}
-	if env.Policy == protocol.ApprovalAuto {
+	if s.turnPolicy == policy {
+		env.LivePolicy = func() protocol.ApprovalPolicy {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return *policy
+		}
+	}
+	if env.Policy == protocol.ApprovalAuto || env.Policy == protocol.ApprovalBypass {
 		env.Review = s.approvalReviewer(turnID, emitter, s.llm, s.config.Model)
 		env.Approve = s.approvalWaiter(turnID, emitter)
 	}
 	return env
 }
 
-func (s *Session) loop(ctx context.Context, turnID string, emitter Emitter) (protocol.Usage, error) {
+func (s *Session) loop(ctx context.Context, turnID string, emitter Emitter, policy *protocol.ApprovalPolicy) (protocol.Usage, error) {
 	var total protocol.Usage
 	// 步骤序号按轮次重置：用户看的是「这一轮做了几步」，不是自会话开始以来的累计。
 	steps := &stepCounter{}
@@ -413,7 +437,7 @@ func (s *Session) loop(ctx context.Context, turnID string, emitter Emitter) (pro
 	}
 	s.refreshSystemPromptLocked()
 	s.mu.Unlock()
-	env := s.turnEnv(turnID, emitter)
+	env := s.toolEnv(turnID, emitter, policy)
 	env.RunContext = ctx
 	if usage, _ := ctx.Value(skillUsageKey{}).(*skillUsage); usage != nil {
 		env.SkillLoaded = usage.loaded

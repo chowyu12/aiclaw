@@ -84,6 +84,8 @@ type Env struct {
 	Shells *ShellPool
 	// Policy 决定哪些副作用需要审批。
 	Policy protocol.ApprovalPolicy
+	// LivePolicy returns the strictest committed desktop policy since this turn started.
+	LivePolicy func() protocol.ApprovalPolicy
 	// Approve 向宿主要一次审批。
 	Approve ApprovalFunc
 	// Review independently assesses one operation in auto mode. Missing/failed reviews ask the user.
@@ -119,12 +121,19 @@ func (e *Env) TakeAttachments() [][]byte {
 	return taken
 }
 
+func (e *Env) currentPolicy() protocol.ApprovalPolicy {
+	if e.LivePolicy != nil {
+		return e.LivePolicy()
+	}
+	return e.Policy
+}
+
 // needsApproval 按策略判断某个副作用要不要确认。
 //
 // never 与 on-write 用同一条线判断「要不要确认」，差别在后面：on-write 去问，
 // never 直接失败。bypass 什么都不问、什么都放。
-func (e *Env) needsApproval(effect Effect) bool {
-	switch e.Policy {
+func needsApproval(policy protocol.ApprovalPolicy, effect Effect) bool {
+	switch policy {
 	case protocol.ApprovalBypass:
 		return false
 	case protocol.ApprovalAlways:
@@ -160,7 +169,7 @@ func (e *Env) requestApprovalScoped(
 	kind protocol.ApprovalKind,
 	title, detail, reason, scopePath string,
 ) error {
-	_, err := e.authorize(ctx, effect, kind, title, detail, reason, scopePath)
+	_, err := e.authorize(ctx, e.currentPolicy(), effect, kind, title, detail, reason, scopePath)
 	return err
 }
 
@@ -174,11 +183,11 @@ func (e *ApprovalError) Error() string { return e.Err.Error() }
 func (e *ApprovalError) Unwrap() error { return e.Err }
 
 // authorize reports whether a human explicitly approved this operation, for command sandboxing.
-func (e *Env) authorize(ctx context.Context, effect Effect, kind protocol.ApprovalKind, title, detail, reason, scopePath string) (bool, error) {
-	if !e.needsApproval(effect) {
+func (e *Env) authorize(ctx context.Context, policy protocol.ApprovalPolicy, effect Effect, kind protocol.ApprovalKind, title, detail, reason, scopePath string) (bool, error) {
+	if !needsApproval(policy, effect) {
 		return false, nil
 	}
-	if e.Policy == protocol.ApprovalNever {
+	if policy == protocol.ApprovalNever {
 		return false, i18n.E("{title} 需要确认，而当前是无人值守模式，不执行", "title", title)
 	}
 	request := protocol.ApprovalRequestParams{
@@ -194,12 +203,12 @@ func (e *Env) authorize(ctx context.Context, effect Effect, kind protocol.Approv
 	// Known risky commands already require a human: do not pay for an AI review
 	// that can only ask again. Absence of a rule match still requires review.
 	manualCommand := kind == protocol.ApprovalExec && riskyReason(detail) != ""
-	if e.Policy == protocol.ApprovalAuto && e.Review != nil && !manualCommand {
+	if policy == protocol.ApprovalAuto && e.Review != nil && !manualCommand {
 		allowed, err := e.Review(ctx, request)
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		if err == nil && allowed {
+		if err == nil && allowed && e.currentPolicy() == protocol.ApprovalAuto {
 			return false, nil
 		}
 	}

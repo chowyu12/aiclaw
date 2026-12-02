@@ -225,3 +225,19 @@ export async function readTextFile(file: File): Promise<TextAttachment> {
 export function imageDataURL(data: string): string {
   return `data:${data.startsWith("iVBOR") ? "image/png" : "image/jpeg"};base64,${data}`;
 }
+
+/** Only a single local raster image path can turn a text paste into an attachment. */
+export function pastedImagePath(text: string): string | null {
+  let path = text.trim();
+  if (/^file:\/\//i.test(path)) {
+    try {
+      const url = new URL(path);
+      if (url.hostname || url.search || url.hash) return null;
+      path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i, "$1");
+    } catch { return null; }
+  } else if ((path.startsWith('"') && path.endsWith('"')) || (path.startsWith("'") && path.endsWith("'"))) {
+    path = path.slice(1, -1);
+  }
+  if (/[\r\n\0]/.test(text) || /[\r\n\0]/.test(path) || !/^(?:\/(?![\/\\])|(?:~|\.{1,2})\/|[a-z]:[\\/])/i.test(path)) return null;
+  return /\.(?:png|jpe?g|gif|webp)$/i.test(path) ? path : null;
+}

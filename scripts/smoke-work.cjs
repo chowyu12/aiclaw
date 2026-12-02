@@ -45,6 +45,8 @@ app.whenReady().then(async()=>{
  const pushQueue=()=>win.webContents.send(IPC.onAgentEvent,{method:'session/queueUpdated',params:{sessionId:'s',pending:queuedInputs,queuedRequestIds:queueAuto?queuedInputs.map(p=>p.requestId):[]}});
  const mediaReads=[],mediaOwners=[],openedFiles=[],previewReads=[];let deferPreview=false,resolvePreview;
  let releaseSideMedia;const sideMediaGate=new Promise(resolve=>{releaseSideMedia=resolve;});
+ const pastedImageFile=join(app.getPath('userData'),'clipboard source.png');
+ const {readMedia:readLocalMedia}=await import(require('node:url').pathToFileURL(join(desktop,'dist/main/media-files.js')).href);
  const imageData='data:image/png;base64,'+readFileSync(join(desktop,'assets/logo-source.png')).toString('base64');
  const changes=[{id:'c',path:'/tmp/smoke/example.sql',before:'-- Users\nSELECT id FROM users WHERE active = 0;\n',after:'-- Users\nSELECT id, email FROM users WHERE active = 1;\n',state:'applied',conflict:false,turnId:'t1',createdAt:1},{id:'conflict',path:'/tmp/smoke/other.txt',before:'x',after:'y',state:'applied',conflict:true,turnId:'t2',createdAt:2}];
  const groups={groups:[{id:'g_saved',name:'原有分组'}],assignments:{s:'g_saved',scheduled:'__scheduled__',c_channel:'g_saved'},collapsed:{},seenAt:{}};
@@ -97,7 +99,7 @@ app.whenReady().then(async()=>{
  handle('workspaceFiles',(_e,input)=>{browseReads.push(input);return {root:'/tmp/smoke',truncated:false,entries:input.query?[{name:'example.sql',path:'src/example.sql',absolutePath:'/tmp/smoke/example.sql',directory:false}]:input.path?[{name:'example.sql',path:'src/example.sql',absolutePath:'/tmp/smoke/example.sql',directory:false}]:[{name:'src',path:'src',absolutePath:'/tmp/smoke/src',directory:true},{name:'report.md',path:'report.md',absolutePath:'/tmp/smoke/report.md',directory:false}]};});
  let updatePreparations=0,prepareHold=false,finishPrepare;handle('updatePrepare',()=>{updatePreparations++;if(prepareHold)return new Promise(resolve=>{finishPrepare=resolve;});return {ready:false,version:'99.0.0',detail:''};});
  let finishUpdate,updateInstalls=0;handle('updateInstall',()=>{updateInstalls++;return new Promise(resolve=>{finishUpdate=resolve;});});
- handle('fileMedia',async(_e,path,sessionId)=>{mediaReads.push(path);if(sessionId==='other')await sideMediaGate;mediaOwners.push({path,sessionId});if(path==='generated/missing.png')throw Error('Image file missing');return {kind:'image',dataUrl:imageData};});
+ handle('fileMedia',async(_e,path,sessionId)=>{mediaReads.push(path);if(path===pastedImageFile)return readLocalMedia(path,{base:outputWorkspace,protectedPaths:[]});if(sessionId==='other')await sideMediaGate;mediaOwners.push({path,sessionId});if(path==='generated/missing.png')throw Error('Image file missing');return {kind:'image',dataUrl:imageData};});
  let previewWindowWidth=null;handle('filePreviewLayout',(_e,open)=>{if(open&&previewWindowWidth===null){previewWindowWidth=win.getBounds().width;win.setSize(previewWindowWidth+730,win.getBounds().height);}else if(!open&&previewWindowWidth!==null){win.setSize(previewWindowWidth,win.getBounds().height);previewWindowWidth=null;}});
  const htmlPreviewFixture='<!doctype html><html lang="zh-CN"><head><style>body{margin:0;background:#f5f6f8;color:#0f172a;font:15px sans-serif}.report-card{background:#eef4ff;padding:24px;margin:20px;border-radius:12px}</style><meta http-equiv="refresh" content="0;url=https://example.com/html-preview-probe-refresh"></head><body><article class="report-card"><h1>HTML 报告预览</h1><p>工作复盘报告</p><table><tr><td>已完成</td></tr></table></article><script>parent.document.body.dataset.htmlPreviewEscaped="yes"</script><img src="https://example.com/html-preview-probe-image" onerror="parent.pwned=1"></body></html>';
  let htmlPreviewNetworkRequests=0;
@@ -770,6 +772,7 @@ app.whenReady().then(async()=>{
  check('ordinary image links remain file cards without a trailing gallery',await js("!!document.querySelector('.file-card[data-file-path=\"generated/dog.webp\"]') && !document.querySelector('.final-answer > .generated-images')"));
  await js("document.querySelector('.generated-images .image-preview').click()");
  check('image click opens full size dialog',await wait("document.querySelector('.image-viewer[open] img')?.naturalWidth>0"));
+ await js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
  writeFileSync('/tmp/aiclaw-generated-image-viewer.png',(await win.webContents.capturePage()).toPNG());
  await js("document.querySelector('.viewer-close').click()");
  check('image dialog closes',await wait("!document.querySelector('.image-viewer[open]')"));
@@ -786,10 +789,17 @@ app.whenReady().then(async()=>{
  win.webContents.send(IPC.onAgentEvent,{method:'item/completed',params:{sessionId:'s',item:{id:'image-live',kind:'toolCall',toolName:'generate_image',toolResult:'saved',artifacts:['generated/live.png','generated/live.md']}}});
  check('unfinished answer does not offer feedback',await wait("document.querySelectorAll('.agent-meta').length===1"));
  check('intermediate image and document stay out of final delivery',await js("!document.querySelector('.generated-files') && ![...document.querySelectorAll('.generated-images img')].some(img=>img.alt==='generated/live.png')"));
- win.webContents.send(IPC.onAgentEvent,{method:'item/completed',params:{sessionId:'s',item:{id:'image-final',kind:'agentMessage',text:'![猫](generated/live.png)\n\n![失效图](generated/missing.png)'}}});
+ const imageServer=require('node:http').createServer((_req,res)=>{res.writeHead(200,{'Content-Type':'image/png'});res.end(Buffer.from(imageData.split(',')[1],'base64'));});
+ await new Promise(resolve=>imageServer.listen(0,'127.0.0.1',resolve));
+ const remoteImageUrl=`http://127.0.0.1:${imageServer.address().port}/photo.png`;
+ win.webContents.send(IPC.onAgentEvent,{method:'item/completed',params:{sessionId:'s',item:{id:'image-final',kind:'agentMessage',text:`![猫](generated/live.png)\n\n![失效图](generated/missing.png)\n\n![online](${remoteImageUrl})`}}});
  win.webContents.send(IPC.onAgentEvent,{method:'turn/completed',params:{sessionId:'s',turnId:'image-turn'}});
  check('explicit final image is previewed after the answer completes',await wait("document.querySelector('.local-image[data-local-image=\"generated/live.png\"] .image-preview img')?.naturalWidth>0"));
  check('Markdown local image is previewed at its text position without a duplicate gallery',await js("(()=>{const answer=[...document.querySelectorAll('.final-answer')].at(-1);return answer.querySelector('.local-image .image-preview img')?.alt==='猫' && !answer.querySelector(':scope > .generated-images');})()"));
+ await js("document.querySelector('a.image-thumb:has(img[alt=online])').click()");
+ check('remote Markdown image previews inside the chat without opening a browser',await wait("document.querySelector('.image-viewer[open] img')?.naturalWidth>0 && document.querySelector('.image-viewer img').alt==='online'")&&!sourceLinks.includes(remoteImageUrl));
+ await js("document.querySelector('.viewer-close').click()");
+ imageServer.close();
  check('unreadable inline image retains a file card and a readable error',await wait("(()=>{const card=document.querySelector('.local-image:has(.image-error) > .file-card');return !!card && getComputedStyle(card).display!=='none';})()"));
  writeFileSync('/tmp/aiclaw-inline-local-image.png',(await win.webContents.capturePage()).toPNG());
  check('inline image retains bounded dimensions and scrolls into view',await wait("(()=>{const img=document.querySelector('.generated-images:not(.multiple) img');const stream=document.querySelector('.stream');return img?.getBoundingClientRect().width>180 && img.getBoundingClientRect().width<=480 && img.getBoundingClientRect().bottom<=stream.getBoundingClientRect().bottom;})()"));
@@ -1637,6 +1647,33 @@ app.whenReady().then(async()=>{
  win.webContents.send(IPC.onAgentEvent,{method:'turn/completed',params:{sessionId:'details-child',turnId:'child-live',error:'Interrupted'}});
  check('a stopped child remains in the read-only panel',await wait(`(${childRow})?.textContent.includes('已中断') && !!document.querySelector('.agent-transcript')`));
 
+ // Exercise the DOM clipboard event plus Chromium's default plain-text insertion.
+ const pasteText=async text=>js(`(()=>{const field=document.querySelector('.composer textarea');field.focus();
+   const dt=new DataTransfer();dt.setData("text/plain",${JSON.stringify(text)});
+   if(field.dispatchEvent(new ClipboardEvent("paste",{clipboardData:dt,bubbles:true,cancelable:true})))document.execCommand("insertText",false,${JSON.stringify(text)});
+ })()`);
+ const tallImage=await js("(()=>{const c=document.createElement('canvas');c.width=360;c.height=2400;return c.toDataURL().split(',')[1]})()");
+ writeFileSync(pastedImageFile,Buffer.from(tallImage,'base64'));
+ await draft('');await pasteText(pastedImageFile);
+ check('a pasted local image path becomes a private draft attachment',await wait("document.querySelector('.composer .attach-name')?.textContent==='clipboard source.png' && document.querySelector('.composer textarea').value===''"));
+ require('node:fs').unlinkSync(pastedImageFile);
+ check('draft thumbnail survives deletion of the pasted image',await wait("!!document.querySelector('.composer img[src^=\"data:image/\"]')?.naturalWidth"));
+ await js("document.querySelector('.composer .image-preview').click()");
+ check('draft portrait opens fitted to the window',await wait("(()=>{const img=document.querySelector('.image-viewer[open] img');return img?.naturalHeight>innerHeight && img.height<=innerHeight && img.getBoundingClientRect().top>=0})()"));
+ await js("document.querySelector('.viewer-zoom').click()");
+ check('original size makes a long screenshot scrollable',await wait("(()=>{const stage=document.querySelector('.viewer-stage'),img=stage?.querySelector('img');return img?.height===img?.naturalHeight && stage.scrollHeight>stage.clientHeight})()"));
+ await js("document.querySelector('.viewer-stage').click()");
+ check('clicking the backdrop dismisses the preview and preserves the draft',await wait("!document.querySelector('.image-viewer[open]') && !!document.querySelector('.composer .attach')"));
+ const draftImage=await js("document.querySelector('.composer .attach img').src.split(',')[1]");
+ await draftKey('Enter');
+ check('sending uses the captured image bytes after source deletion',
+  await wait("!document.querySelector('.composer .attach') && !document.querySelector('.composer.busy')") && sends.at(-1)?.images?.[0]===draftImage);
+
+ await js("document.querySelector('.shots .image-preview img').click()");
+ check('sent input reopens the same full image in fit mode',await wait("(()=>{const img=document.querySelector('.image-viewer[open] img');return img?.naturalHeight>0 && img.src===document.querySelector('.shots img').src && img.height<=innerHeight})()"));
+ await js("document.querySelector('.viewer-close').click()");
+ await pasteText(pastedImageFile);
+ check('an unreadable pasted path remains text',await wait(`document.querySelector('.composer textarea').value===${JSON.stringify(pastedImageFile)} && !document.querySelector('.composer .attach-name') && !document.querySelector('.composer [role=status]')`));
  await draft('原始草稿');
  await js("(()=>{const el=document.querySelector('.composer textarea');el.dispatchEvent(new InputEvent('beforeinput',{inputType:'insertFromPaste',bubbles:true,cancelable:true}));el.value+=' 大段粘贴'.repeat(100);el.dispatchEvent(new InputEvent('input',{inputType:'insertFromPaste',bubbles:true}));})()");
  await draftKey('z',{metaKey:true});
@@ -1644,7 +1681,7 @@ app.whenReady().then(async()=>{
  await draftKey('z',{metaKey:true,shiftKey:true});
  check('composer redo restores the entire large paste',await wait("document.querySelector('.composer textarea').value==='原始草稿'+' 大段粘贴'.repeat(100)"));
  await draft('保留这份草稿');await openAdd();await chooseAdd(2);
- await wait("!!document.querySelector('.mention-menu .menu-search')");await searchAdd('General chat');await addKey('Enter');
+ await wait("!!document.querySelector('.mention-menu .menu-search')");await searchAdd('Gnct');await addKey('Enter');
  check('composer reference insertion saves the binding together with the text',await wait("document.querySelector('.composer textarea').value.includes('@') && JSON.parse(localStorage.getItem('aiclaw:chat-draft:s')).bindings.some(binding=>binding.id==='general')"));
  await draftKey('z',{ctrlKey:true});
  check('composer undo restores reference text and binding together',await wait("document.querySelector('.composer textarea').value==='保留这份草稿' && JSON.parse(localStorage.getItem('aiclaw:chat-draft:s')).bindings.length===0"));

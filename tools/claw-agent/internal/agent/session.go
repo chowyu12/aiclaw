@@ -119,6 +119,8 @@ type Session struct {
 	// folded 是代码模式下收进 exec 的工具名，给宿主展示用。
 	folded []string
 
+	policyMu       sync.Mutex               // serializes turn admission with durable approval changes
+	turnPolicy     *protocol.ApprovalPolicy // owned by the latest turn, guarded by mu
 	runMu          sync.Mutex
 	finishing      bool
 	wakeGeneration uint64
@@ -1654,11 +1656,13 @@ func (s *Session) Guard(paths ...string) {
 	}
 }
 
-// ConfigureApproval does not mutate the environment of an admitted turn.
+// ConfigureApproval applies tightening to the live turn after the durable update succeeds.
 func (s *Session) ConfigureApproval(ctx context.Context, policy protocol.ApprovalPolicy) error {
 	if policy != protocol.ApprovalAuto && policy != protocol.ApprovalAlways && policy != protocol.ApprovalBypass {
 		return fmt.Errorf("invalid desktop approval policy")
 	}
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
 	s.mu.Lock()
 	previous := s.config.ApprovalPolicy
 	s.config.ApprovalPolicy, s.applied.ApprovalPolicy = policy, policy
@@ -1671,5 +1675,12 @@ func (s *Session) ConfigureApproval(ctx context.Context, policy protocol.Approva
 			return err
 		}
 	}
+	s.mu.Lock()
+	if live := s.turnPolicy; live != nil {
+		if policy == protocol.ApprovalAlways || (*live == protocol.ApprovalBypass && policy == protocol.ApprovalAuto) {
+			*live = policy
+		}
+	}
+	s.mu.Unlock()
 	return nil
 }

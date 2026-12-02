@@ -74,25 +74,34 @@ export function activeReferences(text: string, bindings: readonly MentionBinding
   return result;
 }
 
-/** 候选会话：标题里含查询词的在前（不分大小写），然后是正文搜索命中的；去掉当前会话。 */
+/** Sessions arrive newest first. Stable sorting uses recency to break title-score ties. */
 export function mentionCandidates<T extends { id: string; title: string }>(
-  query: string,
-  sessions: readonly T[],
-  searchHits: readonly T[],
-  currentId: string,
-  limit = 8,
+  query: string, sessions: readonly T[], currentId: string, untitled = "未命名会话", limit = 8,
 ): T[] {
-  const needle = query.trim().toLowerCase();
-  const seen = new Set<string>([currentId]);
-  const result: T[] = [];
-  const push = (session: T) => {
-    if (seen.has(session.id) || result.length >= limit) return;
-    seen.add(session.id);
-    result.push(session);
-  };
+  const normalize = (text: string) => text.normalize("NFKC").trim().toLowerCase();
+  const needle = normalize(query);
+  const seen = new Set([currentId]);
+  const matches: { session: T; rank: number }[] = [];
   for (const session of sessions) {
-    if (!needle || (session.title || "").toLowerCase().includes(needle)) push(session);
+    if (seen.has(session.id)) continue;
+    seen.add(session.id);
+    const title = normalize(session.title || untitled);
+    let rank = 0;
+    if (needle && title !== needle) {
+      if (title.startsWith(needle)) rank = 1;
+      else if (title.includes(needle)) rank = 2;
+      else {
+        let offset = 0;
+        for (const char of needle) {
+          const index = title.indexOf(char, offset);
+          if (index < 0) { offset = -1; break; }
+          offset = index + char.length;
+        }
+        if (offset < 0) continue;
+        rank = 3;
+      }
+    }
+    matches.push({ session, rank });
   }
-  if (needle) for (const session of searchHits) push(session);
-  return result;
+  return matches.sort((a, b) => a.rank - b.rank).slice(0, limit).map(hit => hit.session);
 }

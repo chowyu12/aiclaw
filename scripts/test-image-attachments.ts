@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readImage,imageDataURL,MAX_IMAGE_EDGE} from '../apps/desktop/src/renderer/attachments.ts';
+import {readImage,imageDataURL,MAX_IMAGE_EDGE,pastedImagePath} from '../apps/desktop/src/renderer/attachments.ts';
 
 test('small PNG and JPEG keep original bytes; other or oversized images normalize once',async()=>{
  const oldBitmap=globalThis.createImageBitmap,oldDocument=globalThis.document;
@@ -20,4 +20,34 @@ test('small PNG and JPEG keep original bytes; other or oversized images normaliz
   assert.equal(closed,5);assert.ok(orientations.every((option:any)=>option.imageOrientation==='from-image'));
   assert.match(imageDataURL('iVBORw0KGgo='),/^data:image\/png/);
  } finally {globalThis.createImageBitmap=oldBitmap;(globalThis as any).document=oldDocument;}
+});
+
+test('only a single local raster path is eligible for clipboard attachment', () => {
+  for (const path of ['~/图.jpg', './a.png', 'C:\\Images\\x.gif']) {
+    assert.equal(pastedImagePath(path), path);
+  }
+  assert.equal(pastedImagePath('"/tmp/屏幕 截图.PNG"'), '/tmp/屏幕 截图.PNG');
+  assert.equal(pastedImagePath('file:///tmp/a%20b.webp'), '/tmp/a b.webp');
+  for (const text of ['看看 /tmp/a.png', 'https://example.com/a.jpg', 'file://example.com/x.jpg',
+    '//files/share/a.jpg', 'file:////files/share/a.jpg', '/tmp/a.svg', '/tmp/a.jpg\n/tmp/b.jpg', 'relative/a.jpg']) {
+    assert.equal(pastedImagePath(text), null, text);
+  }
+});
+
+test('an image-path paste cannot read through an alias into protected storage', { skip: process.platform === 'win32' }, async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { readMedia } = await import('../apps/desktop/src/main/media-files.ts');
+  const root = mkdtempSync(join(tmpdir(), 'aiclaw-paste-'));
+  try {
+    const privateDir = join(root, 'private');
+    mkdirSync(privateDir);
+    const protectedFile = join(privateDir, 'private.png');
+    writeFileSync(protectedFile, 'fixture');
+    symlinkSync(protectedFile, join(root, 'alias.png'));
+    assert.throws(() => readMedia('alias.png', { base: root, protectedPaths: [privateDir] }), /凭据|credential/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

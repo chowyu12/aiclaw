@@ -33,7 +33,8 @@ under a custom license with use restrictions.
     Reviews still add model usage and latency. Hard guards remain.
     Older desktop unattended/default settings migrate to Default; existing channel authorizations are unchanged.
   - Approval mode changes are acknowledged by the kernel before the menu updates. Loaded desktop
-    chats use the new mode for subsequent turns; an admitted turn keeps its original permissions.
+    chats apply stricter permissions at the next tool check, including calls inside a Code Mode batch.
+    Looser permissions take effect on the next turn.
     Channel authorization stays separate.
   - File-tool credential guards respect filesystem case aliases. Command previews and retained
     outputs mask known credential values from sensitive environment variables, the active model key,
