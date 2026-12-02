@@ -1,0 +1,4 @@
+dist/
+src-tauri/gen/
+src-tauri/native/
+src-tauri/target/

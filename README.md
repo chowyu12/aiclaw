@@ -7,6 +7,12 @@ over JSON-RPC on stdio. Model providers, plugins, search engines and chats all s
 machine, and the app runs no HTTP server. The interface is available in English and
 Simplified Chinese. Switch it at the top of the **Settings** page; new installs start in English.
 
+## Mobile
+
+The Android and iPhone clients embed the Go agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device.
+
+Open model settings, enter your OpenAI-compatible endpoint, model ID and key, and start a chat. Import a text file to the app workspace to ask the agent about it. Review tool approvals in the chat, stop a running turn, or select an earlier conversation to continue. Keep the app in the foreground during a turn. Mobile tools cover text files, directories and local time. Desktop automation runs in the desktop client.
+
 ## License
 
 AIClaw uses the [AIClaw Personal and Commercial License](LICENSE).

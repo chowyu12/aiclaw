@@ -1,0 +1,11 @@
+{
+  "productName": "AIClaw",
+  "version": "3.13.0",
+  "identifier": "com.aiclaw.mobile",
+  "build": {"frontendDist": "../dist", "beforeBuildCommand": "npm run build"},
+  "app": {
+    "windows": [{"label":"main","title":"AIClaw"}],
+    "security": {"csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:"}
+  },
+  "bundle": {"active":true}
+}

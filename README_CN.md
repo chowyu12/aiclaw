@@ -6,6 +6,12 @@
 JSON-RPC 通信。模型服务、插件、搜索引擎、会话全部存在本机；应用不起 HTTP 服务。
 界面支持简体中文与英文（「配置」页顶部切换，新装默认英文）。
 
+## 手机本机 Agent
+
+Android 和 iPhone 客户端把 Go 内核嵌入 App。会话和模型设置保存在手机上，手机直接请求配置的 HTTPS 模型服务，电脑关机也能使用。从 [Releases](https://github.com/chowyu12/aiclaw/releases) 下载 ARM64 APK 或未签名 iPhone IPA。iPhone 需要为设备签名后安装。
+
+打开「模型设置」，填写兼容 OpenAI 的服务地址、模型名称和 Key，保存后即可发消息。导入文本文件后，可以让 Agent 阅读或总结，通过聊天界面审批工具操作、停止任务和恢复历史会话。执行时请保持 App 在前台。手机版工具支持文本文件、目录和本机时间；电脑操作由桌面端提供。
+
 ## 许可证
 
 AIClaw 采用 [个人与商业许可协议](LICENSE)（[中文译文](LICENSE_CN.md)）。

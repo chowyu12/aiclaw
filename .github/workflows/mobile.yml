@@ -1,0 +1,75 @@
+name: Mobile packages
+on:
+  push:
+    branches: ['codex/mobile-local-agent']
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  mobile:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: android, os: ubuntu-latest, target: aarch64-linux-android }
+          - { platform: ios, os: macos-latest, target: aarch64-apple-ios }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Prepare Android tools
+        if: matrix.platform == 'android'
+        run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - name: Build embedded kernel and frontend
+        working-directory: apps/mobile
+        run: |
+          bash scripts/build-kernel.sh ${{ matrix.platform }}
+          npm run build
+          npx --no-install tauri ${{ matrix.platform }} init --ci
+      - name: Build and sign Android APK
+        if: matrix.platform == 'android'
+        working-directory: apps/mobile
+        env:
+          KEYSTORE: ${{ secrets.AICLAW_ANDROID_KEYSTORE }}
+          STORE_PASSWORD: ${{ secrets.AICLAW_ANDROID_PASSWORD }}
+        run: |
+          npx --no-install tauri android build --apk --target aarch64 --ci
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
+          test -s "$apk"
+          test -n "$KEYSTORE"
+          umask 077
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/mobile.p12"
+          trap 'rm -f "$RUNNER_TEMP/mobile.p12"' EXIT
+          build_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          mkdir -p packages
+          "$build_tools" sign --ks "$RUNNER_TEMP/mobile.p12" --ks-pass env:STORE_PASSWORD --out packages/AIClaw-android-arm64.apk "$apk"
+          "$build_tools" verify packages/AIClaw-android-arm64.apk
+      - name: Build iPhone application
+        if: matrix.platform == 'ios'
+        working-directory: apps/mobile
+        run: |
+          npx --no-install tauri ios build --ci --no-sign --archive-only
+          app=$(find src-tauri/gen/apple -path '*.xcarchive/Products/Applications/*.app' -type d -print -quit)
+          test -d "$app"
+          mkdir -p packages Payload
+          cp -R "$app" Payload/
+          /usr/bin/zip -qry packages/AIClaw-ios-arm64-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiclaw-mobile-${{ matrix.platform }}
+          path: apps/mobile/packages/*
+          if-no-files-found: error
