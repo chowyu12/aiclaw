@@ -2,9 +2,9 @@
 
 [English](README.md) · **简体中文**
 
-本地优先的 Agent 桌面应用：Electron 宿主 + Go 内核（`claw-agent`），通过 stdio 上的
-JSON-RPC 通信。模型服务、插件、搜索引擎、会话全部存在本机；应用不起 HTTP 服务。
-界面支持简体中文与英文（「配置」页顶部切换，新装默认英文）。
+AIClaw 的 Go Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上本机运行。会话和模型设置保存在当前设备。桌面端用 Electron 启动本机 `claw-agent` 进程，通过 stdio 传输 JSON-RPC；手机端用 Tauri 把同一个内核嵌入 App 进程。使用时无需另行部署 AIClaw 服务。
+
+桌面界面支持简体中文与英文，可在「配置」页切换。手机界面当前使用简体中文。
 
 ## 手机本机 Agent
 

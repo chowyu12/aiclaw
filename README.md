@@ -2,10 +2,9 @@
 
 **English** · [简体中文](README_CN.md)
 
-A local-first AI agent desktop app. The Electron host talks to a Go kernel (`claw-agent`)
-over JSON-RPC on stdio. Model providers, plugins, search engines and chats all stay on your
-machine, and the app runs no HTTP server. The interface is available in English and
-Simplified Chinese. Switch it at the top of the **Settings** page; new installs start in English.
+AIClaw runs its Go agent on Windows, macOS, Linux, Android and iPhone. Conversations and model settings are stored on the device. The desktop Electron client starts a local `claw-agent` process and uses JSON-RPC over stdio. The mobile Tauri client embeds the kernel in its own process. Neither client needs a separately hosted AIClaw server.
+
+The desktop interface supports English and Simplified Chinese, selectable in **Settings**. The mobile interface currently uses Simplified Chinese.
 
 ## Mobile
 
