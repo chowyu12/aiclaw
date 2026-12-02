@@ -6,7 +6,7 @@ import { start, rpc, send } from './kernel.js'
 const sessions=ref([]), providers=ref([]), items=ref([]), approvals=ref([])
 const current=ref(''), active=ref(false), busy=ref(false), ready=ref(false)
 const draft=ref(''), error=ref(''), settings=ref(false)
-const endpoint=ref(''), model=ref(''), key=ref(''), provider=ref(0)
+const endpoint=ref(''), model=ref(''), key=ref(''), provider=ref(0), editing=ref(0)
 const files=ref([]),showFiles=ref(false)
 let paths
 async function action(fn) {
@@ -57,12 +57,28 @@ onMounted(()=>action(async()=>{
   await refresh()
   if(sessions.value.length)await select(sessions.value[0].id)
 }))
+function editProvider(id){
+  editing.value=Number(id)
+  const chosen=providers.value.find(p=>p.id===editing.value)
+  endpoint.value=chosen?.baseUrl || ''
+  model.value=chosen?.models[0]?.split('#')[0] || ''
+  key.value=''
+}
+function toggleSettings(){
+  settings.value=!settings.value
+  if(settings.value)editProvider(provider.value)
+  else key.value=''
+}
 async function save(){
   if(new URL(endpoint.value).protocol!=='https:')throw Error('请输入 HTTPS 服务地址')
-  const created=await rpc('provider/create',{name:model.value.trim(),type:'openai-compatible',apiProtocol:'chat-completions',baseUrl:endpoint.value.trim(),models:[model.value.trim()],apiKey:key.value,enabled:true})
+  const fields={name:model.value.trim(),type:'openai-compatible',apiProtocol:'chat-completions',baseUrl:endpoint.value.trim(),models:[model.value.trim()],enabled:true}
+  if(key.value)fields.apiKey=key.value
+  const saved=editing.value
+    ? await rpc('provider/update',{id:editing.value,...fields})
+    : await rpc('provider/create',fields)
   key.value=''
   providers.value=(await rpc('provider/list')).providers
-  provider.value=created.id
+  provider.value=saved.id
   settings.value=false
 }
 async function submit(){
@@ -98,12 +114,13 @@ async function answer(f,approved){
 }
 </script>
 <template>
-<header><strong>AIClaw</strong><div><button :disabled="!ready || busy" @click="action(async()=>{showFiles=!showFiles;if(showFiles)files=await invoke('workspace_files')})">文件</button> <button @click="settings=!settings">模型设置</button></div></header>
+<header><strong>AIClaw</strong><div><button :disabled="!ready || busy" @click="action(async()=>{showFiles=!showFiles;if(showFiles)files=await invoke('workspace_files')})">文件</button> <button @click="toggleSettings">模型设置</button></div></header>
 <p v-if="error" role="alert">{{error}}</p>
 <aside v-if="showFiles"><strong>工作区文件</strong><p v-if="!files.length">还没有文件</p><div v-for="name in files" :key="name">{{name}} <button @click="action(()=>invoke('export_file',{name}))">另存为</button></div></aside>
 <form v-if="settings" @submit.prevent="action(save)">
+<label v-if="providers.length">模型服务<select :value="editing" @change="editProvider($event.target.value)"><option :value="0">添加服务</option><option v-for="p in providers" :key="p.id" :value="p.id">{{p.name}}</option></select></label>
 <label>服务地址<input required type="url" placeholder="https://…/v1" v-model="endpoint"></label>
-<label>模型名称<input required v-model="model"></label><label>API Key<input type="password" autocomplete="off" v-model="key"></label>
+<label>模型名称<input required v-model="model"></label><label>API Key<input type="password" :placeholder="editing ? '留空保留已保存的 Key' : ''" autocomplete="off" v-model="key"></label>
 <button :disabled="!ready || busy">保存模型</button></form>
 <nav><select aria-label="会话" :value="current" :disabled="busy || active" @change="action(()=>select($event.target.value))"><option value="">新会话</option><option v-for="s in sessions" :key="s.id" :value="s.id">{{s.title || s.id}}</option></select>
 <select v-if="!current" aria-label="模型" v-model="provider"><option v-for="p in providers" :value="p.id">{{p.name}}</option></select></nav>

@@ -54,6 +54,7 @@ func call(t *testing.T, k *Kernel, frames inbox, method string, params any) json
 }
 
 func TestLocalTurnAndSavedHistory(t *testing.T) {
+	started, interrupted := make(chan struct{}), make(chan struct{})
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer mobile-token" {
 			t.Error("configured credential missing")
@@ -62,6 +63,13 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 		request, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Error(err)
+			return
+		}
+		if strings.Contains(string(request), "interrupt this request") {
+			close(started)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			close(interrupted)
 			return
 		}
 		if !strings.Contains(string(request), `"role":"tool"`) {
@@ -123,5 +131,17 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 	history := call(t, k, frames, "session/history", map[string]string{"sessionId": session.SessionID})
 	if !strings.Contains(string(history), "local response") {
 		t.Fatal("missing persisted answer", string(history))
+	}
+	call(t, k, frames, "turn/start", map[string]any{"sessionId": session.SessionID, "text": "interrupt this request", "requestId": "phone-2"})
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("model request never started")
+	}
+	call(t, k, frames, "turn/interrupt", map[string]string{"sessionId": session.SessionID})
+	select {
+	case <-interrupted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("interrupt did not cancel the upstream request")
 	}
 }
