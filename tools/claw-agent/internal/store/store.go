@@ -1,6 +1,7 @@
 // Package store 把会话存进 data home 下的一个 SQLite 库。
 //
-// 驱动用 github.com/glebarez/go-sqlite——modernc.org/sqlite 的一个分支，同样是把
+// Android 使用通过 NDK libc 访问私有目录的 SQLite C 驱动。
+// 桌面驱动用 github.com/glebarez/go-sqlite——modernc.org/sqlite 的一个分支，同样是把
 // SQLite 翻译成 Go 的纯 Go 实现，**不需要 cgo**。选它而不是 modernc 本尊，是因为
 // 同一个二进制里应用库（gorm + glebarez/sqlite）已经带着它，而两个包都注册名为
 // "sqlite" 的 database/sql 驱动，同时链进来进程一启动就 panic：
@@ -28,8 +29,8 @@ import (
 	"time"
 
 	"github.com/chowyu12/aiclaw/internal/i18n"
+	"github.com/chowyu12/aiclaw/internal/sqlitedriver"
 	"github.com/chowyu12/aiclaw/internal/sqlitehealth"
-	_ "github.com/glebarez/go-sqlite"
 )
 
 // Session 是一个会话的完整存档。Config 与 Messages 由调用方给出原始 JSON——
@@ -95,8 +96,8 @@ func Open(dataHome string) (*Store, error) {
 	// 回滚日志模式下后者会把前者堵住。
 	// busy_timeout：撞上了就等，而不是立刻返回 SQLITE_BUSY——那会让
 	// 「保存会话失败」变成一个随机出现的错误。
-	dsn := "file:" + path + "?_pragma=foreign_keys(1)"
-	db, err := sql.Open("sqlite", dsn)
+	dsn := "file:" + path + sqlitedriver.ForeignKeys
+	db, err := sql.Open(sqlitedriver.Name, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("%s%w", i18n.D("打开会话库失败："), err)
 	}

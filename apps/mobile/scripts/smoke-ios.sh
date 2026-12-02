@@ -7,7 +7,6 @@ device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; p
 xcrun simctl boot "$device" || xcrun simctl bootstatus "$device" -b
 trap 'xcrun simctl shutdown "$device" || true' EXIT
 bash scripts/build-kernel.sh ios-sim
-export XCODE_XCCONFIG_FILE="$PWD/scripts/go-ios.xcconfig"
 npx --no-install tauri ios build --ci --no-sign --target aarch64-sim
 app=$(find src-tauri/gen/apple -path '*/aarch64-sim/*.app' -type d -print -quit)
 if [ -z "$app" ]; then
@@ -21,7 +20,7 @@ xcrun simctl install "$device" "$app"
 xcrun simctl launch "$device" com.aiclaw.mobile
 data=$(xcrun simctl get_app_container "$device" com.aiclaw.mobile data)
 for _ in {1..60}; do
-  if find "$data" -name sessions.db -size +0c | grep -q .; then echo "Installed app started its local Go kernel"; exit 0; fi
+  if find "$data" -name sessions.db -size +0c | grep -q . && find "$data" -name aiclaw.db -size +0c | grep -q .; then echo "Installed app started its local Go kernel"; exit 0; fi
   sleep 1
 done
 echo "The app did not initialize the local session database" >&2

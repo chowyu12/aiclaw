@@ -1,2 +1,0 @@
-// The Go network resolver in the embedded archive uses Apple's resolver API.
-OTHER_LDFLAGS = $(inherited) -lresolv -framework Security -framework CoreFoundation

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chowyu12/aiclaw/internal/i18n"
+	"github.com/chowyu12/aiclaw/internal/sqlitedriver"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -22,7 +23,7 @@ func (e *corruptionError) Error() string { return e.reason }
 // IsCorruption uses SQLite primary result codes, never error-text matching.
 func IsCorruption(err error) bool {
 	var corrupt *corruptionError
-	if errors.As(err, &corrupt) {
+	if errors.As(err, &corrupt) || sqlitedriver.IsCorruption(err) {
 		return true
 	}
 	var coded interface{ Code() int }

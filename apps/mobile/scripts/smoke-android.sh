@@ -12,7 +12,7 @@ test -s "$apk"
 adb install -r "$apk"
 adb shell monkey -p com.aiclaw.mobile -c android.intent.category.LAUNCHER 1
 for _ in {1..60}; do
-  if adb shell run-as com.aiclaw.mobile find . -name sessions.db | grep -q sessions.db; then
+  if adb shell "run-as com.aiclaw.mobile sh -c 'test -s private/sessions.db && test -s private/aiclaw.db'"; then
     echo "Android WebView started the embedded kernel"
     exit 0
   fi

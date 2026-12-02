@@ -70,7 +70,11 @@ jobs:
         if: matrix.platform == 'ios'
         working-directory: apps/mobile
         run: |
-          export XCODE_XCCONFIG_FILE="$PWD/scripts/go-ios.xcconfig"
+          if ! ruby -rxcodeproj -e 'exit' 2>/dev/null; then
+            export GEM_HOME="$RUNNER_TEMP/aiclaw-ruby"
+            gem install xcodeproj --version 1.27.0 --no-document
+          fi
+          ruby scripts/configure-ios.rb
           npx --no-install tauri ios build --ci --no-sign --archive-only
           app=$(find src-tauri/gen/apple -path '*.xcarchive/Products/Applications/*.app' -type d -print -quit)
           test -d "$app"

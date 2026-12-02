@@ -17,6 +17,7 @@ import (
 	"github.com/chowyu12/aiclaw/internal/config"
 	"github.com/chowyu12/aiclaw/internal/model"
 	"github.com/chowyu12/aiclaw/internal/secrets"
+	"github.com/chowyu12/aiclaw/internal/sqlitedriver"
 	"github.com/chowyu12/aiclaw/internal/sqlitehealth"
 )
 
@@ -35,7 +36,7 @@ func New(cfg config.DatabaseConfig) (*GormStore, error) {
 	case "postgres":
 		dialector = pgDriver.Open(cfg.DSN)
 	case "sqlite":
-		dialector = sqliteDriver.Open(cfg.DSN)
+		dialector = &sqliteDriver.Dialector{DSN: cfg.DSN, DriverName: sqlitedriver.Name}
 	default:
 		return nil, fmt.Errorf("unsupported database driver: %s", cfg.Driver)
 	}
@@ -126,7 +127,7 @@ func TestConnection(cfg config.DatabaseConfig) error {
 	case "postgres":
 		dialector = pgDriver.Open(cfg.DSN)
 	case "sqlite":
-		dialector = sqliteDriver.Open(cfg.DSN)
+		dialector = &sqliteDriver.Dialector{DSN: cfg.DSN, DriverName: sqlitedriver.Name}
 	default:
 		return fmt.Errorf("unsupported database driver: %s", cfg.Driver)
 	}
