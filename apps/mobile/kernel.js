@@ -1,3 +1,4 @@
+import metadata from './package.json'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
@@ -14,7 +15,7 @@ export async function start(onEvent) {
     else waiter.resolve(frame.result)
   })
   const workspace = await invoke('kernel_start')
-  const {dataHome} = await rpc('initialize', {clientName:'aiclaw-mobile',clientVersion:'3.13.0'})
+  const {dataHome} = await rpc('initialize', {clientName:'aiclaw-mobile',clientVersion:metadata.version})
   return { workspace, dataHome }
 }
 export function send(frame) {
