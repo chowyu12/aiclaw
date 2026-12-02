@@ -19,5 +19,10 @@ fn main() {
         "static"
     };
     println!("cargo:rustc-link-lib={kind}=agent");
+    if target.contains("apple-ios") {
+        println!("cargo:rustc-link-lib=resolv");
+        println!("cargo:rustc-link-lib=framework=Security");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    }
     tauri_build::build()
 }

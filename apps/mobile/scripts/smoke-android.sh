@@ -18,5 +18,10 @@ for _ in {1..60}; do
   fi
   sleep 1
 done
-adb logcat -d -s AndroidRuntime:E chromium:E
+adb shell run-as com.aiclaw.mobile pwd
+adb shell run-as com.aiclaw.mobile find . -maxdepth 5 | head -80 || true
+adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' || true
+adb shell uiautomator dump /sdcard/window.xml && adb shell cat /sdcard/window.xml | head -c 6000 || true
+adb logcat -b crash -d | tail -180
+adb logcat -d | grep -Ei 'com.aiclaw.mobile|tauri|console|go runtime|SIGSEGV|SIGABRT|panic:|FATAL' | tail -160 || true
 exit 1
