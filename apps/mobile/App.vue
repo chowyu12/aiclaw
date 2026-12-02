@@ -46,6 +46,7 @@ function event(f) {
 async function select(id) {
   if(!id){current.value=''; items.value=[];return}
   const session=await rpc('session/resume',{sessionId:id})
+  if(session.workspace!==paths.workspace)await rpc('session/configure',{sessionId:id,workspace:paths.workspace})
   current.value=id; active.value=!!session.turnId
   items.value=(await rpc('session/history',{sessionId:id})).items || []
 }

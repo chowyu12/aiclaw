@@ -45,6 +45,7 @@ func Open(dataDir, version string, receiver Receiver) (*Kernel, error) {
 	}
 	srv, err := server.New(server.Options{
 		Version: version, DataHome: dataDir, AppDB: filepath.Join(dataDir, "aiclaw.db"), ModelsOnly: true,
+		ProtectedPaths: []string{dataDir},
 	}, output{receiver})
 	if err != nil {
 		return nil, err
