@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+
 	"encoding/json"
+	"github.com/chowyu12/aiclaw/internal/sqlitedriver"
 	"os"
 	"path/filepath"
 	"sync"
@@ -286,7 +288,7 @@ func TestImportLegacyOnFreshInstall(t *testing.T) {
 func TestArchive(t *testing.T) {
 	dir := t.TempDir()
 	// 先造一个 3.6.6 的老库：没有 archived_at 列。
-	legacy, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "sessions.db"))
+	legacy, err := sql.Open(sqlitedriver.Name, "file:"+filepath.Join(dir, "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

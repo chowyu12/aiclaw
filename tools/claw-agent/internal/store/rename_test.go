@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+
 	"encoding/json"
+	"github.com/chowyu12/aiclaw/internal/sqlitedriver"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -74,7 +76,7 @@ func TestRenameValidationDoesNotMutate(t *testing.T) {
 func TestRenameMigratesOldDatabaseAndPersistsAfterReopen(t *testing.T) {
 	home := t.TempDir()
 	ctx := context.Background()
-	legacy, err := sql.Open("sqlite", "file:"+filepath.Join(home, "sessions.db"))
+	legacy, err := sql.Open(sqlitedriver.Name, "file:"+filepath.Join(home, "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

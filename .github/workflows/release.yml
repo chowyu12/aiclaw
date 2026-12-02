@@ -38,6 +38,8 @@ jobs:
         run: make fmt-check vet nocgo
       - name: Go tests
         run: go test -race -count=1 ./...
+      - name: Mobile SQLite migrations, approvals and conversation recovery
+        run: go test -tags aiclaw_native_sqlite -count=1 ./tools/claw-agent/mobile ./tools/claw-agent/internal/store ./tools/claw-agent/internal/appdb
       - name: Build client and desktop, typecheck
         run: make build-client build-desktop typecheck
       - name: Renderer unit tests
