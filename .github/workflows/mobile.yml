@@ -73,6 +73,17 @@ jobs:
           mkdir -p packages Payload
           cp -R "$app" Payload/
           /usr/bin/zip -qry packages/AIClaw-ios-arm64-unsigned.ipa Payload
+      - name: Enable Android emulator acceleration
+        if: matrix.platform == 'android'
+        run: sudo chmod 666 /dev/kvm
+      - name: Launch the mobile client in an Android emulator
+        if: matrix.platform == 'android'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          script: bash apps/mobile/scripts/smoke-android.sh
       - name: Launch the mobile client in an iPhone simulator
         if: matrix.platform == 'ios'
         working-directory: apps/mobile

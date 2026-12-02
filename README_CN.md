@@ -12,6 +12,8 @@ Android 和 iPhone 客户端把 Go 内核嵌入 App。会话和模型设置保�
 
 打开「模型设置」，填写兼容 OpenAI 的服务地址、模型名称和 Key，保存后即可发消息。导入文本或 Office 文件（最大 8 MiB）后，可以让 Agent 阅读或总结，在「文件」中可把工作区文档另存到系统文件夹。通过聊天界面审批工具操作、停止任务和恢复历史会话。执行时请保持 App 在前台。手机版工具支持文本编辑、Office 文件、目录搜索和本机时间；电脑操作由桌面端提供。
 
+从源码构建时，先在仓库根目录执行 `npm ci`。[移动端构建流程](.github/workflows/mobile.yml) 包含 [手机客户端](apps/mobile) 的 NDK、Xcode 构建、签名和模拟器验证步骤。
+
 ## 许可证
 
 AIClaw 采用 [个人与商业许可协议](LICENSE)（[中文译文](LICENSE_CN.md)）。

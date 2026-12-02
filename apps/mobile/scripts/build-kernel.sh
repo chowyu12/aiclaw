@@ -18,12 +18,18 @@ case "${1:-}" in
   target=aarch64-apple-ios-sim
   export CC="$(xcrun --sdk iphonesimulator --find clang) -target arm64-apple-ios14.0-simulator -isysroot $(xcrun --sdk iphonesimulator --show-sdk-path)"
   ;;
- android)
+ android|android-sim)
   export GOOS=android
   mode=c-shared
   library=libagent.so
   target=aarch64-linux-android
-  ndk_bin=$(find "${NDK_HOME:?Set NDK_HOME}/toolchains/llvm/prebuilt" -name aarch64-linux-android24-clang -print -quit)
+  compiler=aarch64-linux-android24-clang
+  if [[ "$1" = android-sim ]]; then
+    export GOARCH=amd64
+    target=x86_64-linux-android
+    compiler=x86_64-linux-android24-clang
+  fi
+  ndk_bin=$(find "${NDK_HOME:?Set NDK_HOME}/toolchains/llvm/prebuilt" -name "$compiler" -print -quit)
   export CC="${ndk_bin:?Android ARM64 clang not found}"
   ;;
  *) echo "expected ios, ios-sim or android" >&2; exit 2;;
