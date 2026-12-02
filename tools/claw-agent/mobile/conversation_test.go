@@ -1,0 +1,99 @@
+package mobile
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type rpcFrame struct {
+	ID     int
+	Method string
+	Params json.RawMessage
+	Result json.RawMessage
+	Error  json.RawMessage
+}
+
+func nextFrame(t *testing.T, frames inbox) rpcFrame {
+	t.Helper()
+	select {
+	case raw := <-frames:
+		var f rpcFrame
+		if err := json.Unmarshal([]byte(raw), &f); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Error) > 0 {
+			t.Fatalf("kernel error: %s", f.Error)
+		}
+		return f
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for kernel")
+		return rpcFrame{}
+	}
+}
+
+func call(t *testing.T, k *Kernel, frames inbox, method string, params any) json.RawMessage {
+	t.Helper()
+	msg, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 17, "method": method, "params": params})
+	if err := k.Send(string(msg)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		f := nextFrame(t, frames)
+		if f.ID == 17 && f.Method == "" {
+			return f.Result
+		}
+	}
+}
+
+func TestLocalTurnAndSavedHistory(t *testing.T) {
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer mobile-token" {
+			t.Error("configured credential missing")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"local response\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer model.Close()
+	home := filepath.Join(t.TempDir(), "private")
+	work := t.TempDir()
+	frames := make(inbox, 128)
+	k, err := Open(home, "test", frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	var p struct{ ID int }
+	if err = json.Unmarshal(call(t, k, frames, "provider/create", map[string]any{"name": "fixture", "apiProtocol": "chat-completions", "type": "openai-compatible", "baseUrl": model.URL, "apiKey": "mobile-token", "models": []string{"fixture"}, "enabled": true}), &p); err != nil {
+		t.Fatal(err)
+	}
+	var session struct{ SessionID string }
+	if err = json.Unmarshal(call(t, k, frames, "session/start", map[string]any{"workdir": work, "model": map[string]any{"providerId": p.ID, "model": "fixture"}, "protectedPaths": []string{home}, "approvalPolicy": "always", "enabledBuiltins": []string{"read_file", "write_file", "list_dir", "current_time"}}), &session); err != nil {
+		t.Fatal(err)
+	}
+	call(t, k, frames, "turn/start", map[string]any{"sessionId": session.SessionID, "requestId": "phone-1", "text": "hello"})
+	for {
+		f := nextFrame(t, frames)
+		if f.Method == "turn/completed" {
+			if strings.Contains(string(f.Params), `"error":`) {
+				t.Fatalf("turn failed: %s", f.Params)
+			}
+			break
+		}
+	}
+	k.Close()
+	k, err = Open(home, "test", frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	call(t, k, frames, "session/resume", map[string]string{"sessionId": session.SessionID})
+	history := call(t, k, frames, "session/history", map[string]string{"sessionId": session.SessionID})
+	if !strings.Contains(string(history), "local response") {
+		t.Fatal("missing persisted answer", string(history))
+	}
+}
