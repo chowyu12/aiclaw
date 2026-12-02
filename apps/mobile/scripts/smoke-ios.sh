@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Boot the app and verify the WebView initialized the embedded Go service.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[ "$(uname -m)" = arm64 ]
+device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for runtime,devices in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if ".iOS-" in runtime for d in devices if "iPhone" in d["name"]))')
+xcrun simctl boot "$device" || xcrun simctl bootstatus "$device" -b
+trap 'xcrun simctl shutdown "$device" || true' EXIT
+bash scripts/build-kernel.sh ios-sim
+export XCODE_XCCONFIG_FILE="$PWD/scripts/go-ios.xcconfig"
+npx --no-install tauri ios build --ci --no-sign --target aarch64-sim
+app=$(find src-tauri/gen/apple -path '*/aarch64-sim/*.app' -type d -print -quit)
+if [ -z "$app" ]; then
+  app=$(find src-tauri/gen/apple -name '*.app' -type d | while read -r path; do
+    if plutil -extract DTPlatformName raw "$path/Info.plist" 2>/dev/null | grep -qx iphonesimulator; then echo "$path"; fi
+  done | head -1)
+fi
+test -d "$app"
+xcrun simctl bootstatus "$device" -b
+xcrun simctl install "$device" "$app"
+xcrun simctl launch "$device" com.aiclaw.mobile
+data=$(xcrun simctl get_app_container "$device" com.aiclaw.mobile data)
+for _ in {1..60}; do
+  if find "$data" -name sessions.db -size +0c | grep -q .; then echo "Installed app started its local Go kernel"; exit 0; fi
+  sleep 1
+done
+echo "The app did not initialize the local session database" >&2
+exit 1

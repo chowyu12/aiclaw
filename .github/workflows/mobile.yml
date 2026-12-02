@@ -73,6 +73,10 @@ jobs:
           mkdir -p packages Payload
           cp -R "$app" Payload/
           /usr/bin/zip -qry packages/AIClaw-ios-arm64-unsigned.ipa Payload
+      - name: Launch the mobile client in an iPhone simulator
+        if: matrix.platform == 'ios'
+        working-directory: apps/mobile
+        run: bash scripts/smoke-ios.sh
       - uses: actions/upload-artifact@v4
         with:
           name: aiclaw-mobile-${{ matrix.platform }}

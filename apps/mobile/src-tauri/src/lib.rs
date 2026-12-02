@@ -52,37 +52,100 @@ async fn kernel_send(frame: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn import_text(app: AppHandle, name: String, text: String) -> Result<(), String> {
+async fn import_file(app: AppHandle, name: String, encoded: String) -> Result<(), String> {
+    use base64::Engine;
     use std::io::Write;
+    const LIMIT: usize = 8 * 1024 * 1024;
     if name.is_empty()
         || name.starts_with('.')
         || name.contains('/')
         || name.contains('\\')
-        || text.len() > 2 * 1024 * 1024
+        || encoded.len() > LIMIT.div_ceil(3) * 4
     {
         return Err("Invalid file name or size".into());
     }
-    let path = app
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > LIMIT {
+        return Err("File exceeds 8 MiB".into());
+    }
+    let dir = app
         .path()
         .app_local_data_dir()
         .map_err(|e| e.to_string())?
-        .join("workspace")
-        .join(name);
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)
+        .join("workspace");
+    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+    temp.write_all(&bytes).map_err(|e| e.to_string())?;
+    temp.persist_noclobber(dir.join(name))
         .map_err(|e| e.to_string())?;
-    file.write_all(text.as_bytes()).map_err(|e| e.to_string())
+    Ok(())
+}
+
+fn workspace_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("workspace"))
+}
+
+#[tauri::command]
+async fn workspace_files(app: AppHandle) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(workspace_dir(&app)?).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') && entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[tauri::command]
+async fn export_file(app: AppHandle, name: String) -> Result<bool, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use tauri_plugin_dialog::DialogExt;
+    use tauri_plugin_fs::FsExt;
+    let path = std::path::Path::new(&name);
+    if name.starts_with('.') || path.file_name().and_then(|n| n.to_str()) != Some(&name) {
+        return Err("Invalid workspace filename".into());
+    }
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(workspace_dir(&app)?.join(path))
+        .map_err(|e| e.to_string())?;
+    if !source.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Expected a file".into());
+    }
+    let Some(destination) = app.dialog().file().set_file_name(name).blocking_save_file() else {
+        return Ok(false);
+    };
+    let mut options = tauri_plugin_fs::OpenOptions::new();
+    options.read(false).write(true).create(true).truncate(true);
+    let mut dest = app
+        .fs()
+        .open(destination, options)
+        .map_err(|e| e.to_string())?;
+    std::io::copy(&mut source, &mut dest).map_err(|e| e.to_string())?;
+    dest.sync_all().map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[tauri::mobile_entry_point]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             kernel_start,
             kernel_send,
-            import_text
+            import_file,
+            workspace_files,
+            export_file
         ])
         .build(tauri::generate_context!())
         .expect("mobile app initialization failed")

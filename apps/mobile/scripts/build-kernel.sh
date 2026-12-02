@@ -11,6 +11,13 @@ case "${1:-}" in
   target=aarch64-apple-ios
   export CC="$(xcrun --sdk iphoneos --find clang) -target arm64-apple-ios14.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path)"
   ;;
+ ios-sim)
+  export GOOS=ios
+  mode=c-archive
+  library=libagent.a
+  target=aarch64-apple-ios-sim
+  export CC="$(xcrun --sdk iphonesimulator --find clang) -target arm64-apple-ios14.0-simulator -isysroot $(xcrun --sdk iphonesimulator --show-sdk-path)"
+  ;;
  android)
   export GOOS=android
   mode=c-shared
@@ -19,7 +26,7 @@ case "${1:-}" in
   ndk_bin=$(find "${NDK_HOME:?Set NDK_HOME}/toolchains/llvm/prebuilt" -name aarch64-linux-android24-clang -print -quit)
   export CC="${ndk_bin:?Android ARM64 clang not found}"
   ;;
- *) echo "expected ios or android" >&2; exit 2;;
+ *) echo "expected ios, ios-sim or android" >&2; exit 2;;
 esac
 out="$mobile_dir/src-tauri/native/$target"
 mkdir -p "$out"

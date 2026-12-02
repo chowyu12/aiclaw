@@ -46,6 +46,8 @@ jobs:
           npm run test:updater
       - name: Kernel smoke (real claw-agent over JSON-RPC)
         run: make build-go && npm run smoke
+      - name: Mobile chat UI with the real kernel
+        run: npm run build -w @aiclaw/mobile && node apps/mobile/scripts/smoke-ui.mjs
       - name: Desktop smoke (preload, IPC bridge, page render)
         # Electron needs a display and its usual GTK/NSS libraries; xvfb
         # provides a virtual display on the headless runner.

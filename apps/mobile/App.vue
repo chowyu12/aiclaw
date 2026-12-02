@@ -7,6 +7,7 @@ const sessions=ref([]), providers=ref([]), items=ref([]), approvals=ref([])
 const current=ref(''), active=ref(false), busy=ref(false), ready=ref(false)
 const draft=ref(''), error=ref(''), settings=ref(false)
 const endpoint=ref(''), model=ref(''), key=ref(''), provider=ref(0)
+const files=ref([]),showFiles=ref(false)
 let paths
 async function action(fn) {
   if (busy.value) return
@@ -70,18 +71,24 @@ async function submit(){
   if(!current.value){
     const p=providers.value.find(p=>p.id===provider.value)
     if(!p)throw Error('请先配置模型')
-    const r=await rpc('session/start',{model:{providerId:p.id,model:p.models[0].split('#')[0]},workdir:paths.workspace,protectedPaths:[paths.dataHome],approvalPolicy:'always',enabledBuiltins:['read_file','write_file','list_dir','current_time']})
+    const r=await rpc('session/start',{model:{providerId:p.id,model:p.models[0].split('#')[0]},workdir:paths.workspace,protectedPaths:[paths.dataHome],approvalPolicy:'always',enabledBuiltins:['read_file','write_file','edit_file','list_dir','search_files','current_time','read_office','write_docx','edit_docx','write_xlsx','write_pptx']})
     current.value=r.sessionId
     await refresh()
   }
   active.value=true
-  try {await rpc('turn/start',{sessionId:current.value,text,requestId:crypto.randomUUID()});draft.value=''}
+  try {await rpc('turn/start',{sessionId:current.value,text,requestId:Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')});draft.value=''}
   catch(e){active.value=false;throw e}
 }
 async function importFile(e){
   const f=e.target.files?.[0]; if(!f)return
-  if(f.size>2*1024*1024)throw Error('请选择小于 2 MiB 的文本文件')
-  await invoke('import_text',{name:f.name,text:await f.text()})
+  if(f.size>8*1024*1024)throw Error('文件大小上限为 8 MiB')
+  const encoded=await new Promise((resolve,reject)=>{
+    const reader=new FileReader()
+    reader.onload=()=>resolve(String(reader.result).split(',')[1])
+    reader.onerror=()=>reject(reader.error)
+    reader.readAsDataURL(f)
+  })
+  await invoke('import_file',{name:f.name,encoded})
   draft.value='请阅读并总结 '+f.name
   e.target.value=''
 }
@@ -91,8 +98,9 @@ async function answer(f,approved){
 }
 </script>
 <template>
-<header><strong>AIClaw</strong><button @click="settings=!settings">模型设置</button></header>
+<header><strong>AIClaw</strong><div><button :disabled="!ready || busy" @click="action(async()=>{showFiles=!showFiles;if(showFiles)files=await invoke('workspace_files')})">文件</button> <button @click="settings=!settings">模型设置</button></div></header>
 <p v-if="error" role="alert">{{error}}</p>
+<aside v-if="showFiles"><strong>工作区文件</strong><p v-if="!files.length">还没有文件</p><div v-for="name in files" :key="name">{{name}} <button @click="action(()=>invoke('export_file',{name}))">另存为</button></div></aside>
 <form v-if="settings" @submit.prevent="action(save)">
 <label>服务地址<input required type="url" placeholder="https://…/v1" v-model="endpoint"></label>
 <label>模型名称<input required v-model="model"></label><label>API Key<input type="password" autocomplete="off" v-model="key"></label>
@@ -101,7 +109,7 @@ async function answer(f,approved){
 <select v-if="!current" aria-label="模型" v-model="provider"><option v-for="p in providers" :value="p.id">{{p.name}}</option></select></nav>
 <section aria-live="polite"><article v-for="i in items.filter(i=>i.text || i.toolName)" :key="i.id"><b>{{i.toolName || i.kind}}</b><div>{{i.text || i.toolResult || i.summary}}</div></article></section>
 <aside v-for="f in approvals" :key="f.id"><strong>{{f.params.title}}</strong><pre>{{f.params.detail}}</pre><button @click="action(()=>answer(f,false))">拒绝</button><button @click="action(()=>answer(f,true))">允许一次</button></aside>
-<footer><label>导入文本<input type="file" accept="text/*,.md,.json,.csv" @change="e=>action(()=>importFile(e))"></label><textarea v-model="draft" placeholder="给本机 Agent 发消息"></textarea>
+<footer><label>导入文件<input type="file" accept="text/*,.md,.json,.csv,.docx,.xlsx,.pptx" @change="e=>action(()=>importFile(e))"></label><textarea v-model="draft" placeholder="给本机 Agent 发消息"></textarea>
 <button v-if="active" @click="action(()=>rpc('turn/interrupt',{sessionId:current}))">停止</button><button v-else :disabled="busy || !ready || !provider || !draft.trim()" @click="action(submit)">发送</button></footer>
 </template>
 <style>

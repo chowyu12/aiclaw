@@ -11,7 +11,7 @@ Simplified Chinese. Switch it at the top of the **Settings** page; new installs 
 
 The Android and iPhone clients embed the Go agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device.
 
-Open model settings, enter your OpenAI-compatible endpoint, model ID and key, and start a chat. Import a text file to the app workspace to ask the agent about it. Review tool approvals in the chat, stop a running turn, or select an earlier conversation to continue. Keep the app in the foreground during a turn. Mobile tools cover text files, directories and local time. Desktop automation runs in the desktop client.
+Open model settings, enter your OpenAI-compatible endpoint, model ID and key, and start a chat. Import a text or Office document (up to 8 MiB) to the app workspace to ask the agent about it. Use Files to export a workspace document to a destination you choose. Review tool approvals in the chat, stop a running turn, or select an earlier conversation to continue. Keep the app in the foreground during a turn. Mobile tools cover text editing, Office files, directory search and local time. Desktop automation runs in the desktop client.
 
 ## License
 

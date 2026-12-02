@@ -2,8 +2,11 @@ package mobile
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,6 +59,18 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 			t.Error("configured credential missing")
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		request, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if !strings.Contains(string(request), `"role":"tool"`) {
+			args, _ := json.Marshal(map[string]string{"path": "mobile.txt", "content": "approved content"})
+			tool := map[string]any{"index": 0, "id": "call1", "type": "function", "function": map[string]string{"name": "write_file", "arguments": string(args)}}
+			chunk, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"finish_reason": "tool_calls", "delta": map[string]any{"tool_calls": []any{tool}}}}})
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
+			return
+		}
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"local response\"}}]}\n\ndata: [DONE]\n\n"))
 	}))
 	defer model.Close()
@@ -78,12 +93,25 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 	call(t, k, frames, "turn/start", map[string]any{"sessionId": session.SessionID, "requestId": "phone-1", "text": "hello"})
 	for {
 		f := nextFrame(t, frames)
+		if f.Method == "approval/request" {
+			if _, err := os.Stat(filepath.Join(work, "mobile.txt")); !os.IsNotExist(err) {
+				t.Fatal("file written before approval")
+			}
+			response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": f.ID, "result": map[string]any{"approved": true, "scope": "once"}})
+			if err := k.Send(string(response)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if f.Method == "turn/completed" {
 			if strings.Contains(string(f.Params), `"error":`) {
 				t.Fatalf("turn failed: %s", f.Params)
 			}
 			break
 		}
+	}
+	content, err := os.ReadFile(filepath.Join(work, "mobile.txt"))
+	if err != nil || string(content) != "approved content" {
+		t.Fatalf("local tool did not complete: %v", err)
 	}
 	k.Close()
 	k, err = Open(home, "test", frames)
