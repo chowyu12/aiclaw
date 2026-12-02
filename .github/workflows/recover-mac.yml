@@ -1,0 +1,42 @@
+name: Recover macOS signing for v3.13.1
+on:
+  push:
+    branches: [codex/recover-v3.13.1]
+permissions:
+  contents: read
+  actions: read
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  mac-sign:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 68e6e5653db33623e3fa81ff2a2257f6937da92e
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org --no-audit --no-fund
+      - name: Import the fixed signing identity
+        env:
+          AICLAW_MAC_SIGNING_P12_BASE64: ${{ secrets.AICLAW_MAC_SIGNING_P12_BASE64 }}
+          AICLAW_MAC_SIGNING_PASSWORD: ${{ secrets.AICLAW_MAC_SIGNING_PASSWORD }}
+        run: node scripts/mac-signing.mjs --setup
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46898638379
+          name: aiclaw-packages
+          path: package-files
+      - run: node scripts/sign-mac-packages.mjs package-files
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiclaw-mac-signed
+          path: |
+            package-files/AIClaw-v*-mac-*.zip
+            package-files/AIClaw-CLI-v*-darwin-*.zip
+          if-no-files-found: error
