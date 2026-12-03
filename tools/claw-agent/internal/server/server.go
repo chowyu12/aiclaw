@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -298,7 +299,7 @@ func (s *Server) dispatch(ctx context.Context, f frame) {
 	case protocol.MethodAudioTranscribe:
 		s.handleAudioTranscribe(ctx, f)
 	case protocol.MethodProviderList, protocol.MethodProviderCreate, protocol.MethodProviderUpdate,
-		protocol.MethodProviderDelete, protocol.MethodProviderModels, protocol.MethodProviderAutoMark:
+		protocol.MethodProviderDelete, protocol.MethodProviderDiscover, protocol.MethodProviderModels, protocol.MethodProviderAutoMark:
 		s.handleProvider(ctx, f)
 	case protocol.MethodPluginList, protocol.MethodPluginInstall, protocol.MethodPluginToggle,
 		protocol.MethodPluginDelete, protocol.MethodPluginConfig, protocol.MethodPluginSetConfig,
@@ -1212,6 +1213,30 @@ func (s *Server) handleProvider(ctx context.Context, f frame) {
 			return
 		}
 		s.writeResult(f.ID, result)
+	case protocol.MethodProviderDiscover:
+		var draft protocol.ProviderCreateParams
+		if err := json.Unmarshal(f.Params, &draft); err != nil {
+			s.writeError(f.ID, codeInvalidParams, "invalid provider")
+			return
+		}
+		endpoint, err := url.Parse(draft.BaseURL)
+		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil {
+			s.writeError(f.ID, codeInvalidParams, "HTTPS endpoint required")
+			return
+		}
+		client, err := llm.NewConfigured(llm.Config{BaseURL: draft.BaseURL, APIKey: draft.APIKey, Protocol: draft.APIProtocol})
+		if err != nil {
+			s.writeError(f.ID, codeInvalidParams, err.Error())
+			return
+		}
+		deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		names, err := client.ListModels(deadline)
+		if err != nil {
+			s.writeError(f.ID, codeInternal, err.Error())
+			return
+		}
+		s.writeResult(f.ID, protocol.ProviderModelsResult{Models: names})
 	case protocol.MethodProviderModels:
 		var params protocol.ProviderIDParams
 		if err := json.Unmarshal(f.Params, &params); err != nil || params.ID == 0 {

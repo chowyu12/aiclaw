@@ -38,6 +38,7 @@ const (
 	MethodProviderCreate   = "provider/create"
 	MethodProviderUpdate   = "provider/update"
 	MethodProviderDelete   = "provider/delete"
+	MethodProviderDiscover = "provider/discover"
 	MethodProviderModels   = "provider/models"
 	MethodProviderAutoMark = "provider/autoMark"
 	MethodPluginList       = "plugin/list"

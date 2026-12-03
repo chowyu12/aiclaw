@@ -85,7 +85,7 @@ jobs:
 
   mac-sign:
     needs: package
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
