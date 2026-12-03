@@ -37,15 +37,24 @@ type Kernel struct {
 
 // Open starts a kernel in a directory supplied by the mobile OS.
 func Open(dataDir, version string, receiver Receiver) (*Kernel, error) {
-	if receiver == nil || !filepath.IsAbs(dataDir) {
-		return nil, errors.New("absolute app data directory and frame receiver required")
+	return OpenWithCache(dataDir, filepath.Join(filepath.Dir(dataDir), filepath.Base(dataDir)+"-cache"), version, receiver)
+}
+
+// OpenWithCache uses the native application's cache directory for temporary session files.
+func OpenWithCache(dataDir, cacheDir, version string, receiver Receiver) (*Kernel, error) {
+	if receiver == nil || !filepath.IsAbs(dataDir) || !filepath.IsAbs(cacheDir) {
+		return nil, errors.New("absolute app data and cache directories and frame receiver required")
 	}
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
+	scratchRoot := filepath.Join(cacheDir, "sessions")
+	if err := os.MkdirAll(scratchRoot, 0700); err != nil {
+		return nil, err
+	}
 	srv, err := server.New(server.Options{
 		Version: version, DataHome: dataDir, AppDB: filepath.Join(dataDir, "aiclaw.db"), ModelsOnly: true,
-		ProtectedPaths: []string{dataDir},
+		ScratchRoot: scratchRoot, ProtectedPaths: []string{dataDir},
 	}, output{receiver})
 	if err != nil {
 		return nil, err

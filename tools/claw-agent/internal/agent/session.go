@@ -85,6 +85,7 @@ type Session struct {
 	deleted             bool
 	persistedMessages   map[string]bool
 	persistenceErr      error
+	scratchRoot         string
 	scratchDir          string
 	scratchClosed       bool
 	goalMu              sync.Mutex
@@ -220,6 +221,10 @@ func refreshOf(config protocol.SessionStartParams) protocol.SessionRefresh {
 		Roles:             config.Roles,
 		ModelSeesImages:   config.ModelSeesImages,
 	}
+}
+
+func WithScratchRoot(root string) Option {
+	return func(s *Session) { s.scratchRoot = root }
 }
 
 func WithWebSearch(handler tools.Handler) Option {
@@ -1158,8 +1163,8 @@ func (s *Session) prepareScratchLocked() error {
 	if s.scratchDir != "" {
 		return nil
 	}
-	root := ""
-	if runtime.GOOS != "windows" {
+	root := s.scratchRoot
+	if root == "" && runtime.GOOS != "windows" {
 		root = "/tmp"
 	}
 	dir, err := os.MkdirTemp(root, "aiclaw-session-")

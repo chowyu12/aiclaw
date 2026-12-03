@@ -83,9 +83,10 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 	}))
 	defer model.Close()
 	home := filepath.Join(t.TempDir(), "private")
+	cache := t.TempDir()
 	work := t.TempDir()
 	frames := make(inbox, 128)
-	k, err := Open(home, "test", frames)
+	k, err := OpenWithCache(home, cache, "test", frames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,12 +118,21 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 			break
 		}
 	}
+	checkScratch := func(want int) {
+		t.Helper()
+		dirs, err := filepath.Glob(filepath.Join(cache, "sessions", "aiclaw-session-*"))
+		if err != nil || len(dirs) != want {
+			t.Fatalf("session scratch directories = %v, want %d: %v", dirs, want, err)
+		}
+	}
+	checkScratch(1)
 	content, err := os.ReadFile(filepath.Join(work, "mobile.txt"))
 	if err != nil || string(content) != "approved content" {
 		t.Fatalf("local tool did not complete: %v", err)
 	}
 	k.Close()
-	k, err = Open(home, "test", frames)
+	checkScratch(0)
+	k, err = OpenWithCache(home, cache, "test", frames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +145,7 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 	call(t, k, frames, "turn/start", map[string]any{"sessionId": session.SessionID, "text": "interrupt this request", "requestId": "phone-2"})
 	select {
 	case <-started:
+		checkScratch(1)
 	case <-time.After(10 * time.Second):
 		t.Fatal("model request never started")
 	}

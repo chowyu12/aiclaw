@@ -31,13 +31,13 @@ var bridge struct {
 }
 
 //export MobileStart
-func MobileStart(home, version *C.char, cb C.frame_callback) *C.char {
+func MobileStart(home, cache, version *C.char, cb C.frame_callback) *C.char {
 	bridge.Lock()
 	defer bridge.Unlock()
 	if bridge.k != nil {
 		return nil
 	}
-	k, err := mobile.Open(C.GoString(home), C.GoString(version), receiver{cb})
+	k, err := mobile.OpenWithCache(C.GoString(home), C.GoString(cache), C.GoString(version), receiver{cb})
 	if err != nil {
 		return C.CString(err.Error())
 	}

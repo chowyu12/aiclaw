@@ -19,9 +19,12 @@ const fixture = createServer(async (req, res) => {
   for await(const chunk of req)raw+=chunk
   const body=JSON.parse(raw)
   if(req.url==='/search'){
-    assert.equal(body.api_key,'search-secret')
-    assert.equal(body.query,'fixture query')
-    searches++
+    if (body.query === 'AIClaw') assert.equal(body.api_key, 'backup-secret')
+    else {
+      assert.equal(body.api_key,'search-secret')
+      assert.equal(body.query,'fixture query')
+      searches++
+    }
     res.end(JSON.stringify({results:[{title:'Fixture source',url:'https://example.test/article',content:'fixture snippet'}]}))
     return
   }
@@ -120,17 +123,54 @@ try {
   send.click()
   await until(()=>doc.querySelector('section').textContent.includes('Verified mobile reply'))
   await until(()=>!button('停止'))
+  button('second-model ⌄').click()
+  const searchBox = () => doc.querySelector('[aria-label="搜索模型或渠道"]')
+  const results = () => [...doc.querySelectorAll('.model-results button')]
+  await until(searchBox)
+  input(searchBox(),'missing')
+  await until(()=>doc.body.textContent.includes('没有匹配的模型'))
+  input(searchBox(),' FIXTURE CHANNEL ')
+  await until(()=>results().length===2)
+  input(searchBox(),'fixture-MODEL')
+  await until(()=>results().length===1)
+  results()[0].click()
+  await until(()=>button('fixture-model ⌄'))
+  button('fixture-model ⌄').click()
+  await until(()=>searchBox()?.value==='' && results().length===2)
+  assert.equal(results()[0].getAttribute('aria-pressed'),'true')
+  doc.querySelector('[aria-label="关闭"]').click()
   doc.querySelector('[aria-label="设置"]').click()
   await until(()=>[...doc.querySelectorAll('button')].some(b=>b.textContent.includes('联网搜索与 MCP')))
   ;[...doc.querySelectorAll('button')].find(b=>b.textContent.includes('联网搜索与 MCP')).click()
-  await until(()=>doc.querySelector('input[type=password]'))
-  input(doc.querySelector('input[type=password]'),'search-secret')
-  button('保存搜索设置').click()
-  await until(()=>doc.body.textContent.includes('搜索设置已保存'))
-  input(doc.querySelector('input[placeholder="例如：docs"]'),'docs')
-  input(doc.querySelector('input[type=url]'),'https://fixture.test/mcp')
-  button('连接并添加服务').click()
-  await until(()=>doc.body.textContent.includes('已连接 · 1 个工具'))
+  const byLabel = name => doc.querySelector('[aria-label="'+name+'"]')
+  for (const [name, key] of [['主搜索','search-secret'],['备用搜索','backup-secret']]) {
+    await until(()=>byLabel('添加联网搜索'))
+    byLabel('添加联网搜索').click()
+    await until(()=>doc.querySelector('input[type=password]'))
+    input(doc.querySelector('form input'),name)
+    input(doc.querySelector('input[type=password]'),key)
+    button('保存配置').click()
+    await until(()=>byLabel('测试 '+name))
+  }
+  byLabel('测试 备用搜索').click()
+  await until(()=>byLabel('测试 备用搜索').closest('.tool-row').textContent.includes('试搜成功'))
+  assert.ok(!byLabel('测试 主搜索').closest('.tool-row').textContent.includes('试搜成功'))
+  for(const name of ['docs','manual']){
+    byLabel('添加远程 MCP').click()
+    await until(()=>doc.querySelector('input[type=url]'))
+    input(doc.querySelector('form input'),name)
+    input(doc.querySelector('input[type=url]'),'https://fixture.test/mcp')
+    button('保存配置').click()
+    await until(()=>byLabel('测试 '+name))
+  }
+  byLabel('测试 manual').click()
+  await until(()=>byLabel('测试 manual').closest('.tool-row').textContent.includes('连接成功'))
+  byLabel('编辑 manual').click()
+  await until(()=>button('删除配置'))
+  button('删除配置').click()
+  await until(()=>button('确认删除'))
+  button('确认删除').click()
+  await until(()=>byLabel('测试 docs') && !byLabel('测试 manual'))
   button('‹ 设置').click()
   await until(()=>button('‹ 对话'))
   button('‹ 对话').click()

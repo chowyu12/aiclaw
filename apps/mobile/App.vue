@@ -35,6 +35,18 @@ const choices = computed(() =>
       })),
     ),
 )
+const modelQuery = ref('')
+const matchingModels = computed(() => {
+  const words = modelQuery.value.toLowerCase().trim().split(/\s+/)
+  return choices.value.filter(m => {
+    const label = (m.name + ' ' + m.channel).toLowerCase()
+    return words.every(word => label.includes(word))
+  })
+})
+function openModels() {
+  modelQuery.value = ''
+  panel.value = 'models'
+}
 const savedDefault = ref(localStorage.getItem('mobile-model') || '')
 const approval = ref(localStorage.getItem('mobile-approval') !== 'off')
 const defaultChoice = computed(
@@ -44,7 +56,8 @@ const defaultChoice = computed(
 const chosen = computed(() =>
   choices.value.find((m) => m.key === selected.value),
 )
-const engine = ref(null)
+const engines = ref([])
+const searchEnabled = computed(() => engines.value.some(e => e.enabled && e.apiKeySet))
 const remoteServers = ref(
   JSON.parse(localStorage.getItem('mobile-mcp') || '[]'),
 )
@@ -66,7 +79,7 @@ function toolConfig() {
     'write_xlsx',
     'write_pptx',
   ]
-  if (engine.value?.enabled && engine.value.apiKeySet)
+  if (searchEnabled.value)
     enabledBuiltins.push('web_search')
   return {
     enabledBuiltins,
@@ -222,7 +235,7 @@ onMounted(() =>
     ready.value = true
     providers.value = (await rpc('provider/list')).providers || []
     selected.value = defaultChoice.value?.key || ''
-    engine.value = (await rpc('search/list')).engines?.[0] || null
+    engines.value = (await rpc('search/list')).engines || []
     await refresh()
     if (sessions.value.length) await select(sessions.value[0].id)
   }),
@@ -293,9 +306,9 @@ async function answer(f, approved) {
   <div class="shell">
     <ToolSettings
       v-if="page === 'network'"
-      :engine="engine"
+      :engines="engines"
       :servers="remoteServers"
-      @engine="engine = $event"
+      @engines="engines = $event"
       @servers="saveServers"
       @back="navigate('settings')"
     />
@@ -353,7 +366,7 @@ async function answer(f, approved) {
         ><button class="row group wide" @click="navigate('network')">
           联网搜索与 MCP
           <small
-            >{{ engine?.enabled ? '搜索已启用 · ' : ''
+            >{{ searchEnabled ? '搜索已启用 · ' : ''
             }}{{ remoteServers.filter((s) => s.enabled).length }} 个服务
             ›</small
           >
@@ -424,7 +437,7 @@ async function answer(f, approved) {
                 @click="panel = 'tools'"
               >
                 ⊕</button
-              ><button :disabled="active || busy" @click="panel = 'models'">
+              ><button :disabled="active || busy" @click="openModels">
                 {{ chosen?.name || '选择模型' }} ⌄
               </button>
             </div>
@@ -452,7 +465,7 @@ async function answer(f, approved) {
       </footer></template
     >
     <div v-if="panel" class="veil" @click.self="panel = ''">
-      <aside class="sheet">
+      <aside class="sheet" :class="{ 'model-picker': panel === 'models' }">
         <div class="row">
           <h2>
             {{
@@ -479,21 +492,20 @@ async function answer(f, approved) {
             {{ s.title || '未命名会话' }} {{ current === s.id ? '✓' : '' }}
           </button></template
         >
-        <template v-if="panel === 'models'"
-          ><button
-            v-for="m in choices"
-            :key="m.key"
-            class="row wide"
-            @click="action(() => choose(m))"
-          >
-            <span>{{ m.name }}</span
-            ><small
-              >{{ m.channel }} {{ chosen?.key === m.key ? '✓' : '' }}</small
-            ></button
-          ><button @click="navigate('settings')">
-            管理模型渠道 ›
-          </button></template
-        >
+        <template v-if="panel === 'models'">
+          <input v-model="modelQuery" class="model-query" type="search"
+            aria-label="搜索模型或渠道" placeholder="搜索模型或渠道" autocomplete="off"
+            autocapitalize="none" :spellcheck="false" />
+          <div class="model-results">
+            <button v-for="m in matchingModels" :key="m.key" class="row wide"
+              :aria-pressed="chosen?.key === m.key" @click="action(() => choose(m))">
+              <span>{{ m.name }}</span>
+              <small>{{ m.channel }} {{ chosen?.key === m.key ? '✓' : '' }}</small>
+            </button>
+            <p v-if="!matchingModels.length" role="status">{{ choices.length ? '没有匹配的模型' : '暂无已启用的模型' }}</p>
+          </div>
+          <button @click="navigate('settings')">管理模型渠道 ›</button>
+        </template>
         <template v-if="panel === 'tools'"
           ><label class="filepick"
             >▤　导入文件<input

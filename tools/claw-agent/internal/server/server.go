@@ -49,6 +49,8 @@ type Options struct {
 	Version     string
 	// DataHome 是会话文件目录。
 	DataHome string
+	// ScratchRoot optionally overrides the desktop temporary directory for embedded sessions.
+	ScratchRoot string
 	// APIKey 从环境变量来，不经协议帧。会话没指定模型服务时用它。
 	APIKey string
 	// AppDB 是应用库（AIClaw 沿用的 SQLite：模型服务、插件、通道授权）的路径。
@@ -534,7 +536,7 @@ func (s *Server) handleAudioTranscribe(ctx context.Context, f frame) {
 //
 // 邮箱只接给用户自己的会话：通道会话的另一头是外部的人，不该能让助手去翻用户的信箱。
 func (s *Server) sessionOptions(id string) []agent.Option {
-	options := []agent.Option{agent.WithSkillLogger(s.options.SkillLogger)}
+	options := []agent.Option{agent.WithSkillLogger(s.options.SkillLogger), agent.WithScratchRoot(s.options.ScratchRoot)}
 	if strings.HasPrefix(id, channelSessionPrefix) {
 		return options
 	}

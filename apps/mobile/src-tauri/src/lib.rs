@@ -7,6 +7,7 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 extern "C" {
     fn MobileStart(
         home: *const c_char,
+        cache: *const c_char,
         version: *const c_char,
         sink: extern "C" fn(*const c_char),
     ) -> *mut c_char;
@@ -39,9 +40,11 @@ async fn kernel_start(app: AppHandle) -> Result<String, String> {
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
     let home = CString::new(home.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let cache = CString::new(cache.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
     let version = CString::new(app.package_info().version.to_string()).unwrap();
     APP.get_or_init(|| app.clone());
-    result(unsafe { MobileStart(home.as_ptr(), version.as_ptr(), receive) })?;
+    result(unsafe { MobileStart(home.as_ptr(), cache.as_ptr(), version.as_ptr(), receive) })?;
     Ok(workspace.to_string_lossy().into_owned())
 }
 

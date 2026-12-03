@@ -216,6 +216,26 @@ input[type='checkbox'] {
   max-height: 78%;
   overflow: auto;
 }
+.model-picker {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.model-picker > :not(.model-results) {
+  flex-shrink: 0;
+}
+.model-query {
+  width: 100%;
+  margin: 8px 0;
+  padding: 10px 14px;
+  border: 1px solid #d9dbe4;
+  border-radius: 12px;
+  background: #f5f6fa;
+}
+.model-results {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .sheet h2 {
   margin: 0;
 }
