@@ -454,7 +454,7 @@ async function answer(f, approved) {
       </header>
       <section ref="scroller" class="thread">
         <div v-if="!items.length" class="welcome">
-          <span class="mark">✳</span>
+          <img class="mark" src="./src-tauri/icons/64x64.png" alt="AIClaw" />
           <h1>今天想聊什么？</h1>
           <p>
             {{
@@ -479,7 +479,7 @@ async function answer(f, approved) {
         >
           <template v-if="i.kind === 'userMessage'"><img v-for="(image, n) in i.images" :key="n" class="chat-photo" :src="'data:image/png;base64,'+image" alt="发送的照片" /></template>
           <template v-if="i.kind === 'agentMessage'"
-            ><b class="byline">✳　AIClaw</b></template
+            ><b class="byline"><img src="./src-tauri/icons/32x32.png" alt="" /> AIClaw</b></template
           >
           <details v-if="i.kind === 'llm' || i.kind === 'reasoning'" class="reasoning-step">
             <summary>

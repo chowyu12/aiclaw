@@ -181,6 +181,7 @@ app.whenReady().then(async()=>{
  await js("localStorage.removeItem('aiclaw.side-sessions');localStorage.setItem('aiclaw:session-grouping','groups');localStorage.removeItem('aiclaw:pinned-workspaces');localStorage.removeItem('aiclaw:session-sidebar-width')");
  await win.loadFile(join(desktop,'dist/renderer/index.html'));
  await wait("document.querySelectorAll('.bucket').length===3");
+ check('sidebar loads the shared app icon',await wait("document.querySelector('.sidebar img.mark')?.naturalWidth > 0"));
  check('studio opens with navigation and the conversation sidebar visible by default',await wait("document.querySelector('.sidebar')?.contains(document.querySelector('.activity-rail')) && document.querySelector('.activity-rail').getBoundingClientRect().width===240 && document.querySelector('.sidebar').getBoundingClientRect().width===240 && document.querySelector('.workspace-toolbar [aria-controls=\"session-sidebar\"]').getAttribute('aria-expanded')==='true' && !!document.querySelector('.chat-header')"));
  check('window title area keeps native controls clear and content below its drag region',await js("(()=>{const bar=document.querySelector('.window-titlebar'),sidebar=document.querySelector('.sidebar').getBoundingClientRect();return navigator.userAgent.includes('Macintosh') ? !!bar && bar.getBoundingClientRect().bottom<=document.querySelector('.brand').getBoundingClientRect().top && bar.getBoundingClientRect().right<=document.querySelector('.pane').getBoundingClientRect().left && getComputedStyle(bar).getPropertyValue('-webkit-app-region')==='drag' && getComputedStyle(bar).borderBottomWidth==='0px' : !bar})()"));
  check('compact navigation offers one settings entry and no memory shortcut or version text',await js("document.querySelectorAll('.rail-bottom > button').length===1 && !!document.querySelector('.rail-bottom [data-view=settings]') && !document.querySelector('.activity-rail button[aria-label=\"记忆\"]') && !document.querySelector('.rail-version')"));
@@ -311,7 +312,7 @@ app.whenReady().then(async()=>{
    await js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
    writeFileSync('/tmp/aiclaw-modern-settings.png',(await win.webContents.capturePage()).toPNG());
    await win.loadFile(join(desktop,'dist/renderer/index.html'));
-   check('modern theme restores on reload and styles the composer without resizing navigation',await wait("document.documentElement.dataset.theme==='modern' && !!document.querySelector('.composer') && getComputedStyle(document.querySelector('.composer')).backgroundImage.includes('linear-gradient') && parseFloat(getComputedStyle(document.querySelector('.composer')).borderRadius)>=14 && getComputedStyle(document.querySelector('.sidebar .item .title')).fontSize==='12px'"));
+   check('modern theme restores on reload and styles the composer without resizing navigation',await wait("document.documentElement.dataset.theme==='modern' && !!document.querySelector('.composer') && getComputedStyle(document.querySelector('.composer')).backgroundImage.includes('linear-gradient') && parseFloat(getComputedStyle(document.querySelector('.composer')).borderRadius)>=14 && !!document.querySelector('.sidebar .item .title') && getComputedStyle(document.querySelector('.sidebar .item .title')).fontSize==='12px'"));
    await wait("![...document.querySelectorAll('.artifact-note')].some(e=>e.textContent.includes('正在读取'))");
    await js("Promise.all(document.getAnimations().filter(a=>a.effect?.getComputedTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})))");
    await js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
@@ -347,7 +348,7 @@ app.whenReady().then(async()=>{
  await js("document.querySelector('.workspace-toolbar [aria-controls=\"session-sidebar\"]').click()");
  check('conversation font size applies to messages and input without scaling navigation',await wait("getComputedStyle(document.querySelector('.msg.agent')).fontSize==='18px' && getComputedStyle(document.querySelector('.composer textarea')).fontSize==='18px'")&&await js("getComputedStyle(document.querySelector('.sidebar .item .title')).fontSize==='12px'"));
  await win.loadFile(join(desktop,'dist/renderer/index.html'));
- check('font and size remain selected after reload',await wait("!!document.querySelector('.composer') && getComputedStyle(document.querySelector('.composer textarea')).fontSize==='18px' && getComputedStyle(document.body).fontFamily.includes('Songti SC')"));
+ check('font and size remain selected after reload',await wait("document.querySelector('.chat-session-title')?.textContent==='Workflow test' && !!document.querySelector('.composer') && getComputedStyle(document.querySelector('.composer textarea')).fontSize==='18px' && getComputedStyle(document.body).fontFamily.includes('Songti SC')"));
  await openThemes();
  configWriteFails=true;
  await js("(()=>{const select=document.querySelector('[data-font-setting]');select.value='mono';select.dispatchEvent(new Event('change',{bubbles:true}))})()");

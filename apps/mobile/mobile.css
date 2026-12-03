@@ -61,8 +61,7 @@ button:disabled {
 .icon {
   font-size: 21px;
 }
-.solid,
-.mark {
+.solid {
   background: #292c3c;
   color: white;
   border-radius: 22px;
@@ -90,11 +89,8 @@ button:disabled {
   padding: 36px 0;
 }
 .mark {
-  display: inline-grid;
-  place-items: center;
   width: 54px;
   height: 54px;
-  font-size: 32px;
 }
 .welcome p,
 small {
@@ -158,6 +154,11 @@ article {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.65;
+}
+.byline img {
+  width: 16px;
+  height: 16px;
+  vertical-align: middle;
 }
 .byline {
   display: block;

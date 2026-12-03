@@ -1,98 +1,21 @@
-// 从品牌标识生成应用图标 PNG：electron scripts/make-icon.cjs
-//
-// 为什么用 Electron 渲染而不是手写 PNG 编码器：图标要和界面左上角那个标识
-// 一模一样，而那个标识是 SVG。让浏览器去光栅化，换标识时重跑一次就行，
-// 不用担心手写的近似版本和真身慢慢分叉。
-//
-// 输出三个文件，都在 apps/desktop/assets 下：
-//   icon.png   1024×1024，运行期 dock.setIcon 与 Linux 用
-//   icon.icns  macOS 打包用（@electron/packager 只认这个格式）
-//   icon.ico   Windows 打包用
-// 后两个是容器格式，装的就是若干张不同尺寸的 PNG，所以在这里一并生成，
-// 不必依赖 iconutil——那是 macOS 独有的，而 CI 在 Linux 上跑。
-// 产物要提交进仓库：应用启动时直接读它，不能依赖构建机跑过这个脚本。
-const { app, BrowserWindow } = require("electron");
+// Package the shared Android-style mark into native desktop and extension formats.
+// Artwork: tauri-apps/tauri@bd9e9fd, crates/tauri-cli/templates/mobile/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png.
+const { app, nativeImage } = require("electron");
+const { execFileSync } = require("node:child_process");
+const { tmpdir } = require("node:os");
 const path = require("path");
 const fs = require("fs");
-
-const SIZE = 1024;
-// 放 assets/ 而不是 build/：.gitignore 忽略 build/，产物在那里根本提交不进去，
-// 而新克隆出来的仓库没有图标——dock 里就又是那个原子。
 const ASSETS = path.join(__dirname, "..", "apps", "desktop", "assets");
 const OUT = path.join(ASSETS, "icon.png");
 
-// 与 renderer/views/BrandLogo.vue 同一份形状。改标识时两边一起改。
-//
-// **图案不铺满画布。** macOS 的图标网格里，1024 的画布上圆角方块只占
-// 824×824（四周各留 100），下面再留一点投影的位置。铺满画布的图标在 Dock 里
-// 会比左右邻居明显大一圈——第一版就是这样，看起来不是「更醒目」，是「没做对」。
-// Windows 与 Linux 那边留白也不吃亏，那两处同样不指望图标顶到边。
-const BODY = 824; // 圆角方块的边长
-const INSET = (SIZE - BODY) / 2; // = 100
-const RADIUS = 185.4; // Apple 的圆角半径，约 0.225 × 边长
-// 投影往下偏一点：光从上面来，这是 macOS 上所有图标的共同约定。
-const SHADOW_DY = 10;
-const SHADOW_BLUR = 22;
-
-// 爪印与配色量自设计稿 apps/desktop/assets/logo-source.png（按 32 格坐标）：三个趾垫是圆，
-// 掌垫是椭圆，左右对称。设计稿的边缘抠图不干净（外沿一圈绿色毛边、透明区有杂点），
-// 所以这里按量出来的尺寸重画成矢量，而不是直接缩放那张 PNG。
-const SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${SIZE} ${SIZE}" width="${SIZE}" height="${SIZE}">
-  <defs>
-    <!-- 上沿最亮、中间最深、下沿回亮，右侧整体亮一点：与设计稿同一个走向，去掉了噪点。 -->
-    <linearGradient id="g" x1="40%" y1="0%" x2="60%" y2="100%">
-      <stop offset="0%" stop-color="#6ae67d"/>
-      <stop offset="24%" stop-color="#46d06d"/>
-      <stop offset="50%" stop-color="#1cb85c"/>
-      <stop offset="76%" stop-color="#2cc868"/>
-      <stop offset="100%" stop-color="#3bdc7b"/>
-    </linearGradient>
-    <radialGradient id="lift" cx="85%" cy="8%" r="70%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-    </radialGradient>
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="${SHADOW_DY}" stdDeviation="${SHADOW_BLUR}"
-                    flood-color="#0b3d1f" flood-opacity="0.26"/>
-    </filter>
-  </defs>
-
-  <g filter="url(#shadow)">
-    <rect x="${INSET}" y="${INSET}" width="${BODY}" height="${BODY}" rx="${RADIUS}" fill="url(#g)"/>
-  </g>
-  <rect x="${INSET}" y="${INSET}" width="${BODY}" height="${BODY}" rx="${RADIUS}" fill="url(#lift)"/>
-
-  <!-- 爪印按 32 格坐标画的，整体缩放到圆角方块里。与 BrandLogo.vue 同一份形状。 -->
-  <g transform="translate(${INSET} ${INSET}) scale(${BODY / 32})" fill="#ffffff">
-    <circle cx="16" cy="9.03" r="3.35"/>
-    <circle cx="9.05" cy="12.12" r="3.22"/>
-    <circle cx="22.95" cy="12.12" r="3.22"/>
-    <ellipse cx="16" cy="20.91" rx="7.72" ry="6.04"/>
-  </g>
-</svg>`;
-
-const PAGE = `<!doctype html><meta charset="utf-8">
-<style>html,body{margin:0;padding:0;background:transparent}
-svg{display:block;width:${SIZE}px;height:${SIZE}px}</style>${SVG}`;
-
-app.disableHardwareAcceleration();
-
-app.whenReady().then(async () => {
-  const win = new BrowserWindow({
-    width: SIZE,
-    height: SIZE,
-    show: false,
-    // 透明底：图标四角之外必须是透明的，否则 dock 上是一个白方块。
-    transparent: true,
-    frame: false,
-    webPreferences: { offscreen: true },
-  });
-  await win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(PAGE));
-  // 等一帧，否则截到的是还没绘制的空白页。
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  const image = await win.webContents.capturePage();
-  fs.mkdirSync(ASSETS, { recursive: true });
-  fs.writeFileSync(OUT, image.toPNG());
+app.whenReady().then(() => {
+  const source = path.join(ASSETS, "logo-source.png");
+  const image = nativeImage.createFromPath(source);
+  if (image.isEmpty() || image.getSize().width !== 1024 || image.getSize().height !== 1024) {
+    throw new Error("Expected a 1024 × 1024 application icon");
+  }
+  fs.copyFileSync(source, OUT);
+  buildMobileIcons(source, image);
 
   // 各尺寸切一份，两个容器格式共用。缩放交给 Electron，比自己插值稳。
   const png = (size) => image.resize({ width: size, height: size, quality: "best" }).toPNG();
@@ -122,6 +45,35 @@ app.whenReady().then(async () => {
   }
   app.exit(0);
 });
+
+// Android masks a 108 dp adaptive layer. Keep the mark inside its central
+// 72 dp viewport. Other platforms use the full tile and their own corner mask.
+function buildMobileIcons(source, image) {
+  const staging = fs.mkdtempSync(path.join(tmpdir(), "aiclaw-icons-"));
+  try {
+    const size = 432;
+    const tile = 288;
+    const inset = (size - tile) / 2;
+    const pixels = image.resize({ width: tile, height: tile, quality: "best" }).toBitmap();
+    const padded = Buffer.alloc(size * size * 4);
+    for (let y = 0; y < tile; y++) {
+      pixels.copy(padded, ((y + inset) * size + inset) * 4, y * tile * 4, (y + 1) * tile * 4);
+    }
+    const fg = nativeImage.createFromBitmap(padded, { width: size, height: size });
+    fs.writeFileSync(path.join(staging, "foreground.png"), fg.toPNG());
+    const manifest = path.join(staging, "manifest.json");
+    fs.writeFileSync(manifest, JSON.stringify({ default: source, android_fg: "foreground.png" }));
+    // Generate outside src-tauri so existing native build directories cannot
+    // redirect output away from the checked-in resources.
+    const out = path.join(staging, "icons");
+    execFileSync(process.execPath, [require.resolve("@tauri-apps/cli/tauri.js"), "icon", manifest, "-o", out], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: "inherit",
+    });
+    fs.cpSync(out, path.join(__dirname, "../apps/mobile/src-tauri/icons"), { recursive: true });
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
 
 /**
  * 组一个 .icns。

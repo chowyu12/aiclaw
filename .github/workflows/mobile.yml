@@ -44,6 +44,11 @@ jobs:
           bash scripts/build-kernel.sh ${{ matrix.platform }}
           npm run build
           npx --no-install tauri ${{ matrix.platform }} init --ci
+          if [[ "${{ matrix.platform }}" == android ]]; then
+            cp -R src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
+          else
+            cp src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/
+          fi
       - name: Build and sign Android APK
         if: matrix.platform == 'android'
         working-directory: apps/mobile

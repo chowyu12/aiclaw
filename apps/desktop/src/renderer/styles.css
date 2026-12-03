@@ -14,7 +14,7 @@
   --rule: #e5e8ef;
   --rule-strong: #d6dce7;
 
-  /* 标识上的亮绿（make-icon.cjs 渐变的中间色）。白字压在它上面只有 2.6:1，不放文字。 */
+  /* 主题亮绿。白字压在它上面只有 2.6:1，不放文字。 */
   --brand: #1cb85c;
   --brand-soft: #d9f6e3;
 
