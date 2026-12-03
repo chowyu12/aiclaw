@@ -540,6 +540,9 @@ func (s *Server) sessionOptions(id string) []agent.Option {
 	}
 	// 子 agent 同理只给用户自己的会话：外部的人不该能借助手在用户电脑上开一群 agent。
 	options = append(options, agent.WithCollaboration(s.collab), agent.WithThreads(threadSource{server: s}), agent.WithMCPAuth(s.oauth.Token), agent.WithChildModels(s.childModelChoices))
+	if s.search != nil {
+		options = append(options, agent.WithWebSearch(s.searchTool))
+	}
 	if s.plugins != nil {
 		options = append(options, agent.WithMailbox(s.plugins.EmailAccount))
 	}

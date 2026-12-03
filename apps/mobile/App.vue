@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, ref, computed, watch, nextTick } from 'vue'
+import ToolSettings from './ToolSettings.vue'
 import ChannelEditor from './ChannelEditor.vue'
 import { invoke } from '@tauri-apps/api/core'
 import { start, rpc, send } from './kernel.js'
@@ -43,6 +44,40 @@ const defaultChoice = computed(
 const chosen = computed(() =>
   choices.value.find((m) => m.key === selected.value),
 )
+const engine = ref(null)
+const remoteServers = ref(
+  JSON.parse(localStorage.getItem('mobile-mcp') || '[]'),
+)
+function saveServers(servers) {
+  localStorage.setItem('mobile-mcp', JSON.stringify(servers))
+  remoteServers.value = servers
+}
+function toolConfig() {
+  const enabledBuiltins = [
+    'read_file',
+    'write_file',
+    'edit_file',
+    'list_dir',
+    'search_files',
+    'current_time',
+    'read_office',
+    'write_docx',
+    'edit_docx',
+    'write_xlsx',
+    'write_pptx',
+  ]
+  if (engine.value?.enabled && engine.value.apiKeySet)
+    enabledBuiltins.push('web_search')
+  return {
+    enabledBuiltins,
+    mcpServers: Object.fromEntries(
+      remoteServers.value
+        .filter((s) => s.enabled)
+        .map((s) => [s.name, { url: s.url }]),
+    ),
+    approvalPolicy: approval.value ? 'always' : 'on-write',
+  }
+}
 function navigate(to) {
   page.value = to
   panel.value = ''
@@ -162,7 +197,10 @@ async function select(id) {
     selected.value = defaultChoice.value?.key || ''
     return
   }
-  const session = await rpc('session/resume', { sessionId: id })
+  const session = await rpc('session/resume', {
+    sessionId: id,
+    refresh: toolConfig(),
+  })
   if (session.workspace !== paths.workspace)
     await rpc('session/configure', {
       sessionId: id,
@@ -184,6 +222,7 @@ onMounted(() =>
     ready.value = true
     providers.value = (await rpc('provider/list')).providers || []
     selected.value = defaultChoice.value?.key || ''
+    engine.value = (await rpc('search/list')).engines?.[0] || null
     await refresh()
     if (sessions.value.length) await select(sessions.value[0].id)
   }),
@@ -203,23 +242,15 @@ async function submit() {
       model: { providerId: p.provider, model: p.name },
       workdir: paths.workspace,
       protectedPaths: [paths.dataHome],
-      approvalPolicy: approval.value ? 'always' : 'on-write',
-      enabledBuiltins: [
-        'read_file',
-        'write_file',
-        'edit_file',
-        'list_dir',
-        'search_files',
-        'current_time',
-        'read_office',
-        'write_docx',
-        'edit_docx',
-        'write_xlsx',
-        'write_pptx',
-      ],
+      ...toolConfig(),
     })
     current.value = r.sessionId
     await refresh()
+  } else {
+    await rpc('session/resume', {
+      sessionId: current.value,
+      refresh: toolConfig(),
+    })
   }
   active.value = true
   try {
@@ -260,8 +291,16 @@ async function answer(f, approved) {
 </script>
 <template>
   <div class="shell">
+    <ToolSettings
+      v-if="page === 'network'"
+      :engine="engine"
+      :servers="remoteServers"
+      @engine="engine = $event"
+      @servers="saveServers"
+      @back="navigate('settings')"
+    />
     <ChannelEditor
-      v-if="page === 'channel'"
+      v-else-if="page === 'channel'"
       :channel="editing"
       @back="navigate('settings')"
       @saved="saved"
@@ -310,6 +349,15 @@ async function answer(f, approved) {
               @change="(e) => action(() => setApproval(e))"
           /></label>
         </div>
+        <small>工具与连接</small
+        ><button class="row group wide" @click="navigate('network')">
+          联网搜索与 MCP
+          <small
+            >{{ engine?.enabled ? '搜索已启用 · ' : ''
+            }}{{ remoteServers.filter((s) => s.enabled).length }} 个服务
+            ›</small
+          >
+        </button>
         <small>本机 Agent</small>
         <div class="row group">运行位置 <b>当前设备</b></div>
       </div></template

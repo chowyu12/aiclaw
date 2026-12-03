@@ -12,6 +12,8 @@ The Android and iPhone clients embed the Go agent in the app process. Your phone
 
 Open Settings → Model channels, add an HTTPS endpoint and API key, then connect to discover and enable models. Choose a default for new chats or switch models in the composer. Import a text or Office document (up to 8 MiB) to the app workspace to ask the agent about it. Use Files to export a workspace document to a destination you choose. Review tool approvals in the chat, stop a running turn, or select an earlier conversation to continue. Keep the app in the foreground during a turn. Mobile tools cover text editing, Office files, directory search and local time. Desktop automation runs in the desktop client.
 
+In mobile settings, open **联网搜索与 MCP** to configure and test Tavily, SerpAPI or Alibaba Cloud IQS. Add a public HTTPS Streamable HTTP MCP endpoint to discover its tools, then enable, disable or remove it. Changes apply to the next message in new and existing chats.
+
 For a source build, install the workspace dependencies with `npm ci`. The [mobile build workflow](.github/workflows/mobile.yml) shows the NDK and Xcode steps, package signing and emulator checks for the [mobile client](apps/mobile).
 
 ## License

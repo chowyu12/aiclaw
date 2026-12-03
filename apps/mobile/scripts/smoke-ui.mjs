@@ -12,7 +12,40 @@ import { JSDOM } from 'jsdom'
 const temp = await mkdtemp(join(tmpdir(), 'aiclaw-mobile-ui-'))
 const workspace = join(temp, 'workspace')
 await mkdir(workspace)
-const fixture = createServer((req, res) => {
+let searches=0, calls=0
+const fixture = createServer(async (req, res) => {
+  if(req.method!=='POST'){res.writeHead(405);res.end();return}
+  let raw=''
+  for await(const chunk of req)raw+=chunk
+  const body=JSON.parse(raw)
+  if(req.url==='/search'){
+    assert.equal(body.api_key,'search-secret')
+    assert.equal(body.query,'fixture query')
+    searches++
+    res.end(JSON.stringify({results:[{title:'Fixture source',url:'https://example.test/article',content:'fixture snippet'}]}))
+    return
+  }
+  if(req.url==='/mcp'){
+    if(!body.id){res.writeHead(202);res.end();return}
+    const results={initialize:{protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}},'tools/list':{tools:[{name:'lookup',description:'Read fixture docs',inputSchema:{type:'object',properties:{}}}]},'tools/call':{content:[{type:'text',text:'fixture MCP result'}]}}
+    if(body.method==='tools/call'){assert.equal(body.params.name,'lookup');calls++}
+    res.setHeader('Content-Type','application/json')
+    res.end(JSON.stringify({jsonrpc:'2.0',id:body.id,result:results[body.method]}));return
+  }
+  if(raw.includes('Exercise network tools')){
+    const defs=body.tools.map(t=>t.function.name)
+    assert.ok(defs.includes('web_search'))
+    const remote=defs.find(name=>name.endsWith('lookup'))
+    assert.ok(remote)
+    if(!searches || !calls){
+      const name=searches?remote:'web_search'
+      const args=searches?{}:{query:'fixture query'}
+      res.setHeader('Content-Type','text/event-stream')
+      res.end('data: '+JSON.stringify({choices:[{finish_reason:'tool_calls',delta:{tool_calls:[{index:0,id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]})+'\n\ndata: [DONE]\n\n')
+      return
+    }
+    assert.ok(raw.includes('fixture snippet') && raw.includes('fixture MCP result'))
+  }
   assert.equal(req.headers.authorization, 'Bearer mobile-test')
   res.writeHead(200, {'Content-Type':'text/event-stream'})
   res.end('data: {"choices":[{"delta":{"content":"Verified mobile reply"}}]}\n\ndata: [DONE]\n\n')
@@ -38,6 +71,11 @@ window.__TAURI_INTERNALS__ = {
         receive({payload:JSON.stringify({id:frame.id,result:{models:['fixture-model','second-model']}})})
       } else {
         if(frame.method==='provider/create')frame.params.baseUrl='http://127.0.0.1:'+fixture.address().port
+        const local='http://127.0.0.1:'+fixture.address().port
+        if(frame.method==='search/create')frame.params.baseUrl=local
+        if(frame.method==='mcp/probe')frame.params.server.url=local+'/mcp'
+        const mcp=(frame.params?.refresh||frame.params)?.mcpServers?.docs
+        if(mcp)mcp.url=local+'/mcp'
         kernel.stdin.write(JSON.stringify(frame)+'\n')
       }
       return
@@ -81,7 +119,31 @@ try {
   await until(()=>!send.disabled)
   send.click()
   await until(()=>doc.querySelector('section').textContent.includes('Verified mobile reply'))
-  console.log('Mobile UI: channel discovery, model selection and streaming passed')
+  await until(()=>!button('停止'))
+  doc.querySelector('[aria-label="设置"]').click()
+  await until(()=>[...doc.querySelectorAll('button')].some(b=>b.textContent.includes('联网搜索与 MCP')))
+  ;[...doc.querySelectorAll('button')].find(b=>b.textContent.includes('联网搜索与 MCP')).click()
+  await until(()=>doc.querySelector('input[type=password]'))
+  input(doc.querySelector('input[type=password]'),'search-secret')
+  button('保存搜索设置').click()
+  await until(()=>doc.body.textContent.includes('搜索设置已保存'))
+  input(doc.querySelector('input[placeholder="例如：docs"]'),'docs')
+  input(doc.querySelector('input[type=url]'),'https://fixture.test/mcp')
+  button('连接并添加服务').click()
+  await until(()=>doc.body.textContent.includes('已连接 · 1 个工具'))
+  button('‹ 设置').click()
+  await until(()=>button('‹ 对话'))
+  button('‹ 对话').click()
+  await until(()=>doc.querySelector('textarea'))
+  input(doc.querySelector('textarea'),'Exercise network tools')
+  await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
+  doc.querySelector('[aria-label="发送"]').click()
+  await until(()=>button('允许一次'))
+  button('允许一次').click()
+  await until(()=>calls===1 && !button('停止'))
+  assert.equal(searches,1)
+  assert.equal(doc.querySelector('section').textContent.split('Verified mobile reply').length,3)
+  console.log('Mobile UI passed channel discovery, streamed replies, current-session web search and approved remote MCP calls')
 } finally {
   kernel.stdin.end()
   kernel.kill()

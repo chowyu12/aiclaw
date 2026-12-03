@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -195,7 +196,8 @@ type Session struct {
 	// 会话会一直用着挂载那一刻的配置。
 	applied protocol.SessionRefresh
 	// mailbox 取邮箱账号，给邮件工具用。nil 表示不挂邮件工具。
-	mailbox Mailbox
+	mailbox   Mailbox
+	webSearch tools.Handler
 }
 
 // refreshOf 取出配置里「跟着宿主配置走」的那几项。
@@ -218,6 +220,10 @@ func refreshOf(config protocol.SessionStartParams) protocol.SessionRefresh {
 		Roles:             config.Roles,
 		ModelSeesImages:   config.ModelSeesImages,
 	}
+}
+
+func WithWebSearch(handler tools.Handler) Option {
+	return func(s *Session) { s.webSearch = handler }
 }
 
 func WithChildModels(catalog func(context.Context) ([]protocol.ModelConfig, error)) Option {
@@ -287,6 +293,11 @@ func New(ctx context.Context, id string, config protocol.SessionStartParams, key
 	}
 	for _, option := range options {
 		option(session)
+	}
+	if session.webSearch != nil && slices.Contains(config.EnabledBuiltins, "web_search") {
+		if err := registry.Register(tools.Tool{Name: "web_search", Description: "Search the web for current information. Returns titles, URLs and snippets. Cite relevant source URLs in your answer.", Effect: tools.EffectRead, Schema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["query"]}`), Handler: session.webSearch}); err != nil {
+			return nil, err
+		}
 	}
 	session.Title = strings.TrimSpace(config.Title)
 
