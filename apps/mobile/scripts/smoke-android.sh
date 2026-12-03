@@ -16,10 +16,25 @@ for _ in {1..60}; do
     # Exercise the scratch root created by the native host with the app's UID.
     adb shell "run-as com.aiclaw.mobile sh -c 'cd \"\$(find cache -type d -name sessions)\" && mkdir aiclaw-smoke && rmdir aiclaw-smoke'"
     # Android dispatches both the edge gesture and KEYCODE_BACK to the back handler.
+    home=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tail -1 | tr -d '\r')
+    home_package=${home%%/*}
+    test "$home" != "$home_package"
+    focused() { adb shell dumpsys window | grep 'mCurrentFocus='; }
+    pid=$(adb shell pidof com.aiclaw.mobile)
     adb shell input keyevent KEYCODE_BACK
-    sleep 1
-    adb shell dumpsys window | grep 'mCurrentFocus=' | grep 'com.aiclaw.mobile'
-    echo "Android started the kernel and kept the chat in the foreground after Back"
+    for _ in {1..20}; do
+      if focused | grep -F "$home_package/"; then break; fi
+      sleep 0.5
+    done
+    focused | grep -F "$home_package/"
+    adb shell monkey -p com.aiclaw.mobile -c android.intent.category.LAUNCHER 1
+    for _ in {1..20}; do
+      if focused | grep -F 'com.aiclaw.mobile/'; then break; fi
+      sleep 0.5
+    done
+    focused | grep -F 'com.aiclaw.mobile/'
+    test "$(adb shell pidof com.aiclaw.mobile)" = "$pid"
+    echo "Android backgrounded and resumed the app after Back"
     exit 0
   fi
   sleep 1

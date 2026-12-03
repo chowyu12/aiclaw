@@ -64,7 +64,7 @@ const fixture = createServer(async (req, res) => {
   assert.equal(req.headers.authorization, 'Bearer mobile-test')
   res.writeHead(200, {'Content-Type':'text/event-stream'})
   res.write('data: '+JSON.stringify({choices:[{delta:{reasoning_content:'Fixture reasoning detail'}}]})+'\n\n')
-  for (const content of ['## 信息获取\n\n- **联网', '搜索**：Verified mobile reply\n- <button>文字</button>']) {
+  for (const content of ['## 信息获取\n\n- **联网', '搜索**：Verified mobile reply\n- <button>文字</button>\n\n[**天气来源**](https://example.test/weather)']) {
     res.write('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n')
   }
   res.end('data: [DONE]\n\n')
@@ -83,6 +83,8 @@ window.Image=class { naturalWidth=1; naturalHeight=1; async decode(){} }
 window.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){}})
 window.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,'+pixel
 Object.defineProperty(window.navigator,'geolocation',{value:{getCurrentPosition(success, failure){locations++;if (locations===1) return failure({code:1});success({coords:{latitude:31.2,longitude:121.5}})}}})
+const openedLinks = []
+let minimizeCalls = 0
 let openedRelease = false
 let pressBack, receive
 const callbacks = []
@@ -96,6 +98,8 @@ window.__TAURI_INTERNALS__ = {
       pressBack=()=>args.handler.onmessage({canGoBack:false})
       return
     }
+    if(command==='plugin:device-permissions|minimize'){ minimizeCalls++; return }
+    if(command==='plugin:opener|open_url'){ openedLinks.push(args.url); return }
     if(command==='open_release_page'){openedRelease=true;return}
     if(command==='plugin:device-permissions|dictate'){dictations++;return {text:'语音草稿'}}
     if(command==='workspace_files') return ['notes.md']
@@ -213,8 +217,11 @@ try {
   assert.equal(results()[0].getAttribute('aria-pressed'),'true')
   pressBack()
   await until(()=>!searchBox())
+  assert.equal(minimizeCalls,0,'closing panels should stay in the app')
+  input(doc.querySelector('textarea'),'未发送的草稿')
   pressBack()
-  assert.ok(doc.querySelector('textarea'))
+  await until(()=>minimizeCalls===1)
+  assert.equal(doc.querySelector('textarea').value,'未发送的草稿')
   doc.querySelector('[aria-label="设置"]').click()
   await until(()=>[...doc.querySelectorAll('button')].some(b=>b.textContent.includes('联网搜索与 MCP')))
   const currentVersion=JSON.parse(await readFile('apps/mobile/package.json','utf8')).version
@@ -281,7 +288,7 @@ try {
   assert.equal(searches,1)
   assert.equal(doc.querySelector('section').textContent.split('Verified mobile reply').length,4)
   assert.ok(sawImage,'photo bytes should reach the model')
-  function checkMarkdown() {
+  async function checkMarkdown() {
     assert.ok(!doc.querySelector("section").textContent.includes("保存会话"))
     assert.ok(doc.querySelector('.chat-photo')?.src.endsWith(pixel))
     const step=doc.querySelector('.reasoning-step')
@@ -296,8 +303,20 @@ try {
     assert.equal(reply.querySelector('li strong').textContent,'联网搜索')
     assert.equal(reply.querySelectorAll('li').length,2)
     assert.equal(reply.querySelector('button'),null)
+    const linkClick = new window.MouseEvent('click', { bubbles:true, cancelable:true })
+    const previous = openedLinks.length
+    reply.querySelector('a strong').dispatchEvent(linkClick)
+    assert.ok(linkClick.defaultPrevented, 'keep chat in its WebView')
+    await until(()=>doc.querySelector('.chat-preview iframe')?.src==='https://example.test/weather')
+    assert.equal(openedLinks.length, previous)
+    pressBack()
+    await until(()=>!doc.querySelector('.chat-preview'))
+    doc.querySelector('.photo-open').click()
+    await until(()=>doc.querySelector('.chat-preview img')?.src.endsWith(pixel))
+    doc.querySelector('.chat-preview header button').click()
+    await until(()=>!doc.querySelector('.chat-preview'))
   }
-  checkMarkdown()
+  await checkMarkdown()
   doc.querySelector('[aria-label="会话历史"]').click()
   await until(()=>button('＋ 新对话'))
   button('＋ 新对话').click()
@@ -306,7 +325,7 @@ try {
   await until(()=>doc.querySelector('.sheet button.row'))
   doc.querySelector('.sheet button.row').click()
   await until(()=>doc.querySelector('.message-markdown li strong'))
-  checkMarkdown()
+  await checkMarkdown()
   console.log('Mobile UI passed channel discovery, streamed replies, current-session web search and approved remote MCP calls')
 } finally {
   kernel.stdin.end()

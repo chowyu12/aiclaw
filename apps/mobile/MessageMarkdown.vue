@@ -2,22 +2,31 @@
 import MarkdownIt from 'markdown-it'
 
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true })
-// The mobile chat displays text attachments separately and never fetches model-supplied images.
-markdown.renderer.rules.image = (tokens, index) => markdown.utils.escapeHtml(tokens[index].content)
-markdown.validateLink = href => /^https?:\/\//i.test(href)
-markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
-  tokens[index].attrSet('target', '_blank')
-  tokens[index].attrSet('rel', 'noopener noreferrer')
-  return renderer.renderToken(tokens, index, options)
+markdown.renderer.rules.image = (tokens, index) => {
+  const token = tokens[index]
+  const src = token.attrGet('src') || ''
+  const escape = markdown.utils.escapeHtml
+  if (!/^https?:\/\//i.test(src)) return escape(token.content)
+  return `<button type="button" data-image="${escape(src)}">查看图片 · ${escape(token.content || '图片')}</button>`
 }
+markdown.validateLink = href => /^https?:\/\//i.test(href)
 </script>
 <script setup>
 import { computed } from 'vue'
+const emit = defineEmits(['preview'])
 const props = defineProps({ text: { type: String, required: true } })
 const html = computed(() => markdown.render(props.text))
+
+function openLink(event) {
+  const target = event.target.closest('[data-image], a[href]')
+  if (!target) return
+  event.preventDefault()
+  const image = target.dataset.image
+  emit('preview', { type: image ? 'image' : 'web', url: image || target.href })
+}
 </script>
 <template>
-  <div class="message-markdown" v-html="html"></div>
+  <div class="message-markdown" @click="openLink" v-html="html"></div>
 </template>
 <style>
 .message-markdown {

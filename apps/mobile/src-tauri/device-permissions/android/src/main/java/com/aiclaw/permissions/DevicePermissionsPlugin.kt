@@ -19,6 +19,14 @@ import app.tauri.plugin.Plugin
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")])
 class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
+    fun minimize(invoke: Invoke) {
+        activity.runOnUiThread {
+            if (activity.moveTaskToBack(true)) invoke.resolve()
+            else invoke.reject("无法将应用切到后台")
+        }
+    }
+
+    @Command
     fun dictate(invoke: Invoke) {
         if (getPermissionState("microphone") == PermissionState.GRANTED) launchDictation(invoke)
         else requestPermissionForAlias("microphone", invoke, "microphoneResult")

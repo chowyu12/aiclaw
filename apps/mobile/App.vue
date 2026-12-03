@@ -125,7 +125,13 @@ async function capturePhoto(e) {
   photo.value = await preparePhoto(file)
   panel.value = ''
 }
+const preview = ref(null)
+async function openPreviewInBrowser() {
+  try { await invoke('plugin:opener|open_url', { url: preview.value.url }) }
+  catch { error.value = '无法打开浏览器'; preview.value = null }
+}
 function androidBack() {
+  if (preview.value) { preview.value = null; return }
   if (error.value) {
     error.value = ''
     return
@@ -137,6 +143,9 @@ function androidBack() {
   }
   if (settingsView.value) settingsView.value.back()
   else if (page.value === 'settings') navigate('chat')
+  else if (page.value === 'chat') {
+    invoke('plugin:device-permissions|minimize').catch(e => { error.value = String(e.message || e) })
+  }
 }
 
 let backListener
@@ -477,7 +486,7 @@ async function answer(f, approved) {
           :key="i.id"
           :class="{ mine: i.kind === 'userMessage' }"
         >
-          <template v-if="i.kind === 'userMessage'"><img v-for="(image, n) in i.images" :key="n" class="chat-photo" :src="'data:image/png;base64,'+image" alt="发送的照片" /></template>
+          <template v-if="i.kind === 'userMessage'"><button v-for="(image, n) in i.images" :key="n" class="photo-open" aria-label="预览照片" @click="preview = { type: 'image', url: 'data:image/png;base64,' + image }"><img class="chat-photo" :src="'data:image/png;base64,'+image" alt="发送的照片" /></button></template>
           <template v-if="i.kind === 'agentMessage'"
             ><b class="byline"><img src="./src-tauri/icons/32x32.png" alt="" /> AIClaw</b></template
           >
@@ -494,7 +503,7 @@ async function answer(f, approved) {
             <summary>{{ i.toolName }}</summary>
             {{ i.text || i.toolResult || i.summary }}
           </details>
-          <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :text="i.text || ''" />
+          <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :text="i.text || ''" @preview="preview = $event" />
           <div v-else>{{ i.text }}</div>
         </article>
       </section>
@@ -636,6 +645,14 @@ async function answer(f, approved) {
     <div v-if="error" class="alert" role="alert">
       {{ error }} <button @click="error = ''">关闭</button>
     </div>
+  </div>
+  <div v-if="preview" class="preview-backdrop" @click.self="preview = null">
+    <section class="chat-preview" role="dialog" aria-modal="true" :aria-label="preview.type === 'web' ? '网页预览' : '图片预览'" @keydown.esc="preview = null">
+      <header><strong>{{ preview.type === 'web' ? '网页预览' : '图片预览' }}</strong><button autofocus @click="preview = null">关闭</button></header>
+      <iframe v-if="preview.type === 'web'" :src="preview.url" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" title="网页预览"></iframe>
+      <img v-else :src="preview.url" alt="图片预览" referrerpolicy="no-referrer">
+      <button v-if="/^https?:/.test(preview.url)" @click="openPreviewInBrowser">在浏览器中打开</button>
+    </section>
   </div>
 </template>
 <style src="./mobile.css"></style>
