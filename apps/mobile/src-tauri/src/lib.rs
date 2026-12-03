@@ -138,12 +138,30 @@ async fn export_file(app: AppHandle, name: String) -> Result<bool, String> {
     Ok(true)
 }
 
+#[tauri::command]
+fn open_release_page(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(
+            "https://github.com/chowyu12/aiclaw/releases/latest",
+            None::<&str>,
+        )
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::mobile_entry_point]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
+        .plugin(tauri_plugin_device_permissions::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            open_release_page,
             kernel_start,
             kernel_send,
             import_file,

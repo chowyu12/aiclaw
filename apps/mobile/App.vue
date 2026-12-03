@@ -1,6 +1,8 @@
 <script setup>
 import { onMounted, onUnmounted, ref, computed, watch, nextTick } from 'vue'
 import MessageMarkdown from './MessageMarkdown.vue'
+import { preparePhoto } from './photo.js'
+import UpdateCheck from './UpdateCheck.vue'
 import ToolSettings from './ToolSettings.vue'
 import ChannelEditor from './ChannelEditor.vue'
 import { onBackButtonPress } from '@tauri-apps/api/app'
@@ -94,6 +96,32 @@ function toolConfig() {
   }
 }
 const settingsView = ref(null)
+const photo = ref('')
+function appendDraft(text) {
+  if (text) draft.value = [draft.value.trimEnd(), text].filter(Boolean).join('\n')
+}
+async function dictate() {
+  const result = await invoke('plugin:device-permissions|dictate')
+  appendDraft(result.text)
+  panel.value = ''
+}
+async function sendLocation() {
+  if (!chosen.value) throw Error('请先选择模型')
+  if (!navigator.geolocation) throw Error('设备不支持定位')
+  const position = await new Promise((resolve,reject) =>
+    navigator.geolocation.getCurrentPosition(resolve, err => reject(Error(
+      err.code === 1 ? '未获得定位权限，可在系统设置中允许' : '未能获取位置，请确认定位已开启后重试'
+    )), {enableHighAccuracy:false,timeout:12000,maximumAge:60000}))
+  await startTurn('我的位置：' + position.coords.latitude.toFixed(4) + ', ' + position.coords.longitude.toFixed(4))
+  panel.value = ''
+}
+async function capturePhoto(e) {
+  const file = e.target.files?.[0]
+  e.target.value = ''
+  if (!file) return
+  photo.value = await preparePhoto(file)
+  panel.value = ''
+}
 function androidBack() {
   if (error.value) {
     error.value = ''
@@ -230,6 +258,7 @@ function event(f) {
 async function select(id) {
   panel.value = ''
   attachment.value = ''
+  photo.value = ''
   draft.value = ''
   if (!id) {
     current.value = ''
@@ -274,7 +303,13 @@ async function submit() {
   ]
     .filter(Boolean)
     .join('\n')
-  if (!text) return
+  if (!text && !photo.value) return
+  await startTurn(text, photo.value ? [photo.value] : undefined)
+  draft.value = ''
+  attachment.value = ''
+  photo.value = ''
+}
+async function startTurn(text, images) {
   if (!current.value) {
     const p = chosen.value
     if (!p) throw Error('请先配置模型')
@@ -297,12 +332,11 @@ async function submit() {
     await rpc('turn/start', {
       sessionId: current.value,
       text,
+      images,
       requestId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
         n.toString(16).padStart(2, '0'),
       ).join(''),
     })
-    draft.value = ''
-    attachment.value = ''
     bottom()
   } catch (e) {
     active.value = false
@@ -402,6 +436,7 @@ async function answer(f, approved) {
         </button>
         <small>本机 Agent</small>
         <div class="row group">运行位置 <b>当前设备</b></div>
+        <UpdateCheck />
       </div></template
     >
     <template v-else
@@ -434,15 +469,25 @@ async function answer(f, approved) {
           </button>
         </div>
         <article
-          v-for="i in items.filter((i) => i.text || i.toolName)"
+          v-for="i in items.filter((i) => i.text || i.toolName || i.images?.length)"
           :key="i.id"
           :class="{ mine: i.kind === 'userMessage' }"
         >
+          <template v-if="i.kind === 'userMessage'"><img v-for="(image, n) in i.images" :key="n" class="chat-photo" :src="'data:image/png;base64,'+image" alt="发送的照片" /></template>
           <template v-if="i.kind === 'agentMessage'"
             ><b class="byline">✳　AIClaw</b></template
           >
-          <details v-if="i.toolName || i.kind === 'reasoning'">
-            <summary>{{ i.toolName || '思考过程' }}</summary>
+          <details v-if="i.kind === 'llm' || i.kind === 'reasoning'" class="reasoning-step">
+            <summary>
+              思考过程
+              <small v-if="i.thinkMs > 0">
+                {{ i.thinkMs < 1000 ? '少于 1 秒' : Math.round(i.thinkMs / 1000) + ' 秒' }}
+              </small>
+            </summary>
+            <div class="reasoning-text">{{ i.text }}</div>
+          </details>
+          <details v-else-if="i.toolName">
+            <summary>{{ i.toolName }}</summary>
             {{ i.text || i.toolResult || i.summary }}
           </details>
           <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :text="i.text || ''" />
@@ -451,6 +496,7 @@ async function answer(f, approved) {
       </section>
       <footer>
         <div class="composer">
+          <button v-if="photo" class="composer-attachment" aria-label="移除照片" @click="photo=''"><img class="photo-thumb" :src="'data:image/png;base64,'+photo" alt="" /> 照片 ×</button>
           <button v-if="attachment" class="composer-attachment" :aria-label="'移除附件 '+attachment" @click="attachment = ''">
             {{ attachment }} ×
           </button>
@@ -479,7 +525,7 @@ async function answer(f, approved) {
               class="composer-send"
               aria-label="发送"
               :disabled="
-                busy || !ready || !chosen || (!draft.trim() && !attachment)
+                busy || !ready || !chosen || (!draft.trim() && !attachment && !photo)
               "
               @click="action(submit)"
             >
@@ -536,11 +582,16 @@ async function answer(f, approved) {
             <span class="file-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
             </span>
-            <span><b>导入文件</b><small>文本或 Office 文档 · 最大 8 MiB</small></span>
+            <span><b>导入文件</b><small>文本或 Office 文档 · 最大 8 MiB</small><small>「最近」为空时，从侧栏打开下载目录</small></span>
             <i aria-hidden="true"></i>
             <input type="file" aria-label="导入文件" :disabled="busy"
               accept="text/*,.md,.json,.csv,.docx,.xlsx,.pptx"
               @change="(e) => action(() => importFile(e))" />
+          </label>
+          <label class="file-action">
+            <span class="file-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4v13H3Z"/><circle cx="12" cy="13" r="3.5"/></svg></span>
+            <span><b>拍照</b><small>拍摄后可预览，再发送给支持图片的模型</small></span><i aria-hidden="true"></i>
+            <input type="file" accept="image/*" capture="environment" aria-label="拍照" :disabled="busy || active" @change="e => action(() => capturePhoto(e))" />
           </label>
           <button class="file-action" :disabled="busy" @click="action(openFiles)">
             <span class="file-icon folder" aria-hidden="true">
@@ -548,6 +599,12 @@ async function answer(f, approved) {
             </span>
             <span><b>工作区文件</b><small>查看文件或另存到设备</small></span>
             <i aria-hidden="true"></i>
+          </button>
+          <button class="file-action" :disabled="busy || active" @click="action(dictate)">
+            <span class="file-icon" aria-hidden="true">♪</span><span><b>语音输入</b><small>识别为文字后可编辑</small></span><i aria-hidden="true"></i>
+          </button>
+          <button class="file-action" :disabled="busy || active" @click="action(sendLocation)">
+            <span class="file-icon" aria-hidden="true">⌖</span><span><b>发送位置</b><small>将当前位置单独发送到对话</small></span><i aria-hidden="true"></i>
           </button>
         </div>
         <template v-if="panel === 'files'">

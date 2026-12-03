@@ -12,7 +12,8 @@ import { JSDOM } from 'jsdom'
 const temp = await mkdtemp(join(tmpdir(), 'aiclaw-mobile-ui-'))
 const workspace = join(temp, 'workspace')
 await mkdir(workspace)
-let searches=0, calls=0
+let searches=0, calls=0, dictations=0, locations=0, sawImage=false
+const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHfgAAAAASUVORK5CYII='
 const fixture = createServer(async (req, res) => {
   if(req.method!=='POST'){res.writeHead(405);res.end();return}
   let raw=''
@@ -49,8 +50,10 @@ const fixture = createServer(async (req, res) => {
     }
     assert.ok(raw.includes('fixture snippet') && raw.includes('fixture MCP result'))
   }
+  if(body.messages.some(m=>Array.isArray(m.content) && m.content.some(part=>part.image_url?.url==='data:image/png;base64,'+pixel)))sawImage=true
   assert.equal(req.headers.authorization, 'Bearer mobile-test')
   res.writeHead(200, {'Content-Type':'text/event-stream'})
+  res.write('data: '+JSON.stringify({choices:[{delta:{reasoning_content:'Fixture reasoning detail'}}]})+'\n\n')
   for (const content of ['## 信息获取\n\n- **联网', '搜索**：Verified mobile reply\n- <button>文字</button>']) {
     res.write('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n')
   }
@@ -63,6 +66,13 @@ const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-ag
 const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:'https://tauri.localhost'})
 const { window } = dom
 Object.defineProperty(window.navigator, 'userAgent', {value:'Android WebView'})
+window.URL.createObjectURL=()=> 'blob:fixture'
+window.URL.revokeObjectURL=()=>{}
+window.Image=class { naturalWidth=1; naturalHeight=1; async decode(){} }
+window.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){}})
+window.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,'+pixel
+Object.defineProperty(window.navigator,'geolocation',{value:{getCurrentPosition(success, failure){locations++;if (locations===1) return failure({code:1});success({coords:{latitude:31.2,longitude:121.5}})}}})
+let openedRelease = false
 let pressBack, receive
 const callbacks = []
 createInterface({input:kernel.stdout}).on('line', payload => receive({payload}))
@@ -75,6 +85,8 @@ window.__TAURI_INTERNALS__ = {
       pressBack=()=>args.handler.onmessage({canGoBack:false})
       return
     }
+    if(command==='open_release_page'){openedRelease=true;return}
+    if(command==='plugin:device-permissions|dictate'){dictations++;return {text:'语音草稿'}}
     if(command==='workspace_files') return ['notes.md']
     if(command==='import_file'){
       assert.equal(args.name,'notes.md')
@@ -144,11 +156,34 @@ try {
   upload.dispatchEvent(new window.Event('change',{bubbles:true}))
   await until(()=>doc.querySelector('.composer-attachment')?.textContent.includes('notes.md'))
   doc.querySelector('.composer-attachment').click()
+  assert.equal(dictations+locations,0,'startup and file picking must not request voice or location')
+  async function openTools(){
+    doc.querySelector('[aria-label="附件与文件"]').click()
+    await until(()=>doc.querySelector('input[capture]'))
+  }
+  await openTools()
+  ;[...doc.querySelectorAll('.file-action')].find(el=>el.textContent.includes('语音输入')).click()
+  await until(()=>doc.querySelector('textarea').value.includes('语音草稿'))
+  assert.equal(locations,0)
+  await openTools()
+  const locationButton = [...doc.querySelectorAll('.file-action')].find(el=>el.textContent.includes('发送位置'))
+  locationButton.click()
+  await until(()=>doc.body.textContent.includes('未获得定位权限'))
+  assert.ok(!doc.querySelector('.message-markdown'))
+  pressBack()
+  locationButton.click()
+  await until(()=>doc.querySelector('section').textContent.includes('我的位置：31.2000, 121.5000') && doc.querySelector('.message-markdown') && !button('停止'))
+  assert.equal(doc.querySelector('textarea').value,'语音草稿')
+  await openTools()
+  const camera=doc.querySelector('input[capture="environment"]')
+  Object.defineProperty(camera,'files',{value:[new window.File(['photo'],'photo.jpg',{type:'image/jpeg'})]})
+  camera.dispatchEvent(new window.Event('change',{bubbles:true}))
+  await until(()=>doc.querySelector('[aria-label="移除照片"] img'))
   input(doc.querySelector('textarea'),'Check mobile conversation')
   const send=doc.querySelector('[aria-label="发送"]')
   await until(()=>!send.disabled)
   send.click()
-  await until(()=>doc.querySelector('section').textContent.includes('Verified mobile reply'))
+  await until(()=>doc.querySelector('section').textContent.split('Verified mobile reply').length===3)
   await until(()=>!button('停止'))
   button('second-model').click()
   const searchBox = () => doc.querySelector('[aria-label="搜索模型或渠道"]')
@@ -171,6 +206,23 @@ try {
   assert.ok(doc.querySelector('textarea'))
   doc.querySelector('[aria-label="设置"]').click()
   await until(()=>[...doc.querySelectorAll('button')].some(b=>b.textContent.includes('联网搜索与 MCP')))
+  const currentVersion=JSON.parse(await readFile('apps/mobile/package.json','utf8')).version
+  let updateTag='v'+currentVersion
+  window.fetch=async url=>{
+    assert.equal(url,'https://api.github.com/repos/chowyu12/aiclaw/releases/latest')
+    if(!updateTag)throw Error('offline')
+    return {ok:true,json:async()=>({tag_name:updateTag})}
+  }
+  button('检查更新').click()
+  await until(()=>doc.body.textContent.includes('当前已是最新版本'))
+  updateTag=''
+  button('检查更新').click()
+  await until(()=>doc.body.textContent.includes('暂时无法检查更新'))
+  updateTag='v999.0.0'
+  button('检查更新').click()
+  await until(()=>doc.body.textContent.includes('发现新版本 v999.0.0'))
+  button('前往下载').click()
+  await until(()=>openedRelease)
   ;[...doc.querySelectorAll('button')].find(b=>b.textContent.includes('联网搜索与 MCP')).click()
   const byLabel = name => doc.querySelector('[aria-label="'+name+'"]')
   for (const [name, key] of [['主搜索','search-secret'],['备用搜索','backup-secret']]) {
@@ -216,9 +268,18 @@ try {
   button('允许一次').click()
   await until(()=>calls===1 && !button('停止'))
   assert.equal(searches,1)
-  assert.equal(doc.querySelector('section').textContent.split('Verified mobile reply').length,3)
+  assert.equal(doc.querySelector('section').textContent.split('Verified mobile reply').length,4)
+  assert.ok(sawImage,'photo bytes should reach the model')
   function checkMarkdown() {
+    assert.ok(doc.querySelector('.chat-photo')?.src.endsWith(pixel))
+    const step=doc.querySelector('.reasoning-step')
+    assert.ok(step && !step.open)
+    assert.ok(step.querySelector('summary').textContent.includes('思考过程'))
+    step.querySelector('summary').click()
+    assert.ok(step.open)
+    assert.equal(step.querySelector('.reasoning-text').textContent,'Fixture reasoning detail')
     const reply=doc.querySelector('.message-markdown')
+    assert.ok(!reply.textContent.includes('Fixture reasoning detail'))
     assert.equal(reply.querySelector('h2').textContent,'信息获取')
     assert.equal(reply.querySelector('li strong').textContent,'联网搜索')
     assert.equal(reply.querySelectorAll('li').length,2)

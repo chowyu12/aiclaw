@@ -1,6 +1,6 @@
 [package]
 name = "aiclaw-mobile"
-version = "3.14.3"
+version = "3.14.4"
 edition = "2021"
 
 [lib]
@@ -17,6 +17,8 @@ base64 = "0.22"
 tempfile = "3"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
+tauri-plugin-device-permissions = { path = "device-permissions" }
+tauri-plugin-opener = "2"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

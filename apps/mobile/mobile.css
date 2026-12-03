@@ -138,6 +138,27 @@ article {
   border-radius: 18px 18px 4px 18px;
   max-width: 86%;
 }
+.reasoning-step {
+  color: #626477;
+  font-size: 14px;
+  white-space: normal;
+}
+.reasoning-step summary {
+  width: fit-content;
+  padding: 8px 12px;
+  background: #f4f4f8;
+  border-radius: 14px;
+  line-height: 1.6;
+}
+.reasoning-step small { margin-inline-start: 6px; }
+.reasoning-text {
+  border-inline-start: 2px solid #dcdbe9;
+  margin: 8px 0 0 8px;
+  padding-inline-start: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
 .byline {
   display: block;
   font-size: 13px;
@@ -401,3 +422,6 @@ pre {
 .sheet button {
   overflow-wrap: anywhere;
 }
+
+.photo-thumb { width: 36px; height: 36px; object-fit: cover; vertical-align: middle; border-radius: 6px; }
+.chat-photo { display:block; max-width:100%; max-height:240px; border-radius:12px; object-fit:contain; }
