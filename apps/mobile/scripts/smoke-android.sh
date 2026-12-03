@@ -15,7 +15,11 @@ for _ in {1..60}; do
   if adb shell "run-as com.aiclaw.mobile sh -c 'test -s private/sessions.db && test -s private/aiclaw.db'"; then
     # Exercise the scratch root created by the native host with the app's UID.
     adb shell "run-as com.aiclaw.mobile sh -c 'cd \"\$(find cache -type d -name sessions)\" && mkdir aiclaw-smoke && rmdir aiclaw-smoke'"
-    echo "Android WebView started the embedded kernel with a writable session cache"
+    # Android dispatches both the edge gesture and KEYCODE_BACK to the back handler.
+    adb shell input keyevent KEYCODE_BACK
+    sleep 1
+    adb shell dumpsys window | grep 'mCurrentFocus=' | grep 'com.aiclaw.mobile'
+    echo "Android started the kernel and kept the chat in the foreground after Back"
     exit 0
   fi
   sleep 1

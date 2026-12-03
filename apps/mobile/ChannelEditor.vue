@@ -86,10 +86,14 @@ async function save() {
   key.value = ''
   emit('saved', saved)
 }
+function back() {
+  if (!busy.value) emit('back')
+}
+defineExpose({ back })
 </script>
 <template>
   <header>
-    <button :disabled="busy" @click="$emit('back')">‹ 设置</button
+    <button :disabled="busy" @click="back">‹ 设置</button
     ><small>渠道管理</small>
   </header>
   <form class="page" @submit.prevent="run(save)">

@@ -51,7 +51,10 @@ const fixture = createServer(async (req, res) => {
   }
   assert.equal(req.headers.authorization, 'Bearer mobile-test')
   res.writeHead(200, {'Content-Type':'text/event-stream'})
-  res.end('data: {"choices":[{"delta":{"content":"Verified mobile reply"}}]}\n\ndata: [DONE]\n\n')
+  for (const content of ['## 信息获取\n\n- **联网', '搜索**：Verified mobile reply\n- <button>文字</button>']) {
+    res.write('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n')
+  }
+  res.end('data: [DONE]\n\n')
 })
 await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve))
 const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-agent', [
@@ -59,12 +62,25 @@ const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-ag
 ], {stdio:['pipe','pipe','inherit']})
 const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:'https://tauri.localhost'})
 const { window } = dom
-let receive
+Object.defineProperty(window.navigator, 'userAgent', {value:'Android WebView'})
+let pressBack, receive
+const callbacks = []
 createInterface({input:kernel.stdout}).on('line', payload => receive({payload}))
 window.__TAURI_INTERNALS__ = {
-  transformCallback(fn) { receive=fn; return 1 },
+  transformCallback(fn) { return callbacks.push(fn)-1 },
   async invoke(command, args) {
-    if(command==='plugin:event|listen') return 1
+    if(command==='plugin:event|listen') { receive=callbacks[args.handler]; return 1 }
+    if(command==='plugin:app|register_listener'){
+      assert.equal(args.event,'back-button')
+      pressBack=()=>args.handler.onmessage({canGoBack:false})
+      return
+    }
+    if(command==='workspace_files') return ['notes.md']
+    if(command==='import_file'){
+      assert.equal(args.name,'notes.md')
+      assert.equal(Buffer.from(args.encoded,'base64').toString(),'hello')
+      return
+    }
     if(command==='kernel_start') return workspace
     if(command==='kernel_send') {
       const frame=JSON.parse(args.frame)
@@ -114,16 +130,27 @@ try {
   const picker=doc.querySelector('select')
   picker.selectedIndex=1
   picker.dispatchEvent(new window.Event('change'))
-  button('‹ 对话').click()
+  pressBack()
   await until(()=>doc.querySelector('textarea'))
-  assert.ok(button('second-model ⌄'))
+  assert.ok(button('second-model'))
+  doc.querySelector('[aria-label="附件与文件"]').click()
+  await until(()=>doc.querySelector('.file-actions button'))
+  doc.querySelector('.file-actions button').click()
+  await until(()=>doc.querySelector('.workspace-file')?.textContent.includes('notes.md'))
+  pressBack()
+  await until(()=>doc.querySelector('input[type=file]'))
+  const upload=doc.querySelector('input[type=file]')
+  Object.defineProperty(upload,'files',{value:[new window.File(['hello'],'notes.md')]})
+  upload.dispatchEvent(new window.Event('change',{bubbles:true}))
+  await until(()=>doc.querySelector('.composer-attachment')?.textContent.includes('notes.md'))
+  doc.querySelector('.composer-attachment').click()
   input(doc.querySelector('textarea'),'Check mobile conversation')
   const send=doc.querySelector('[aria-label="发送"]')
   await until(()=>!send.disabled)
   send.click()
   await until(()=>doc.querySelector('section').textContent.includes('Verified mobile reply'))
   await until(()=>!button('停止'))
-  button('second-model ⌄').click()
+  button('second-model').click()
   const searchBox = () => doc.querySelector('[aria-label="搜索模型或渠道"]')
   const results = () => [...doc.querySelectorAll('.model-results button')]
   await until(searchBox)
@@ -134,11 +161,14 @@ try {
   input(searchBox(),'fixture-MODEL')
   await until(()=>results().length===1)
   results()[0].click()
-  await until(()=>button('fixture-model ⌄'))
-  button('fixture-model ⌄').click()
+  await until(()=>button('fixture-model'))
+  button('fixture-model').click()
   await until(()=>searchBox()?.value==='' && results().length===2)
   assert.equal(results()[0].getAttribute('aria-pressed'),'true')
-  doc.querySelector('[aria-label="关闭"]').click()
+  pressBack()
+  await until(()=>!searchBox())
+  pressBack()
+  assert.ok(doc.querySelector('textarea'))
   doc.querySelector('[aria-label="设置"]').click()
   await until(()=>[...doc.querySelectorAll('button')].some(b=>b.textContent.includes('联网搜索与 MCP')))
   ;[...doc.querySelectorAll('button')].find(b=>b.textContent.includes('联网搜索与 MCP')).click()
@@ -171,9 +201,13 @@ try {
   await until(()=>button('确认删除'))
   button('确认删除').click()
   await until(()=>byLabel('测试 docs') && !byLabel('测试 manual'))
-  button('‹ 设置').click()
+  byLabel('编辑 docs').click()
+  await until(()=>button('删除配置'))
+  pressBack()
+  await until(()=>byLabel('测试 docs'))
+  pressBack()
   await until(()=>button('‹ 对话'))
-  button('‹ 对话').click()
+  pressBack()
   await until(()=>doc.querySelector('textarea'))
   input(doc.querySelector('textarea'),'Exercise network tools')
   await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
@@ -183,6 +217,23 @@ try {
   await until(()=>calls===1 && !button('停止'))
   assert.equal(searches,1)
   assert.equal(doc.querySelector('section').textContent.split('Verified mobile reply').length,3)
+  function checkMarkdown() {
+    const reply=doc.querySelector('.message-markdown')
+    assert.equal(reply.querySelector('h2').textContent,'信息获取')
+    assert.equal(reply.querySelector('li strong').textContent,'联网搜索')
+    assert.equal(reply.querySelectorAll('li').length,2)
+    assert.equal(reply.querySelector('button'),null)
+  }
+  checkMarkdown()
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>button('＋ 新对话'))
+  button('＋ 新对话').click()
+  await until(()=>!doc.querySelector('.message-markdown'))
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>doc.querySelector('.sheet button.row'))
+  doc.querySelector('.sheet button.row').click()
+  await until(()=>doc.querySelector('.message-markdown li strong'))
+  checkMarkdown()
   console.log('Mobile UI passed channel discovery, streamed replies, current-session web search and approved remote MCP calls')
 } finally {
   kernel.stdin.end()

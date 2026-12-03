@@ -44,8 +44,7 @@ textarea {
   color: inherit;
 }
 button,
-summary,
-.filepick {
+summary {
   cursor: pointer;
 }
 button {
@@ -111,8 +110,7 @@ h1 {
 h2 {
   font-size: 20px;
 }
-.group,
-.composer {
+.group {
   border-radius: 20px;
   background: #f5f6fa;
   padding: 14px 16px;
@@ -147,27 +145,113 @@ article {
   margin-bottom: 5px;
 }
 footer {
-  padding: 6px 14px 12px;
+  padding: 6px 12px 10px;
 }
 .composer {
-  margin: 0;
+  border: 1px solid #dedfe8;
+  border-radius: 22px;
+  padding: 10px 9px 6px;
+  background: #fff;
+  box-shadow: 0 3px 16px #282d4610;
 }
-.composer textarea {
-  border: 0;
-  background: none;
+.composer:focus-within {
+  border-color: #8885be;
+}
+.composer-field {
+  position: relative;
+  margin: 0 6px 4px;
+}
+.composer-field span,
+.composer-field textarea {
+  display: block;
   width: 100%;
+  padding: 2px 0;
+  font: inherit;
+  line-height: 24px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.composer-field span {
+  visibility: hidden;
+  max-height: min(148px, 26vh);
+  overflow: hidden;
+}
+.composer-field textarea {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
   resize: none;
-  padding: 3px;
+  color: #242438;
+  caret-color: #5653ac;
 }
-.composer .row > div {
-  min-width: 0;
+.composer-field textarea::placeholder { color: #777985; }
+.composer-toolbar {
   display: flex;
+  align-items: center;
+  gap: 4px;
 }
-.composer button {
+.composer-toolbar button { display: grid; place-items: center; }
+.composer-add, .composer-send {
+  flex: 0 0 44px;
+  height: 44px;
+  padding: 0;
+}
+.composer-add span, .composer-send span {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  line-height: 1;
+}
+.composer-add span {
+  width: 32px;
+  height: 32px;
+  background: #f3f3f8;
+  color: #515363;
+  font-size: 23px;
+}
+.composer-toolbar .composer-model {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 6px;
+  font-size: 14px;
+  color: #505364;
+}
+.composer-model span, .composer-attachment {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.composer-model i {
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  flex: none;
+}
+.composer-send, .composer-stop { margin-left: auto; }
+.composer-send span {
+  width: 35px;
+  height: 35px;
+  font-size: 23px;
+  background: #5653ac;
+  color: white;
+}
+.composer-send:disabled { opacity: 1; }
+.composer-send:disabled span { background: #edeef4; color: #878998; }
+.composer-stop, .composer-attachment {
+  border-radius: 16px;
+  background: #f0effa;
+  font-size: 14px;
+  color: #474485;
+}
+.composer-attachment { max-width: 100%; }
 .page fieldset {
   border: 0;
   padding: 0;
@@ -242,13 +326,63 @@ input[type='checkbox'] {
 .sheet .row {
   overflow-wrap: anywhere;
 }
-.filepick {
-  padding: 13px;
+.file-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
 }
-.filepick input {
-  display: block;
-  max-width: 100%;
+.file-action {
+  position: relative;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) 12px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px;
+  border-radius: 16px;
+  background: #f6f6fa;
+  text-align: left;
 }
+.file-action:active { background: #eeeeF6; }
+.file-action:focus-within { outline: 2px solid #8885be; }
+.file-action input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.file-action b, .file-action small { display: block; }
+.file-action small { margin-top: 2px; font-size: 13px; }
+.file-icon {
+  display: grid;
+  place-items: center;
+  height: 40px;
+  background: #e8e6fa;
+  border-radius: 12px;
+  color: #59539e;
+}
+.file-icon.folder { color: #446979; background: #e1edf0; }
+.file-icon svg { width: 21px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.file-action i {
+  width: 7px;
+  height: 7px;
+  border: solid #868796;
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+.file-empty { color: #696c7a; text-align: center; padding: 16px; }
+.workspace-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid #eeeef4;
+}
+.workspace-file button { flex: none; color: #5653ac; }
 .alert {
   position: absolute;
   bottom: 12px;

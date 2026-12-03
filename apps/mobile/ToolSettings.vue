@@ -40,8 +40,11 @@ function edit(kind, item) {
     enabled: item?.enabled ?? (kind === 'mcp' || !current.value),
   }
 }
+defineExpose({ back })
 function back() {
-  if (form.value) form.value = null
+  if (saving.value) return
+  if (form.value && confirming.value) confirming.value = false
+  else if (form.value) form.value = null
   else emit('back')
 }
 async function probe(url) {

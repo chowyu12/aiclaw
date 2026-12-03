@@ -1,7 +1,9 @@
 <script setup>
-import { onMounted, ref, computed, watch, nextTick } from 'vue'
+import { onMounted, onUnmounted, ref, computed, watch, nextTick } from 'vue'
+import MessageMarkdown from './MessageMarkdown.vue'
 import ToolSettings from './ToolSettings.vue'
 import ChannelEditor from './ChannelEditor.vue'
+import { onBackButtonPress } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { start, rpc, send } from './kernel.js'
 
@@ -91,6 +93,31 @@ function toolConfig() {
     approvalPolicy: approval.value ? 'always' : 'on-write',
   }
 }
+const settingsView = ref(null)
+function androidBack() {
+  if (error.value) {
+    error.value = ''
+    return
+  }
+  if (approvals.value.length) return
+  if (panel.value) {
+    panel.value = panel.value === 'files' ? 'tools' : ''
+    return
+  }
+  if (settingsView.value) settingsView.value.back()
+  else if (page.value === 'settings') navigate('chat')
+}
+
+let backListener
+onMounted(() => {
+  if (/Android/i.test(navigator.userAgent)) {
+    backListener = onBackButtonPress(androidBack)
+    backListener.catch(e => { error.value = String(e.message || e) })
+  }
+})
+onUnmounted(() => {
+  backListener?.then(listener => listener.unregister()).catch(console.error)
+})
 function navigate(to) {
   page.value = to
   panel.value = ''
@@ -285,6 +312,7 @@ async function submit() {
 async function importFile(e) {
   const f = e.target.files?.[0]
   if (!f) return
+  e.target.value = ''
   if (f.size > 8 * 1024 * 1024) throw Error('文件大小上限为 8 MiB')
   const encoded = await new Promise((resolve, reject) => {
     const reader = new FileReader()
@@ -295,7 +323,6 @@ async function importFile(e) {
   await invoke('import_file', { name: f.name, encoded })
   attachment.value = f.name
   panel.value = ''
-  e.target.value = ''
 }
 async function answer(f, approved) {
   await send({ id: f.id, result: { approved, scope: 'once' } })
@@ -305,6 +332,7 @@ async function answer(f, approved) {
 <template>
   <div class="shell">
     <ToolSettings
+      ref="settingsView"
       v-if="page === 'network'"
       :engines="engines"
       :servers="remoteServers"
@@ -313,6 +341,7 @@ async function answer(f, approved) {
       @back="navigate('settings')"
     />
     <ChannelEditor
+      ref="settingsView"
       v-else-if="page === 'channel'"
       :channel="editing"
       @back="navigate('settings')"
@@ -416,34 +445,30 @@ async function answer(f, approved) {
             <summary>{{ i.toolName || '思考过程' }}</summary>
             {{ i.text || i.toolResult || i.summary }}
           </details>
+          <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :text="i.text || ''" />
           <div v-else>{{ i.text }}</div>
         </article>
       </section>
       <footer>
         <div class="composer">
-          <button v-if="attachment" @click="attachment = ''">
-            ▤　{{ attachment }} ×</button
-          ><textarea
-            v-model="draft"
-            rows="2"
-            placeholder="发消息或交给 Agent 一项任务"
-            aria-label="消息"
-          ></textarea>
-          <div class="row">
-            <div>
-              <button
-                class="icon"
-                aria-label="附件与文件"
-                @click="panel = 'tools'"
-              >
-                ⊕</button
-              ><button :disabled="active || busy" @click="openModels">
-                {{ chosen?.name || '选择模型' }} ⌄
-              </button>
-            </div>
+          <button v-if="attachment" class="composer-attachment" :aria-label="'移除附件 '+attachment" @click="attachment = ''">
+            {{ attachment }} ×
+          </button>
+          <div class="composer-field">
+            <span aria-hidden="true">{{ draft + ' ' }}</span>
+            <textarea v-model="draft" rows="1" placeholder="给 AIClaw 发消息…" aria-label="消息"></textarea>
+          </div>
+          <div class="composer-toolbar">
+            <button class="composer-add" aria-label="附件与文件" @click="panel = 'tools'">
+              <span aria-hidden="true">+</span>
+            </button>
+            <button class="composer-model" :disabled="active || busy" @click="openModels">
+              <span>{{ chosen?.name || '选择模型' }}</span>
+              <i aria-hidden="true"></i>
+            </button>
             <button
               v-if="active"
-              class="solid"
+              class="composer-stop"
               @click="
                 action(() => rpc('turn/interrupt', { sessionId: current }))
               "
@@ -451,14 +476,14 @@ async function answer(f, approved) {
               停止</button
             ><button
               v-else
-              class="solid"
+              class="composer-send"
               aria-label="发送"
               :disabled="
                 busy || !ready || !chosen || (!draft.trim() && !attachment)
               "
               @click="action(submit)"
             >
-              ↑
+              <span aria-hidden="true">↑</span>
             </button>
           </div>
         </div>
@@ -506,25 +531,32 @@ async function answer(f, approved) {
           </div>
           <button @click="navigate('settings')">管理模型渠道 ›</button>
         </template>
-        <template v-if="panel === 'tools'"
-          ><label class="filepick"
-            >▤　导入文件<input
-              type="file"
+        <div v-if="panel === 'tools'" class="file-actions">
+          <label class="file-action">
+            <span class="file-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
+            </span>
+            <span><b>导入文件</b><small>文本或 Office 文档 · 最大 8 MiB</small></span>
+            <i aria-hidden="true"></i>
+            <input type="file" aria-label="导入文件" :disabled="busy"
               accept="text/*,.md,.json,.csv,.docx,.xlsx,.pptx"
-              @change="(e) => action(() => importFile(e))" /></label
-          ><button @click="action(openFiles)">
-            查看工作区文件 ›
-          </button></template
-        >
-        <template v-if="panel === 'files'"
-          ><p v-if="!files.length">工作区暂无文件</p>
-          <div class="row" v-for="f in files" :key="f">
-            {{ f
-            }}<button @click="action(() => invoke('export_file', { name: f }))">
-              另存为
-            </button>
-          </div></template
-        >
+              @change="(e) => action(() => importFile(e))" />
+          </label>
+          <button class="file-action" :disabled="busy" @click="action(openFiles)">
+            <span class="file-icon folder" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M3 8V6a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8Z"/></svg>
+            </span>
+            <span><b>工作区文件</b><small>查看文件或另存到设备</small></span>
+            <i aria-hidden="true"></i>
+          </button>
+        </div>
+        <template v-if="panel === 'files'">
+          <p v-if="!files.length" class="file-empty">工作区暂无文件</p>
+          <div class="workspace-file" v-for="f in files" :key="f">
+            <span>{{ f }}</span>
+            <button :disabled="busy" @click="action(() => invoke('export_file', { name: f }))">另存为</button>
+          </div>
+        </template>
       </aside>
     </div>
     <div v-if="approvals.length" class="veil">
