@@ -102,7 +102,7 @@ window.__TAURI_INTERNALS__ = {
     if(command==='plugin:device-permissions|minimize'){ minimizeCalls++; return }
     if(command==='plugin:opener|open_url'){ openedLinks.push(args.url); return }
     if(command==='latest_release_tag'){ if(nativeTag)return nativeTag; throw Error('发布页连接失败') }
-    if(command==='open_release_page'){openedRelease=true;return}
+    if(command==='open_release_page'){assert.equal(args.tag,'v999.0.0');assert.equal(args.backup,false);openedRelease=true;return}
     if(command==='plugin:device-permissions|dictate'){dictations++;return {text:'语音草稿'}}
     if(command==='workspace_files') return ['notes.md']
     if(command==='import_file'){

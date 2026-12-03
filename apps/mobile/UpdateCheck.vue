@@ -7,6 +7,7 @@ import { version } from './package.json'
 const checking = ref(false)
 const message = ref('')
 const available = ref(false)
+const releaseTag = ref('')
 let request
 onUnmounted(() => request?.abort())
 
@@ -41,6 +42,7 @@ async function check() {
       }
     }
     const latest = normalizeVersion(tag)
+    releaseTag.value = 'v'+latest
     available.value = isNewer(latest, version)
     message.value = available.value ? '发现新版本 v' + latest : '当前已是最新版本'
   } catch (error) {
@@ -50,8 +52,8 @@ async function check() {
     checking.value = false
   }
 }
-async function openRelease() {
-  try { await invoke('open_release_page') }
+async function openRelease(backup=false) {
+  try { await invoke('open_release_page',{tag:releaseTag.value,backup}) }
   catch { message.value = '未能打开发布页，请重试' }
 }
 </script>
@@ -63,6 +65,7 @@ async function openRelease() {
       <button class="accent" :disabled="checking" @click="check">{{ checking ? '检查中…' : '检查更新' }}</button>
     </div>
     <p v-if="message" role="status">{{ message }}</p>
-    <button v-if="available" class="solid" @click="openRelease">前往下载</button>
+    <button v-if="available" class="solid" @click="openRelease(false)">前往下载</button>
+    <button v-if="available" @click="openRelease(true)">GitHub 备用下载</button>
   </div>
 </template>

@@ -8,7 +8,7 @@ AIClaw 的 Go Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上�
 
 ## 手机本机 Agent
 
-Android 和 iPhone 客户端把 Go 内核嵌入 App。会话和模型设置保存在手机上，手机直接请求配置的 HTTPS 模型服务，电脑关机也能使用。从 [Releases](https://github.com/chowyu12/aiclaw/releases) 下载 ARM64 APK 或未签名 iPhone IPA。iPhone 需要为设备签名后安装。
+Android 和 iPhone 客户端把 Go 内核嵌入 App。会话和模型设置保存在手机上，手机直接请求配置的 HTTPS 模型服务，电脑关机也能使用。从 [Releases](https://github.com/chowyu12/aiclaw/releases) 下载 ARM64 APK 或未签名 iPhone IPA。iPhone 需要为设备签名后安装。 手机和桌面客户端检查更新时优先从 [aiclaw.homes 官网](https://aiclaw.homes/) 获取版本和安装包，官网不可用时回退到 GitHub Releases。
 
 打开「设置 → 模型渠道 → 添加」，填写渠道名称、兼容 OpenAI 的 HTTPS 服务地址和 Key，连接后从自动拉取的列表中勾选模型。可设置新对话的默认模型，也可在输入框旁切换当前会话的模型。在「＋」里可以拍照或从相册选图，每条消息最多 4 张。可以同时附上多份 PDF、Office 文档、文本或压缩包，每个文件最大 25 MiB。Agent 可以按页、工作表或压缩包成员读取原件，恢复对话后仍可继续提问。扫描 PDF 需要另外识别。通过聊天界面审批工具操作、停止任务和恢复历史会话。执行时请保持 App 在前台。手机版工具支持文本编辑、Office 文件、目录搜索和本机时间；电脑操作由桌面端提供。
 

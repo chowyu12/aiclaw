@@ -11,11 +11,8 @@ static inline void deliver(frame_callback cb, char* p) { cb(p); }
 import "C"
 
 import (
-	"fmt"
-	"net/http"
-	"strings"
+	"runtime"
 	"sync"
-	"time"
 	"unsafe"
 
 	"github.com/chowyu12/aiclaw/tools/claw-agent/mobile"
@@ -64,21 +61,21 @@ func MobileSend(frame *C.char) *C.char {
 
 //export MobileReleaseTag
 func MobileReleaseTag(tag **C.char) *C.char {
-	const prefix = "/chowyu12/aiclaw/releases/tag/"
-	client := http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Head("https://github.com/chowyu12/aiclaw/releases/latest")
+	value, err := mobile.LatestReleaseTag()
 	if err != nil {
 		return C.CString(err.Error())
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-		return C.CString(fmt.Sprintf("发布页 HTTP %d", resp.StatusCode))
+	*tag = C.CString(value)
+	return nil
+}
+
+//export MobileReleaseURL
+func MobileReleaseURL(tag *C.char, backup C.int, url **C.char) *C.char {
+	value, err := mobile.ReleaseDownloadURL(C.GoString(tag), runtime.GOOS, backup != 0)
+	if err != nil {
+		return C.CString(err.Error())
 	}
-	location, err := resp.Location()
-	if err != nil || location.Scheme != "https" || location.Host != "github.com" || !strings.HasPrefix(location.Path, prefix) {
-		return C.CString("发布页未返回有效的版本地址")
-	}
-	*tag = C.CString(strings.TrimPrefix(location.Path, prefix))
+	*url = C.CString(value)
 	return nil
 }
 

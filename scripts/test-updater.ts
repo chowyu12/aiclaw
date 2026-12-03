@@ -35,6 +35,7 @@ beforeEach(() => {
   files = new Map([[installerName, installerBytes], ["SHA256SUMS.txt", `${digest}  ./${installerName}\n`]]);
   globalThis.fetch = async (input) => {
     const url = String(input);
+    if (url.endsWith("/downloads/latest.json")) return new Response("mirror offline", {status:503});
     if (url.endsWith("/releases/latest")) return Response.json({ tag_name: latest, assets: [...files.keys()].map(name => ({ name, browser_download_url: `https://example.test/${name}` })) });
     const value = files.get(url.split("/").at(-1)!);
     return value === undefined ? new Response("Not found", { status: 404 }) : new Response(value, { headers: { "content-length": String(Buffer.byteLength(value)) } });
@@ -119,7 +120,7 @@ test("macOS foreground install joins background download and duplicate installs 
   let requests = 0, release!: () => void, receiving!: () => void;
   const ready = new Promise<void>(resolve => { receiving = resolve; });
   globalThis.fetch = async (input, options) => {
-    if (String(input).endsWith("/releases/latest")) return fetchFixture(input, options);
+    if (/\/(?:releases\/latest|downloads\/latest\.json)$/.test(String(input))) return fetchFixture(input, options);
     requests++;
     return new Response(new ReadableStream({ start(controller) {
       release = () => { controller.enqueue(new TextEncoder().encode("zip fixture")); controller.close(); };
@@ -153,7 +154,7 @@ test("stalled response headers time out and a later attempt can succeed", async 
   const started = new Promise<void>(resolve => { waiting = resolve; });
   let signal: AbortSignal | null | undefined;
   globalThis.fetch = async (input, options) => {
-    if (String(input).endsWith("/releases/latest")) return fetchFixture(input, options);
+    if (/\/(?:releases\/latest|downloads\/latest\.json)$/.test(String(input))) return fetchFixture(input, options);
     signal = options?.signal;
     return new Promise((_resolve, reject) => {
       signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
@@ -184,7 +185,7 @@ test("a mid-stream stall aborts, while unknown-length downloads still report rec
   let receiving!: () => void;
   const started = new Promise<void>(resolve => { receiving = resolve; });
   globalThis.fetch = async (input, options) => {
-    if (String(input).endsWith("/releases/latest")) return fetchFixture(input, options);
+    if (/\/(?:releases\/latest|downloads\/latest\.json)$/.test(String(input))) return fetchFixture(input, options);
     return new Response(new ReadableStream({ start(controller) {
       controller.enqueue(new TextEncoder().encode("first chunk"));
       options!.signal!.addEventListener("abort", () => controller.error(options!.signal!.reason), { once: true });
@@ -210,7 +211,7 @@ test("a short download is rejected before replacement or application exit", asyn
   Object.defineProperty(process, "platform", { value: "darwin" });
   files = new Map([[macName, "fixture"]]);
   const fetchFixture = globalThis.fetch;
-  globalThis.fetch = async (input, options) => String(input).endsWith("/releases/latest") ? fetchFixture(input, options)
+  globalThis.fetch = async (input, options) => /\/(?:releases\/latest|downloads\/latest\.json)$/.test(String(input)) ? fetchFixture(input, options)
     : new Response("partial", { headers: { "content-length": "100" } });
   assert.equal((await new Updater().install()).started, false);
   assert.equal(replacements, 0);
@@ -265,4 +266,23 @@ test("macOS replacement preserves the previous application across installation f
       } finally { await rm(root, { recursive: true, force: true }); }
     });
   }
+});
+
+
+test("official mirror is preferred and a corrupt package is retried from the same GitHub tag", async () => {
+  const root = "https://aiclaw.homes/downloads";
+  const requests:string[] = [];
+  globalThis.fetch = async input => {
+    const url = String(input); requests.push(url);
+    if (url === root + "/latest.json") return Response.json({tag_name:latest, assets:[...files.entries()].map(([name, bytes]) => ({
+      name, browser_download_url:root + "/" + latest + "/" + name, digest:"sha256:" + createHash("sha256").update(bytes).digest("hex")
+    }))});
+    const name = url.split("/").at(-1)!;
+    return new Response(url.startsWith(root) && name === installerName ? "corrupt" : files.get(name));
+  };
+  assert.equal((await new Updater().install()).started, true);
+  assert.equal(requests[0],root + "/latest.json");
+  assert.ok(requests.includes("https://github.com/chowyu12/aiclaw/releases/download/"+latest+"/"+installerName));
+  assert.deepEqual(await readFile(opened[0]!), installerBytes);
+  await rm(dirname(opened[0]!), {recursive:true,force:true});
 });

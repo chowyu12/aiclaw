@@ -13,6 +13,11 @@ extern "C" {
     ) -> *mut c_char;
     fn MobileSend(frame: *const c_char) -> *mut c_char;
     fn MobileStop();
+    fn MobileReleaseURL(
+        tag: *const c_char,
+        backup: libc::c_int,
+        url: *mut *mut c_char,
+    ) -> *mut c_char;
     fn MobileReleaseTag(tag: *mut *mut c_char) -> *mut c_char;
 }
 
@@ -271,14 +276,23 @@ async fn latest_release_tag() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn open_release_page(app: AppHandle) -> Result<(), String> {
+async fn open_release_page(app: AppHandle, tag: String, backup: bool) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
+    let url = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let tag = CString::new(tag).map_err(|e| e.to_string())?;
+        let mut url = std::ptr::null_mut();
+        result(unsafe { MobileReleaseURL(tag.as_ptr(), i32::from(backup), &mut url) })?;
+        let value = unsafe { CStr::from_ptr(url) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { libc::free(url.cast()) };
+        Ok(value)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     app.opener()
-        .open_url(
-            "https://github.com/chowyu12/aiclaw/releases/latest",
-            None::<&str>,
-        )
-        .map_err(|error| error.to_string())
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::mobile_entry_point]

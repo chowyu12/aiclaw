@@ -25,6 +25,15 @@ import { isNewer, normalizeVersion } from "./version.js";
 const REPO = "chowyu12/aiclaw";
 const LATEST_RELEASE = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
+const MIRROR = "https://aiclaw.homes/downloads";
+type Release = {tag_name?: string; assets?: {name?: string; browser_download_url?: string; digest?: string}[]};
+
+async function releaseMetadata(url: string): Promise<Release> {
+  const response = await fetch(url, {signal: AbortSignal.timeout(8000), headers: { Accept:"application/json", "Cache-Control":"no-cache" }});
+  if (!response.ok) throw Error("HTTP " + response.status);
+  return await response.json() as Release;
+}
+
 type Progress = (received: number, total: number, phase?: UpdatePhase) => void;
 
 export interface UpdateStatus {
@@ -66,6 +75,7 @@ export class Updater {
   private prepared = { tag: "", path: "" };
   /** 最近一次查到的各资源下载地址，按文件名。 */
   private assets = new Map<string, string>();
+  private mirrorAssets = new Map<string, {fallback:string; digest:string}>();
   private downloads = new Map<string, { promise: Promise<string>; listeners: Set<Progress>; received: number; total: number }>();
   private installing: Promise<{ started: boolean; detail: string }> | undefined;
 
@@ -78,23 +88,24 @@ export class Updater {
     const canInstall = true;
     let installLabel = process.platform === "darwin" ? tr("升级并重启") : tr("下载新版本");
     try {
-      const response = await fetch(LATEST_RELEASE, {
-        signal: AbortSignal.timeout(10_000),
-        headers: { Accept: "application/vnd.github+json", "Cache-Control": "no-cache" },
-      });
-      if (!response.ok) {
-        return { current, latest: "", hasUpdate: false, canInstall, installLabel, error: `HTTP ${response.status}` };
+      let release: Release;
+      const mirrored = new Map<string, {fallback:string; digest:string}>();
+      try {
+        release = await releaseMetadata(MIRROR + "/latest.json");
+        if (!/^v\d+\.\d+\.\d+$/.test(release.tag_name ?? "") || !release.assets?.length) throw Error("Invalid release manifest");
+        for (const asset of release.assets) {
+          if (!asset.name || !/^[a-zA-Z0-9._-]+$/.test(asset.name) ||
+              asset.browser_download_url !== MIRROR + "/" + release.tag_name + "/" + asset.name ||
+              !/^sha256:[a-f0-9]{64}$/.test(asset.digest || "")) throw Error("Invalid mirror asset");
+          mirrored.set(asset.name, {fallback: RELEASES_PAGE + "/download/" + release.tag_name + "/" + asset.name, digest: asset.digest!.slice(7)});
+        }
+      } catch {
+        mirrored.clear();
+        release = await releaseMetadata(LATEST_RELEASE);
       }
-      const release = (await response.json()) as {
-        tag_name?: string;
-        assets?: { name?: string; browser_download_url?: string }[];
-      };
       const latest = normalizeVersion(release.tag_name ?? "");
-      this.assets = new Map(
-        (release.assets ?? [])
-          .filter((asset) => asset.name && asset.browser_download_url)
-          .map((asset) => [asset.name!, asset.browser_download_url!]),
-      );
+      this.mirrorAssets = mirrored;
+      this.assets = new Map((release.assets ?? []).filter(a => a.name && a.browser_download_url).map(a => [a.name!, a.browser_download_url!]));
       if (process.platform === "win32" && this.assets.has(this.windowsInstallerName(latest))) {
         installLabel = tr("下载安装更新");
       }
@@ -171,6 +182,17 @@ export class Updater {
   private async downloadFile(file: string, onProgress: Progress, directory?: string): Promise<string> {
     const url = this.assets.get(file);
     if (!url) throw new Error(tr("最新版本里没有 {file}", { file }));
+    const mirror = this.mirrorAssets.get(file);
+    try { return await this.downloadFrom(file, url, onProgress, directory, mirror?.digest); }
+    catch (error) {
+      if (!mirror) throw error;
+      this.log("Retrying download from GitHub: " + file);
+      return this.downloadFrom(file, mirror.fallback, onProgress, directory, mirror.digest);
+    }
+  }
+
+  private async downloadFrom(file:string, url:string, onProgress:Progress, directory?:string, digest?:string):Promise<string> {
+    const hash = digest ? createHash("sha256") : undefined;
     const folder = directory ?? await mkdtemp(join(tmpdir(), "aiclaw-download-"));
     const target = join(folder, file);
     const controller = new AbortController();
@@ -194,10 +216,12 @@ export class Updater {
           const { done, value } = await reader.read();
           if (done) break;
           clearTimeout(idle); idle = setTimeout(stall, 30_000);
+          hash?.update(value);
           await output.writeFile(value);
           received += value.length;
           onProgress(received, total, "downloading");
         }
+        if (hash && hash.digest("hex") !== digest) throw Error("SHA256 mismatch");
         if (!received || (total > 0 && received !== total)) throw new Error(tr("下载文件不完整，请重新下载。"));
       } finally { await output.close(); }
       this.log(`Downloaded ${file}: ${received} bytes`);
