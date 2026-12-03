@@ -13,6 +13,9 @@ const sessions = ref([]),
   providers = ref([]),
   items = ref([]),
   approvals = ref([])
+const visibleItems = computed(() => items.value.filter(i =>
+  !(i.kind === 'notice' && i.phase === 'save') && (i.text || i.toolName || i.images?.length)
+))
 const current = ref(''),
   active = ref(false),
   busy = ref(false),
@@ -333,6 +336,7 @@ async function startTurn(text, images) {
       sessionId: current.value,
       text,
       images,
+      utcOffsetMinutes: -new Date().getTimezoneOffset(),
       requestId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
         n.toString(16).padStart(2, '0'),
       ).join(''),
@@ -469,7 +473,7 @@ async function answer(f, approved) {
           </button>
         </div>
         <article
-          v-for="i in items.filter((i) => i.text || i.toolName || i.images?.length)"
+          v-for="i in visibleItems"
           :key="i.id"
           :class="{ mine: i.kind === 'userMessage' }"
         >

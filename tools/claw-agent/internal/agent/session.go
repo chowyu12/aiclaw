@@ -929,10 +929,6 @@ func buildSystemPrompt(
 	// 本地运行事实放最前面：模型不知道自己在谁的机器上、能碰哪个目录，
 	// 就容易提出它其实做不到的操作。
 	builder.WriteString("You are running on the user's own computer and can read and write files and run commands directly.\n")
-	// 当前时间写进提示词。模型只知道自己训练到什么时候，「最近三十期」「上个月」
-	// 这类要求会算错，而且错得很自信、没有任何报错。这一行管住大多数情况；
-	// 跨午夜或隔天再打开的会话由 current_time 工具兜住。
-	fmt.Fprintf(&builder, "Current time: %s.\n", tools.DescribeNow(time.Now()))
 	// 回复用什么语言：这份提示词是中文写的，不说的话模型容易被它带着一律用中文回答，
 	// 而界面是英文的用户多半用英文提问、也想看英文。
 	builder.WriteString(replyLanguage(config.Locale))

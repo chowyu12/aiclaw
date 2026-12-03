@@ -947,6 +947,8 @@ type SessionStartResult struct {
 }
 
 type TurnStartParams struct {
+	// Minutes east of UTC on the sending device. Nil uses the kernel time zone.
+	UTCOffsetMinutes *int `json:"utcOffsetMinutes,omitempty"`
 	// queue waits for a new turn; steer interrupts the current sampling/tool batch.
 	// Empty retains the legacy steering behavior for existing clients.
 	Mode      string `json:"mode,omitempty"`

@@ -36,7 +36,17 @@ const fixture = createServer(async (req, res) => {
     res.setHeader('Content-Type','application/json')
     res.end(JSON.stringify({jsonrpc:'2.0',id:body.id,result:results[body.method]}));return
   }
+  const deviceDate = new Date(Date.now() + 345 * 60000).toISOString().slice(0,10)
+  assert.ok(body.messages.some(m=>m.role==='system' && m.content.includes('Current time on the device: '+deviceDate) && m.content.includes('UTC+05:45')))
   if(raw.includes('Exercise network tools')){
+    const clock = body.messages.find(m=>m.role==='tool' && m.content.includes('UTC+05:45'))
+    if (!clock) {
+      res.setHeader('Content-Type','text/event-stream')
+      const delta = {tool_calls:[{index:0,id:'call_clock',type:'function',function:{name:'current_time',arguments:'{}'}}]}
+      res.end('data: '+JSON.stringify({choices:[{finish_reason:'tool_calls',delta}]})+'\n\ndata: [DONE]\n\n')
+      return
+    }
+    assert.ok(clock.content.includes(deviceDate))
     const defs=body.tools.map(t=>t.function.name)
     assert.ok(defs.includes('web_search'))
     const remote=defs.find(name=>name.endsWith('lookup'))
@@ -65,6 +75,7 @@ const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-ag
 ], {stdio:['pipe','pipe','inherit']})
 const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:'https://tauri.localhost'})
 const { window } = dom
+window.Date.prototype.getTimezoneOffset = () => -345
 Object.defineProperty(window.navigator, 'userAgent', {value:'Android WebView'})
 window.URL.createObjectURL=()=> 'blob:fixture'
 window.URL.revokeObjectURL=()=>{}
@@ -271,6 +282,7 @@ try {
   assert.equal(doc.querySelector('section').textContent.split('Verified mobile reply').length,4)
   assert.ok(sawImage,'photo bytes should reach the model')
   function checkMarkdown() {
+    assert.ok(!doc.querySelector("section").textContent.includes("保存会话"))
     assert.ok(doc.querySelector('.chat-photo')?.src.endsWith(pixel))
     const step=doc.querySelector('.reasoning-step')
     assert.ok(step && !step.open)

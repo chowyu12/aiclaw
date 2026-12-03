@@ -36,6 +36,7 @@ func (s *Session) RunReservedTurn(ctx context.Context, turnID, text string, emit
 
 // RunRequest associates the user event with a stable client submission identity.
 func (s *Session) RunRequest(ctx context.Context, turnID string, input protocol.TurnStartParams, emitter Emitter) {
+	ctx = tools.WithDeviceUTCOffset(ctx, input.UTCOffsetMinutes)
 	s.RunTurn(context.WithValue(ctx, inputRequestKey{}, input.RequestID), turnID, input.Text, input.Images, input.AudioPaths, emitter, input.References...)
 }
 
@@ -811,6 +812,9 @@ func (s *Session) callModel(
 
 	selection, _ := ctx.Value(turnSkillPromptsKey{}).(*turnSkillPrompts)
 	messages := selection.include(s.audioMessages(model))
+	if len(messages) > 0 && messages[0].Role == llm.RoleSystem {
+		messages[0].Content += "\nCurrent time on the device: " + tools.DescribeNow(tools.DeviceNow(ctx)) + ". Use this clock for today and relative dates, including weather searches. Before mentioning the current date or time, use this value or call current_time. Dates in earlier messages or search results may be stale.\n"
+	}
 	response, err := client.Stream(ctx, llm.Request{
 		Model:               model.Model,
 		Messages:            messages,
