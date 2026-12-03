@@ -20,13 +20,15 @@ app.whenReady().then(() => {
   // 各尺寸切一份，两个容器格式共用。缩放交给 Electron，比自己插值稳。
   const png = (size) => image.resize({ width: size, height: size, quality: "best" }).toPNG();
   // 小尺寸那两段要的是原始像素（见 buildIcns 里 ic04/ic05 的说明）。
+  const mac = insetImage(image, 1024, 824);
+  fs.writeFileSync(path.join(ASSETS, "icon-mac.png"), mac.toPNG());
   const bitmap = (size) => {
-    const scaled = image.resize({ width: size, height: size, quality: "best" });
+    const scaled = mac.resize({ width: size, height: size, quality: "best" });
     return { size, data: scaled.toBitmap() };
   };
 
   const icns = path.join(ASSETS, "icon.icns");
-  fs.writeFileSync(icns, buildIcns(png, bitmap));
+  fs.writeFileSync(icns, buildIcns(size => mac.resize({ width: size, height: size, quality: "best" }).toPNG(), bitmap));
   const ico = path.join(ASSETS, "icon.ico");
   fs.writeFileSync(ico, buildIco(png));
 
@@ -46,20 +48,22 @@ app.whenReady().then(() => {
   app.exit(0);
 });
 
+function insetImage(image, size, tile) {
+  const inset = (size - tile) / 2;
+  const pixels = image.resize({ width: tile, height: tile, quality: "best" }).toBitmap();
+  const padded = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < tile; y++) {
+    pixels.copy(padded, ((y + inset) * size + inset) * 4, y * tile * 4, (y + 1) * tile * 4);
+  }
+  return nativeImage.createFromBitmap(padded, { width: size, height: size });
+}
+
 // Android masks a 108 dp adaptive layer. Keep the mark inside its central
 // 72 dp viewport. Other platforms use the full tile and their own corner mask.
 function buildMobileIcons(source, image) {
   const staging = fs.mkdtempSync(path.join(tmpdir(), "aiclaw-icons-"));
   try {
-    const size = 432;
-    const tile = 288;
-    const inset = (size - tile) / 2;
-    const pixels = image.resize({ width: tile, height: tile, quality: "best" }).toBitmap();
-    const padded = Buffer.alloc(size * size * 4);
-    for (let y = 0; y < tile; y++) {
-      pixels.copy(padded, ((y + inset) * size + inset) * 4, y * tile * 4, (y + 1) * tile * 4);
-    }
-    const fg = nativeImage.createFromBitmap(padded, { width: size, height: size });
+    const fg = insetImage(image, 432, 288);
     fs.writeFileSync(path.join(staging, "foreground.png"), fg.toPNG());
     const manifest = path.join(staging, "manifest.json");
     fs.writeFileSync(manifest, JSON.stringify({ default: source, android_fg: "foreground.png" }));

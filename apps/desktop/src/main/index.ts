@@ -51,7 +51,7 @@ if (process.platform === "win32") app.setAppUserModelId("com.github.chowyu12.aic
  * 打包之后系统用的是 app bundle 里的图标（由打包配置指定），这段主要管开发
  * 期运行；两边都设不冲突。文件丢了就跳过——图标不该成为启不起来的理由。
  */
-const iconPath = join(here, "../../assets/icon.png");
+const iconPath = join(here, "../../assets", process.platform === "darwin" ? "icon-mac.png" : "icon.png");
 
 function applyAppIcon(): void {
   if (!existsSync(iconPath)) return;
