@@ -4,6 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import app.tauri.annotation.InvokeArg
 import android.speech.RecognizerIntent
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
@@ -16,8 +19,58 @@ import app.tauri.plugin.JSObject
 import app.tauri.PermissionState
 import app.tauri.plugin.Plugin
 
+@InvokeArg
+class SpeechArgs { lateinit var text: String }
+
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")])
 class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity) {
+    private var voice: TextToSpeech? = null
+    private var speaking: Invoke? = null
+
+    private fun finishSpeech(call: Invoke, error: String? = null) {
+        if (speaking !== call) return
+        speaking = null
+        voice?.stop()
+        voice?.shutdown()
+        voice = null
+        if (error == null) call.resolve() else call.reject(error)
+    }
+
+    @Command
+    fun silence(invoke: Invoke) {
+        activity.runOnUiThread {
+            speaking?.let { finishSpeech(it) }
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun speak(invoke: Invoke) {
+        val text = invoke.parseArgs(SpeechArgs::class.java).text
+        activity.runOnUiThread {
+            speaking?.let { finishSpeech(it) }
+            speaking = invoke
+            voice = TextToSpeech(activity.applicationContext) { status ->
+                activity.runOnUiThread {
+                    if (speaking === invoke) {
+                        val engine = voice
+                        if (status != TextToSpeech.SUCCESS || engine == null) {
+                            finishSpeech(invoke, "系统朗读引擎不可用")
+                        } else {
+                            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                override fun onStart(id: String?) {}
+                                override fun onDone(id: String?) { activity.runOnUiThread { finishSpeech(invoke) } }
+                                override fun onError(id: String?) { activity.runOnUiThread { finishSpeech(invoke, "朗读失败") } }
+                            })
+                            if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply") == TextToSpeech.ERROR)
+                                finishSpeech(invoke, "无法开始朗读")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Command
     fun minimize(invoke: Invoke) {
         activity.runOnUiThread {

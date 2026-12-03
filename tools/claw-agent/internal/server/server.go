@@ -59,12 +59,14 @@ type Options struct {
 	AppDB string
 	// ModelsOnly opens the shared model store without starting desktop plugins or channels.
 	ModelsOnly bool
+	Mobile     bool
 	// ProtectedPaths 是宿主追加的敏感路径，给通道会话用（桌面会话由宿主按会话传）。
 	ProtectedPaths []string
 	Logf           func(format string, args ...any)
 }
 
 type Server struct {
+	mobileConfigMu sync.Mutex
 	lifecycleMu    sync.Mutex
 	lifecycleEpoch map[string]uint64
 	closing        bool
@@ -248,6 +250,17 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 
 func (s *Server) dispatch(ctx context.Context, f frame) {
 	switch f.Method {
+	case "mobile/mail/list", "mobile/mail/save", "mobile/mail/select", "mobile/mail/delete", "mobile/mail/test":
+		if !s.options.Mobile {
+			s.writeError(f.ID, codeInvalidParams, "mobile runtime required")
+			return
+		}
+		result, err := s.mobileMail(ctx, f)
+		if err != nil {
+			s.writeError(f.ID, codeInvalidParams, err.Error())
+			return
+		}
+		s.writeResult(f.ID, result)
 	case "diagnostics/network":
 		s.handleNetworkDiagnostics(ctx, f)
 	case "session/work", "session/context", "session/fork", "session/recover", "session/queueEdit", "goal/set", "goal/update", "changes/list", "changes/undo":
@@ -545,6 +558,9 @@ func (s *Server) sessionOptions(id string) []agent.Option {
 	if s.search != nil {
 		options = append(options, agent.WithWebSearch(s.searchTool))
 	}
+	if s.options.Mobile {
+		options = append(options, agent.WithMailbox(s.mobileMailbox()))
+	}
 	if s.plugins != nil {
 		options = append(options, agent.WithMailbox(s.plugins.EmailAccount))
 	}
@@ -556,6 +572,14 @@ func (s *Server) handleSessionStart(ctx context.Context, f frame) {
 	if err := json.Unmarshal(f.Params, &params); err != nil {
 		s.writeError(f.ID, codeInvalidParams, "invalid params")
 		return
+	}
+	if s.options.Mobile {
+		state, err := s.loadMobileMail(ctx)
+		if err != nil {
+			s.writeError(f.ID, codeInternal, err.Error())
+			return
+		}
+		params.MailboxAddress = state.Selected
 	}
 	id := fmt.Sprintf("s_%d", time.Now().UnixNano())
 	started := time.Now()
@@ -603,6 +627,14 @@ func (s *Server) handleSessionResume(ctx context.Context, f frame) {
 	if err := json.Unmarshal(f.Params, &params); err != nil {
 		s.writeError(f.ID, codeInvalidParams, "invalid params")
 		return
+	}
+	if s.options.Mobile && params.Refresh != nil {
+		state, err := s.loadMobileMail(ctx)
+		if err != nil {
+			s.writeError(f.ID, codeInternal, err.Error())
+			return
+		}
+		params.Refresh.MailboxAddress = state.Selected
 	}
 	if strings.HasPrefix(params.SessionID, channelSessionPrefix) {
 		refresh, err := s.channelSessionRefresh(ctx, params.SessionID, params.Refresh)

@@ -1,11 +1,11 @@
 {
   "productName": "AIClaw",
-  "version": "3.14.8",
+  "version": "3.15.0",
   "identifier": "com.aiclaw.mobile",
   "build": {"frontendDist": "../dist", "beforeBuildCommand": "npm run build"},
   "app": {
     "windows": [{"label":"main","title":"AIClaw"}],
-    "security": {"csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost https://api.github.com/repos/chowyu12/aiclaw/releases/latest; frame-src https: http:; img-src 'self' data: https: http:"}
+    "security": {"csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; media-src 'self' data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost https://api.github.com/repos/chowyu12/aiclaw/releases/latest; frame-src https: http:; img-src 'self' data: https: http:"}
   },
   "bundle": {"active":true}
 }

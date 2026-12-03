@@ -85,6 +85,7 @@ window.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,'+pixel
 Object.defineProperty(window.navigator,'geolocation',{value:{getCurrentPosition(success, failure){locations++;if (locations===1) return failure({code:1});success({coords:{latitude:31.2,longitude:121.5}})}}})
 const openedLinks = []
 let minimizeCalls = 0
+let nativeTag = ''
 let openedRelease = false
 let pressBack, receive
 const callbacks = []
@@ -100,6 +101,7 @@ window.__TAURI_INTERNALS__ = {
     }
     if(command==='plugin:device-permissions|minimize'){ minimizeCalls++; return }
     if(command==='plugin:opener|open_url'){ openedLinks.push(args.url); return }
+    if(command==='latest_release_tag'){ if(nativeTag)return nativeTag; throw Error('发布页连接失败') }
     if(command==='open_release_page'){openedRelease=true;return}
     if(command==='plugin:device-permissions|dictate'){dictations++;return {text:'语音草稿'}}
     if(command==='workspace_files') return ['notes.md']
@@ -140,8 +142,8 @@ async function until(condition){
 function input(el, value){ el.value=value; el.dispatchEvent(new window.Event('input',{bubbles:true})) }
 try {
   const base='apps/mobile/dist/assets'
-  const bundle=(await readdir(base)).find(file=>file.endsWith('.js'))
-  window.eval(await readFile(join(base,bundle),'utf8'))
+  const bundle=(await readdir(base)).find(file=>/^index-.+\.js$/.test(file))
+  window.eval((await readFile(join(base,bundle),'utf8')).replaceAll('import.meta.url', JSON.stringify('https://tauri.localhost/assets/'+bundle)))
   const button=text=>[...doc.querySelectorAll('button')].find(b=>b.textContent.trim()===text)
   await until(()=>button('添加模型渠道')&&!button('添加模型渠道').disabled)
   button('添加模型渠道').click()
@@ -236,7 +238,8 @@ try {
   updateTag=''
   button('检查更新').click()
   await until(()=>doc.body.textContent.includes('暂时无法检查更新'))
-  updateTag='v999.0.0'
+  assert.ok(doc.body.textContent.includes('发布页连接失败') && doc.body.textContent.includes('offline'))
+  nativeTag='v999.0.0'
   button('检查更新').click()
   await until(()=>doc.body.textContent.includes('发现新版本 v999.0.0'))
   button('前往下载').click()

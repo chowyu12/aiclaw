@@ -1,6 +1,10 @@
 <script setup>
 import { onMounted, onUnmounted, ref, computed, watch, nextTick } from 'vue'
 import MessageMarkdown from './MessageMarkdown.vue'
+import GeneratedMedia from './GeneratedMedia.vue'
+import AgentPreferences from './AgentPreferences.vue'
+import { readAttachment, bindDocuments } from './documents.js'
+import { stopReading, readAloud } from './speech.js'
 import { preparePhoto } from './photo.js'
 import UpdateCheck from './UpdateCheck.vue'
 import ToolSettings from './ToolSettings.vue'
@@ -26,7 +30,7 @@ const draft = ref(''),
   panel = ref(''),
   editing = ref(null)
 const files = ref([]),
-  attachment = ref(''),
+  attachments = ref([]),
   selected = ref(''),
   scroller = ref(null)
 const modelId = (p, m) => JSON.stringify([p, m.split('#')[0]])
@@ -39,6 +43,8 @@ const choices = computed(() =>
         provider: p.id,
         name: m.split('#')[0],
         channel: p.name,
+        vision: p.modelRoutes?.[m.split('#')[0]]?.capabilities?.vision,
+        seesImages: (m.split('#')[1]||'').split(',').includes('vision'),
       })),
     ),
 )
@@ -90,6 +96,13 @@ function toolConfig() {
     enabledBuiltins.push('web_search')
   return {
     enabledBuiltins,
+    roles: Object.fromEntries(Object.entries(prefs.value.roles).flatMap(([role,key])=>{
+      const m=choices.value.find(entry=>entry.key===key)
+      return m ? [[role,{providerId:m.provider,model:m.name}]] : []
+    })),
+    modelSeesImages: !!(chosen.value?.seesImages || chosen.value?.vision==='supported'),
+    skillDirs:prefs.value.skills.filter(s=>s.enabled).map(s=>s.dir),
+    enableAttachments:true,enableEmail:true,codeMode:prefs.value.codeMode,
     mcpServers: Object.fromEntries(
       remoteServers.value
         .filter((s) => s.enabled)
@@ -99,11 +112,35 @@ function toolConfig() {
   }
 }
 const settingsView = ref(null)
-const photo = ref('')
+const photos = ref([])
+const prefs = ref(JSON.parse(localStorage.getItem('mobile-agent-prefs') || '{"skills":[],"roles":{},"codeMode":false}'))
+function savePrefs(value) {
+  localStorage.setItem('mobile-agent-prefs',JSON.stringify(value))
+  prefs.value=value
+}
+const reading=ref(false)
+let playTicket=0
+function silence() {
+  playTicket++
+  if(reading.value) Promise.resolve(stopReading()).catch(e=>{error.value=String(e)})
+  reading.value=false
+}
+async function speakReply() {
+  if(reading.value){silence();return}
+  const nodes=scroller.value?.querySelectorAll('.message-markdown')
+  const node=nodes?.[nodes.length-1]
+  const text=(node?.innerText || node?.textContent)?.trim()
+  if(!text)return
+  const ticket=++playTicket
+  reading.value=true
+  try {await readAloud(text)} catch(e){if(ticket===playTicket)error.value=String(e.message||e)}
+  finally{if(ticket===playTicket)reading.value=false}
+}
 function appendDraft(text) {
   if (text) draft.value = [draft.value.trimEnd(), text].filter(Boolean).join('\n')
 }
 async function dictate() {
+  silence()
   const result = await invoke('plugin:device-permissions|dictate')
   appendDraft(result.text)
   panel.value = ''
@@ -119,10 +156,14 @@ async function sendLocation() {
   panel.value = ''
 }
 async function capturePhoto(e) {
-  const file = e.target.files?.[0]
+  const files = Array.from(e.target.files || [])
   e.target.value = ''
-  if (!file) return
-  photo.value = await preparePhoto(file)
+  if (!files.length) return
+  if (files.length + photos.value.length > 4) throw Error('每条消息最多附 4 张图片')
+  const next = [...photos.value]
+  for (const file of files) next.push(await preparePhoto(file))
+  if(next.reduce((n,image)=>n+Math.floor(image.replace(/=+$/,'').length*3/4),0)>8*1024*1024)throw Error('图片总大小超过 8 MiB，请减少图片')
+  photos.value = next
   panel.value = ''
 }
 const preview = ref(null)
@@ -156,6 +197,7 @@ onMounted(() => {
   }
 })
 onUnmounted(() => {
+  silence()
   backListener?.then(listener => listener.unregister()).catch(console.error)
 })
 function navigate(to) {
@@ -240,7 +282,9 @@ function event(f) {
     return
   }
   if (f.id != null) {
-    if (f.method === 'approval/request') approvals.value.push(f)
+    if (f.method === 'attachment/request') {
+      readAttachment(p).then(result => send({id:f.id,result}), e => send({id:f.id,error:{code:-32602,message:String(e.message||e)}})).catch(e=>{error.value=String(e)})
+    } else if (f.method === 'approval/request') approvals.value.push(f)
     else
       send({
         id: f.id,
@@ -268,9 +312,10 @@ function event(f) {
   }
 }
 async function select(id) {
+  silence()
   panel.value = ''
-  attachment.value = ''
-  photo.value = ''
+  attachments.value = []
+  photos.value = []
   draft.value = ''
   if (!id) {
     current.value = ''
@@ -311,17 +356,21 @@ onMounted(() =>
 async function submit() {
   const text = [
     draft.value.trim(),
-    attachment.value ? '附件：' + attachment.value : '',
+    ...attachments.value.map(a=>'附件：'+a.name),
   ]
     .filter(Boolean)
     .join('\n')
-  if (!text && !photo.value) return
-  await startTurn(text, photo.value ? [photo.value] : undefined)
+  if (!text && !photos.value.length) return
+  await startTurn(text, photos.value, attachments.value)
   draft.value = ''
-  attachment.value = ''
-  photo.value = ''
+  attachments.value = []
+  photos.value = []
 }
-async function startTurn(text, images) {
+async function startTurn(text, images, documents=[]) {
+  silence()
+  if(images?.length && chosen.value?.vision==='unsupported' && !toolConfig().roles.vision) {
+    throw Error('当前模型无法识图，请切换视觉模型或在设置中指定图片理解模型')
+  }
   if (!current.value) {
     const p = chosen.value
     if (!p) throw Error('请先配置模型')
@@ -339,12 +388,14 @@ async function startTurn(text, images) {
       refresh: toolConfig(),
     })
   }
+  await bindDocuments(current.value,documents)
   active.value = true
   try {
     await rpc('turn/start', {
       sessionId: current.value,
       text,
       images,
+      audioPaths:documents.filter(a=>/^(audio\/)/.test(a.file.type)).map(a=>paths.workspace+'/'+a.name),
       utcOffsetMinutes: -new Date().getTimezoneOffset(),
       requestId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
         n.toString(16).padStart(2, '0'),
@@ -357,18 +408,21 @@ async function startTurn(text, images) {
   }
 }
 async function importFile(e) {
-  const f = e.target.files?.[0]
-  if (!f) return
-  e.target.value = ''
-  if (f.size > 8 * 1024 * 1024) throw Error('文件大小上限为 8 MiB')
-  const encoded = await new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result).split(',')[1])
-    reader.onerror = () => reject(reader.error)
-    reader.readAsDataURL(f)
-  })
-  await invoke('import_file', { name: f.name, encoded })
-  attachment.value = f.name
+  const files=Array.from(e.target.files||[])
+  e.target.value=''
+  if(files.length+attachments.value.length>32) throw Error('每次最多添加 32 个附件')
+  for(const f of files){
+    if(!f.size||f.size>25*1024*1024) throw Error('文件应在 1 字节至 25 MiB 之间')
+    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')
+    const reader=new FileReader()
+    const encoded=await new Promise((resolve,reject)=>{
+      reader.onload=()=>resolve(String(reader.result).split(',')[1])
+      reader.onerror=()=>reject(reader.error)
+      reader.readAsDataURL(f)
+    })
+    const name=await invoke('import_file',{name:f.name,encoded}) || f.name
+    attachments.value.push({id,file:f,name})
+  }
   panel.value = ''
 }
 async function answer(f, approved) {
@@ -394,6 +448,7 @@ async function answer(f, approved) {
       @back="navigate('settings')"
       @saved="saved"
     />
+    <AgentPreferences v-else-if="page==='agent'" ref="settingsView" :choices="choices" :settings="prefs" @back="navigate('settings')" @update="savePrefs"/>
     <template v-else-if="page === 'settings'"
       ><header>
         <button @click="navigate('chat')">‹ 对话</button><b>设置</b><i />
@@ -448,7 +503,7 @@ async function answer(f, approved) {
           >
         </button>
         <small>本机 Agent</small>
-        <div class="row group">运行位置 <b>当前设备</b></div>
+        <button class="row group wide" @click="navigate('agent')">多模态、邮箱与技能 <small>当前设备 ›</small></button>
         <UpdateCheck />
       </div></template
     >
@@ -505,14 +560,13 @@ async function answer(f, approved) {
           </details>
           <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :text="i.text || ''" @preview="preview = $event" />
           <div v-else>{{ i.text }}</div>
+          <GeneratedMedia v-for="path in (i.artifacts||[]).filter(p=>/^generated\/.+\.(png|jpe?g|webp|mp3|wav)$/i.test(p))" :name="path" :key="path" @preview="preview=$event"/>
         </article>
       </section>
       <footer>
         <div class="composer">
-          <button v-if="photo" class="composer-attachment" aria-label="移除照片" @click="photo=''"><img class="photo-thumb" :src="'data:image/png;base64,'+photo" alt="" /> 照片 ×</button>
-          <button v-if="attachment" class="composer-attachment" :aria-label="'移除附件 '+attachment" @click="attachment = ''">
-            {{ attachment }} ×
-          </button>
+          <button v-for="(photo,index) in photos" :key="index" class="composer-attachment" aria-label="移除照片" @click="photos.splice(index,1)"><img class="photo-thumb" :src="'data:image/png;base64,'+photo" alt=""> 照片 ×</button>
+          <button v-for="a in attachments" :key="a.id" class="composer-attachment" @click="attachments.splice(attachments.indexOf(a),1)">{{ a.file.name }} ×</button>
           <div class="composer-field">
             <span aria-hidden="true">{{ draft + ' ' }}</span>
             <textarea v-model="draft" rows="1" placeholder="给 AIClaw 发消息…" aria-label="消息"></textarea>
@@ -524,6 +578,9 @@ async function answer(f, approved) {
             <button class="composer-model" :disabled="active || busy" @click="openModels">
               <span>{{ chosen?.name || '选择模型' }}</span>
               <i aria-hidden="true"></i>
+            </button>
+            <button class="voice-play" :aria-label="reading?'停止朗读':'朗读最新回复'" :aria-pressed="reading" :disabled="active||!items.some(i=>i.kind==='agentMessage' && i.text)" @click="speakReply">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4m4-8v12m4-15v18m4-15v12m4-8v4"/></svg>
             </button>
             <button
               v-if="active"
@@ -538,7 +595,7 @@ async function answer(f, approved) {
               class="composer-send"
               aria-label="发送"
               :disabled="
-                busy || !ready || !chosen || (!draft.trim() && !attachment && !photo)
+                busy || !ready || !chosen || (!draft.trim() && !attachments.length && !photos.length)
               "
               @click="action(submit)"
             >
@@ -595,10 +652,10 @@ async function answer(f, approved) {
             <span class="file-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
             </span>
-            <span><b>导入文件</b><small>文本或 Office 文档 · 最大 8 MiB</small><small>「最近」为空时，从侧栏打开下载目录</small></span>
+            <span><b>导入文件</b><small>文档、音频或压缩包 · 每个最大 25 MiB</small><small>「最近」为空时，从侧栏打开下载目录</small></span>
             <i aria-hidden="true"></i>
             <input type="file" aria-label="导入文件" :disabled="busy"
-              accept="text/*,.md,.json,.csv,.docx,.xlsx,.pptx"
+              multiple accept="text/*,audio/*,.md,.json,.csv,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.7z,.rar,.tar,.gz,.tgz"
               @change="(e) => action(() => importFile(e))" />
           </label>
           <label class="file-action">
@@ -606,6 +663,8 @@ async function answer(f, approved) {
             <span><b>拍照</b><small>拍摄后可预览，再发送给支持图片的模型</small></span><i aria-hidden="true"></i>
             <input type="file" accept="image/*" capture="environment" aria-label="拍照" :disabled="busy || active" @change="e => action(() => capturePhoto(e))" />
           </label>
+          <label class="file-action"><span class="file-icon" aria-hidden="true">▧</span><span><b>从相册选择</b><small>最多 4 张，可一起提问</small></span>
+            <input type="file" multiple accept="image/*" aria-label="从相册选择" :disabled="busy||active" @change="e=>action(()=>capturePhoto(e))"></label>
           <button class="file-action" :disabled="busy" @click="action(openFiles)">
             <span class="file-icon folder" aria-hidden="true">
               <svg viewBox="0 0 24 24"><path d="M3 8V6a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8Z"/></svg>

@@ -53,7 +53,7 @@ func OpenWithCache(dataDir, cacheDir, version string, receiver Receiver) (*Kerne
 		return nil, err
 	}
 	srv, err := server.New(server.Options{
-		Version: version, DataHome: dataDir, AppDB: filepath.Join(dataDir, "aiclaw.db"), ModelsOnly: true,
+		Version: version, DataHome: dataDir, AppDB: filepath.Join(dataDir, "aiclaw.db"), ModelsOnly: true, Mobile: true,
 		ScratchRoot: scratchRoot, ProtectedPaths: []string{dataDir},
 	}, output{receiver})
 	if err != nil {

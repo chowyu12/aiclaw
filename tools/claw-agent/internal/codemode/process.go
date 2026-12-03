@@ -64,6 +64,11 @@ func frameScanner(reader io.Reader) *bufio.Scanner {
 
 // SelfWorkerCommand uses the same shipped binary; no separately downloaded runtime is needed.
 func SelfWorkerCommand() []string {
+	// Mobile embeds the kernel as a library. The application executable cannot
+	// be relaunched as a CLI worker; use the embedded Goja runtime.
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
+		return nil
+	}
 	path, err := os.Executable()
 	if err != nil || strings.HasSuffix(path, ".test") {
 		return nil

@@ -433,3 +433,8 @@ pre {
 .chat-preview header { position: static; display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; }
 .chat-preview iframe, .chat-preview > img { flex: 1; width: 100%; min-height: 0; border: 0; object-fit: contain; }
 .chat-preview button { padding: 10px 16px; }
+
+.voice-play { display:grid; place-items:center; padding:8px; color:#4b49a1; background:#f1f0fa; border-radius:50%; min-width:40px; height:40px; }
+.voice-play svg { width:22px; height:22px; stroke:currentColor; stroke-width:2; fill:none; stroke-linecap:round; }
+.voice-play[aria-pressed=true] { background:#514da4; color:white; }
+.voice-play:disabled { opacity:.5; }

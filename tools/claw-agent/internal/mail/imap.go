@@ -639,3 +639,21 @@ func humanSize(size uint32) string {
 	}
 	return i18n.D("{bytes} 字节", "bytes", size)
 }
+
+// TestConnections reports inbound and outbound login results independently.
+// The SMTP probe authenticates without sending a message.
+func TestConnections(ctx context.Context, account Account) map[string]string {
+	result := map[string]string{"imap": "正常", "smtp": "正常"}
+	c, err := connect(ctx, &account)
+	if err == nil {
+		err = c.selectFolder("INBOX", true)
+		c.close()
+	}
+	if err != nil {
+		result["imap"] = err.Error()
+	}
+	if err := testSMTP(ctx, &account); err != nil {
+		result["smtp"] = err.Error()
+	}
+	return result
+}

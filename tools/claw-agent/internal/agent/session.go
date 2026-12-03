@@ -211,6 +211,7 @@ func refreshOf(config protocol.SessionStartParams) protocol.SessionRefresh {
 		EnableComputerUse: config.EnableComputerUse,
 		EnableBrowser:     config.EnableBrowser,
 		EnableEmail:       config.EnableEmail,
+		MailboxAddress:    config.MailboxAddress,
 		EnableSchedule:    config.EnableSchedule,
 		EnableAppConfig:   config.EnableAppConfig,
 		EnableAttachments: config.EnableAttachments,
@@ -1518,6 +1519,7 @@ func Load(
 		config.EnableComputerUse = refresh.EnableComputerUse
 		config.EnableBrowser = refresh.EnableBrowser
 		config.EnableEmail = refresh.EnableEmail
+		config.MailboxAddress = refresh.MailboxAddress
 		config.EnableSchedule = refresh.EnableSchedule
 		config.EnableAppConfig = refresh.EnableAppConfig
 		config.EnableAttachments = refresh.EnableAttachments

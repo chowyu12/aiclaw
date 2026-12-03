@@ -803,7 +803,8 @@ type SessionStartParams struct {
 	 * 是否挂上邮件工具（列信、读信、发信、回信）。宿主按设置传（默认开）；内核在
 	 * 没配邮箱时把它当成关，所以模型看不到一组永远报「没配置」的工具。
 	 */
-	EnableEmail bool `json:"enableEmail,omitempty"`
+	EnableEmail    bool   `json:"enableEmail,omitempty"`
+	MailboxAddress string `json:"mailboxAddress,omitempty"`
 	/** 是否挂上定时任务工具（建、列、删）。只给用户自己的会话。 */
 	EnableSchedule    bool `json:"enableSchedule,omitempty"`
 	EnableAppConfig   bool `json:"enableAppConfig,omitempty"`
@@ -862,6 +863,7 @@ type SessionRefresh struct {
 	EnableComputerUse bool                       `json:"enableComputerUse"`
 	EnableBrowser     bool                       `json:"enableBrowser,omitempty"`
 	EnableEmail       bool                       `json:"enableEmail,omitempty"`
+	MailboxAddress    string                     `json:"mailboxAddress,omitempty"`
 	EnableSchedule    bool                       `json:"enableSchedule,omitempty"`
 	EnableAppConfig   bool                       `json:"enableAppConfig,omitempty"`
 	EnableAttachments bool                       `json:"enableAttachments,omitempty"`

@@ -288,7 +288,7 @@ func (s *Session) describeImages(ctx context.Context, images [][]byte) string {
 // 文件名带时间戳：同一个会话里连出三张图，用 image.png 会互相覆盖，而用户
 // 往往要的正是那三张的对比。
 func saveGenerated(env *tools.Env, kind, ext string, data []byte) (string, error) {
-	name := fmt.Sprintf("%s/%s-%s.%s", generatedDir, kind, time.Now().Format("20060102-150405"), ext)
+	name := fmt.Sprintf("%s/%s-%s.%s", generatedDir, kind, time.Now().Format("20060102-150405.000000000"), ext)
 	path, _, err := env.ResolveWrite(name)
 	if err != nil {
 		return "", err

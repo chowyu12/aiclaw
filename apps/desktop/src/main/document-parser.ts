@@ -1,14 +1,12 @@
 /** Local, text-only extraction. Archives live solely in 7-Zip's WASM filesystem. */
 import SevenZipImport, { type SevenZipModuleFactory } from "7z-wasm";
 import { DOMParser } from "@xmldom/xmldom";
-import { definePDFJSModule, getDocumentProxy } from "unpdf";
 import { read as readWorkbook, utils as spreadsheet } from "xlsx";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
 import { parseDoc } from "@jose.espana/docstream/dist/parsers/legacy/doc.js";
 import { parsePpt } from "@jose.espana/docstream/dist/parsers/legacy/ppt.js";
 import { astToMarkdown } from "@jose.espana/docstream/dist/utils/markdownUtils.js";
 import type { OfficeParserConfig } from "@jose.espana/docstream";
+import { openPdf, archiveOptions } from "./document-platform.js";
 import { posix } from "node:path";
 import { ARCHIVE_EXTENSIONS, DOCUMENT_EXTENSIONS, TEXT_EXTENSIONS, attachmentExtension, limitAttachmentText, MAX_ARCHIVE_ENTRIES, MAX_DOCUMENT_BYTES, MAX_EXTRACTED_BYTES, type ParsedAttachment, type AttachmentReadQuery, type AttachmentSection } from "../shared/attachment-files.js";
 
@@ -20,6 +18,7 @@ type Budget = { bytes: number; entries: number };
 async function unpack(data: Uint8Array, name: string, budget: Budget): Promise<Map<string, Uint8Array>> {
   let output = "";
   const zip = await SevenZip({
+    ...archiveOptions,
     print: line => { output += line + "\n"; if (output.length > 1024 * 1024) throw Error("Archive listing is too large"); },
     printErr: () => {}, stdin: () => null as unknown as number,
   });
@@ -173,17 +172,11 @@ async function office(data: Uint8Array, ext: string, budget: Budget, query?: Att
   });
 }
 
-let pdfEngine: Promise<void> | undefined;
+
 async function document(data: Uint8Array, ext: string, budget: Budget, query?: AttachmentReadQuery): Promise<Section[]> {
   if (ext !== "pdf") return office(data, ext, budget, query);
   if (Buffer.from(data.subarray(0, 1024)).indexOf("%PDF-") < 0) throw Error("Invalid PDF file");
-  // Use the Node reader with local CMaps. The serverless default cannot load
-  // file:// CMap URLs and can misclassify selectable CJK text as a scan.
-  pdfEngine ??= definePDFJSModule(() => import("pdfjs-dist/legacy/build/pdf.mjs"));
-  await pdfEngine;
-  const root = dirname(createRequire(import.meta.filename).resolve("pdfjs-dist/package.json"));
-  const pdfOptions = { useSystemFonts: false, disableFontFace: true, stopAtErrors: true, isEvalSupported: false, useWasm: false, cMapUrl: join(root, "cmaps") + "/", cMapPacked: true, standardFontDataUrl: join(root, "standard_fonts") + "/", verbosity: 0 };
-  const pdf = await getDocumentProxy(new Uint8Array(data), pdfOptions);
+  const pdf = await openPdf(data);
   try {
     const descriptors = Array.from({ length: pdf.numPages }, (_, i) => section(i + 1, "page", `Page ${i + 1}`, ""));
     if (query?.mode === "index") return descriptors;

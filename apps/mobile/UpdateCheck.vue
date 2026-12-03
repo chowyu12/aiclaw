@@ -16,20 +16,35 @@ async function check() {
   available.value = false
   message.value = ''
   request = new AbortController()
-  const timer = setTimeout(() => request.abort(), 12000)
+  const controller = request
+  let timer
   try {
-    const response = await fetch('https://api.github.com/repos/chowyu12/aiclaw/releases/latest', {
-      signal: request.signal, cache: 'no-store', credentials: 'omit',
-    })
-    if (!response.ok) throw new Error('HTTP ' + response.status)
-    const release = await response.json()
-    if (release.draft || release.prerelease || !/^v?\d+\.\d+\.\d+$/.test(release.tag_name))
-      throw new Error('版本信息无效')
-    const latest = normalizeVersion(release.tag_name)
+    let tag
+    try {
+      tag = await invoke('latest_release_tag')
+      if (!/^v?\d+\.\d+\.\d+$/.test(tag)) throw Error('发布页版本信息无效')
+    } catch (nativeError) {
+      if (controller.signal.aborted) return
+      timer = setTimeout(() => controller.abort(), 8000)
+      try {
+        const response = await fetch('https://api.github.com/repos/chowyu12/aiclaw/releases/latest', {
+          signal: controller.signal, credentials: 'omit',
+        })
+        if (!response.ok) throw Error('HTTP ' + response.status)
+        const release = await response.json()
+        if (release.draft || release.prerelease || !/^v?\d+\.\d+\.\d+$/.test(release.tag_name))
+          throw Error('版本信息无效')
+        tag = release.tag_name
+      } catch (apiError) {
+        throw Error('发布页：' + String(nativeError) + '；备用接口：' +
+          (controller.signal.aborted ? '请求超时' : apiError.message || String(apiError)))
+      }
+    }
+    const latest = normalizeVersion(tag)
     available.value = isNewer(latest, version)
     message.value = available.value ? '发现新版本 v' + latest : '当前已是最新版本'
   } catch (error) {
-    message.value = '暂时无法检查更新，请稍后重试'
+    message.value = '暂时无法检查更新。' + error.message
   } finally {
     clearTimeout(timer)
     checking.value = false
