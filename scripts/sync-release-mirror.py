@@ -46,8 +46,10 @@ def manifest(release):
                 or not isinstance(asset["size"], int) or asset["size"] <= 0):
             raise ValueError("Invalid release asset: " + name)
         path = "/" + tag + "/" + name
-        assets.append(dict(name=name, size=asset["size"], digest=asset["digest"],
-                           browser_download_url=SITE + path, oss_download_url=ORIGIN + path))
+        entry = dict(name=name, size=asset["size"], digest=asset["digest"], browser_download_url=SITE + path)
+        if not name.endswith((".apk", ".ipa")):
+            entry["oss_download_url"] = ORIGIN + path
+        assets.append(entry)
     names = {a["name"] for a in assets}
     if not expected.issubset(names) or len(names) != len(assets):
         raise ValueError("Release files missing or duplicated")
@@ -73,7 +75,7 @@ def update_index(path, manifest):
     for asset in manifest["assets"]:
         upstream = "https://github.com/chowyu12/aiclaw/releases/download/" + tag + "/" + asset["name"]
         for url in (upstream, asset["browser_download_url"]):
-            updated = updated.replace(url, asset["oss_download_url"])
+            updated = updated.replace(url, asset.get("oss_download_url", asset["browser_download_url"]))
     if updated != html:
         atomic_write(path, updated)
 
@@ -112,21 +114,30 @@ def upload(release, directory):
     auth = oss2.AuthV4(os.environ["OSS_ACCESS_KEY_ID"], os.environ["OSS_ACCESS_KEY_SECRET"])
     bucket = oss2.Bucket(auth, ENDPOINT, BUCKET, region=REGION)
 
-    def put(name, source, md5, size, content_type):
+    def put(name, source, md5, size, content_type, download_url):
         key = "releases/" + tag + "/" + name
         headers = {"Content-MD5": base64.b64encode(md5.digest()).decode(),
                    "Content-Type": content_type, "x-oss-forbid-overwrite": "true"}
-        try:
-            bucket.put_object(key, source, headers=headers)
-        except oss2.exceptions.ServerError as err:
-            if err.status != 409 or err.code != "FileAlreadyExists":
-                raise
         def check(headers):
             if (headers.get("ETag", "").strip('"').lower() != md5.hexdigest()
                     or headers.get("Content-Length") != str(size)):
                 raise ValueError("OSS content differs from release: " + name)
 
-        request = Request(ORIGIN + "/" + tag + "/" + name, method="HEAD")
+        request = Request(download_url, method="HEAD")
+        if download_url.startswith(ORIGIN + "/"):
+            try:
+                with urlopen(request, timeout=30) as response:
+                    check(response.headers)
+                    return
+            except HTTPError as err:
+                if err.code not in (403, 404):
+                    raise
+                err.close()
+        try:
+            bucket.put_object(key, source, headers=headers)
+        except oss2.exceptions.ServerError as err:
+            if err.status != 409 or err.code != "FileAlreadyExists":
+                raise
         try:
             with urlopen(request, timeout=30) as response:
                 check(response.headers)
@@ -152,12 +163,14 @@ def upload(release, directory):
             if path.stat().st_size != asset["size"] or "sha256:" + sha.hexdigest() != asset["digest"]:
                 raise ValueError("Local package differs from GitHub Release: " + name)
             inp.seek(0)
-            put(name, inp, md5, asset["size"], "application/octet-stream")
+            put(name, inp, md5, asset["size"], "application/octet-stream",
+                asset.get("oss_download_url", asset["browser_download_url"]))
         print("Verified", name, flush=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(upload_asset, result["assets"]))
     data = json.dumps(result, sort_keys=True).encode()
-    put("manifest.json", data, hashlib.md5(data), len(data), "application/json")
+    put("manifest.json", data, hashlib.md5(data), len(data), "application/json",
+        ORIGIN + "/" + tag + "/manifest.json")
 
 
 if __name__ == "__main__":

@@ -327,7 +327,7 @@ Pushing a `v*` tag triggers GitHub Actions:
    file replacement, uninstallation and user-data retention,
 3. creating the Release with desktop and standalone CLI ZIPs, the Windows Setup.exe, and SHA256SUMS. The tag annotation becomes the release notes.
 
-The **Publish release to zhouyimo.cn** job verifies the final files against the GitHub asset digests and uploads them to the Shanghai OSS bucket under `goaiclaw/releases/<tag>/`. The website refreshes its update manifest only after all packages are publicly readable and verified. This workflow also accepts an existing stable tag for a retry. Configure `AICLAW_OSS_ACCESS_KEY_ID` and `AICLAW_OSS_ACCESS_KEY_SECRET` as repository secrets with access limited to the release prefix.
+The **Publish release to zhouyimo.cn** job verifies the final files against the GitHub asset digests and uploads them to the Shanghai OSS bucket under `goaiclaw/releases/<tag>/`. The website refreshes its update manifest only after all packages are publicly readable and verified. Desktop and CLI downloads go directly to OSS. The website streams APK and IPA downloads from the regional OSS internal endpoint without storing the installers. This workflow also accepts an existing stable tag for a retry. Configure `AICLAW_OSS_ACCESS_KEY_ID` and `AICLAW_OSS_ACCESS_KEY_SECRET` as repository secrets with access limited to the release prefix.
 
 To build the installer locally, run `make package-win` followed by `npm run package:win-installer`.
 Use Windows for native installation acceptance checks.

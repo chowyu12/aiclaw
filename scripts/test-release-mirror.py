@@ -39,10 +39,15 @@ class MirrorTest(unittest.TestCase):
 
         readable = set()
         def head(req, timeout):
-            key = req.full_url.split(".com/")[1]
+            if req.full_url.startswith(m["SITE"] + "/"):
+                self.assertTrue(req.full_url.endswith((".apk", ".ipa")))
+                key = "releases/" + req.full_url[len(m["SITE"]) + 1:]
+            else:
+                self.assertFalse(req.full_url.endswith((".apk", ".ipa")))
+                key = req.full_url.split(".com/")[1]
             if key not in readable:
                 raise HTTPError(req.full_url, 403, "private", {}, None)
-            data = stored[req.full_url.split(".com/")[1]]
+            data = stored[key]
             response = MagicMock()
             response.__enter__.return_value.headers = {"ETag": hashlib.md5(data).hexdigest(), "Content-Length": str(len(data))}
             return response
@@ -63,7 +68,12 @@ class MirrorTest(unittest.TestCase):
             m["upload"](raw, Path(tmp))
             self.assertEqual(readable, set(stored))
             self.assertEqual(list(stored)[-1], "releases/v3.15.3/manifest.json")
+            with patch.object(bucket, "put_object", wraps=put) as repeated:
+                m["upload"](raw, Path(tmp))
+                self.assertEqual({c[0][0].split("/")[-1] for c in repeated.call_args_list},
+                                 {"AIClaw-android-arm64.apk", "AIClaw-ios-arm64-unsigned.ipa"})
             stored.clear()
+            readable.clear()
             (Path(tmp) / "SHA256SUMS.txt").write_bytes(b"y")
             with self.assertRaises(ValueError):
                 m["upload"](raw, Path(tmp))
