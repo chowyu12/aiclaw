@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Upload immutable release packages to OSS, or refresh the website's small manifest."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
@@ -14,7 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 API = "https://api.github.com/repos/chowyu12/aiclaw/releases"
-SITE = "https://aiclaw.homes/downloads"
+SITE = "https://zhouyimo.cn/downloads"
 BUCKET = "goaiclaw"
 REGION = "cn-shanghai"
 ENDPOINT = "https://oss-cn-shanghai.aliyuncs.com"
@@ -140,7 +141,7 @@ def upload(release, directory):
         with urlopen(request, timeout=30) as response:
             check(response.headers)
 
-    for asset in result["assets"]:
+    def upload_asset(asset):
         name = asset["name"]
         path = directory / name
         md5, sha = hashlib.md5(), hashlib.sha256()
@@ -153,6 +154,8 @@ def upload(release, directory):
             inp.seek(0)
             put(name, inp, md5, asset["size"], "application/octet-stream")
         print("Verified", name, flush=True)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(upload_asset, result["assets"]))
     data = json.dumps(result, sort_keys=True).encode()
     put("manifest.json", data, hashlib.md5(data), len(data), "application/json")
 

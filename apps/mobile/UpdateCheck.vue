@@ -30,7 +30,7 @@ async function check() {
       if (controller.signal.aborted) return
       timer = setTimeout(() => controller.abort(), 8000)
       try {
-        const response = await fetch('https://aiclaw.homes/downloads/latest.json', {
+        const response = await fetch('https://zhouyimo.cn/downloads/latest.json', {
           signal: controller.signal, credentials: 'omit', cache: 'no-cache',
         })
         if (!response.ok) throw Error('HTTP ' + response.status)

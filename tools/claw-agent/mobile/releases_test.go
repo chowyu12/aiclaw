@@ -20,7 +20,7 @@ func TestOfficialUpdateSourceAndFallback(t *testing.T) {
 		hits++
 		response := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), ContentLength: 128}
 		switch req.URL.Host {
-		case "aiclaw.homes":
+		case "zhouyimo.cn":
 			if !healthy {
 				response.StatusCode = 404
 			} else if req.Method == http.MethodGet {

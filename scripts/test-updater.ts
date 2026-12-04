@@ -270,7 +270,7 @@ test("macOS replacement preserves the previous application across installation f
 
 
 test("desktop version checks use only the official manifest for both current and newer versions", async () => {
-  const root = "https://aiclaw.homes/downloads";
+  const root = "https://zhouyimo.cn/downloads";
   for (const tag of ["v3.7.14", "v3.7.15"]) {
     const requests: string[] = [];
     const name = "AIClaw-" + tag + "-win-x64-setup.exe";
@@ -290,7 +290,7 @@ test("desktop version checks use only the official manifest for both current and
 });
 
 test("the official manifest can direct a verified download to the Shanghai release bucket", async () => {
-  const root = "https://aiclaw.homes/downloads";
+  const root = "https://zhouyimo.cn/downloads";
   const oss = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases";
   const requests: string[] = [];
   globalThis.fetch = async input => {
@@ -313,7 +313,7 @@ test("the official manifest can direct a verified download to the Shanghai relea
 });
 
 test("official mirror is preferred and a corrupt package is retried from the same GitHub tag", async () => {
-  const root = "https://aiclaw.homes/downloads";
+  const root = "https://zhouyimo.cn/downloads";
   const requests:string[] = [];
   globalThis.fetch = async input => {
     const url = String(input); requests.push(url);

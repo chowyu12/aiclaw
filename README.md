@@ -8,7 +8,7 @@ The desktop interface supports English and Simplified Chinese, selectable in **S
 
 ## Mobile
 
-The Android and iPhone clients embed the Go agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device. Updates on mobile and desktop use [aiclaw.homes](https://aiclaw.homes/) as the primary download source. If the mirror is unavailable, the app falls back to GitHub Releases.
+The Android and iPhone clients embed the Go agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device. Updates on mobile and desktop use [zhouyimo.cn](https://zhouyimo.cn/) as the primary download source. If the mirror is unavailable, the app falls back to GitHub Releases.
 
 Open Settings → Model channels, add an HTTPS endpoint and API key, then connect to discover and enable models. Choose a default for new chats or switch models in the composer. Attach up to four photos per message or import multiple PDF, Office, text and archive files (up to 25 MiB each). The local reader supports page, sheet and archive member queries across chat restarts. Scanned PDFs require separate recognition. Use Files to export a workspace document to a destination you choose. Review tool approvals in the chat, stop a running turn, or select an earlier conversation to continue. Keep the app in the foreground during a turn. Mobile tools cover text editing, Office files, directory search and local time. Desktop automation runs in the desktop client.
 
@@ -327,7 +327,7 @@ Pushing a `v*` tag triggers GitHub Actions:
    file replacement, uninstallation and user-data retention,
 3. creating the Release with desktop and standalone CLI ZIPs, the Windows Setup.exe, and SHA256SUMS. The tag annotation becomes the release notes.
 
-The **Publish release to aiclaw.homes** job verifies the final files against the GitHub asset digests and uploads them to the Shanghai OSS bucket under `goaiclaw/releases/<tag>/`. The website refreshes its update manifest only after all packages are publicly readable and verified. This workflow also accepts an existing stable tag for a retry. Configure `AICLAW_OSS_ACCESS_KEY_ID` and `AICLAW_OSS_ACCESS_KEY_SECRET` as repository secrets with access limited to the release prefix.
+The **Publish release to zhouyimo.cn** job verifies the final files against the GitHub asset digests and uploads them to the Shanghai OSS bucket under `goaiclaw/releases/<tag>/`. The website refreshes its update manifest only after all packages are publicly readable and verified. This workflow also accepts an existing stable tag for a retry. Configure `AICLAW_OSS_ACCESS_KEY_ID` and `AICLAW_OSS_ACCESS_KEY_SECRET` as repository secrets with access limited to the release prefix.
 
 To build the installer locally, run `make package-win` followed by `npm run package:win-installer`.
 Use Windows for native installation acceptance checks.

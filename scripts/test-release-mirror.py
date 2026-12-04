@@ -73,7 +73,7 @@ class MirrorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "downloads"
             index = Path(tmp) / "index.html"
-            index.write_text('/releases/tag/v3.15.1 https://aiclaw.homes/downloads/v3.15.1/SHA256SUMS.txt')
+            index.write_text('/releases/tag/v3.15.1 https://zhouyimo.cn/downloads/v3.15.1/SHA256SUMS.txt')
             raw = release("v3.15.3")
             ready = m["manifest"](raw)
             with patch.dict(m["sync"].__globals__, read_json=lambda u: raw if u.endswith("/latest") else ready):

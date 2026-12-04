@@ -18,14 +18,14 @@ import { isNewer, normalizeVersion } from "./version.js";
  * 提示 → 用户点一下 → 下载 zip → 一段脱离父进程的脚本替换 .app 并重开。
  * Windows 下载并校验 Setup.exe，启动交互安装器后退出，由用户确认安装；Linux 下载 ZIP。
  *
- * 检查优先读取 aiclaw.homes 的公开清单，清单不可用时回退到 GitHub Releases。包名与
+ * 检查优先读取 zhouyimo.cn 的公开清单，清单不可用时回退到 GitHub Releases。包名与
  * .github/workflows/release.yml 与 package-win-installer.mjs 的产物命名一致。
  */
 
 const REPO = "chowyu12/aiclaw";
 const LATEST_RELEASE = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
-const MIRROR = "https://aiclaw.homes/downloads";
+const MIRROR = "https://zhouyimo.cn/downloads";
 const OSS = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases";
 type Release = {tag_name?: string; assets?: {name?: string; browser_download_url?: string; oss_download_url?: string; digest?: string}[]};
 

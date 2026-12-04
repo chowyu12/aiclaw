@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const mirrorURL = "https://aiclaw.homes/downloads"
+const mirrorURL = "https://zhouyimo.cn/downloads"
 const githubReleases = "https://github.com/chowyu12/aiclaw/releases"
 
 var stableTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)

@@ -27,7 +27,7 @@ set -euo pipefail
 APP_NAME="AIClaw"
 REPO="chowyu12/aiclaw"
 RELEASES_URL="https://github.com/${REPO}/releases"
-MIRROR_URL="https://aiclaw.homes/downloads"
+MIRROR_URL="https://zhouyimo.cn/downloads"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
 
 # 全部写到 stderr。函数里既打日志又用 $(...) 取返回值，日志走 stdout 的话
