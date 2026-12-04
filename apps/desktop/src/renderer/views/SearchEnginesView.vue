@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SettingsIcon from "./SettingsIcon.vue";
+import SettingsHeading from "./SettingsHeading.vue";
 import { onMounted, reactive, ref } from "vue";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
@@ -111,22 +113,19 @@ function summary(engine: EngineRow): string {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page settings-screen">
     <section>
-      <header>
-        <h2>{{ t("搜索引擎") }}</h2>
+      <SettingsHeading icon="search" :title="t('搜索引擎')">
+        <template #actions>
+          <button class="ghost" @click="add()">+ {{ t("添加搜索引擎") }}</button>
+          <button class="ghost" @click="actions.loadSearchEngines()">{{ t("刷新") }}</button>
+        </template>
         <p class="sub">
           {{ t("配一个引擎、填上 Key、启用，模型就多一个") }} <code>web_search</code> {{ t("工具。") }}
           {{ t("一次只用一个：列表里第一个启用且配了 Key 的。改动下一个会话生效。") }}
         </p>
-      </header>
-
+      </SettingsHeading>
       <p class="note">{{ t("搜索是只读的，调用时不会请你确认。Key 只存进本机的配置库，不回显。") }}</p>
-
-      <div class="add">
-        <button class="ghost" @click="add()">+ {{ t("添加搜索引擎") }}</button>
-        <button class="ghost" @click="actions.loadSearchEngines()">{{ t("刷新") }}</button>
-      </div>
 
       <p v-if="store.searchError" class="note warn">{{ store.searchError }}</p>
       <p v-else-if="store.searchEngines.length === 0 && !store.searchLoading" class="note">
@@ -141,7 +140,7 @@ function summary(engine: EngineRow): string {
       >
         <div class="card-head">
           <button class="disclose" :aria-expanded="expanded === engine.id" @click="expanded = expanded === engine.id ? 0 : engine.id">
-            <span class="chevron">{{ expanded === engine.id ? "▾" : "▸" }}</span>
+            <SettingsIcon class="disclosure-icon" name="chevron" />
             <span class="name">{{ engine.name || t("未命名") }}</span>
             <span class="badge">{{ providerOf(engine)?.label ?? engine.provider }}</span>
             <span class="state" :class="{ bad: !engine.apiKeySet }">{{ summary(engine) }}</span>
@@ -154,7 +153,7 @@ function summary(engine: EngineRow): string {
             />
             {{ t("启用") }}
           </label>
-          <button class="icon" :title="t(`删除`)" @click="remove(engine)">×</button>
+          <button class="icon" :aria-label="t('删除')" :title="t(`删除`)" @click="remove(engine)"><SettingsIcon name="trash" /></button>
         </div>
 
         <template v-if="expanded === engine.id">
@@ -226,30 +225,11 @@ function summary(engine: EngineRow): string {
 </template>
 
 <style scoped>
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
-
 section {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 660px;
   margin: 0 auto;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 .sub {
@@ -259,10 +239,6 @@ h2 {
   line-height: 1.7;
 }
 
-.add {
-  display: flex;
-  gap: 8px;
-}
 
 .card {
   display: flex;
@@ -276,7 +252,7 @@ h2 {
 }
 
 .card.off {
-  opacity: 0.6;
+  background: var(--surface-2);
 }
 
 .card-head {
@@ -297,12 +273,6 @@ h2 {
   text-align: left;
   cursor: pointer;
   color: inherit;
-}
-
-.chevron {
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 10px;
 }
 
 .name {

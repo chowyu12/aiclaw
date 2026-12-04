@@ -6,6 +6,7 @@ import { describeError } from "../errors";
 import { isChannelSession } from "../live-sessions";
 import { workspaceName, projectBuckets } from "../workspace-buckets";
 import ProjectEditor from "./ProjectEditor.vue";
+import SettingsIcon from "./SettingsIcon.vue";
 import BrandLogo from "./BrandLogo.vue";
 import SessionRename from "./SessionRename.vue";
 import SessionCommandPalette from "./SessionCommandPalette.vue";
@@ -62,25 +63,31 @@ watch(() => store.view, () => finishResize());
  * 项目及目录列表保存在宿主；旧会话保留原路径，尚未配置项目时继续按目录展示。
  */
 
-/** 设置态下左栏显示的导航。与会话行同一套样式，是同一个列表位置上的两种内容。 */
-const NAV = computed(
-  () =>
-    [
-      { id: "settings", label: t("配置"), note: t("默认模型、审批档位、数据") },
-      { id: "theme", label: t("主题"), note: t("配色、字体、字号") },
-      { id: "providers", label: t("模型服务"), note: t("端点、Key、模型清单") },
-      { id: "search", label: t("搜索引擎"), note: t("Tavily、SerpAPI、阿里云 IQS，启用后模型能联网搜") },
-      { id: "plugins", label: t("插件"), note: t("邮件、computer use，以及从目录装的插件") },
-      { id: "connections", label: t("连接"), note: t("管理消息渠道和会话授权") },
-      { id: "mcp", label: "MCP", note: t("第三方 MCP server，stdio 或 HTTP") },
-      { id: "skills", label: t("技能"), note: t("本地 SKILL.md，也认 Claude Code / Codex 的") },
-      { id: "memory", label: t("记忆"), note: t("查看全局偏好和工作区记忆") },
-      { id: "schedules", label: t("定时任务"), note: t("定时执行或在原会话持续跟进") },
-      { id: "archived", label: t("已归档"), note: t("收起来的会话，可以恢复或彻底删除") },
-      { id: "usage", label: t("用量"), note: t("token、模型调用、工具与技能") },
-      { id: "about", label: t("关于"), note: t("版本信息与更新日志") },
-    ] as const,
-);
+type SettingsLink = { id: Exclude<typeof store.view, "chat">; label: string; note: string };
+const navigationGroups = computed<{ label: string; items: SettingsLink[] }[]>(() => [
+  { label: t("偏好设置"), items: [
+    { id: "settings", label: t("配置"), note: t("默认模型、审批档位、数据") },
+    { id: "theme", label: t("主题"), note: t("配色、字体、字号") },
+  ] },
+  { label: t("服务与扩展"), items: [
+    { id: "providers", label: t("模型服务"), note: t("端点、Key、模型清单") },
+    { id: "search", label: t("搜索引擎"), note: t("Tavily、SerpAPI、阿里云 IQS，启用后模型能联网搜") },
+    { id: "plugins", label: t("插件"), note: t("邮件、computer use，以及从目录装的插件") },
+    { id: "connections", label: t("连接"), note: t("管理消息渠道和会话授权") },
+    { id: "mcp", label: "MCP", note: t("第三方 MCP server，stdio 或 HTTP") },
+    { id: "skills", label: t("技能"), note: t("本地 SKILL.md，也认 Claude Code / Codex 的") },
+  ] },
+  { label: t("会话与任务"), items: [
+    { id: "memory", label: t("记忆"), note: t("查看全局偏好和工作区记忆") },
+    { id: "schedules", label: t("定时任务"), note: t("定时执行或在原会话持续跟进") },
+    { id: "archived", label: t("已归档"), note: t("收起来的会话，可以恢复或彻底删除") },
+    { id: "usage", label: t("用量"), note: t("token、模型调用、工具与技能") },
+  ] },
+  { label: "", items: [
+    { id: "about", label: t("关于"), note: t("版本信息与更新日志") },
+  ] },
+]);
+const navigation = computed(() => navigationGroups.value.flatMap(group => group.items));
 
 /** 这个会话里有没有等你回答的问题。 */
 function waiting(sessionId: string): boolean {
@@ -402,21 +409,17 @@ function when(iso: string): string {
 
     <div v-if="store.view === 'chat'" class="list-heading"><span>{{ t('项目') }}</span><button class="icon tiny project-create" :title="t('新建项目')" :aria-label="t('新建项目')" @click="editProject()">＋</button></div>
 
-    <!-- 同一个列表位置，两种内容：对话态是会话，设置态是导航。
-         导航复用会话行的样式，因为它们在视觉上就该是一回事。 -->
-    <div v-if="store.view !== 'chat'" class="list">
-      <div
-        v-for="nav in NAV"
-        :key="nav.id"
-        class="item"
-        :class="{ active: store.view === nav.id }"
-        @click="actions.setView(nav.id)"
-      >
-        <div class="item-main">
-          <div class="title">{{ nav.label }}</div>
-        </div>
+    <nav v-if="store.view !== 'chat'" class="list settings-nav" :aria-label="t('设置')">
+      <div v-for="group in navigationGroups" :key="group.label" class="settings-group">
+        <h2 v-if="group.label">{{ group.label }}</h2>
+        <button v-for="nav in group.items" :key="nav.id" type="button" class="item"
+          :class="{ active: store.view === nav.id }" :aria-current="store.view === nav.id ? 'page' : undefined"
+          @click="actions.setView(nav.id)">
+          <SettingsIcon :name="nav.id" />
+          <span class="title">{{ nav.label }}</span>
+        </button>
       </div>
-    </div>
+    </nav>
 
     <div v-else class="list">
       <p v-if="store.sessions.length === 0" class="empty">
@@ -583,7 +586,7 @@ function when(iso: string): string {
 
     <slot />
 
-    <SessionCommandPalette v-if="searchOpen" :navigation="NAV" :return-focus="commandReturn" @close="searchOpen = false" @new-chat="newCurrentProjectChat()" @new-project="editProject()" />
+    <SessionCommandPalette v-if="searchOpen" :navigation="navigation" :return-focus="commandReturn" @close="searchOpen = false" @new-chat="newCurrentProjectChat()" @new-project="editProject()" />
 
     <div v-if="store.view === 'chat'" class="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="session-sidebar" :aria-label="t('调整会话列表宽度')" :title="t('拖动调整会话列表宽度')" :aria-valuemin="MIN_WIDTH" :aria-valuemax="maxWidth" :aria-valuenow="sidebarWidth" @pointerdown="startResize" @pointermove="moveResize" @pointerup="finishResize" @pointercancel="finishResize" @lostpointercapture="finishResize" @keydown="resizeKey" />
   </aside>
@@ -611,17 +614,17 @@ function when(iso: string): string {
   display:flex;
   align-items:center;
   justify-content:space-between;
-  min-height:42px;
+  min-height:56px;
   padding:8px 16px;
   -webkit-app-region:drag;
 }
-.brand strong { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:550; letter-spacing:-.2px; }
-.brand :deep(.mark) { width:19px; height:19px; }
+.brand strong { display:flex; align-items:center; gap:9px; font-size:21px; font-weight:680; letter-spacing:-1px; }
+.brand :deep(.mark) { width:23px; height:23px; }
 .brand button { -webkit-app-region:no-drag; }
 .sidebar-header-actions{display:flex;align-items:center;gap:9px}.sidebar-header-actions .icon{width:26px;height:28px;box-shadow:none;color:var(--muted)}.sidebar-header-actions .icon:hover{background:var(--hover);color:var(--ink)}.sidebar-header-actions svg,.new svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
 .sidebar.is-chat{width:var(--session-sidebar-width,240px);flex-basis:var(--session-sidebar-width,240px);background:var(--sidebar)}
 .sidebar.resizing{user-select:none}.sidebar-resizer{position:absolute;top:0;bottom:0;right:-4px;width:8px;z-index:3;cursor:col-resize;touch-action:none}.sidebar-resizer::after{content:"";position:absolute;top:50%;left:3px;width:2px;height:64px;transform:translateY(-50%);border-radius:2px;background:var(--accent);opacity:0;transition:opacity .15s ease}.sidebar-resizer:hover::after,.sidebar-resizer:focus-visible::after,.resizing .sidebar-resizer::after{opacity:1}.sidebar-resizer:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
-.list-heading{display:flex;align-items:center;padding:10px 16px 4px;color:var(--muted);font-size:11px}
+.list-heading{display:flex;align-items:center;padding:14px 16px 4px;color:var(--muted);font-size:12px;font-weight:550}
 
 .head {
   display: flex;
@@ -634,21 +637,21 @@ function when(iso: string): string {
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 9px;
   padding: 8px 10px;
   border: 0;
   border-radius: var(--r-md);
-  background: transparent;
-  color: var(--ink);
-  font-size: 12px;
-  font-weight: 400;
+  background:var(--new-fill, var(--surface));
+  color:var(--new-ink, var(--ink));
+  font-size: 13px;
+  font-weight: 550;
   cursor: pointer;
   transition: background-color 0.12s, color 0.12s;
 }
 
 .new:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--ink);
+  background:var(--new-hover, var(--hover));
+  color:var(--new-ink, var(--ink));
 }
 
 .new:disabled {
@@ -657,6 +660,8 @@ function when(iso: string): string {
 }
 
 .back-to-chat {
+  --new-ink:var(--ink);
+  --new-hover:var(--hover);
   gap: 8px;
   min-height: 34px;
   padding: 6px 9px;
@@ -757,6 +762,29 @@ function when(iso: string): string {
   padding: 8px;
 }
 
+.settings-nav { padding: 7px 9px 14px; }
+.settings-group + .settings-group { margin-top: 12px; }
+.settings-group:last-child { border-top: 1px solid var(--chrome-rule); padding-top: 6px; }
+.settings-group h2 { margin: 0 10px 4px; color: var(--muted); font-size: 11px; font-weight: 550; line-height: 18px; }
+.settings-nav .item {
+  width: 100%;
+  min-height: 32px;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  text-align: start;
+}
+.settings-nav .item .settings-icon { width: 24px; height: 24px; padding: 4px; box-sizing: border-box; border-radius: 7px; color: var(--glyph); background: color-mix(in srgb, var(--glyph) 10%, transparent); }
+.settings-nav .title { color: inherit; font-size: 13px; }
+.settings-nav .item:hover { background: var(--hover); color: var(--ink); }
+.settings-nav .item.active { background: var(--accent-soft); color: var(--accent); }
+.settings-nav .item.active .title { color: inherit; font-weight: 600; }
+.settings-nav .item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
 .empty {
   margin: 16px 8px;
   color: var(--muted);
@@ -796,7 +824,7 @@ function when(iso: string): string {
 .bucket .item-main { display:flex; align-items:center; gap:6px; }
 .bucket .item .title { flex:1; min-width:0; line-height:20px; }
 .sidebar.is-chat .item.active { background: var(--chat-selected, color-mix(in srgb,var(--ink) 6%,var(--surface))); }
-.bucket .item.active .title { font-weight: 400; }
+.bucket .item.active .title { font-weight: 600; }
 .bucket .item-actions { position: absolute; right: 6px; top: 5px; pointer-events: none; }
 .bucket .item:hover, .bucket .item:focus-within { padding-right: 78px; }
 .bucket .item:hover .item-actions, .bucket .item:focus-within .item-actions { pointer-events: auto; }

@@ -50,6 +50,11 @@ const choices = computed(() =>
       }),
     ),
 )
+const chatTitle = computed(() => sessions.value.find(s => s.id === current.value)?.title)
+const recentChats = computed(() => sessions.value
+  .filter(s => s.id !== current.value && !s.parentId && !s.archivedAt && s.turnCount !== 0)
+  .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+  .slice(0, 3))
 const modelQuery = ref('')
 const matchingModels = computed(() => {
   const words = modelQuery.value.toLowerCase().trim().split(/\s+/)
@@ -550,100 +555,109 @@ async function answer(f, approved) {
       @saved="saved"
     />
     <AgentPreferences v-else-if="page==='agent'" ref="settingsView" :choices="choices" :settings="prefs" @back="navigate('settings')" @update="savePrefs"/>
-    <template v-else-if="page === 'settings'"
-      ><header>
-        <button @click="navigate('chat')">{{ t('‹ 对话') }}</button><b>{{ t('设置') }}</b><i />
+    <template v-else-if="page === 'settings'">
+      <header class="settings-topbar">
+        <button @click="navigate('chat')">{{ t('‹ 对话') }}</button><h1>{{ t('设置') }}</h1>
       </header>
-      <div class="page">
-        <h1>{{ t('设置') }}</h1>
+      <div class="page settings-page">
         <label class="group row">{{ t('界面语言') }}
           <select :value="preference" :aria-label="t('界面语言')" @change="setPreference($event.target.value)">
             <option value="system">{{ t('跟随系统') }}</option><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option>
           </select>
         </label>
-        <small>{{ t('模型与渠道') }}</small>
-        <div class="group">
-          <div class="row">
-            <b>{{ t('模型渠道') }}</b
-            ><button class="accent" @click="edit(null)">{{ t('＋ 添加') }}</button>
+        <section>
+          <h2>{{ t('模型与渠道') }}</h2>
+          <div class="group">
+            <div class="row">
+              <b>{{ t('模型渠道') }}</b
+              ><button class="accent" @click="edit(null)">{{ t('＋ 添加') }}</button>
+            </div>
+            <p v-if="!providers.length">{{ t('添加渠道后即可选择对话模型。') }}</p>
+            <div v-for="p in providers" :key="p.id" class="row">
+              <button :disabled="marking.has(p.id)" @click="edit(p)">{{ p.name }} <small>{{ t('{count} 个模型', {count:p.models.length}) }} ›</small></button>
+              <button :disabled="marking.has(p.id)" @click="markProvider(p.id)">{{ marking.has(p.id) ? t('正在识别…') : t('自动识别能力') }}</button>
+            </div>
+            <small v-if="markStatus" role="status">{{ markStatus.failed ? t('自动识别失败，可重试') : t('{name}：匹配 {matched} 个，按名称推测 {guessed} 个，未匹配 {unmatched} 个', markStatus) }}{{ markStatus.note ? ' · ' + markStatus.note : '' }}</small>
           </div>
-          <p v-if="!providers.length">{{ t('添加渠道后即可选择对话模型。') }}</p>
-          <div v-for="p in providers" :key="p.id" class="row">
-            <button :disabled="marking.has(p.id)" @click="edit(p)">{{ p.name }} <small>{{ t('{count} 个模型', {count:p.models.length}) }} ›</small></button>
-            <button :disabled="marking.has(p.id)" @click="markProvider(p.id)">{{ marking.has(p.id) ? t('正在识别…') : t('自动识别能力') }}</button>
-          </div>
-          <small v-if="markStatus" role="status">{{ markStatus.failed ? t('自动识别失败，可重试') : t('{name}：匹配 {matched} 个，按名称推测 {guessed} 个，未匹配 {unmatched} 个', markStatus) }}{{ markStatus.note ? ' · ' + markStatus.note : '' }}</small>
-        </div>
-        <small>{{ t('对话偏好') }}</small>
-        <div class="group">
-          <label
-            >{{ t('新对话默认模型') }}<select
-              v-if="choices.length"
-              :aria-label="t('新对话默认模型')"
-              :value="defaultChoice?.key"
-              @change="setDefault($event.target.value)"
+        </section>
+        <section>
+          <h2>{{ t('对话偏好') }}</h2>
+          <div class="group">
+            <label
+              >{{ t('新对话默认模型') }}<select
+                v-if="choices.length"
+                :aria-label="t('新对话默认模型')"
+                :value="defaultChoice?.key"
+                @change="setDefault($event.target.value)"
+              >
+                <option v-for="m in choices" :value="m.key" :key="m.key">
+                  {{ m.channel }} · {{ m.name }} · {{ m.label }}
+                </option>
+              </select></label
             >
-              <option v-for="m in choices" :value="m.key" :key="m.key">
-                {{ m.channel }} · {{ m.name }} · {{ m.label }}
-              </option>
-            </select></label
-          >
-          <label class="row"
-            >{{ t('工作区内写文件也需确认') }}<input
-              type="checkbox"
-              :checked="approval"
-              :disabled="active || busy"
-              @change="(e) => action(() => setApproval(e))"
-          /></label>
-        </div>
-        <small>{{ t('工具与连接') }}</small
-        ><button class="row group wide" @click="navigate('network')">
-          {{ t('联网搜索与 MCP') }}
-          <small
-            >{{ searchEnabled ? t('搜索已启用 · ') : ''
-            }}{{ t('{count} 个服务', {count:remoteServers.filter(s => s.enabled).length}) }}
-            ›</small
-          >
-        </button>
-        <small>{{ t('本机 Agent') }}</small>
-        <button class="row group wide" @click="navigate('agent')">{{ t('多模态、邮箱与技能') }} <small>{{ t('当前设备 ›') }}</small></button>
-        <UpdateCheck />
+            <label class="row"
+              >{{ t('工作区内写文件也需确认') }}<input
+                type="checkbox"
+                :checked="approval"
+                :disabled="active || busy"
+                @change="(e) => action(() => setApproval(e))"
+            /></label>
+          </div>
+        </section>
+        <section>
+          <h2>{{ t('工具与连接') }}</h2>
+          <button class="row group wide" @click="navigate('network')">
+            {{ t('联网搜索与 MCP') }}
+            <small>{{ searchEnabled ? t('搜索已启用 · ') : '' }}{{ t('{count} 个服务', {count:remoteServers.filter(s => s.enabled).length}) }} ›</small>
+          </button>
+        </section>
+        <section>
+          <h2>{{ t('本机 Agent') }}</h2>
+          <button class="row group wide" @click="navigate('agent')">{{ t('多模态、邮箱与技能') }} <small>{{ t('当前设备 ›') }}</small></button>
+        </section>
+        <section class="settings-about"><UpdateCheck /></section>
       </div></template
     >
     <template v-else
-      ><header>
+      ><header class="chat-topbar">
         <button class="nav-icon" :aria-label="t('会话历史')" aria-controls="mobile-sidebar" :aria-expanded="panel === 'history'" @click="panel = 'history'">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 15h11"/></svg>
         </button>
-        <strong>AIClaw</strong>
+        <div class="chat-heading">
+          <strong>AIClaw</strong>
+          <span v-if="items.length && chatTitle">{{ chatTitle }}</span>
+        </div>
         <button class="read-switch" role="switch" :aria-label="t('自动朗读回复')" :aria-checked="autoRead" @click="toggleReading">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path v-if="autoRead" d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path v-else d="m16 10 5 5m0-5-5 5"/></svg>
         </button>
       </header>
       <section ref="scroller" class="thread">
         <div v-if="!items.length" class="welcome">
-          <img class="mark" src="./src-tauri/icons/64x64.png" alt="AIClaw" />
           <h1>{{ t('今天想聊什么？') }}</h1>
-          <p>
-            {{
-              choices.length
-                ? t('写点什么，或带一份文件来。')
-                : t('先连接一个模型渠道，开始第一次对话。')
-            }}
-          </p>
-          <button
-            v-if="!choices.length"
-            class="solid"
-            :disabled="!ready"
-            @click="edit(null)"
-          >
-            {{ t('添加模型渠道') }}
-          </button>
+          <div v-if="!choices.length" class="welcome-setup">
+            <p>{{ t('先连接一个模型渠道，开始第一次对话。') }}</p>
+            <button class="solid" :disabled="!ready" @click="edit(null)">{{ t('添加模型渠道') }}</button>
+          </div>
+          <section v-if="recentChats.length" class="recent-chats">
+            <h2>{{ t('最近对话') }}</h2>
+            <button v-for="session in recentChats" :key="session.id" :disabled="active || busy"
+              @click="action(() => select(session.id))">
+              <span>{{ session.title || t('未命名会话') }}</span><i aria-hidden="true">↗</i>
+            </button>
+          </section>
+          <div v-if="choices.length" class="welcome-actions">
+            <button @click="panel = 'tools'">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9"/></svg>{{ t('附件与文件') }}
+            </button>
+            <button :disabled="active || busy" @click="openModels">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 5v8l-8 5-8-5V8zm-8 5 8 5 8-5m-8 5v8"/></svg>{{ t('切换模型') }}
+            </button>
+          </div>
         </div>
         <article
           v-for="{ item: i, html, media, steps } in visibleItems"
           :key="i.id"
-          :class="{ mine: i.kind === 'userMessage' }"
+          :class="{ mine: i.kind === 'userMessage', reply: i.kind === 'agentMessage' }"
         >
           <template v-if="i.kind === 'userMessage'"><button v-for="(image, n) in i.images" :key="n" class="photo-open" :aria-label="t('预览照片')" @click="preview = { type: 'image', url: 'data:image/png;base64,' + image }"><img class="chat-photo" :src="'data:image/png;base64,'+image" :alt="t('发送的照片')" /></button></template>
           <template v-if="i.kind === 'agentMessage'"
@@ -722,9 +736,9 @@ async function answer(f, approved) {
       </aside>
     </div>
     <div v-else-if="panel" class="veil" @click.self="panel = ''">
-      <aside class="sheet" :class="{ 'model-picker': panel === 'models' }">
+      <aside class="sheet" role="dialog" aria-modal="true" aria-labelledby="picker-title" :class="{ 'model-picker': panel === 'models' }">
         <div class="row">
-          <h2>
+          <h2 id="picker-title">
             {{
               {
                 tools: t('附件与文件'),
@@ -765,7 +779,7 @@ async function answer(f, approved) {
             <span><b>{{ t('拍照') }}</b><small>{{ t('拍摄后可预览，再发送给支持图片的模型') }}</small></span><i aria-hidden="true"></i>
             <input type="file" accept="image/*" capture="environment" :aria-label="t('拍照')" :disabled="busy || active" @change="e => action(() => capturePhoto(e))" />
           </label>
-          <label class="file-action"><span class="file-icon" aria-hidden="true">▧</span><span><b>{{ t('从相册选择') }}</b><small>{{ t('最多 4 张，可一起提问') }}</small></span>
+          <label class="file-action"><span class="file-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 4-6 5 7"/></svg></span><span><b>{{ t('从相册选择') }}</b><small>{{ t('最多 4 张，可一起提问') }}</small></span>
             <input type="file" multiple accept="image/*" :aria-label="t('从相册选择')" :disabled="busy||active" @change="e=>action(()=>capturePhoto(e))"></label>
           <button class="file-action" :disabled="busy" @click="action(openFiles)">
             <span class="file-icon folder" aria-hidden="true">
@@ -775,7 +789,7 @@ async function answer(f, approved) {
             <i aria-hidden="true"></i>
           </button>
           <button class="file-action" :disabled="busy || active" @click="action(sendLocation)">
-            <span class="file-icon" aria-hidden="true">⌖</span><span><b>{{ t('发送位置') }}</b><small>{{ t('将当前位置单独发送到对话') }}</small></span><i aria-hidden="true"></i>
+            <span class="file-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/></svg></span><span><b>{{ t('发送位置') }}</b><small>{{ t('将当前位置单独发送到对话') }}</small></span><i aria-hidden="true"></i>
           </button>
         </div>
         <template v-if="panel === 'files'">

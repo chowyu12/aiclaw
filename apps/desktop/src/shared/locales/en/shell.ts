@@ -1,6 +1,7 @@
 /** 英文词典：shell 这一组界面（中文原文 → 英文）。 */
 export const shell: Record<string, string> = {
   "搜索": "Search",
+  "最近对话": "Recent chats",
   "工作台": "Workspace",
   "今天想完成什么？": "What would you like to get done?",
   "在": "In",

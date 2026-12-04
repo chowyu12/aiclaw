@@ -62,7 +62,7 @@ async function openRelease(backup=false) {
 }
 </script>
 <template>
-  <small>{{ t('关于 AIClaw') }}</small>
+  <h2>{{ t('关于 AIClaw') }}</h2>
   <div class="group">
     <div class="row">
       <span>{{ t('当前版本') }} <b>v{{ version }}</b></span>

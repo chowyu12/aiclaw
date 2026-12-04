@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { MAX_DOCUMENT_ATTACHMENTS } from "../../shared/attachment-files";
 import WorkPanel from "./WorkPanel.vue";
+import BrandLogo from "./BrandLogo.vue";
+import WorkspaceActivity from "./WorkspaceActivity.vue";
 import WorkspaceWelcome from "./WorkspaceWelcome.vue";
 import PromptPresets from "./PromptPresets.vue";
 import { applyPreset, presetCandidates } from "../../shared/presets";
@@ -47,7 +49,7 @@ import SearchSources from "./SearchSources.vue";
 import ConfigurationCard from "./ConfigurationCard.vue";
 import QuestionCard from "./QuestionCard.vue";
 
-defineProps<{ configured: boolean }>();
+const props = defineProps<{ configured: boolean; workspaceLabel: string; restoringWorkspace: boolean }>();
 
 const draft = computed({ get: () => draftFor(store.sessionId).text, set: value => { draftFor(store.sessionId).text = value; } });
 const scroller = ref<HTMLElement | null>(null);
@@ -530,22 +532,7 @@ function onDrop(event: DragEvent): void {
 }
 
 const dragging = ref(false);
-
-/** 工作区标签只显示最后一段目录名。 */
-const workspaceLabel = computed(() => {
-  const path = store.sessionInfo?.workspace ?? "";
-  if (!path) return t("未设工作区");
-  const parts = path.split("/").filter(Boolean);
-  return parts[parts.length - 1] ?? path;
-});
-
-const sessionTitle = computed(() => store.sessions.find(session => session.id === store.sessionId)?.title || t("新对话"));
-
-const workspaceTitle = computed(() =>
-  store.sessionInfo?.workspace
-    ? t("会话工作区：{path}", { path: store.sessionInfo.workspace })
-    : workspaceLabel.value,
-);
+const showWelcome = computed(() => !props.restoringWorkspace && !store.timeline.length && !store.loadingSession && !store.sessionLoadError);
 
 async function chooseWorkspace(): Promise<void> {
   await actions.pickWorkspace();
@@ -903,7 +890,6 @@ const forking = ref(false);
 <template>
   <PromptPresets v-if="presetsOpen" :draft="presetDraft" @close="presetsOpen=false; input?.focus()" />
   <div class="chat" :class="{ 'is-empty': store.timeline.length === 0 }">
-    <header v-if="store.timeline.length > 0" class="chat-header" :aria-label="t('对话')"><strong class="chat-session-title" :title="sessionTitle">{{ sessionTitle }}</strong><span class="chat-workspace" :title="workspaceTitle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/></svg>{{ workspaceLabel }}</span></header>
     <div v-if="!configured && !store.sessionId" class="gate">
       <h2>{{ t("先完成配置") }}</h2>
       <p>{{ t("到「模型服务」页添加一个端点、填上 Key、写上模型名，再回来选一个默认模型。") }}</p>
@@ -930,19 +916,19 @@ const forking = ref(false);
       </div>
 
       <template v-else>
-        <div ref="scroller" class="stream" :class="{ 'is-welcome': !store.timeline.length && !store.loadingSession && !store.sessionLoadError }">
+        <div ref="scroller" class="stream" :class="{ 'is-welcome': showWelcome }">
           <WorkPanel />
           <p v-if="forkError" role="alert">{{ forkError }}</p>
           <!-- 切会话时先切过去、历史随后到：这几秒里要有话说，不能是「还没有内容」，
                那句话在一个有几十条记录的会话上是假的。 -->
-          <p v-if="store.loadingSession === store.sessionId && store.timeline.length === 0" class="blank">
+          <p v-if="store.loadingSession && store.loadingSession === store.sessionId && store.timeline.length === 0" class="blank">
             {{ t("正在载入这个会话…") }}
           </p>
           <div v-else-if="store.sessionId && store.sessionLoadError" class="blank session-retry" role="alert">
             <p>{{ store.sessionLoadError }}</p>
             <button class="ghost" @click="actions.openSession(store.sessionId)">{{ t("重试") }}</button>
           </div>
-          <WorkspaceWelcome v-else-if="store.timeline.length === 0" :workspace="workspaceLabel" :model="store.model" @workspace="chooseWorkspace" @model="openModelMenu" />
+          <WorkspaceWelcome v-else-if="showWelcome" :workspace="workspaceLabel" :model="store.model" @workspace="chooseWorkspace" @model="openModelMenu" />
 
           <!-- 按原始顺序展示进展正文与工具活动，细节默认折叠。 -->
           <template v-for="turn in turns" :key="turn.key">
@@ -1030,6 +1016,7 @@ const forking = ref(false);
             <!-- 最终回答独立于过程；复制、反馈和交付文件均只属于这条回答。 -->
             <div v-if="answerDone(turn)" class="say final-answer">
             <MessageIdentity v-if="store.config?.theme === 'mint'" :at="finalMessage(turn)?.at" :steps="turn.steps" />
+            <div v-else class="answer-byline"><BrandLogo compact />AIClaw</div>
             <div v-if="answerDone(turn)" class="msg agent">
               <FileReferences class="prose" :html="renderMarkdown(finalMessage(turn)!.text)" :session-id="store.sessionId" :run-scope="finalMessage(turn)!.id" @loaded="turn.key === turns.at(-1)?.key && scrollToEnd()" />
             </div>
@@ -1360,7 +1347,8 @@ const forking = ref(false);
             </div>
           </div>
 
-</footer>
+        </footer>
+        <WorkspaceActivity v-if="showWelcome" />
       </template>
     </template>
   </div>
@@ -1397,13 +1385,9 @@ const forking = ref(false);
   background: var(--ground);
 
   /* 消息、步骤与输入框共用栏宽；并排阅读时避免重复的内边距挤窄正文。 */
-  --content-width: min(720px, 100% - 48px);
+  --content-width: min(790px, 100% - 48px);
 }
 
-.chat-header { display:flex; align-items:center; justify-content:space-between; gap:18px; min-height:40px; flex:none; margin:0 24px; padding:4px 0 10px; border-bottom:0; }
-.chat-session-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; font-size:13px; font-weight:500; }
-.chat-workspace { display:flex; align-items:center; gap:7px; min-width:0; max-width:44%; color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.chat-workspace svg { width:15px; height:15px; flex:none; fill:none; stroke:currentColor; stroke-width:1.4; stroke-linejoin:round; }
 
 .gate {
   margin: auto;
@@ -1429,7 +1413,16 @@ const forking = ref(false);
   overflow-y: auto;
   padding: 20px 0 8px;
 }
-.stream.is-welcome { display:flex; flex-direction:column; padding:0 0 16px; }
+.chat:has(.stream.is-welcome) { overflow-y:auto; padding-block:24px; }
+.stream.is-welcome { flex:none; margin-top:auto; overflow:visible; padding:0; }
+.stream.is-welcome + .composer-wrap { flex:none; padding:0; }
+.stream.is-welcome + .composer-wrap textarea { min-height:78px; }
+.stream.is-welcome + .composer-wrap :is(.menu, .mention-menu),
+.stream.is-welcome + .composer-wrap :deep(.context-details) {
+  top:calc(100% + 6px);
+  bottom:auto;
+  max-height:min(300px, 35vh);
+}
 
 .blank {
   margin: 48px auto;
@@ -1449,6 +1442,9 @@ const forking = ref(false);
   padding: 0;
 }
 
+.answer-byline { display:flex; align-items:center; gap:7px; width:var(--content-width); margin:0 auto 10px; color:var(--ink-2); font-size:13px; font-weight:650; }
+.answer-byline :deep(.mark) { width:19px; height:19px; }
+.answer-byline::after { content:""; flex:1; height:1px; margin-left:4px; background:var(--rule); }
 .msg.user {
   display: flex;
   justify-content: flex-end;
@@ -1457,8 +1453,8 @@ const forking = ref(false);
 .bubble {
   max-width: 92%;
   padding: 9px 14px;
-  border-radius: 16px 16px 4px 16px;
-  background: var(--surface-2);
+  border-radius: 14px 14px 3px 14px;
+  background: var(--message-tint, var(--surface-2));
   line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1906,7 +1902,7 @@ const forking = ref(false);
 
 .composer-wrap {
   position: relative;
-  padding: 10px 0 8px;
+  padding: 12px 0 16px;
 }
 
 .backdrop {
@@ -1920,9 +1916,9 @@ const forking = ref(false);
   max-width: var(--content-width);
   margin: 0 auto;
   border: 1px solid var(--rule-strong);
-  border-radius: 16px;
+  border-radius: var(--r-lg);
   background: var(--surface);
-  box-shadow: 0 2px 8px rgb(16 22 26 / 3%);
+  box-shadow: var(--shadow-1);
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
@@ -1944,7 +1940,7 @@ const forking = ref(false);
   border: none;
   background: none;
   resize: none;
-  padding: 12px 14px 4px;
+  padding: 14px 16px 6px;
   font: inherit;
   font-size: var(--conversation-font-size, 14px);
   line-height: 1.6;

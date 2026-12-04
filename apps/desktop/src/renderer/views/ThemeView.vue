@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SettingsHeading from "./SettingsHeading.vue";
 import { ref } from "vue";
 import type { AppConfigView } from "../../shared/types";
 import { FONTS, FONT_SIZES, normalizeFont, normalizeFontSize } from "../../shared/typography";
@@ -17,10 +18,11 @@ async function saveAppearance(patch: Partial<Pick<AppConfigView, "theme" | "font
 </script>
 
 <template>
-  <div class="theme-settings">
+  <div class="theme-settings settings-screen">
+    <SettingsHeading icon="theme" :title="t('主题')" />
     <section v-if="store.config">
       <header>
-        <h2>{{ t("主题") }}</h2>
+        <h2>{{ t("主题颜色") }}</h2>
         <p class="sub">{{ t("默认白色。切换后立即生效，并在下次启动时保留。") }}</p>
       </header>
       <div class="theme-options" role="group" :aria-label="t('主题颜色')">
@@ -72,12 +74,11 @@ async function saveAppearance(patch: Partial<Pick<AppConfigView, "theme" | "font
 </template>
 
 <style scoped>
-.theme-settings { height: 100%; overflow-y: auto; padding: 28px 28px 64px; }
-section { display: flex; flex-direction: column; gap: 14px; max-width: 620px; margin: 0 auto 18px; padding: 20px 22px; border: 1px solid var(--rule); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-1); }
+section { display: flex; flex-direction: column; gap: 14px; margin: 0 auto 18px; padding: 20px 22px; border: 1px solid var(--rule); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-1); }
 header { display: flex; flex-direction: column; gap: 3px; }
 h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: .01em; }
 .sub { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
-.theme-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.theme-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 10px; }
 .theme-option { min-width: 0; padding: 8px; background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r-md); color: var(--ink); text-align: left; cursor: pointer; }
 .theme-option:hover:not(:disabled) { background: var(--hover); }
 .theme-option[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
@@ -88,10 +89,8 @@ h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: .01em; }
 .theme-preview-line { position: absolute; top: 12px; left: 38%; right: 12%; height: 4px; border-radius: 2px; background: var(--preview-accent); opacity: .65; }
 .theme-preview-action { position: absolute; right: 10%; bottom: 9px; width: 18px; height: 12px; border-radius: 3px; background: var(--preview-accent); }
 .theme-name { display: flex; justify-content: space-between; gap: 4px; margin-top: 6px; font-size: 12px; }
-@media (max-width: 480px) { .theme-options { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.font-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.font-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 14px; }
 .font-fields label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .font-preview { padding: 14px; border: 1px solid var(--rule); border-radius: var(--r-sm); font-size: var(--conversation-font-size, 14px); overflow-wrap: anywhere; }
 .font-preview p { margin: 0; }
-@media (max-width: 480px) { .font-fields { grid-template-columns: 1fr; } }
 </style>

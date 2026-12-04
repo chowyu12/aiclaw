@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SettingsIcon from "./SettingsIcon.vue";
+import SettingsHeading from "./SettingsHeading.vue";
 import { computed, onMounted, ref } from "vue";
 import { actions, store } from "../store";
 import { t } from "../i18n";
@@ -109,31 +111,32 @@ async function remove(id: string, name: string): Promise<void> {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page settings-screen">
     <section>
-      <header>
-        <h2>{{ t("技能") }}</h2>
+      <SettingsHeading icon="skills" :title="t('技能')">
+        <template #actions>
+          <button class="ghost" @click="actions.openSkillsDir()">{{ t("打开技能目录") }}</button>
+          <button class="ghost" @click="actions.refreshSkills()">{{ t("刷新") }}</button>
+        </template>
+      </SettingsHeading>
+      <details class="skills-help">
+        <summary>{{ t("技能目录与加载规则") }}</summary>
         <p class="sub">
           {{ t("一个技能就是一个目录，里面放") }} <code>SKILL.md</code>{{ t("：开头写 name 与 description，下面写清楚什么时候用、怎么做。模型只在系统提示词里看到名字与用途，判断用得上时才把正文取出来——所以 description 要写清楚") }}<strong>{{ t("什么时候用") }}</strong>{{ t("。") }}
         </p>
         <p class="sub">
           {{ t("AIClaw 的技能目录是") }} <code>~/.agents/skills</code>{{ t("——") }}<code>npx skills add -g</code> {{ t("装的就在这里，Codex、Cursor、Gemini CLI 等也读它，装一次各处都能用。这里还会一并列出 Claude Code（") }}<code>~/.claude/skills</code>{{ t("）、Codex（") }}<code>~/.codex/skills</code>{{ t("）、当前工作目录的") }} <code>.claude/skills</code>{{ t("、npm 全局包里的技能，以及启用中的插件带来的——它们是同一种格式，没必要在这里再装一遍。别处的技能可以关掉但删不了，去它自己的位置删（插件带的随插件停用一起消失）。同名时按这个顺序取第一个：通用 > 插件 > 项目 > Claude Code > Codex > npm。") }}
         </p>
-      </header>
+      </details>
 
-      <div class="actions">
-        <button class="ghost" @click="actions.openSkillsDir()">{{ t("打开技能目录") }}</button>
-        <button class="ghost" @click="actions.refreshSkills()">{{ t("刷新") }}</button>
-      </div>
-
-      <p v-if="store.skills.length === 0" class="note">
+      <p v-if="store.skills.length === 0" class="note settings-empty-state">
         {{ t("还没有技能。点「打开技能目录」，在里面建一个子目录放 SKILL.md。") }}
       </p>
 
       <div v-for="group in groups" :key="group.source" class="group">
         <!-- 整行都能点，收起/展开这一组。收起时顺带说有几个开着的，别让人为此展开。 -->
         <button class="group-head" :aria-expanded="!collapsed.has(group.source)" @click="toggleGroup(group.source)">
-          <span class="chevron">{{ collapsed.has(group.source) ? "▸" : "▾" }}</span>
+          <SettingsIcon class="disclosure-icon" name="chevron" />
           <span class="badge" :class="{ external: !group.writable }">{{ sourceLabel(group.source) }}</span>
           <span class="count">
             {{ t("{n} 个", { n: group.skills.length }) }}<template v-if="collapsed.has(group.source)"> {{ t("· {n} 个启用", { n: group.skills.filter((s) => s.enabled).length }) }}</template>
@@ -168,9 +171,7 @@ async function remove(id: string, name: string): Promise<void> {
             class="icon"
             :title="t(`删除`)"
             @click="remove(skill.id, skill.name)"
-          >
-            ×
-          </button>
+          ><SettingsIcon name="trash" /></button>
         </div>
         <p class="desc">{{ skill.description || t("（没写 description——模型无从判断什么时候该用它）") }}</p>
         </article>
@@ -180,30 +181,15 @@ async function remove(id: string, name: string): Promise<void> {
 </template>
 
 <style scoped>
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
+.skills-help { border-inline-start: 2px solid var(--rule-strong); padding-inline-start: 12px; }
+.skills-help summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
+.skills-help .sub { margin: 8px 0 0; overflow-wrap: anywhere; }
 
 section {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 660px;
   margin: 0 auto 26px;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 .sub {
@@ -244,12 +230,6 @@ h2 {
   background: var(--hover);
 }
 
-.chevron {
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 10px;
-}
-
 .count {
   color: var(--muted);
   font-size: 11.5px;
@@ -286,7 +266,7 @@ h2 {
 
 /* 停用的技能压暗但不隐藏：让用户看得见自己关了什么。 */
 .card.off {
-  opacity: 0.55;
+  background: var(--surface-2);
 }
 
 .card-head {

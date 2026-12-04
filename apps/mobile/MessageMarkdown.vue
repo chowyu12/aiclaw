@@ -33,11 +33,11 @@ function openLink(event) {
 .message-markdown :is(p,ul,ol,pre,blockquote,table) { margin: .55em 0; }
 .message-markdown :is(ul,ol) { padding-inline-start: 1.5em; }
 .message-markdown li + li { margin-top: .2em; }
-.message-markdown blockquote { border-inline-start: 3px solid #cdcbe5; padding-inline-start: .8em; color: #515365; }
-.message-markdown code { background: #f2f2f7; border-radius: 4px; padding: .1em .25em; font-size: .9em; }
-.message-markdown pre { white-space: pre; overflow-wrap: normal; overflow-x: auto; padding: 12px; background: #f2f2f7; border-radius: 10px; }
+.message-markdown blockquote { border-inline-start: 3px solid var(--border); padding-inline-start: .8em; color: var(--secondary); }
+.message-markdown code { background: var(--soft); border-radius: 4px; padding: .1em .25em; font-size: .9em; }
+.message-markdown pre { white-space: pre; overflow-wrap: normal; overflow-x: auto; padding: 12px; background: var(--soft); border-radius: 10px; }
 .message-markdown pre code { padding: 0; }
 .message-markdown table { display: block; overflow-x: auto; border-collapse: collapse; }
-.message-markdown :is(td,th) { border: 1px solid #dddde8; padding: .3em .65em; }
-.message-markdown a { color: #514da4; text-underline-offset: .15em; }
+.message-markdown :is(td,th) { border: 1px solid var(--border); padding: .3em .65em; }
+.message-markdown a { color: var(--accent); text-underline-offset: .15em; }
 </style>

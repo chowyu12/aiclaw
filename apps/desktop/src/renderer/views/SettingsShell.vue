@@ -37,3 +37,28 @@ const ArchivedView = defineAsyncComponent(() => import("./ArchivedView.vue"));
   <ArchivedView v-else-if="store.view === 'archived'" />
   <AboutView v-else-if="store.view === 'about'" />
 </template>
+
+<style>
+.settings-content .settings-screen {
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  padding: 22px clamp(16px, 2.4vw, 32px) 64px;
+  box-sizing: border-box;
+}
+.settings-screen > section, .settings-screen > .settings-heading {
+  max-width: 880px;
+  margin-inline: auto;
+}
+.settings-screen > .settings-heading { margin-bottom: 18px; }
+.settings-screen .disclosure-icon { width: 12px; height: 12px; }
+.settings-screen button[aria-expanded="true"] > .disclosure-icon { transform: rotate(90deg); }
+.settings-screen .card-head .toggle { flex-direction: row; }
+.settings-screen .card-head .icon { display: inline-grid; place-items: center; }
+.settings-screen .settings-empty-state {
+  padding: 16px;
+  border: 1px dashed var(--rule-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+</style>

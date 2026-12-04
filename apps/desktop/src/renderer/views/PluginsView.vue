@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SettingsIcon from "./SettingsIcon.vue";
+import SettingsHeading from "./SettingsHeading.vue";
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { actions, modelChoices, pluginConfigKey, store } from "../store";
 import { describeError } from "../errors";
@@ -444,21 +446,20 @@ async function pollWeChat(): Promise<void> {
 </script>
 
 <template>
-  <div class="page" :class="{ 'connections-page': connectionsOnly }">
+  <div class="page settings-screen" :class="{ 'connections-page': connectionsOnly }">
     <section>
-      <header>
-        <h2>{{ t(connectionsOnly ? "连接" : "插件") }}</h2>
-        <button v-if="connectionsOnly" class="ghost refresh-connections" @click="actions.loadPlugins()">{{ t("刷新") }}</button>
+      <SettingsHeading :icon="connectionsOnly ? 'connections' : 'plugins'" :title="t(connectionsOnly ? '连接' : '插件')">
+        <template #actions>
+          <button v-if="connectionsOnly" class="ghost refresh-connections" @click="actions.loadPlugins()">{{ t("刷新") }}</button>
+          <template v-else>
+            <button class="ghost" @click="actions.installPluginFromDirectory()">{{ t("+ 从目录安装") }}</button>
+            <button class="ghost" @click="actions.loadPlugins()">{{ t("刷新") }}</button>
+          </template>
+        </template>
         <p v-if="!connectionsOnly" class="sub">
           {{ t("安装和管理提供技能、MCP 或宿主能力的插件。") }}
         </p>
-      </header>
-
-      <div v-if="!connectionsOnly" class="add">
-        <button class="ghost" @click="actions.installPluginFromDirectory()">{{ t("+ 从目录安装") }}</button>
-        <button class="ghost" @click="actions.loadPlugins()">{{ t("刷新") }}</button>
-      </div>
-
+      </SettingsHeading>
       <p v-if="store.pluginsError" class="note warn">{{ store.pluginsError }}</p>
 
       <div class="plugin-list">
@@ -480,7 +481,7 @@ async function pollWeChat(): Promise<void> {
               <span class="channel-chevron" aria-hidden="true"></span>
             </template>
             <template v-else>
-              <span class="chevron">{{ expanded === plugin.uuid ? "▾" : "▸" }}</span>
+              <SettingsIcon class="disclosure-icon" name="chevron" />
               <span class="name">{{ manifestText(plugin, plugin.name) }}</span>
               <span class="badge">{{ plugin.source === "builtin" ? t("内置") : t("本地") }}</span>
               <span class="state" :class="{ bad: plugin.missingConfig.length > 0 }">{{ summary(plugin) }}</span>
@@ -498,7 +499,7 @@ async function pollWeChat(): Promise<void> {
             <span>{{ t("启用") }}</span>
           </label>
           <!-- 内置的只能停用：删了下次启动又会回来。 -->
-          <button v-if="plugin.source !== 'builtin'" class="icon" :title="t(`删除`)" @click="remove(plugin)">×</button>
+          <button v-if="plugin.source !== 'builtin'" class="icon" :aria-label="t('删除')" :title="t(`删除`)" @click="remove(plugin)"><SettingsIcon name="trash" /></button>
         </div>
 
         <template v-if="expanded === plugin.uuid">
@@ -638,7 +639,7 @@ async function pollWeChat(): Promise<void> {
                   <button v-else class="ghost small" @click="editing[connection.uuid] = !editing[connection.uuid]">
                     {{ editing[connection.uuid] ? t("收起凭据") : t("凭据") }}
                   </button>
-                  <button class="icon" :title="t(`删除这个连接`)" @click="removeConnection(connection)">×</button>
+                  <button class="icon" :title="t(`删除这个连接`)" @click="removeConnection(connection)"><SettingsIcon name="trash" /></button>
                 </span>
               </div>
 
@@ -727,30 +728,11 @@ async function pollWeChat(): Promise<void> {
 </template>
 
 <style scoped>
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
-
 section {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 660px;
   margin: 0 auto;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 .sub {
@@ -760,10 +742,6 @@ h2 {
   line-height: 1.7;
 }
 
-.add {
-  display: flex;
-  gap: 8px;
-}
 
 .plugin-list {
   display: contents;
@@ -782,7 +760,7 @@ h2 {
 
 /* 停用的压暗但不隐藏：让用户看得见自己关了什么。 */
 .card.off {
-  opacity: 0.6;
+  background: var(--surface-2);
 }
 
 .card-head {
@@ -803,12 +781,6 @@ h2 {
   text-align: left;
   cursor: pointer;
   color: inherit;
-}
-
-.chevron {
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 10px;
 }
 
 .name {
@@ -860,17 +832,6 @@ h2 {
 
 .toggle input {
   width: auto;
-}
-
-.connections-page header {
-  min-height: 38px;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.connections-page h2 {
-  font-size: 18px;
 }
 
 .refresh-connections {

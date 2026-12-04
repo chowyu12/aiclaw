@@ -60,6 +60,7 @@ app.whenReady().then(async () => {
   ipcMain.handle(IPC.configurationPending, () => []);
   ipcMain.handle(IPC.configRead, () => ({
     providerId: 0,
+    language: "zh-CN",
     model: "",
     reasoningEffort: "medium",
     contextWindow: 0,
@@ -140,20 +141,13 @@ app.whenReady().then(async () => {
   );
   check("Vue 应用已挂载", mounted === true, mounted ? ".shell" : "根节点为空");
 
-  // 这一条是全文重点：配置页曾经因为 preload 没加载而整页空白，而上面每一项
-  // 单独看都"没报错"。所以直接断言落地的那一页真的渲染出了东西。
-  // 一个模型服务都没有时应用落到「模型服务」页（那里有「添加」按钮），
-  // 有的话落到配置页（那里是一组 label）——两种都算渲染出来了。
-  const fields = await waitFor(
+  // 当前夹具没有模型服务，首屏必须提供添加服务的入口。
+  const canAddProvider = await waitFor(
     win,
-    "document.querySelectorAll('.settings label, .page .add button').length",
-    (count) => typeof count === "number" && count > 0,
+    "[...document.querySelectorAll('.settings-heading button')].some(button => !button.disabled && button.textContent.includes('添加模型服务'))",
+    Boolean,
   );
-  check(
-    "配置页渲染出字段",
-    typeof fields === "number" && fields > 0,
-    fields ? `${fields} 个` : "一个都没有——配置页是空的",
-  );
+  check("首次启动显示添加模型服务入口", canAddProvider === true);
 
   const version = await win.webContents.executeJavaScript("window.aiclaw.update.version()");
   check("版本号仍可通过桥接读取", version === "0.0.0-smoke", version || "没有返回");

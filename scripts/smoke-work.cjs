@@ -114,7 +114,8 @@ app.whenReady().then(async()=>{
  handle('configRead',()=>config);handle('configWrite',async(_e,p)=>{if(configWriteFails)throw Error('config write failed');if(p.profile&&configGate)await configGate;return Object.assign(config,p);});handle('runtimeStart',()=>undefined);
  handle('diagnosticsExport',()=>'/fixture/diagnostics.zip');
  handle('diagnosticsNetwork',()=> 'PASS configuration\nPASS HTTP: Model catalog received.');handle('questionRespond',(_e,input)=>{questionReplies.push(input);});const questionReplies=[];
- handle('updateReleases',()=>[{tag:'v3.11.4',publishedAt:'2026-11-14T00:00:00Z',body:'## Changes\n\n- Example fix',url:'https://github.com/chowyu12/aiclaw/releases/tag/v3.11.4'}]);
+ let releaseLimited=false;
+ handle('updateReleases',()=>({status:releaseLimited?'limited':'ok',retryAt:releaseLimited?Date.now()+60_000:undefined,notes:[{tag:'v3.11.4',publishedAt:'2026-11-14T00:00:00Z',body:'## Changes\n\n- Example fix',url:'https://github.com/chowyu12/aiclaw/releases/tag/v3.11.4'}]}));
  handle('appVersion',()=> 'work-smoke');handle('profileList',()=>profiles);
  handle('projectSave',(_e,input)=>{const project={...input,id:input.id||'p_fixture',directories:input.directories.map(path=>path.trim()).filter(Boolean)};const index=groups.groups.findIndex(p=>p.id===project.id);if(index<0)groups.groups.push(project);else groups.groups[index]=project;return groups;});
  handle('groupDelete',(_e,id)=>{groups.groups=groups.groups.filter(p=>p.id!==id);for(const key of Object.keys(groups.assignments))if(groups.assignments[key]===id)delete groups.assignments[key];return groups;});
@@ -182,7 +183,7 @@ app.whenReady().then(async()=>{
  await win.loadFile(join(desktop,'dist/renderer/index.html'));
  await wait("document.querySelectorAll('.bucket').length===3");
  check('sidebar loads the shared app icon',await wait("document.querySelector('.sidebar img.mark')?.naturalWidth > 0"));
- check('studio opens with navigation and the conversation sidebar visible by default',await wait("document.querySelector('.sidebar')?.contains(document.querySelector('.activity-rail')) && document.querySelector('.activity-rail').getBoundingClientRect().width===240 && document.querySelector('.sidebar').getBoundingClientRect().width===240 && document.querySelector('.workspace-toolbar [aria-controls=\"session-sidebar\"]').getAttribute('aria-expanded')==='true' && !!document.querySelector('.chat-header')"));
+ check('studio opens with navigation and the conversation sidebar visible by default',await wait("document.querySelector('.sidebar')?.contains(document.querySelector('.activity-rail')) && document.querySelector('.activity-rail').getBoundingClientRect().width===240 && document.querySelector('.sidebar').getBoundingClientRect().width===240 && document.querySelector('.workspace-toolbar [aria-controls=\"session-sidebar\"]').getAttribute('aria-expanded')==='true' && !!document.querySelector('.workspace-toolbar .chat-header .chat-session-title') && !document.querySelector('.chat .chat-header')"));
  check('window title area keeps native controls clear and content below its drag region',await js("(()=>{const bar=document.querySelector('.window-titlebar'),sidebar=document.querySelector('.sidebar').getBoundingClientRect();return navigator.userAgent.includes('Macintosh') ? !!bar && bar.getBoundingClientRect().bottom<=document.querySelector('.brand').getBoundingClientRect().top && bar.getBoundingClientRect().right<=document.querySelector('.pane').getBoundingClientRect().left && getComputedStyle(bar).getPropertyValue('-webkit-app-region')==='drag' && getComputedStyle(bar).borderBottomWidth==='0px' : !bar})()"));
  check('compact navigation offers one settings entry and no memory shortcut or version text',await js("document.querySelectorAll('.rail-bottom > button').length===1 && !!document.querySelector('.rail-bottom [data-view=settings]') && !document.querySelector('.activity-rail button[aria-label=\"记忆\"]') && !document.querySelector('.rail-version')"));
  const legacyDoc=readFileSync(join(__dirname,'fixtures/document-attachments/sample.doc')).toString('base64');
@@ -277,6 +278,7 @@ app.whenReady().then(async()=>{
  } finally { require('node:fs').rmSync(themeDirectory,{recursive:true,force:true}); }
  await js("document.querySelector('.activity-rail [data-view=settings]').click()");
  check('theme has a dedicated settings navigation item and is absent from general configuration',await wait("[...document.querySelectorAll('.sidebar .item .title')].some(e=>e.textContent==='主题') && !document.querySelector('[data-theme-option]') && !!document.querySelector('.settings select')"));
+ check('all thirteen settings destinations have distinct icons and the heading matches the selected item',await js("(()=>{const icons=[...document.querySelectorAll('.settings-nav button svg[data-icon]')];const current=document.querySelector('.settings-nav [aria-current=page] svg');return icons.length===13 && new Set(icons.map(icon=>icon.dataset.icon)).size===13 && icons.every(icon=>icon.querySelector('path')?.getAttribute('d')) && current?.dataset.icon===document.querySelector('.settings-heading svg')?.dataset.icon})()"));
  const openThemes=async()=>{
   await js("document.querySelector('.activity-rail [data-view=settings]').click()");
   await wait("[...document.querySelectorAll('.sidebar .item .title')].some(e=>e.textContent==='主题')");
@@ -334,7 +336,7 @@ app.whenReady().then(async()=>{
  check('failed theme save keeps the previous theme and selected option',await wait("document.querySelector('.error-bar')?.textContent.includes('config write failed') && !document.querySelector('[data-theme-option=green]').disabled")&&await js("document.documentElement.dataset.theme==='sand' && document.querySelector('[data-theme-option=sand]').getAttribute('aria-pressed')==='true'"));
  configWriteFails=false;await click('知道了');
  await js("document.querySelector('[data-theme-option=white]').click()");
- check('white restores original neutral colors and corner size',await wait("document.documentElement.dataset.theme==='white' && getComputedStyle(document.body).backgroundColor==='rgb(255, 255, 255)' && getComputedStyle(document.querySelector('.sidebar')).backgroundColor==='rgb(238, 240, 243)' && getComputedStyle(document.querySelector('.theme-settings section')).borderRadius==='14px'"));
+ check('default restores the white page and light navigation',await wait("document.documentElement.dataset.theme==='white' && getComputedStyle(document.body).backgroundColor==='rgb(255, 255, 255)' && getComputedStyle(document.querySelector('.sidebar')).backgroundColor==='rgb(245, 246, 250)' && getComputedStyle(document.querySelector('.theme-settings section')).borderRadius==='14px'"));
  check('theme page includes font and conversation text size with original defaults',await js("document.querySelector('[data-font-setting]').value==='system' && document.querySelector('[data-font-size-setting]').value==='14' && document.querySelectorAll('[data-font-setting] option').length===5"));
  for(const [font,family] of [['pingfang','PingFang SC'],['yahei','Microsoft YaHei'],['mono','SF Mono'],['system','-apple-system'],['songti','Songti SC']]){
   await js(`(()=>{const select=document.querySelector('[data-font-setting]');select.value='${font}';select.dispatchEvent(new Event('change',{bubbles:true}))})()`);
@@ -367,6 +369,23 @@ app.whenReady().then(async()=>{
  await js("document.querySelector('.question .option').click()");await wait("!document.querySelector('.question .send').disabled");await js("document.querySelector('.question .send').click()");
  check('Markdown question submits original selected value',await wait("!document.querySelector('.question')")&&questionReplies[0]?.answer?.selected?.[0]==='**Safe** mode');
  await js("document.querySelector('.activity-rail [data-view=settings]').click()");
+ if (!await wait("!!document.querySelector('.model-settings .field-button')")) throw Error('default model field missing');
+ const settingsModels=providerFixture.models;
+ providerFixture.models=[...settingsModels,'fixture-vision#vision'];
+ const refreshSettingsModels=async()=>{
+  await js("document.querySelector('.model-settings .field-button').click()");
+  if (!await wait("!!document.querySelector('.model-settings .menu-head .link')")) throw Error('settings model menu missing');
+  await js("document.querySelector('.model-settings .menu-head .link').click()");
+  await js("document.querySelector('.model-settings .backdrop').click()");
+ };
+ await refreshSettingsModels();
+ if (!await wait("document.querySelector('.role-settings .field-button')?.disabled===false")) throw Error('vision model fixture missing');
+ await js("document.querySelector('.role-settings .field-button').click()");
+ check('multimodal picker focuses its visible search input',await wait("document.activeElement.matches('.role-settings .menu-search')"));
+ await js("document.querySelector('.role-settings .menu-search').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
+ check('Escape closes the multimodal model list',await wait("!document.querySelector('.role-settings .menu')"));
+ providerFixture.models=settingsModels;
+ await refreshSettingsModels();
  await wait("[...document.querySelectorAll('button')].some(e=>e.textContent.trim()==='网络专项诊断')");await click('网络专项诊断');
  await click('导出诊断 ZIP');
  check('diagnostics ZIP export is reachable and reports the chosen local path',await wait("document.body.textContent.includes('/fixture/diagnostics.zip')"));
@@ -1359,9 +1378,9 @@ app.whenReady().then(async()=>{
  resumeFailures.delete('general');await js("document.querySelector('.session-retry button').click()");
  check('retry restores the failed conversation without navigating away',await wait("!document.querySelector('.session-retry') && document.querySelector('.prose')?.textContent.includes('original answer')")&&await js("document.querySelector('.chat-session-title').textContent==='General chat'"));
  schedulesFail=true;await js("document.querySelector('.activity-rail [data-view=schedules]').click()");
- check('unreadable schedule storage is visible and blocks editing instead of looking empty',await wait("document.querySelector('.schedule-read-error')?.textContent.includes('original preserved')")&&await js("document.querySelector('.page .add button').disabled && [...document.querySelectorAll('.page article button,.page article input[type=checkbox]')].filter(e=>!e.classList.contains('link')).every(e=>e.disabled)"));
+ check('unreadable schedule storage is visible and blocks editing instead of looking empty',await wait("document.querySelector('.schedule-read-error')?.textContent.includes('original preserved')")&&await js("document.querySelector('.settings-heading .heading-actions button').disabled && [...document.querySelectorAll('.page article button,.page article input[type=checkbox]')].filter(e=>!e.classList.contains('link')).every(e=>e.disabled)"));
  schedulesFail=false;await js("document.querySelector('.schedule-read-error button').click()");
- check('schedule read retry clears the error after storage is repaired',await wait("!document.querySelector('.schedule-read-error') && !document.querySelector('.page .add button').disabled"));
+ check('schedule read retry clears the error after storage is repaired',await wait("!document.querySelector('.schedule-read-error') && !document.querySelector('.settings-heading .heading-actions button').disabled"));
  await js("document.querySelector('.workspace-toolbar [aria-controls=\"session-sidebar\"]').click()");
  const callsBeforeRestart=resumeCalls.filter(id=>id==='general').length;
  win.webContents.send(IPC.onRuntimeStatus,{state:'failed',detail:'fixture runtime exited'});
@@ -1482,8 +1501,11 @@ app.whenReady().then(async()=>{
  check('about shows the shared download percentage and progress bar',await wait("document.querySelector('.about-view progress')?.value===42 && document.querySelector('.about-view .update-progress')?.textContent.includes('42%')"));
  await js("[...document.querySelectorAll('.sidebar .item')].find(e=>e.querySelector('.title')?.textContent.trim()==='主题').click()");
  await wait("!document.querySelector('.about-view')");
+ releaseLimited=true;
  await js("[...document.querySelectorAll('.sidebar .item')].find(e=>e.querySelector('.title')?.textContent.trim()==='关于').click()");
  check('about restores in-progress downloads after switching settings pages',await wait("document.querySelector('.about-view progress')?.value===42 && document.querySelector('.about-view .install-update')?.disabled"));
+ check('rate limited notes keep cached history, retry time and a public releases link',await wait("document.querySelector('.release-error')?.textContent.includes('后可重试') && !document.querySelector('.release-error button') && document.querySelector('.release-error a')?.href==='https://github.com/chowyu12/aiclaw/releases' && document.querySelector('.release-body')?.textContent.includes('Example fix')"));
+ releaseLimited=false;
  win.webContents.send(IPC.onUpdateProgress,{received:2097152,total:0,phase:'downloading'});
  check('about unknown-length downloads show bytes without a false percentage',await wait("document.querySelector('.about-view .update-progress')?.textContent.includes('2.0 MB') && !document.querySelector('.about-view progress')?.hasAttribute('value')"));
  win.webContents.send(IPC.onUpdateProgress,{received:100,total:100,phase:'verifying'});
@@ -1617,11 +1639,18 @@ app.whenReady().then(async()=>{
  win.setSize(1440,900);
  await win.reload();
  check('empty chats show the workspace welcome card with 365 actual calendar days',await wait("!!document.querySelector('.workspace-welcome') && document.querySelectorAll('.calendar-day:not(.outside)').length===365"));
- check('one sidebar contains projects and all primary settings entries',await js("document.querySelector('.sidebar').contains(document.querySelector('.activity-rail')) && document.querySelector('.pane').getBoundingClientRect().left===document.querySelector('.sidebar').getBoundingClientRect().right && parseFloat(getComputedStyle(document.querySelector('.pane')).borderTopLeftRadius)>=12"));
+ check('workspace opens with a text heading and recent chats exclude child or archived sessions',await wait("document.querySelector('.workspace-welcome h1') && !document.querySelector('.workspace-welcome img') && getComputedStyle(document.querySelector('.workspace-welcome')).backgroundImage==='none' && document.querySelectorAll('.recent-chats button').length===3") && await js(`[...document.querySelectorAll('.recent-chats button')].every(b=>${JSON.stringify(list().filter(s=>!s.parentId&&!s.archivedAt&&s.turnCount>0&&s.id!=='s').map(s=>s.title))}.includes(b.title))`));
+ check('new chat places its single composer between the welcome title and activity',await js("(()=>{const box=s=>document.querySelector(s).getBoundingClientRect();return document.querySelectorAll('.composer').length===1 && box('.workspace-welcome').bottom<=box('.composer').top && box('.composer').bottom<=box('.activity-card').top;})()"));
+ check('one sidebar contains primary navigation and meets the workspace at a single divider',await js("document.querySelector('.sidebar').contains(document.querySelector('.activity-rail')) && document.querySelector('.pane').getBoundingClientRect().left===document.querySelector('.sidebar').getBoundingClientRect().right && getComputedStyle(document.querySelector('.pane')).borderInlineStartWidth==='1px'"));
  check('the input card has no workspace picker or tool-count control',await js("(()=>{const composer=document.querySelector('.composer');return !composer.querySelector('.workspace-chip')&&!document.querySelector('.composer-context,.status-menu')&&![...composer.querySelectorAll('.chip')].some(b=>/工具\\s*\\d+/.test(b.textContent));})()"));
  check('welcome does not prefetch usage or invent credits',usageReads.length===0&&await js("!document.querySelector('.activity-card').textContent.includes('Credits') && !!document.querySelector('.calendar-day[data-level=\"4\"]')"));
  await js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
  writeFileSync('/tmp/aiclaw-workspace-home.png',(await win.webContents.capturePage()).toPNG());
+ await js("document.querySelector('.model-button').click()");
+ await wait("!!document.querySelector('.model-current')");
+ await js("document.querySelector('.model-current').click()");
+ check('model selection fits below the centered new-chat composer',await wait("(()=>{const menu=document.querySelector('.model-menu:has(.model-list)');if(!menu)return false;const box=menu.getBoundingClientRect();return box.top >= document.querySelector('.model-button').getBoundingClientRect().bottom && box.bottom <= window.innerHeight;})()"));
+ await js("document.querySelector('.backdrop').click()");
  await js("document.querySelectorAll('.activity-tabs button')[1].click()");
  check('usage tab requests the past year and renders the recorded tokens',await wait("document.querySelector('.activity-total').textContent.includes('tokens') && !!document.querySelector('.calendar-day[data-level=\"4\"]')")&&usageReads.at(-1)===365);
  usageFails=true;await win.reload();await wait("!!document.querySelector('.workspace-welcome')");

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SettingsIcon from "./SettingsIcon.vue";
+import SettingsHeading from "./SettingsHeading.vue";
 import { onMounted, reactive, ref } from "vue";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
@@ -301,25 +303,22 @@ function summary(provider: ProviderRow): string {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page settings-screen">
     <section>
-      <header>
-        <h2>{{ t("模型服务") }}</h2>
+      <SettingsHeading icon="providers" :title="t('模型服务')">
+        <template #actions>
+          <button class="ghost" @click="add()">+ {{ t("添加模型服务") }}</button>
+          <button class="ghost" @click="actions.loadProviders()">{{ t("刷新") }}</button>
+        </template>
         <p class="sub">
           {{ t("模型服务由厂商、API 协议、基础地址、Key 和模型清单组成。") }}
           {{ t("清单里的模型就是对话页顶部能选的那些；改动立刻生效，新会话与切模型都用得上。") }}
         </p>
-      </header>
-
+      </SettingsHeading>
       <p class="note">
         {{ t("Key 只存进本机的配置库，不写进日志、不进诊断包、不经界面回显。") }}
         {{ t("Claude 与 Gemini 走的是它们的 OpenAI 兼容入口——原生接口不支持。") }}
       </p>
-
-      <div class="add">
-        <button class="ghost" @click="add()">+ {{ t("添加模型服务") }}</button>
-        <button class="ghost" @click="actions.loadProviders()">{{ t("刷新") }}</button>
-      </div>
 
       <p v-if="store.providersError" class="note warn">{{ store.providersError }}</p>
       <p v-else-if="store.providers.length === 0 && !store.providersLoading" class="note">
@@ -338,7 +337,7 @@ function summary(provider: ProviderRow): string {
             :aria-expanded="expanded === provider.id"
             @click="toggleExpand(provider.id)"
           >
-            <span class="chevron">{{ expanded === provider.id ? "▾" : "▸" }}</span>
+            <SettingsIcon class="disclosure-icon" name="chevron" />
             <span class="name">{{ provider.name || t("未命名") }}</span>
             <span class="badge">{{ provider.routingMode === "manual" ? protocolLabel(provider.apiProtocol) : t("自动路由") }}</span>
             <span class="badge">{{ TYPES.find((item) => item.id === provider.type)?.label ?? provider.type }}</span>
@@ -352,7 +351,7 @@ function summary(provider: ProviderRow): string {
             />
             {{ t("启用") }}
           </label>
-          <button class="icon" :title="t(`删除`)" @click="remove(provider)">×</button>
+          <button class="icon" :aria-label="t('删除')" :title="t(`删除`)" @click="remove(provider)"><SettingsIcon name="trash" /></button>
         </div>
 
         <template v-if="expanded === provider.id">
@@ -532,30 +531,11 @@ function summary(provider: ProviderRow): string {
 </template>
 
 <style scoped>
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
-
 section {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 660px;
   margin: 0 auto;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 .sub {
@@ -565,10 +545,6 @@ h2 {
   line-height: 1.7;
 }
 
-.add {
-  display: flex;
-  gap: 8px;
-}
 
 .card {
   display: flex;
@@ -583,7 +559,7 @@ h2 {
 
 /* 停用的压暗但不隐藏：让用户看得见自己关了什么。 */
 .card.off {
-  opacity: 0.6;
+  background: var(--surface-2);
 }
 
 .card-head {
@@ -605,12 +581,6 @@ h2 {
   text-align: left;
   cursor: pointer;
   color: inherit;
-}
-
-.chevron {
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 10px;
 }
 
 .name {

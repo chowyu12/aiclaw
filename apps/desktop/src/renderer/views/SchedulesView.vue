@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SettingsIcon from "./SettingsIcon.vue";
+import SettingsHeading from "./SettingsHeading.vue";
 import { computed, onMounted, reactive, ref } from "vue";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
@@ -215,24 +217,22 @@ function lastText(task: TaskRow): string {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page settings-screen">
     <section>
-      <header>
-        <h2>{{ t("定时任务") }}</h2>
+      <SettingsHeading icon="schedules" :title="t('定时任务')">
+        <template #actions>
+          <button class="ghost" :disabled="!!store.schedulesError" @click="editing = blank(); formError = ''">+ {{ t("新建定时任务") }}</button>
+        </template>
         <p class="sub">
           {{ t("可在原会话持续跟进，也可使用任务专属会话。每个任务复用同一个会话；跟进默认仅在结果变化、失败或完成时通知。") }}
           {{ t("跟进结果留在原会话，满足停止条件后自动停用；新建会话的任务归入「定时任务」分组。") }}
         </p>
-      </header>
-
+      </SettingsHeading>
       <p class="note">
         {{ t("也可以在对话里直接说「每个工作日早上 9 点帮我汇总未读邮件」，模型会建一个（建之前请你确认）。") }}
         <strong>{{ t("AIClaw 要开着才会跑") }}</strong>{{ t("；错过 12 小时以内的，下次打开时补跑一次。执行中遇到要确认的操作仍会停下来等你。") }}
       </p>
 
-      <div class="add">
-        <button class="ghost" :disabled="!!store.schedulesError" @click="editing = blank(); formError = ''">+ {{ t("新建定时任务") }}</button>
-      </div>
       <p v-if="store.schedulesError" class="note bad schedule-read-error" role="alert">
         {{ store.schedulesError }} <button class="link" @click="actions.loadSchedules()">{{ t("重试") }}</button>
       </p>
@@ -325,7 +325,7 @@ function lastText(task: TaskRow): string {
             />
             {{ t("启用") }}
           </label>
-          <button class="icon" :disabled="!!store.schedulesError" :title="t(`删除`)" @click="remove(task)">×</button>
+          <button class="icon" :disabled="!!store.schedulesError" :title="t(`删除`)" @click="remove(task)"><SettingsIcon name="trash" /></button>
         </div>
         <p class="hint">{{ task.mode === "followup" ? t("在原会话跟进") : t("任务专属会话") }} · {{ task.notificationPolicy === "changes" ? t("仅变化、失败或完成时通知") : t("每次执行后通知") }}</p>
         <p class="prompt">{{ task.prompt }}</p>
@@ -347,30 +347,11 @@ function lastText(task: TaskRow): string {
 </template>
 
 <style scoped>
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
-
 section {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 660px;
   margin: 0 auto;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 .sub,
@@ -401,7 +382,7 @@ h2 {
 }
 
 .card.off {
-  opacity: 0.6;
+  background: var(--surface-2);
 }
 
 .card.editor {

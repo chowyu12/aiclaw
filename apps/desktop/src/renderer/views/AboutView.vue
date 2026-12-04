@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
-import type { ReleaseNote } from "../../main/release-notes";
+import SettingsHeading from "./SettingsHeading.vue";
+import { computed, onMounted, ref, watch } from "vue";
+import type { ReleaseHistory, ReleaseNote } from "../../main/release-notes";
 import { actions, store } from "../store";
 import { renderMarkdown } from "../markdown";
 import { t } from "../i18n";
@@ -9,7 +10,14 @@ const version = ref("");
 const versionError = ref(false);
 const releases = ref<ReleaseNote[]>([]);
 const loading = ref(true);
-const failed = ref(false);
+const historyStatus = ref<ReleaseHistory["status"]>("ok");
+const retryAt = ref(0);
+const retryTime = computed(() => retryAt.value ? new Date(retryAt.value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
+watch(retryAt, (deadline, _, onCleanup) => {
+  if (!deadline) return;
+  const timer = setTimeout(() => { retryAt.value = 0; }, Math.max(0, deadline - Date.now()));
+  onCleanup(() => clearTimeout(timer));
+});
 const checking = ref(false);
 const updateBusy = computed(() => store.updating || store.updateDownloading);
 const updateStage = computed(() => {
@@ -21,9 +29,14 @@ const updateStage = computed(() => {
 });
 async function loadReleases(): Promise<void> {
   loading.value = true;
-  failed.value = false;
-  try { releases.value = await window.aiclaw.update.releases() as ReleaseNote[]; }
-  catch { failed.value = true; }
+  try {
+    const history = await window.aiclaw.update.releases() as ReleaseHistory;
+    releases.value = history.notes;
+    historyStatus.value = history.status;
+    retryAt.value = history.retryAt ?? 0;
+  } catch {
+    historyStatus.value = "unavailable";
+  }
   finally { loading.value = false; }
 }
 async function checkUpdate(): Promise<void> {
@@ -38,9 +51,9 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="about-view">
+  <div class="about-view settings-screen">
+    <SettingsHeading icon="about" :title="t('关于')" />
     <section>
-      <header><h2>{{ t("关于") }}</h2></header>
       <div class="version-row">
         <div><span class="label">{{ t("当前版本") }}</span><strong>{{ version || (versionError ? t("版本信息获取失败") : "…") }}</strong></div>
         <div class="update-actions">
@@ -59,9 +72,15 @@ onMounted(() => {
     <section>
       <header><h2>{{ t("更新日志") }}</h2></header>
       <p v-if="loading" class="muted" role="status">{{ t("正在加载更新日志…") }}</p>
-      <div v-else-if="failed" class="release-error" role="alert"><span>{{ t("暂时无法加载更新日志") }}</span><button @click="loadReleases">{{ t("重试") }}</button></div>
+      <div v-else-if="historyStatus !== 'ok'" class="release-error" role="status">
+        <span>{{ historyStatus === 'limited' ? t("GitHub 请求已达限额") : t("暂时无法加载更新日志") }}</span>
+        <span v-if="releases.length">{{ t("正在显示上次读取的日志") }}</span>
+        <span v-if="retryTime">{{ t("{time} 后可重试", { time: retryTime }) }}</span>
+        <button v-else @click="loadReleases">{{ t("重试") }}</button>
+        <a href="https://github.com/chowyu12/aiclaw/releases" target="_blank" rel="noopener noreferrer">{{ t("查看发布页") }}</a>
+      </div>
       <p v-else-if="!releases.length" class="muted">{{ t("暂无已发布的更新日志") }}</p>
-      <article v-for="release in releases" v-else :key="release.tag" class="release">
+      <article v-for="release in releases" :key="release.tag" class="release">
         <div class="release-header"><strong>{{ release.tag }}</strong><time :datetime="release.publishedAt">{{ release.publishedAt.slice(0, 10) }}</time><a :href="release.url" target="_blank" rel="noopener noreferrer">{{ t("查看发布页") }}</a></div>
         <div v-if="release.body" class="release-body prose" v-html="renderMarkdown(release.body)"></div>
         <p v-else class="muted">{{ t("暂无更新说明") }}</p>
@@ -71,8 +90,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.about-view { height: 100%; overflow-y: auto; padding: 28px 28px 64px; }
-section { display: flex; flex-direction: column; gap: 16px; max-width: 620px; margin: 0 auto 18px; padding: 20px 22px; border: 1px solid var(--rule); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-1); }
+section { display: flex; flex-direction: column; gap: 16px; margin: 0 auto 18px; padding: 20px 22px; border: 1px solid var(--rule); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-1); }
 h2 { margin: 0; font-size: 15px; }
 .version-row, .release-header, .release-error { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .version-row { justify-content: space-between; }

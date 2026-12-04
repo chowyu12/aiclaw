@@ -34,6 +34,22 @@ function openSide(): void {
   const target = store.sessions.find(session => session.id !== store.sessionId && !session.archivedAt);
   if (target) void actions.openSideSession(target.id);
 }
+/** 工作区标签只显示最后一段目录名。 */
+const workspaceLabel = computed(() => {
+  const path = store.sessionInfo?.workspace ?? "";
+  if (!path) return t("未设工作区");
+  const parts = path.split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+});
+
+const sessionTitle = computed(() => store.sessions.find(session => session.id === store.sessionId)?.title || t("新对话"));
+
+const workspaceTitle = computed(() =>
+  store.sessionInfo?.workspace
+    ? t("会话工作区：{path}", { path: store.sessionInfo.workspace })
+    : workspaceLabel.value,
+);
+
 const imageViewer = ref<InstanceType<typeof ImageViewer>>();
 const configured = computed(() => Boolean(store.config?.providerId && store.config.model));
 const detailsWidth = window.matchMedia("(min-width: 1280px)");
@@ -75,19 +91,24 @@ function closeSessions(): void {
   void nextTick(() => document.querySelector<HTMLButtonElement>('.sidebar-toggle')?.focus());
 }
 
+const restoringWorkspace = ref(true);
 onMounted(async () => {
-  await actions.bootstrap();
-  // 运行时总是先拉起来：模型服务的清单在内核那边的库里，配置页要靠它才能读写。
-  // 开着应用第一件事总是点那个「启动」按钮，那这个按钮就不该存在——
-  // 失败时会退回带重试按钮的提示页，不会卡在一个没有出口的界面上。
-  await actions.startRuntime();
-  if (store.runtime.state !== "ready") return;
-  // 没有能用的模型就落到模型服务页，省得用户在对话页对着一个不能用的输入框。
-  if (!(await actions.ensureDefaultModel())) {
-    actions.setView(store.providers.length === 0 ? "providers" : "settings");
-    return;
+  try {
+    await actions.bootstrap();
+    // 运行时总是先拉起来：模型服务的清单在内核那边的库里，配置页要靠它才能读写。
+    // 开着应用第一件事总是点那个「启动」按钮，那这个按钮就不该存在——
+    // 失败时会退回带重试按钮的提示页，不会卡在一个没有出口的界面上。
+    await actions.startRuntime();
+    if (store.runtime.state !== "ready") return;
+    // 没有能用的模型就落到模型服务页，省得用户在对话页对着一个不能用的输入框。
+    if (!(await actions.ensureDefaultModel())) {
+      actions.setView(store.providers.length === 0 ? "providers" : "settings");
+      return;
+    }
+    await actions.resumeLatest();
+  } finally {
+    restoringWorkspace.value = false;
   }
-  await actions.resumeLatest();
 });
 
 // 开应用之后查一次，之后每 6 小时一次。
@@ -117,7 +138,15 @@ onMounted(() => {
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
           <span v-if="Object.values(store.live).some(session => session.unread)" class="rail-unread" role="status" :aria-label="t('未读')" :title="t('未读')"></span>
         </button>
-        <span class="workspace-mode">{{ store.view === 'chat' ? t('工作台') : t('设置') }}</span>
+        <div v-if="store.view === 'chat' && store.timeline.length" class="chat-header" :aria-label="t('对话')">
+          <span class="chat-workspace" :title="workspaceTitle">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/></svg>
+            <span>{{ workspaceLabel }}</span>
+          </span>
+          <span class="crumb-divider" aria-hidden="true">/</span>
+          <strong class="chat-session-title" :title="sessionTitle">{{ sessionTitle }}</strong>
+        </div>
+        <span v-else class="workspace-mode">{{ store.view === 'chat' ? t('工作台') : t('设置') }}</span>
         <button v-if="!sessionsOpen && store.view === 'chat'" class="toolbar-settings" :aria-label="t('设置')" :title="t('设置')" @click="actions.setView('settings')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18 M8 3v6M16 9v6M10 15v6"/></svg></button>
         <button v-if="store.view === 'chat' && store.sessions.some(session => session.id !== store.sessionId && !session.archivedAt)" class="side-toggle" :aria-label="t('并排会话')" :title="t('并排会话')" :aria-pressed="!!store.sideSessionId" @click="openSide"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16"/></svg></button>
         <button v-if="detailsAvailable" ref="detailsToggle" class="details-toggle" :aria-label="t('会话详情')" :title="t('会话详情')" :aria-expanded="detailsVisible" :aria-controls="detailsVisible ? 'session-details' : undefined" @click="toggleDetails">
@@ -130,9 +159,9 @@ onMounted(() => {
       </div>
 
 
-      <div class="content" @click="imageViewer?.openFrom($event)">
+      <div class="content" :class="{ 'settings-content': store.view !== 'chat' }" @click="imageViewer?.openFrom($event)">
         <template v-if="store.view === 'chat'">
-          <ChatView :configured="configured" />
+          <ChatView :restoring-workspace="restoringWorkspace" :configured="configured" :workspace-label="workspaceLabel" />
           <SideConversation v-if="store.sideSessionId" />
           <SessionDetails v-if="detailsAvailable && detailsOpen" v-show="detailsVisible" :key="store.sessionId" :session-id="store.sessionId" @close="closeDetails" />
           <WorkspaceFiles v-if="store.fileBrowser" />
@@ -166,15 +195,19 @@ onMounted(() => {
 .shell.mac.sidebar-collapsed .workspace-toolbar { padding-left:84px; }
 .shell.mac :deep(.sidebar) { padding-top: 36px; }
 .window-titlebar { position:absolute; left:0; top:0; width:78px; height:34px; z-index:30; user-select:none; -webkit-app-region:drag; }
-.workspace-toolbar { display:flex; align-items:center; gap:10px; height:38px; flex:none; padding:0 12px; color:var(--muted); -webkit-app-region:drag; }
+.workspace-toolbar { display:flex; align-items:center; gap:8px; height:46px; flex:none; padding:0 14px; border-bottom:1px solid var(--chrome-rule); color:var(--muted); -webkit-app-region:drag; }
 .workspace-toolbar button { position:relative; display:grid; place-items:center; width:28px; height:28px; padding:5px; border:0; border-radius:6px; background:none; color:var(--muted); cursor:pointer; -webkit-app-region:no-drag; }
 .workspace-toolbar button:hover { background:var(--hover); color:var(--ink); }
 .workspace-toolbar .details-toggle[aria-expanded="true"] { background:var(--accent-soft); color:var(--accent); }
 .workspace-toolbar svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.4; stroke-linecap:round; }
-.workspace-mode { margin:auto; padding:2px 9px; border-radius:var(--r-full); background:var(--surface-2); color:var(--ink-2); font-size:10px; }
-.workspace-toolbar::after { content:""; width:28px; }
-.workspace-toolbar:has(.side-toggle, .details-toggle)::after { display:none; }
-.workspace-toolbar:has(.toolbar-settings)::after { display:none; }
+.workspace-mode, .chat-header { flex:1; min-width:0; font-size:13px; }
+.workspace-mode { color:var(--ink-2); font-weight:550; }
+.chat-header, .chat-workspace { display:flex; align-items:center; gap:8px; }
+.chat-workspace { min-width:0; max-width:38%; font-size:12px; }
+.chat-workspace svg { flex:none; }
+.crumb-divider { color:var(--rule-strong); }
+.chat-session-title, .chat-workspace span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chat-session-title { color:var(--ink); font-weight:600; }
 .rail-unread { position:absolute; right:1px; top:1px; width:6px; height:6px; border-radius:50%; background:#0878e8; }
 
 
@@ -184,11 +217,8 @@ onMounted(() => {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  margin: 2px 3px 3px 0;
-  border: 1px solid var(--chrome-rule);
-  border-radius: 14px;
+  border-inline-start: 1px solid var(--chrome-rule);
   background: var(--surface);
-  box-shadow: 0 2px 12px rgb(16 22 26 / 4%);
   overflow: hidden;
 }
 
@@ -199,6 +229,7 @@ onMounted(() => {
   min-width: 0;
   min-height: 0;
 }
+.settings-content { background:var(--surface-2); }
 .content > :first-child { flex: 1; min-width: 0; }
 .content > .file-preview, .content > .workspace-files { flex: none; }
 

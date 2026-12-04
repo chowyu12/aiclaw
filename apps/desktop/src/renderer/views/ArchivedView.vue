@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SettingsHeading from "./SettingsHeading.vue";
 import { computed, onMounted, reactive, ref } from "vue";
 import SessionRename from "./SessionRename.vue";
 import { actions, store } from "../store";
@@ -74,20 +75,18 @@ function archivedText(session: Row): string {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page settings-screen">
     <section>
-      <header>
-        <h2>{{ t("已归档") }}</h2>
+      <SettingsHeading icon="archived" :title="t('已归档')">
         <p class="sub">
           {{ t("在侧边栏会话上点归档，它就收到这里：不占侧边栏，也不出现在搜索里；还在跑的会先停下。") }}
           {{ t("恢复之后回到原来的分组，点开照常接着聊。开出过子 agent 的会话，子 agent 跟着一起归档、一起恢复。") }}
         </p>
-      </header>
-
+      </SettingsHeading>
       <input v-if="store.archived.length > 0" v-model="keyword" class="search" :placeholder="t(`按标题找`)" />
 
-      <p v-if="store.archived.length === 0" class="note">{{ t("没有归档的会话。") }}</p>
-      <p v-else-if="rows.length === 0" class="note">{{ t("没有标题里含「{keyword}」的。", { keyword }) }}</p>
+      <p v-if="store.archived.length === 0" class="note settings-empty-state">{{ t("没有归档的会话。") }}</p>
+      <p v-else-if="rows.length === 0" class="note settings-empty-state">{{ t("没有标题里含「{keyword}」的。", { keyword }) }}</p>
 
       <article v-for="session in rows" :key="session.id" class="row">
         <div class="main">
@@ -112,30 +111,11 @@ function archivedText(session: Row): string {
 </template>
 
 <style scoped>
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
-
 section {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-width: 660px;
   margin: 0 auto;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 .sub,
@@ -152,6 +132,7 @@ h2 {
 }
 
 .row {
+  flex-wrap: wrap;
   position: relative;
   display: flex;
   align-items: center;
@@ -163,7 +144,7 @@ h2 {
 }
 
 .main {
-  flex: 1;
+  flex: 1 1 200px;
   min-width: 0;
 }
 
@@ -182,6 +163,7 @@ h2 {
 }
 
 .actions {
+  flex-wrap: wrap;
   display: flex;
   flex: 0 0 auto;
   gap: 6px;

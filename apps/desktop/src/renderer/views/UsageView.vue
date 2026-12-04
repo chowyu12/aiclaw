@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SettingsHeading from "./SettingsHeading.vue";
 import { computed, onMounted, ref } from "vue";
 import { actions } from "../store";
 import { describeError } from "../errors";
@@ -67,7 +68,7 @@ const chart = computed(() => {
     return {
       key: day.day,
       x: index * width,
-      width: width * 0.72,
+      width: Math.min(3, width * 0.72),
       input,
       output,
       label: index % every === 0 || index === list.length - 1 ? `${Number(month)}/${Number(date)}` : "",
@@ -96,28 +97,27 @@ async function openSession(id: string): Promise<void> {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page settings-screen">
     <section>
-      <header class="top">
-        <div>
-          <h2>{{ t("用量") }}</h2>
-          <p class="sub">{{ t("token、模型调用、工具与技能。所有会话都算，包括微信、企业微信的通道会话。") }}</p>
-        </div>
-        <div class="periods" role="group" :aria-label="t(`时间范围`)">
-          <button
-            v-for="period in PERIODS"
-            :key="period"
-            :class="{ on: days === period }"
-            :disabled="loading"
-            @click="pick(period)"
-          >
-            {{ t("{n} 天", { n: period }) }}
-          </button>
-        </div>
-      </header>
-
+      <SettingsHeading icon="usage" :title="t('用量')">
+        <template #actions>
+          <div class="periods" role="group" :aria-label="t(`时间范围`)">
+            <button
+              v-for="period in PERIODS"
+              :key="period"
+              :class="{ on: days === period }"
+              :aria-pressed="days === period"
+              :disabled="loading"
+              @click="pick(period)"
+            >
+              {{ t("{n} 天", { n: period }) }}
+            </button>
+          </div>
+        </template>
+        <p class="sub">{{ t("token、模型调用、工具与技能。所有会话都算，包括微信、企业微信的通道会话。") }}</p>
+      </SettingsHeading>
       <p v-if="error" class="note warn">{{ error }}</p>
-      <p v-else-if="empty" class="note">{{ t("还没有记录。用量从这个版本开始记，聊过几轮之后这里就有数了。") }}</p>
+      <p v-else-if="empty" class="note settings-empty-state">{{ t("还没有记录。用量从这个版本开始记，聊过几轮之后这里就有数了。") }}</p>
 
       <template v-if="summary && !empty">
         <p v-if="startedLate" class="note">{{ startedLate }}</p>
@@ -234,31 +234,11 @@ async function openSession(id: string): Promise<void> {
 </template>
 
 <style scoped>
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
-
 section {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 760px;
   margin: 0 auto;
-}
-
-.top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 h3 {
@@ -315,11 +295,12 @@ h3 {
 
 .cards {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
   gap: 10px;
 }
 
 .card {
+  background: var(--surface);
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -346,6 +327,8 @@ h3 {
 }
 
 .block {
+  background: var(--surface);
+  overflow-x: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -471,7 +454,7 @@ tr:last-child td {
 
 .split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
   gap: 12px;
 }
 </style>

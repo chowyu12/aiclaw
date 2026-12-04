@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SettingsIcon from "./SettingsIcon.vue";
+import SettingsHeading from "./SettingsHeading.vue";
 import { onMounted, onUnmounted, reactive, ref } from "vue";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
@@ -165,23 +167,20 @@ function formatPairs(pairs: Record<string, string> | undefined): string {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page settings-screen">
     <section>
-      <header>
-        <h2>{{ t("自定义 MCP server") }}</h2>
+      <SettingsHeading icon="mcp" :title="t('自定义 MCP server')">
+        <template #actions>
+          <button class="ghost" @click="add('stdio')">{{ t("+ 本地（stdio）") }}</button>
+          <button class="ghost" @click="add('http')">{{ t("+ 远程（HTTP）") }}</button>
+        </template>
         <p class="sub">
           {{ t("挂第三方 MCP server 进来，它的工具会和内置工具一起交给模型。本地的用 stdio（拉起一个进程），远程的用 HTTP。改动立刻在当前会话重挂一遍，新会话也带上。") }}
         </p>
-      </header>
-
+      </SettingsHeading>
       <p class="note warn">
         {{ t("第三方工具默认按") }}<strong>{{ t("有副作用") }}</strong>{{ t("处理，每次调用都会请你确认；只有 server 自己声明了只读（") }}<code>readOnlyHint</code>{{ t("）的工具才不问。本版本没有沙箱，不确定的时候宁可多问。") }}
       </p>
-
-      <div class="add">
-        <button class="ghost" @click="add('stdio')">{{ t("+ 本地（stdio）") }}</button>
-        <button class="ghost" @click="add('http')">{{ t("+ 远程（HTTP）") }}</button>
-      </div>
 
       <p v-if="Object.keys(store.contributions.mcpServers).length > 0" class="note">
         {{ t("启用中的插件另外带了") }}
@@ -202,7 +201,7 @@ function formatPairs(pairs: Record<string, string> | undefined): string {
       >
         <div class="card-head">
           <button class="disclose" :aria-expanded="expanded === server.id" @click="toggleExpand(server.id)">
-            <span class="chevron">{{ expanded === server.id ? "▾" : "▸" }}</span>
+            <SettingsIcon class="disclosure-icon" name="chevron" />
             <span class="name">{{ server.label || t("未命名") }}</span>
             <span class="badge">{{ server.transport === "http" ? "HTTP" : "stdio" }}</span>
             <span
@@ -219,7 +218,7 @@ function formatPairs(pairs: Record<string, string> | undefined): string {
             />
             {{ t("启用") }}
           </label>
-          <button class="icon" :title="t(`删除`)" @click="remove(server.id, server.label)">×</button>
+          <button class="icon" :aria-label="t('删除')" :title="t(`删除`)" @click="remove(server.id, server.label)"><SettingsIcon name="trash" /></button>
         </div>
 
         <template v-if="expanded === server.id">
@@ -344,30 +343,11 @@ function formatPairs(pairs: Record<string, string> | undefined): string {
 
 <style scoped>
 .oauth { display: flex; flex-direction: column; gap: 10px; }
-.page {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
-}
-
 section {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 660px;
   margin: 0 auto;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
 }
 
 .sub {
@@ -377,10 +357,6 @@ h2 {
   line-height: 1.7;
 }
 
-.add {
-  display: flex;
-  gap: 8px;
-}
 
 .card {
   display: flex;
@@ -395,7 +371,7 @@ h2 {
 
 /* 停用的压暗但不隐藏：让用户看得见自己关了什么。 */
 .card.off {
-  opacity: 0.6;
+  background: var(--surface-2);
 }
 
 .card-head {
@@ -417,12 +393,6 @@ h2 {
   text-align: left;
   cursor: pointer;
   color: inherit;
-}
-
-.chevron {
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 10px;
 }
 
 .name {

@@ -333,6 +333,8 @@ try {
   const searchBox = () => doc.querySelector('[aria-label="搜索模型或渠道"]')
   const results = () => [...doc.querySelectorAll('.model-results button')]
   await until(searchBox)
+  const modelDialog = searchBox().closest('[role="dialog"]')
+  assert.equal(doc.getElementById(modelDialog.getAttribute('aria-labelledby')).textContent.trim(), '切换模型')
   input(searchBox(),'图片生成')
   await until(()=>results().length===1 && results()[0].textContent.includes('second-model'))
   assert.equal(results()[0].getAttribute('aria-pressed'),'true')
@@ -478,6 +480,13 @@ try {
   await until(()=>button('＋ 新对话'))
   button('＋ 新对话').click()
   await until(()=>!doc.querySelector('.message-markdown'))
+  await until(()=>doc.querySelector('.welcome h1') && !doc.querySelector('.welcome img') && doc.querySelector('.recent-chats button'))
+  doc.querySelector('.recent-chats button').click()
+  await until(()=>doc.querySelector('.message-markdown li strong'))
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>button('＋ 新对话'))
+  button('＋ 新对话').click()
+  await until(()=>doc.querySelector('.welcome h1'))
   doc.querySelector('[aria-label="会话历史"]').click()
   await until(()=>doc.querySelector('.mobile-sidebar nav button'))
   const oldId = (await kernelRPC('session/list', {})).sessions[0].id

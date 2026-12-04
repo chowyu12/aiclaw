@@ -50,6 +50,19 @@
   color-scheme: light;
 }
 
+:root[data-theme="white"] {
+  --sidebar: #f5f6fa;
+  --accent: #4056bf;
+  --accent-hover: #3044a8;
+  --accent-soft: #eceffd;
+  --action: #364bb7;
+  --message-tint: #edf0ff;
+  --new-fill: var(--action);
+  --new-hover: var(--accent-hover);
+  --new-ink: #ffffff;
+  --chat-selected: #e5e9fa;
+  --chat-selected-ink: #2c418c;
+}
 :root[data-theme="dark"] {
   color-scheme: dark;
   --ground: #17191e;

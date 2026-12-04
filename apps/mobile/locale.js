@@ -15,6 +15,7 @@ export function setPreference(value) {
 }
 
 const english = {
+  "最近对话": "Recent chats",
   '请先选择用于对话的邮箱': 'Choose an email account for chat first',
   '请输入邮箱授权码': 'Enter the email authorization code',
   '邮箱不存在': 'Email account not found',

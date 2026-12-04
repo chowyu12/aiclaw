@@ -1,8 +1,12 @@
 /** 英文词典：settings 这一组界面（中文原文 → 英文）。 */
 export const settings: Record<string, string> = {
+  "技能目录与加载规则": "Skill directories and loading rules",
   "MCP 服务名称冲突：{names}。请在设置中重命名或停用同名服务。": "Conflicting MCP server names: {names}. Rename or disable a conflicting server in Settings.",
  "雾蓝浅紫": "Misty blue & lavender",
  "薄荷青绿": "Mint green",
+  "偏好设置": "Preferences",
+  "服务与扩展": "Services & extensions",
+  "会话与任务": "Chats & tasks",
   "关于": "About",
   "版本信息与更新日志": "Version information and release notes",
   "当前版本": "Current version",
@@ -10,6 +14,9 @@ export const settings: Record<string, string> = {
   "正在检查…": "Checking…",
   "更新日志": "Release notes",
   "正在加载更新日志…": "Loading release notes…",
+  "GitHub 请求已达限额": "GitHub’s request limit has been reached",
+  "正在显示上次读取的日志": "Showing previously loaded release notes",
+  "{time} 后可重试": "Retry after {time}",
   "暂时无法加载更新日志": "Could not load release notes",
   "暂无已发布的更新日志": "No published release notes",
   "暂无更新说明": "No release notes",
@@ -149,8 +156,8 @@ export const settings: Record<string, string> = {
   "{n} 上下文": "{n} context",
   "服务 {id}": "Provider {id}",
   "模型": "Model",
-  "新会话默认用哪个模型。端点、Key 与模型清单在「模型服务」页管理。":
-    "The model new sessions use by default. Endpoints, keys, and model lists are managed on the “Model providers” page.",
+  "设置新会话的默认值。已有会话可单独切换模型。":
+    "Set defaults for new chats. Existing chats can use a different model.",
   "还没有能用的模型服务。到「模型服务」页添加一个端点、填上 Key、写上模型名，回来再选。":
     "No usable model providers yet. On the “Model providers” page, add an endpoint, enter a key, and list model names, then come back to choose.",
   "去添加": "Add one",
@@ -159,26 +166,20 @@ export const settings: Record<string, string> = {
   "搜索模型或服务名": "Search models or providers",
   "正在读取…": "Loading…",
   "没有能用的模型。": "No usable models.",
-  "没设过的话第一次启动会自动挑一个。新会话用它；对话框上方切模型只影响那一个会话。":
-    "If unset, one is picked automatically on first launch. New sessions use it; switching models above the composer only affects that session.",
   "推理档位": "Reasoning effort",
   "上下文窗口": "Context window",
   "选模型时自动填": "Filled in when you pick a model",
-  "上下文窗口填了才能在撑满之前主动压缩历史；不填也能跑，只是要等上游报错再压，白花一次请求。":
-    "With a context window set, history is compacted before it fills up. Without one it still works, but compaction waits for the upstream error, wasting a request.",
-  "选模型时会用清单里记着的值自动填——那个值在「模型服务」页点「按 models.dev 标记能力」时一并写进去。":
-    "Picking a model fills it in from the value stored in the list — that value is written when you tag capabilities from models.dev on the “Model providers” page.",
+  "选择模型时会自动填入已知的窗口大小，用于提前压缩历史。":
+    "A known context size is filled in when you select a model, so chat history can be compacted before it fills up.",
 
   // ---------- 配置页：多模态 ----------
   "多模态": "Multimodal",
-  "对话之外的几件事各自交给一个模型。候选来自「模型服务」页上勾过对应能力的模型——没有哪个对话模型四样都好，而你手上往往各有一个便宜的专用模型。":
-    "Tasks beyond chat can each go to their own model. Candidates are models tagged with that capability on the “Model providers” page — no chat model is great at all four, and you often have a cheap specialized model for each.",
+  "按用途选择模型。可选项来自「模型服务」中已标记的能力。":
+    "Choose a model for each task. Options come from the capabilities marked in Model providers.",
   "没有标记为「{role}」的模型": "No models tagged “{role}”",
   "不使用": "None",
-  "没配的角色对应的工具不会出现在会话里——给模型一个用不了的工具，它会调、会失败、会重试，而失败原因它无从修复。":
-    "Tools for unassigned roles don't appear in sessions — give a model a tool it can't use and it will call it, fail, and retry, with no way to fix the cause.",
-  "看图是例外：它不是工具，而是在对话模型不认图时替它读图。":
-    "Vision is the exception: it isn't a tool, it reads images for the chat model when that model can't.",
+  "听写、朗读和生图在选定模型后可用。":
+    "Transcription, text to speech, and image generation become available when a model is selected.",
 
   // ---------- 配置页：执行 ----------
   "执行": "Execution",

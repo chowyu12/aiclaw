@@ -35,14 +35,14 @@ const failed = computed(() => props.steps.some(s => s.toolFailed))
 </template>
 <style scoped>
 .tool-activity { font-size: 14px; line-height: 1.45; white-space: normal; }
-.tool-activity summary { display: inline-flex; min-height: 36px; align-items: center; gap: 7px; padding: 4px 8px; border-radius: 8px; color: #55596a; list-style: none; }
+.tool-activity summary { display: inline-flex; min-height: 48px; align-items: center; gap: 7px; padding: 4px 8px; border-radius: 8px; color: var(--secondary); list-style: none; }
 .tool-activity summary::-webkit-details-marker { display: none; }
-.tool-activity summary:active { background: #f2f2f7; }
+.tool-activity summary:active { background: var(--soft); }
 .tool-activity svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.tool-activity i { width: 6px; height: 6px; border: solid #828492; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+.tool-activity i { width: 6px; height: 6px; border: solid var(--muted); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
 .tool-activity[open] i { transform: rotate(135deg); }
-.activity-detail { margin: 4px 8px 8px; padding-inline-start: 10px; border-inline-start: 2px solid #dddde8; }
+.activity-detail { margin: 4px 8px 8px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); }
 .activity-detail code, .activity-detail pre { font-size: 12px; }
 .activity-detail pre { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.activity-error { color: #a0372c; font-size: 12px; }
+.activity-error { color: var(--error); font-size: 12px; }
 </style>

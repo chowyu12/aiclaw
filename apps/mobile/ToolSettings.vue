@@ -308,14 +308,14 @@ async function persist(remove = false) {
 }
 .empty,
 .tool-row {
-  background: #f5f6fa;
+  background: var(--soft);
   border-radius: 16px;
   padding: 10px 14px;
   margin: 8px 0;
 }
 .empty {
   padding: 18px;
-  color: #696c7a;
+  color: var(--muted);
 }
 .tool-name {
   flex: 1;
@@ -328,8 +328,8 @@ async function persist(remove = false) {
   overflow-wrap: anywhere;
 }
 .test-btn {
-  background: #e7e9fb;
-  color: #444fa7;
+  background: var(--accent-soft);
+  color: var(--accent);
   flex-shrink: 0;
 }
 .tool-row p,
@@ -339,6 +339,6 @@ async function persist(remove = false) {
   overflow-wrap: anywhere;
 }
 .failure {
-  color: #a12f26;
+  color: var(--error);
 }
 </style>

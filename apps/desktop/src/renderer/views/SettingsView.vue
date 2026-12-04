@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SettingsHeading from "./SettingsHeading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import ComputerSettings from "./ComputerSettings.vue";
 import type { BrowserBridgeView } from "../../shared/types";
@@ -231,14 +232,14 @@ const candidates = computed(() =>
 /** 哪个角色的选择器开着；空串都收着。搜索词共用一个：同一时间只开一个。 */
 const rolePickerOpen = ref<ModelRole | "">("");
 const roleSearch = ref("");
-const roleSearchBox = ref<HTMLInputElement | null>(null);
+const roleSearchBox = ref<HTMLInputElement[]>([]);
 
 function openRolePicker(role: ModelRole, event: MouseEvent): void {
   rolePickerOpen.value = rolePickerOpen.value === role ? "" : role;
   roleSearch.value = "";
   if (!rolePickerOpen.value) return;
   placeMenu(event);
-  void nextTick(() => roleSearchBox.value?.focus());
+  void nextTick(() => roleSearchBox.value[0]?.focus());
 }
 
 /** 某个角色过滤后的候选。RoleCandidate 与 ModelChoice 同形，直接复用同一个过滤器。 */
@@ -281,7 +282,8 @@ async function purge(): Promise<void> {
 
 <template>
   <!-- config 为 null 只会是 bootstrap 失败。别留白屏——白屏没有任何线索。 -->
-  <div class="settings" v-if="!store.config">
+  <div class="settings settings-screen" v-if="!store.config">
+    <SettingsHeading icon="settings" :title="t('配置')" />
     <section>
       <h2>{{ t("配置未能加载") }}</h2>
       <p class="note warn">
@@ -292,32 +294,31 @@ async function purge(): Promise<void> {
     </section>
   </div>
 
-  <div class="settings" v-else>
+  <div class="settings settings-screen" v-else>
+    <SettingsHeading icon="settings" :title="t('配置')" />
     <!-- 语言放在最上面：看不懂界面的人第一眼就得找得到它，所以选项用各自的语言写。 -->
-    <section>
+    <section class="language-settings">
       <header>
         <!-- 中文界面下带上英文：切错了语言的人也认得出这一节。 -->
         <h2>{{ locale === "en" ? "Language" : "语言 · Language" }}</h2>
         <p class="sub">{{ t("界面语言。切换后立即生效。") }}</p>
       </header>
-      <label>
-        <span>{{ t("语言") }}</span>
-        <select
-          :value="store.config.language"
-          @change="saveField({ language: ($event.target as HTMLSelectElement).value })"
-        >
-          <option v-for="item in LOCALES" :key="item.id" :value="item.id">{{ item.label }}</option>
-        </select>
-      </label>
+      <select
+        :aria-label="t('语言')"
+        :value="store.config.language"
+        @change="saveField({ language: ($event.target as HTMLSelectElement).value })"
+      >
+        <option v-for="item in LOCALES" :key="item.id" :value="item.id">{{ item.label }}</option>
+      </select>
     </section>
 
-    <section>
+    <section class="model-settings">
       <header>
         <h2>{{ t("模型") }}</h2>
-        <p class="sub">{{ t("新会话默认用哪个模型。端点、Key 与模型清单在「模型服务」页管理。") }}</p>
+        <p class="sub">{{ t("设置新会话的默认值。已有会话可单独切换模型。") }}</p>
       </header>
 
-      <p v-if="choices.length === 0 && !store.providersLoading" class="note warn">
+      <p v-if="allChoices.length === 0 && !store.providersLoading" class="note warn">
         {{ t("还没有能用的模型服务。到「模型服务」页添加一个端点、填上 Key、写上模型名，回来再选。") }}
         <button class="link" @click="actions.setView('providers')">{{ t("去添加") }}</button>
       </p>
@@ -369,9 +370,6 @@ async function purge(): Promise<void> {
             </button>
           </div>
         </div>
-        <span class="hint">
-          {{ t("没设过的话第一次启动会自动挑一个。新会话用它；对话框上方切模型只影响那一个会话。") }}
-        </span>
       </div>
 
       <div class="pair">
@@ -401,16 +399,15 @@ async function purge(): Promise<void> {
         </label>
       </div>
       <p class="note">
-        {{ t("上下文窗口填了才能在撑满之前主动压缩历史；不填也能跑，只是要等上游报错再压，白花一次请求。") }}
-        {{ t("选模型时会用清单里记着的值自动填——那个值在「模型服务」页点「按 models.dev 标记能力」时一并写进去。") }}
+        {{ t("选择模型时会自动填入已知的窗口大小，用于提前压缩历史。") }}
       </p>
     </section>
 
-    <section>
+    <section class="role-settings">
       <header>
         <h2>{{ t("多模态") }}</h2>
         <p class="sub">
-          {{ t("对话之外的几件事各自交给一个模型。候选来自「模型服务」页上勾过对应能力的模型——没有哪个对话模型四样都好，而你手上往往各有一个便宜的专用模型。") }}
+          {{ t("按用途选择模型。可选项来自「模型服务」中已标记的能力。") }}
         </p>
       </header>
 
@@ -471,8 +468,7 @@ async function purge(): Promise<void> {
       </div>
 
       <p class="note">
-        {{ t("没配的角色对应的工具不会出现在会话里——给模型一个用不了的工具，它会调、会失败、会重试，而失败原因它无从修复。") }}
-        {{ t("看图是例外：它不是工具，而是在对话模型不认图时替它读图。") }}
+        {{ t("听写、朗读和生图在选定模型后可用。") }}
       </p>
     </section>
 
@@ -729,9 +725,7 @@ async function purge(): Promise<void> {
 }
 
 .settings {
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px 28px 64px;
+  container:settings-form / inline-size;
 }
 
 /* 每段一张卡片。原来是几条横线分隔的长表单，扫下来分不出哪几项是一组的。 */
@@ -739,13 +733,30 @@ section {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 620px;
-  margin: 0 auto 18px;
+  margin: 0 auto 12px;
   padding: 20px 22px;
   border: 1px solid var(--rule);
   border-radius: var(--r-lg);
   background: var(--surface);
   box-shadow: var(--shadow-1);
+}
+
+.language-settings { flex-direction:row; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px 20px; }
+.language-settings select { width: min(100%, 220px); }
+.model-settings, .role-settings { display:grid; grid-template-columns:minmax(0, 1fr); align-items:start; gap:16px 20px; }
+.model-settings > header, .role-settings > header, .model-settings > .note, .role-settings > .note { grid-column:1 / -1; }
+.role-settings > .note { border-top:1px solid var(--rule); padding-top:10px; }
+@container settings-form (min-width: 600px) {
+  .role-settings { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+}
+@container settings-form (min-width: 740px) {
+  .model-settings { grid-template-columns:minmax(0, 1.1fr) minmax(0, 1fr); }
+}
+@container settings-form (max-width: 440px) {
+  section { padding:16px; }
+  .language-settings { align-items:stretch; flex-direction:column; }
+  .language-settings select { width:100%; }
+  .model-settings .pair { grid-template-columns:minmax(0, 1fr); }
 }
 
 header {
@@ -818,7 +829,7 @@ label > span:first-child {
 /* 两个短字段并排，省掉一半纵向滚动。 */
 .pair {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
 }
 
@@ -1092,6 +1103,7 @@ kbd {
   border-color: var(--muted);
 }
 
+.picked-name, .field-button .placeholder { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .picked-name {
   font-family: var(--mono);
   font-size: 12.5px;
@@ -1199,6 +1211,7 @@ kbd {
 }
 
 .menu-name {
+  overflow-wrap: anywhere;
   font-family: var(--mono);
   font-size: 12.5px;
 }

@@ -1,6 +1,6 @@
 /** App-wide color choices; missing or invalid saved values retain the white default. */
 export const THEMES = [
-  { id: "white", label: "白色（默认）", accent: "#4b63a9", surface: "#ffffff", sidebar: "#f7f8fa" },
+  { id: "white", label: "白色（默认）", accent: "#4056bf", surface: "#ffffff", sidebar: "#f5f6fa" },
   { id: "green", label: "品牌青绿", accent: "#16846a", surface: "#ffffff", sidebar: "#f3f7f5" },
   { id: "blue", label: "冷静雾蓝", accent: "#5269c5", surface: "#ffffff", sidebar: "#f2f5fc" },
   { id: "sand", label: "暖砂阅读", accent: "#a87536", surface: "#fffefb", sidebar: "#f7f4ed" },
