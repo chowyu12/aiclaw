@@ -35,6 +35,8 @@ const current = ref(''),
   active = ref(false),
   busy = ref(false),
   ready = ref(false)
+const activeTurnId = ref('')
+const isActiveStep = item => Boolean(activeTurnId.value && item.turnId === activeTurnId.value)
 const draft = ref(''),
   error = ref(''),
   page = ref('chat'),
@@ -230,6 +232,7 @@ async function refreshTimeline() {
   const history = await rpc('session/history', {sessionId:id})
   // A streaming event or chat switch since the snapshot wins over the readback.
   if (current.value === id && timelineRevision === revision && !busy.value) {
+    activeTurnId.value = session.turnId || ''
     active.value = !!session.turnId
     if (!active.value) items.value = history.items || []
   }
@@ -490,8 +493,12 @@ function event(f) {
   if (p.sessionId !== current.value) return
   timelineRevision++
   if (f.method === 'session/queueUpdated' || f.method === 'turn/completed') updateWork(p.sessionId).catch(e => { error.value = String(e) })
-  if (f.method === 'turn/started') active.value = true
+  if (f.method === 'turn/started') {
+    activeTurnId.value = p.turnId || ''
+    active.value = true
+  }
   if (f.method === 'turn/completed') {
+    activeTurnId.value = ''
     active.value = false
     if (p.error) error.value = p.error
     else if (autoRead.value && latestReply && latestReply.turnId === p.turnId)
@@ -503,9 +510,10 @@ function event(f) {
   if (f.method === 'error') error.value = p.message
   if (p.item) {
     if (p.item.kind === 'agentMessage') latestReply = { turnId: p.turnId, id: p.item.id }
+    const item = { ...p.item, turnId: p.turnId }
     const old = items.value.findIndex((x) => x.id === p.item.id)
-    if (old < 0) items.value.push(p.item)
-    else items.value.splice(old, 1, p.item)
+    if (old < 0) items.value.push(item)
+    else items.value.splice(old, 1, item)
   }
   if (f.method === 'item/delta') {
     const item = items.value.find((x) => x.id === p.itemId)
@@ -534,6 +542,7 @@ async function select(id, keyword = '', matchItemId) {
     localStorage.setItem('mobile-last-chat', '')
     showDraft('', saved)
     pending.value = []
+    activeTurnId.value = ''
     active.value = false
     current.value = ''
     items.value = []
@@ -553,6 +562,7 @@ async function select(id, keyword = '', matchItemId) {
   localStorage.setItem('mobile-last-chat', id)
   showDraft(id, saved)
   pending.value = []
+  activeTurnId.value = session.turnId || ''
   active.value = !!session.turnId
   const restored = restoredModel(session)
   selected.value = restored?.key || modelId(session.providerId, session.model || '')
@@ -663,6 +673,7 @@ async function startTurn(text, images, documents=[], requestId=newId()) {
     })
     bottom()
   } catch (e) {
+    activeTurnId.value = ''
     active.value = false
     throw e
   }
@@ -829,7 +840,7 @@ async function answer(f, approved) {
           <template v-if="i.kind === 'agentMessage'"
             ><b class="byline"><img src="./src-tauri/icons/32x32.png" alt="" /> AIClaw</b></template
           >
-          <details v-if="i.kind === 'llm' || i.kind === 'reasoning'" class="reasoning-step">
+          <details v-if="i.kind === 'llm' || i.kind === 'reasoning'" class="reasoning-step" :open="isActiveStep(i)">
             <summary>
               {{ t('思考过程') }}
               <small v-if="i.thinkMs > 0">
@@ -838,7 +849,7 @@ async function answer(f, approved) {
             </summary>
             <div class="reasoning-text">{{ i.text }}</div>
           </details>
-          <ToolActivity v-else-if="i.toolName" :steps="steps" />
+          <ToolActivity v-else-if="i.toolName" :steps="steps" :expanded="isActiveStep(i)" />
           <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :html="html" @source="link => action(() => openSource(link))" :data-item-id="i.id" @preview="preview = $event" @file="name => action(() => invoke('export_file', { name }))" />
           <div v-else>{{ sourceMessage?.text ?? i.text }}</div>
           <button v-for="source in sourceMessage?.links" :key="source.link" class="page-source"

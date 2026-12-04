@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { t } from './locale.js'
 
-const props = defineProps({ steps: { type: Array, required: true } })
+const props = defineProps({ steps: { type: Array, required: true }, expanded: Boolean })
 const names = {
   exec: '处理任务', generate_image: '生成图片', read_file: '读取文件', write_file: '写入文件',
   edit_file: '编辑文件', list_dir: '查看文件夹', search_files: '查找文件', current_time: '查看时间',
@@ -16,7 +16,7 @@ const action = computed(() => {
 const failed = computed(() => props.steps.some(s => s.toolFailed))
 </script>
 <template>
-  <details class="tool-activity">
+  <details class="tool-activity" :open="expanded">
     <summary>
       <svg viewBox="0 0 20 20" aria-hidden="true">
         <g v-if="action === 'generate_image'"><rect x="2.5" y="3" width="15" height="14" rx="3"/><circle cx="7" cy="7.5" r="1"/><path d="m4 15 4-4 3 2 3-5 3 4"/></g>

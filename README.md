@@ -333,6 +333,8 @@ Pushing a `v*` tag triggers GitHub Actions:
 
 The **Publish release to zhouyimo.cn** job verifies the final files against the GitHub asset digests and uploads them to the Shanghai OSS bucket under `goaiclaw/releases/<tag>/`. The website refreshes its update manifest only after all packages are publicly readable and verified. Desktop and CLI downloads go directly to OSS. The website streams APK and IPA downloads from the regional OSS internal endpoint without storing the installers. This workflow also accepts an existing stable tag for a retry. Configure `AICLAW_OSS_ACCESS_KEY_ID` and `AICLAW_OSS_ACCESS_KEY_SECRET` as repository secrets with access limited to the release prefix.
 
+To refresh the website immediately after upload, provision a dedicated SSH key for `aiclaw-release@zhouyimo.cn`. Set its server-side `authorized_keys` entry to `restrict,command="/usr/bin/python3 /path/to/sync-release-mirror.py /path/to/downloads /path/to/index.html" ssh-ed25519 ...` using the website's existing sync paths. The account needs write access to the manifest and homepage directories. Store the private key as the repository secret `AICLAW_MIRROR_REFRESH_KEY` and the verified server host key as a full `known_hosts` line in the repository variable `AICLAW_MIRROR_SSH_HOST_KEY`. The workflow verifies the public manifest after requesting the refresh. Scheduled sync remains the fallback.
+
 To build the installer locally, run `make package-win` followed by `npm run package:win-installer`.
 Use Windows for native installation acceptance checks.
 

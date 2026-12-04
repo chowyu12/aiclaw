@@ -10,6 +10,8 @@ on:
         required: true
       AICLAW_OSS_ACCESS_KEY_SECRET:
         required: true
+      AICLAW_MIRROR_REFRESH_KEY:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
@@ -51,6 +53,24 @@ jobs:
           OSS_ACCESS_KEY_ID: ${{ secrets.AICLAW_OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.AICLAW_OSS_ACCESS_KEY_SECRET }}
         run: python3 scripts/sync-release-mirror.py --upload "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/packages"
+      - name: Request an immediate website refresh
+        if: vars.AICLAW_MIRROR_SSH_HOST_KEY != ''
+        continue-on-error: true
+        env:
+          REFRESH_KEY: ${{ secrets.AICLAW_MIRROR_REFRESH_KEY }}
+          HOST_KEY: ${{ vars.AICLAW_MIRROR_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          : "${REFRESH_KEY:?Configure the AICLAW_MIRROR_REFRESH_KEY repository secret}"
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$REFRESH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$HOST_KEY" > "$ssh_dir/known_hosts"
+          timeout 45s ssh -nT -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o ConnectTimeout=8 \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            aiclaw-release@zhouyimo.cn refresh
       - name: Verify the website has picked up the release
         run: |
           python3 - <<'PY'
