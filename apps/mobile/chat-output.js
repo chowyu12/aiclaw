@@ -5,23 +5,24 @@ export function mobileOutput(workspace, language) {
   const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true })
   const web = /^https?:\/\//i
   const root = workspace?.replace(/^\/data\/data\//, '/data/user/0/')
-  function localFile(href) {
+  const mediaFile = /\.(png|jpe?g|webp|mp3|wav)$/i
+  function localFile(href, encoded = true) {
     let name
-    try { name = decodeURIComponent(href) } catch { return '' }
+    try { name = encoded ? decodeURIComponent(href) : href } catch { return '' }
     // Android exposes the owner profile's app data under either spelling.
     name = name.replace(/^\/data\/data\//, '/data/user/0/')
     if (root && name.startsWith(root + '/')) name = name.slice(root.length + 1)
     name = name.replace(/^\.\//, '')
     if (/[\\:\x00-\x1f]/.test(name)) return ''
-    if (/^generated\/[^./][^/]*\.(png|jpe?g|webp|mp3|wav)$/.test(name)) return name
-    return /^[^./][^/]*\.[\w-]+$/.test(name) ? name : ''
+    if (name.split('/').some(part => !part || part.startsWith('.'))) return ''
+    return /\.[\w-]+$/.test(name) ? name : ''
   }
   markdown.validateLink = href => web.test(href) || !!localFile(href)
   const escape = markdown.utils.escapeHtml
   markdown.renderer.rules.image = (tokens, index, options, env) => {
     const token = tokens[index], src = token.attrGet('src')
     const file = localFile(src)
-    if (file.startsWith('generated/')) {
+    if (mediaFile.test(file)) {
       env.media.add(file)
       return ''
     }
@@ -44,7 +45,7 @@ export function mobileOutput(workspace, language) {
     for (const item of items) {
       if (item.kind === 'userMessage') { seen.clear(); scripts.clear() }
       if (item.kind === 'notice' && item.phase === 'save') continue
-      const paths = (item.artifacts || []).map(localFile)
+      const paths = (item.artifacts || []).map(path => localFile(path, false))
       let html = ''
       if (item.kind === 'agentMessage') {
         let result = cache.get(item)
@@ -58,7 +59,7 @@ export function mobileOutput(workspace, language) {
       }
       const media = []
       for (const name of paths) {
-        if (!name.startsWith('generated/') || seen.has(name)) continue
+        if (!mediaFile.test(name) || seen.has(name)) continue
         seen.add(name)
         media.push(name)
       }

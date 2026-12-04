@@ -143,6 +143,11 @@ func (r *routeResolver) resolve(name string) protocol.ModelRouteView {
 			route.Capabilities = model.ModelCapabilities{Tools: "supported", Vision: "supported", AudioInput: "unsupported", Reasoning: "supported", ReasoningEfforts: "low,medium,high,xhigh,max,ultra", ContextWindow: 922000}
 		}
 	}
+	// Older auto-mark runs stored name hints in the same field as manual roles.
+	// Report the uncertainty without deleting a possible user mark.
+	if _, matched := r.supplemental[name]; !matched && r.supplementalAt > 0 {
+		route.UnverifiedRoles = GuessRolesByName(name)
+	}
 	official := route.Capabilities
 	route.Capabilities = model.ModelCapabilities{}
 	mergeCapabilities(&route.Capabilities, route.Evidence, r.supplemental[name], protocol.CapabilitySource{Source: "public-catalog", URL: "https://models.dev/api.json;https://github.com/BerriAI/litellm", UpdatedAt: r.supplementalAt})

@@ -15,10 +15,14 @@ const available = ref([...(c?.models || [])]),
   msg = ref(''),
   busy = ref(false),
   manual = ref('')
-const modelRows = computed(() => available.value.map(entry => ({ entry, ...describeModel(entry, c?.modelRoutes) })))
-watch([url, key], () => {
-  available.value = []
-  selected.value = []
+const routes = ref(c?.modelRoutes || {})
+const modelRows = computed(() => available.value.map(entry => ({ entry, ...describeModel(entry, routes.value) })))
+watch([url, key], ([address]) => {
+  routes.value = {}
+  if (!c || address !== c.baseUrl) {
+    available.value = []
+    selected.value = []
+  }
   msg.value = ''
 })
 function endpoint() {
@@ -52,6 +56,10 @@ async function discover() {
         apiKey: key.value.trim(),
         apiProtocol: c?.apiProtocol || 'chat-completions',
       })
+  routes.value = {
+    ...Object.fromEntries(Object.entries(data.capabilities || {}).map(([name, capabilities]) => [name, { capabilities }])),
+    ...data.provider?.modelRoutes,
+  }
   const models = new Map((data.models || []).map(entry => [parseModelMark(entry).name, entry]))
   const existing = available.value.length ? available.value : c?.models || []
   const kept = new Map(existing.map(entry => [parseModelMark(entry).name, entry]))
@@ -93,7 +101,7 @@ async function save() {
         enabled: true,
       })
   key.value = ''
-  emit('saved', saved)
+  emit('saved', saved, !!fields.apiKey)
 }
 function back() {
   if (!busy.value) emit('back')

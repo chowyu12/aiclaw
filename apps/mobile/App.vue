@@ -292,22 +292,29 @@ async function markProvider(id) {
   if (marking.value.has(id)) return
   marking.value.add(id)
   markStatus.value = null
+  let endpointError = ''
   try {
+    try {
+      const { provider } = await rpc('provider/models', { id })
+      providers.value = providers.value.map(p => p.id === id ? provider : p)
+    } catch (e) {
+      endpointError = String(e.message || e)
+    }
     const { provider, matched, guessed, unmatched, note } = await rpc('provider/autoMark', { id })
     providers.value = providers.value.map(p => p.id === id ? provider : p)
-    markStatus.value = {name:provider.name, matched, guessed:guessed || 0, unmatched, note}
+    markStatus.value = {name:provider.name, matched, guessed:guessed || 0, unmatched, note:[endpointError, note].filter(Boolean).join(' · ')}
   } catch (e) {
-    markStatus.value = {failed:true, note:String(e.message || e)}
+    markStatus.value = {failed:true, note:[endpointError, String(e.message || e)].filter(Boolean).join(' · ')}
   } finally {
     marking.value.delete(id)
   }
 }
-function saved(c) {
+function saved(c, keyChanged) {
   const previous = providers.value.find(p => p.id === c.id)
   providers.value = [...providers.value.filter(p => p.id !== c.id), c]
   if (!current.value) selected.value = defaultChoice.value?.key || ''
   navigate('settings')
-  if (!previous || previous.baseUrl !== c.baseUrl || JSON.stringify(previous.models) !== JSON.stringify(c.models))
+  if (keyChanged || !previous || previous.baseUrl !== c.baseUrl || JSON.stringify(previous.models) !== JSON.stringify(c.models))
     void markProvider(c.id)
 }
 async function openFiles() {
@@ -382,6 +389,17 @@ function event(f) {
     if (item) item.text = (item.text || '') + p.delta
   }
 }
+function restoredModel(session) {
+  const models = choices.value.filter(m => m.provider === session.providerId)
+  const legacy = session.model?.match(/^(.+)@[1-9]\d*$/)
+  return models.find(m => m.name === session.model) || (legacy && models.find(m => m.name === legacy[1]))
+}
+function configureRestoredModel(session, model) {
+  return rpc('session/configure', {
+    sessionId: session.sessionId,
+    model: { providerId: model.provider, model: model.name, reasoningEffort: session.reasoningEffort },
+  })
+}
 async function select(id) {
   latestReply = null
   silence()
@@ -406,7 +424,10 @@ async function select(id) {
     })
   current.value = id
   active.value = !!session.turnId
-  selected.value = modelId(session.providerId, session.model || '')
+  const restored = restoredModel(session)
+  selected.value = restored?.key || modelId(session.providerId, session.model || '')
+  if (!active.value && restored && restored.name !== session.model)
+    await configureRestoredModel(session, restored)
   if (!active.value)
     await rpc('session/configure', {
       sessionId: id,
@@ -442,8 +463,11 @@ async function submit() {
 }
 async function startTurn(text, images, documents=[]) {
   silence()
-  if(images?.length && chosen.value?.vision==='unsupported' && !toolConfig().roles.vision) {
-    throw Error(t('当前模型无法识图，请切换视觉模型或在设置中指定图片理解模型'))
+  if (images?.length && !toolConfig().roles.vision) {
+    if (chosen.value?.inferredVision)
+      throw Error(t('当前模型的识图能力未经确认，请切换视觉模型或指定图片理解模型'))
+    if (chosen.value?.vision === 'unsupported')
+      throw Error(t('当前模型无法识图，请切换视觉模型或在设置中指定图片理解模型'))
   }
   if (!current.value) {
     const p = chosen.value
@@ -457,10 +481,13 @@ async function startTurn(text, images, documents=[]) {
     current.value = r.sessionId
     await refresh()
   } else {
-    await rpc('session/resume', {
+    const session = await rpc('session/resume', {
       sessionId: current.value,
       refresh: toolConfig(),
     })
+    const restored = restoredModel(session)
+    if (restored && restored.name !== session.model)
+      await configureRestoredModel(session, restored)
   }
   await bindDocuments(current.value,documents)
   active.value = true

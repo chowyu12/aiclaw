@@ -378,3 +378,22 @@ func TestErrorsFollowUILanguage(t *testing.T) {
 		t.Fatalf("包一层之后的英文与 errors.Is：%v", wrapped)
 	}
 }
+
+func TestConnectionStatusIsIndependentOfDisplayLanguage(t *testing.T) {
+	insecureForTest = true
+	t.Cleanup(func() { insecureForTest = false })
+	_, imapPort := startIMAP(t)
+	_, smtpPort := startSMTP(t)
+	account := testAccount(imapPort, smtpPort)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	status := TestConnections(ctx, account)
+	if !status["imap"].OK || !status["smtp"].OK {
+		t.Fatal(status)
+	}
+	account.Password = "wrong"
+	status = TestConnections(ctx, account)
+	if status["imap"].OK || status["imap"].Error == "" || status["smtp"].OK || !strings.Contains(status["smtp"].Error, "535") {
+		t.Fatal(status)
+	}
+}

@@ -1,5 +1,6 @@
 use std::ffi::{c_char, CStr, CString};
 use std::sync::OnceLock;
+mod workspace_file;
 use tauri::{AppHandle, Emitter, Manager};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -134,7 +135,6 @@ async fn workspace_files(app: AppHandle) -> Result<Vec<String>, String> {
 
 #[tauri::command]
 async fn export_file(app: AppHandle, name: String) -> Result<bool, String> {
-    use std::os::unix::fs::OpenOptionsExt;
     use tauri_plugin_dialog::DialogExt;
     use tauri_plugin_fs::FsExt;
     let path = std::path::Path::new(&name);
@@ -142,21 +142,7 @@ async fn export_file(app: AppHandle, name: String) -> Result<bool, String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("Invalid filename")?;
-    let mut source = if name.starts_with("generated/") {
-        open_generated(&app, &name)?.0
-    } else {
-        if name.starts_with('.') || filename != name {
-            return Err("Invalid workspace filename".into());
-        }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(workspace_dir(&app)?.join(path))
-            .map_err(|e| e.to_string())?
-    };
-    if !source.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("Expected a file".into());
-    }
+    let mut source = workspace_file::open(&workspace_dir(&app)?, &name)?;
     let Some(destination) = app
         .dialog()
         .file()
@@ -197,56 +183,16 @@ async fn import_skill(app: AppHandle, text: String) -> Result<String, String> {
     Ok(dir.keep().to_string_lossy().into_owned())
 }
 
-fn open_generated(app: &AppHandle, name: &str) -> Result<(std::fs::File, &'static str), String> {
-    use std::os::unix::{
-        fs::OpenOptionsExt,
-        io::{AsRawFd, FromRawFd},
-    };
-    let leaf = name
-        .strip_prefix("generated/")
-        .ok_or("Invalid media path")?;
-    if leaf.starts_with('.') || leaf.contains('/') {
-        return Err("Invalid media name".into());
-    }
-    let mime = match leaf.rsplit('.').next() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        _ => return Err("Unsupported media".into()),
-    };
-    let dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(workspace_dir(&app)?.join("generated"))
-        .map_err(|e| e.to_string())?;
-    let leaf = CString::new(leaf).map_err(|e| e.to_string())?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    const MAX: u64 = 24 * 1024 * 1024;
-    if !meta.is_file() || meta.len() > MAX {
-        return Err("媒体文件过大或不可用".into());
-    }
-    Ok((file, mime))
-}
-
 #[tauri::command]
 async fn generated_media(app: AppHandle, name: String) -> Result<String, String> {
     use base64::Engine;
     use std::io::Read;
     const MAX: u64 = 24 * 1024 * 1024;
-    let (file, mime) = open_generated(&app, &name)?;
+    let mime = workspace_file::media_type(&name).ok_or("Unsupported media")?;
+    let file = workspace_file::open(&workspace_dir(&app)?, &name)?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX {
+        return Err("媒体文件过大".into());
+    }
     let mut bytes = Vec::new();
     file.take(MAX + 1)
         .read_to_end(&mut bytes)

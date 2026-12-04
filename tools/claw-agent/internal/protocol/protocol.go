@@ -321,11 +321,12 @@ type CapabilitySource struct {
 }
 
 type ModelRouteView struct {
-	Evidence     map[string]CapabilitySource `json:"evidence,omitempty"`
-	APIProtocol  model.APIProtocol           `json:"apiProtocol"`
-	Source       string                      `json:"source"`
-	SourceURL    string                      `json:"sourceUrl,omitempty"`
-	Capabilities model.ModelCapabilities     `json:"capabilities"`
+	UnverifiedRoles []ModelRole                 `json:"unverifiedRoles,omitempty"`
+	Evidence        map[string]CapabilitySource `json:"evidence,omitempty"`
+	APIProtocol     model.APIProtocol           `json:"apiProtocol"`
+	Source          string                      `json:"source"`
+	SourceURL       string                      `json:"sourceUrl,omitempty"`
+	Capabilities    model.ModelCapabilities     `json:"capabilities"`
 }
 
 type ProviderView struct {
@@ -388,7 +389,9 @@ type ProviderIDParams struct {
 
 // ProviderModelsResult 是到端点 /models 拉到的模型名，不落库。
 type ProviderModelsResult struct {
-	Models []string `json:"models"`
+	Provider     *ProviderView                      `json:"provider,omitempty"`
+	Capabilities map[string]model.ModelCapabilities `json:"capabilities,omitempty"`
+	Models       []string                           `json:"models"`
 }
 
 // ProviderAutoMarkResult 是按公开能力表（models.dev + LiteLLM）自动标记能力的结果。
@@ -399,7 +402,7 @@ type ProviderAutoMarkResult struct {
 	Provider  ProviderView `json:"provider"`
 	Matched   int          `json:"matched"`
 	Unmatched int          `json:"unmatched"`
-	/** 表里没有、按模型名猜出来的数量。猜的只加不减。 */
+	/** 表里没有、仅按模型名提示的数量。 */
 	Guessed int `json:"guessed,omitempty"`
 	/** 某份表没拉到时的说明；两份都齐时为空。 */
 	Note string `json:"note,omitempty"`

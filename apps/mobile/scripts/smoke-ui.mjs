@@ -12,10 +12,18 @@ import { JSDOM } from 'jsdom'
 const temp = await mkdtemp(join(tmpdir(), 'aiclaw-mobile-ui-'))
 const workspace = join(temp, 'workspace')
 await mkdir(workspace)
-let autoMarkCalls=0
+let autoMarkCalls=0, failCatalog=false
+const catalogAuth=[]
 let searches=0, calls=0, dictations=0, locations=0, sawImage=false
 const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHfgAAAAASUVORK5CYII='
 const fixture = createServer(async (req, res) => {
+  if (req.method === 'GET' && req.url === '/models') {
+    catalogAuth.push(req.headers.authorization)
+    const tools = req.headers.authorization === 'Bearer rotated-fixture'
+    res.end(JSON.stringify({data:[{id:'fixture-model',context_length:32768,supported_parameters:tools ? ['tools'] : []},
+      {id:'second-model',context_length:65536}]}))
+    return
+  }
   if(req.method!=='POST'){res.writeHead(405);res.end();return}
   let raw=''
   for await(const chunk of req)raw+=chunk
@@ -62,7 +70,7 @@ const fixture = createServer(async (req, res) => {
     assert.ok(raw.includes('fixture snippet') && raw.includes('fixture MCP result'))
   }
   if(body.messages.some(m=>Array.isArray(m.content) && m.content.some(part=>part.image_url?.url==='data:image/png;base64,'+pixel)))sawImage=true
-  assert.equal(req.headers.authorization, 'Bearer mobile-test')
+  assert.equal(req.headers.authorization, 'Bearer rotated-fixture')
   res.writeHead(200, {'Content-Type':'text/event-stream'})
   res.write('data: '+JSON.stringify({choices:[{delta:{reasoning_content:'Fixture reasoning detail'}}]})+'\n\n')
   for (const content of ['## 信息获取\n\n- **联网', '搜索**：Verified mobile reply\n- <button>文字</button>\n\n[**天气来源**](https://example.test/weather)']) {
@@ -94,7 +102,29 @@ let openedRelease = false
 let pressBack, receive, sessionId
 const exports = [], mediaLoads = []
 const callbacks = []
-createInterface({input:kernel.stdout}).on('line', payload => receive({payload}))
+let testId = 1000000
+const testRPCs = new Map()
+function kernelRPC(method, params) {
+  const id = ++testId
+  return new Promise((resolve, reject) => {
+    testRPCs.set(id, frame => frame.error ? reject(Error(frame.error.message)) : resolve(frame.result))
+    kernel.stdin.write(JSON.stringify({jsonrpc:'2.0', id, method, params})+'\n')
+  })
+}
+createInterface({input:kernel.stdout}).on('line', payload => {
+  const frame = JSON.parse(payload)
+  const consume = testRPCs.get(frame.id)
+  if (!consume) {
+    // The editor requires HTTPS. Only the isolated kernel fixture uses loopback HTTP.
+    const result = frame.result
+    for (const p of [result, result?.provider, ...(result?.providers || [])]) {
+      if (p?.baseUrl === 'http://127.0.0.1:'+fixture.address().port) p.baseUrl = 'https://example.test/v1'
+    }
+    return receive({payload:JSON.stringify(frame)})
+  }
+  testRPCs.delete(frame.id)
+  consume(frame)
+})
 window.__TAURI_INTERNALS__ = {
   transformCallback(fn) { return callbacks.push(fn)-1 },
   async invoke(command, args) {
@@ -132,13 +162,25 @@ window.__TAURI_INTERNALS__ = {
       if(frame.method==='provider/discover'){
         assert.equal(frame.params.apiKey,'mobile-test')
         assert.equal(frame.params.baseUrl,'https://example.test/v1')
-        receive({payload:JSON.stringify({id:frame.id,result:{models:['fixture-model#vision@32768','second-model@65536']}})})
+        receive({payload:JSON.stringify({id:frame.id,result:{models:['fixture-model','second-model@65536','legacy-vl#vision'], capabilities:{'fixture-model':{vision:'supported',contextWindow:32768}}}})})
       } else if(frame.method==='provider/autoMark'){
         autoMarkCalls++
-        const result = {provider:{id:frame.params.id,name:'Fixture channel',baseUrl:'https://example.test/v1',enabled:true,apiKeySet:true,models:['fixture-model#vision@32768','second-model#image@65536']},matched:2,unmatched:0}
+        if (failCatalog) {
+          receive({payload:JSON.stringify({id:frame.id,error:{code:-1,message:'offline fixture'}})})
+          return
+        }
+        const provider = await kernelRPC('provider/update', {id:frame.params.id, models:['fixture-model#vision@32768','second-model#image@65536','legacy-vl#vision']})
+        // Shape returned for a legacy mark after an earlier unsuccessful catalog lookup.
+        provider.modelRoutes['legacy-vl'].unverifiedRoles = ['vision']
+        provider.baseUrl = 'https://example.test/v1'
+        const result = {provider, matched:2, unmatched:0}
         receive({payload:JSON.stringify({id:frame.id,result})})
+      } else if(frame.method === 'mobile/mail/list') {
+        receive({payload:JSON.stringify({id:frame.id,result:{accounts:[{Address:'fixture@example.test'}]}})})
+      } else if(frame.method === 'mobile/mail/test') {
+        receive({payload:JSON.stringify({id:frame.id,result:{imap:{ok:true},smtp:{ok:false,error:'535 fixture rejected'}}})})
       } else {
-        if(frame.method==='provider/create')frame.params.baseUrl='http://127.0.0.1:'+fixture.address().port
+        if(frame.method==='provider/create' || frame.method==='provider/update')frame.params.baseUrl='http://127.0.0.1:'+fixture.address().port
         const local='http://127.0.0.1:'+fixture.address().port
         if(frame.method==='search/create')frame.params.baseUrl=local
         if(frame.method==='mcp/probe')frame.params.server.url=local+'/mcp'
@@ -173,7 +215,7 @@ try {
   input(fields[1],'https://example.test/v1')
   input(fields[2],'mobile-test')
   button('连接并拉取模型').click()
-  await until(()=>doc.querySelectorAll('input[type=checkbox]').length===2)
+  await until(()=>doc.querySelectorAll('input[type=checkbox]').length===3)
   const modelRow = name => [...doc.querySelectorAll('.channel-model')].find(row =>
     row.querySelector('.model-description')?.firstChild.textContent.trim() === name)
   const secondRow = () => modelRow('second-model')
@@ -196,11 +238,22 @@ try {
   settingsRow('Fixture channel').click()
   await until(()=>secondRow())
   assert.equal(autoMarkCalls,1)
+  assert.ok(modelRow('legacy-vl').textContent.includes('Image understanding (inferred)'))
   assert.ok(!secondRow().querySelector('button'))
   assert.ok(secondRow().textContent.includes('Image generation'))
   assert.ok(secondRow().textContent.includes('65,536 context tokens'))
-  pressBack()
-  await until(languagePicker)
+  assert.deepEqual(catalogAuth, ['Bearer mobile-test'])
+  failCatalog = true
+  input(doc.querySelector('input[type=password]'), 'rotated-fixture')
+  await delay(0)
+  assert.equal(button('Save provider').disabled, false)
+  button('Save provider').click()
+  await until(()=>doc.body.textContent.includes('offline fixture'))
+  assert.deepEqual(catalogAuth, ['Bearer mobile-test', 'Bearer rotated-fixture'])
+  assert.ok(doc.querySelector('[aria-label="Default model for new chats"] option').textContent.includes('Tool calling'))
+  failCatalog = false
+  button('Detect capabilities').click()
+  await until(()=> autoMarkCalls === 3 && !settingsRow('Fixture channel').disabled)
   settingsRow('Web search and MCP').click()
   await until(()=>doc.querySelector('.tool-header')?.textContent.includes('Online tools'))
   pressBack()
@@ -208,6 +261,9 @@ try {
   settingsRow('Multimodal').click()
   await until(()=>doc.body.textContent.includes('Email accounts'))
   assert.ok(doc.body.textContent.includes('Multimodal models'))
+  await until(()=>button('Test') && !button('Test').disabled)
+  button('Test').click()
+  await until(()=>doc.body.textContent.includes('Incoming: OK · Outgoing: 535 fixture rejected'))
   pressBack()
   await until(languagePicker)
   changeLanguage('zh-CN')
@@ -255,6 +311,18 @@ try {
   Object.defineProperty(camera,'files',{value:[new window.File(['photo'],'photo.jpg',{type:'image/jpeg'})]})
   camera.dispatchEvent(new window.Event('change',{bubbles:true}))
   await until(()=>doc.querySelector('[aria-label="移除照片"] img'))
+  button('second-model').click()
+  await until(()=>doc.querySelector('.model-results button'))
+  const selectInPicker = name => [...doc.querySelectorAll('.model-results button')].find(b=>b.textContent.includes(name)).click()
+  selectInPicker('legacy-vl')
+  await until(()=>button('legacy-vl') && !doc.querySelector('[aria-label="发送"]').disabled)
+  doc.querySelector('[aria-label="发送"]').click()
+  await until(()=>doc.body.textContent.includes('识图能力未经确认'))
+  assert.equal(sawImage,false)
+  button('legacy-vl').click()
+  await until(()=>doc.querySelector('.model-results button'))
+  selectInPicker('second-model')
+  await until(()=>button('second-model') && !doc.querySelector('[aria-label="发送"]').disabled)
   input(doc.querySelector('textarea'),'Check mobile conversation')
   const send=doc.querySelector('[aria-label="发送"]')
   await until(()=>!send.disabled)
@@ -268,18 +336,18 @@ try {
   input(searchBox(),'图片生成')
   await until(()=>results().length===1 && results()[0].textContent.includes('second-model'))
   assert.equal(results()[0].getAttribute('aria-pressed'),'true')
-  input(searchBox(),'图片理解')
+  input(searchBox(),'图片理解 fixture-model')
   await until(()=>results().length===1 && results()[0].textContent.includes('fixture-model'))
   input(searchBox(),'missing')
   await until(()=>doc.body.textContent.includes('没有匹配的模型'))
   input(searchBox(),' FIXTURE CHANNEL ')
-  await until(()=>results().length===2)
+  await until(()=>results().length===3)
   input(searchBox(),'fixture-MODEL')
   await until(()=>results().length===1)
   results()[0].click()
   await until(()=>button('fixture-model'))
   button('fixture-model').click()
-  await until(()=>searchBox()?.value==='' && results().length===2)
+  await until(()=>searchBox()?.value==='' && results().length===3)
   assert.equal(results()[0].getAttribute('aria-pressed'),'true')
   pressBack()
   await until(()=>!searchBox())
@@ -412,8 +480,13 @@ try {
   await until(()=>!doc.querySelector('.message-markdown'))
   doc.querySelector('[aria-label="会话历史"]').click()
   await until(()=>doc.querySelector('.mobile-sidebar nav button'))
+  const oldId = (await kernelRPC('session/list', {})).sessions[0].id
+  const provider = (await kernelRPC('provider/list', {})).providers[0]
+  await kernelRPC('session/configure', {sessionId:oldId,model:{providerId:provider.id,model:'fixture-model@32768'}})
   doc.querySelector('.mobile-sidebar nav button').click()
   await until(()=>doc.querySelector('.message-markdown li strong'))
+  assert.ok(button('fixture-model'))
+  assert.equal((await kernelRPC('session/resume', {sessionId:oldId})).model, 'fixture-model')
   await checkMarkdown()
   const generated = 'generated/dog.png'
   const deliver = item => receive({payload:JSON.stringify({method:'item/started',params:{sessionId,item}})})
@@ -471,6 +544,12 @@ try {
   await until(()=>doc.querySelector('[data-item-id="outside-file"] code'))
   assert.equal(doc.querySelector('[data-item-id="outside-file"] a'),null)
   assert.ok(!mediaLoads.includes('generated/example.png'))
+  deliver({kind:'agentMessage', id:'workspace-links', text:'![照片](./photo.PNG) [月报](<'+workspace+'/generated/monthly report.pdf>) ![越界](assets/%2E%2E/private.png)'})
+  const nested = () => doc.querySelector('[data-file="generated/monthly report.pdf"]')
+  await until(()=>mediaLoads.includes('photo.PNG') && nested())
+  nested().click()
+  await until(()=>exports.includes('generated/monthly report.pdf'))
+  assert.ok(!mediaLoads.some(name=>name.includes('private.png')))
   deliver({kind:'toolCall', id:'script', toolName:'exec'})
   deliver({kind:'toolCall', id:'lookup', parentId:'script', toolName:'web_search', toolFailed:true, toolResult:'offline'})
   await until(()=>[...doc.querySelectorAll('.tool-activity summary')].some(node=>node.textContent.includes('搜索网页') && node.textContent.includes('未完成')))

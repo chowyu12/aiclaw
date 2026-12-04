@@ -640,20 +640,25 @@ func humanSize(size uint32) string {
 	return i18n.D("{bytes} 字节", "bytes", size)
 }
 
+type ConnectionStatus struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
 // TestConnections reports inbound and outbound login results independently.
 // The SMTP probe authenticates without sending a message.
-func TestConnections(ctx context.Context, account Account) map[string]string {
-	result := map[string]string{"imap": "正常", "smtp": "正常"}
+func TestConnections(ctx context.Context, account Account) map[string]ConnectionStatus {
+	result := map[string]ConnectionStatus{"imap": {OK: true}, "smtp": {OK: true}}
 	c, err := connect(ctx, &account)
 	if err == nil {
 		err = c.selectFolder("INBOX", true)
 		c.close()
 	}
 	if err != nil {
-		result["imap"] = err.Error()
+		result["imap"] = ConnectionStatus{Error: err.Error()}
 	}
 	if err := testSMTP(ctx, &account); err != nil {
-		result["smtp"] = err.Error()
+		result["smtp"] = ConnectionStatus{Error: err.Error()}
 	}
 	return result
 }

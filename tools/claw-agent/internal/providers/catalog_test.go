@@ -32,7 +32,7 @@ func TestCustomCatalogFetchNeverFallsBackOrMutatesConfiguredModels(t *testing.T)
 		t.Fatal(err)
 	}
 	got, err := store.FetchModels(context.Background(), p.ID)
-	if err != nil || !reflect.DeepEqual(got, []string{"custom", "other"}) {
+	if err != nil || !reflect.DeepEqual(got.Models, []string{"custom", "other"}) {
 		t.Fatalf("models=%v error=%v", got, err)
 	}
 	for _, invalid := range []string{`{}`, `{"data":null}`, `{"error":{"message":"failed"}}`, `not JSON`} {
@@ -46,7 +46,7 @@ func TestCustomCatalogFetchNeverFallsBackOrMutatesConfiguredModels(t *testing.T)
 		t.Fatalf("failed refresh reused models: %v, %v", got, err)
 	}
 	status, body = 200, `{"data":[]}`
-	if got, err := store.FetchModels(context.Background(), p.ID); err != nil || len(got) != 0 {
+	if got, err := store.FetchModels(context.Background(), p.ID); err != nil || len(got.Models) != 0 {
 		t.Fatalf("empty catalog must stay empty: %v, %v", got, err)
 	}
 	saved, err := store.List(context.Background())

@@ -1268,24 +1268,24 @@ func (s *Server) handleProvider(ctx context.Context, f frame) {
 		}
 		deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		names, err := client.ListModels(deadline)
+		names, caps, err := client.ListModelsAndMetadata(deadline)
 		if err != nil {
 			s.writeError(f.ID, codeInternal, err.Error())
 			return
 		}
-		s.writeResult(f.ID, protocol.ProviderModelsResult{Models: names})
+		s.writeResult(f.ID, protocol.ProviderModelsResult{Models: names, Capabilities: caps})
 	case protocol.MethodProviderModels:
 		var params protocol.ProviderIDParams
 		if err := json.Unmarshal(f.Params, &params); err != nil || params.ID == 0 {
 			s.writeError(f.ID, codeInvalidParams, "invalid params")
 			return
 		}
-		names, err := s.providers.FetchModels(ctx, params.ID)
+		catalog, err := s.providers.FetchModels(ctx, params.ID)
 		if err != nil {
 			s.writeError(f.ID, codeInternal, err.Error())
 			return
 		}
-		s.writeResult(f.ID, protocol.ProviderModelsResult{Models: names})
+		s.writeResult(f.ID, catalog)
 	}
 }
 

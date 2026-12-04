@@ -1,8 +1,12 @@
 package providers
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/appdb"
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/protocol"
 )
 
@@ -130,5 +134,36 @@ func TestContextWindowComesFromTheTable(t *testing.T) {
 func TestParseCatalogRejectsGarbage(t *testing.T) {
 	if _, err := ParseCatalog([]byte("not json")); err == nil {
 		t.Error("坏数据应当报错，而不是当成一张空表——空表会让同步静默无效")
+	}
+}
+
+func TestAutoMarkDoesNotTurnNameHintsIntoCapabilities(t *testing.T) {
+	db, err := appdb.Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := New(db)
+	ctx := context.Background()
+	p, err := store.Create(ctx, protocol.ProviderCreateParams{Name: "fixture", Models: []string{"unknown-vl", "legacy-vl#vision", "known"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, at := cachedResult, cachedAt
+	cachedResult, cachedAt = &Catalog{byName: map[string]Entry{"known": {Roles: []protocol.ModelRole{protocol.RoleVision}}}}, time.Now()
+	t.Cleanup(func() { cachedResult, cachedAt = prior, at })
+	result, err := store.AutoMark(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := result.Provider
+	if result.Guessed != 2 || result.Matched != 1 || view.Models[0] != "unknown-vl" || view.ModelRoutes["unknown-vl"].Capabilities.Vision != "" {
+		t.Fatalf("name hints promoted: %+v", result)
+	}
+	if !hasRole(view.ModelRoutes["legacy-vl"].UnverifiedRoles, protocol.RoleVision) || view.Models[1] != "legacy-vl#vision" {
+		t.Fatal("legacy mark should be retained with uncertain provenance")
+	}
+	if route := view.ModelRoutes["known"]; route.Evidence["vision"].Source != "public-catalog" || len(route.UnverifiedRoles) != 0 {
+		t.Fatal("lost verified catalog role", route)
 	}
 }

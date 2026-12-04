@@ -58,8 +58,11 @@ function toggle(skill) {
   )
 }
 async function test(a) {
-  const result = await rpc('mobile/mail/test', { Address: a.Address })
-  tests.value[a.Address] = t('收信：{imap} · 发信：{smtp}', result)
+  tests.value[a.Address] = await rpc('mobile/mail/test', { Address: a.Address })
+}
+function testSummary({imap, smtp}) {
+  const status = value => value.ok ? t('正常') : value.error
+  return t('收信：{imap} · 发信：{smtp}', {imap:status(imap), smtp:status(smtp)})
 }
 </script>
 <template>
@@ -120,7 +123,7 @@ async function test(a) {
           ><button :disabled="busy" @click="run(() => test(a))">{{ t('测试') }}</button
           ><button @click="form = { ...a, existing: true }">{{ t('编辑') }}</button>
         </div>
-        <small>{{ tests[a.Address] }}</small>
+        <small v-if="tests[a.Address]">{{ testSummary(tests[a.Address]) }}</small>
       </div>
       <button @click="form = { Address: '', Password: '' }">{{ t('＋ 添加邮箱') }}</button>
       <form

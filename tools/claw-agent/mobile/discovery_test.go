@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/protocol"
 )
 
 // Draft discovery must contact the configured endpoint without publishing a channel.
@@ -16,7 +18,7 @@ func TestDiscoverBeforeSave(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"one"},{"id":"two"}]}`))
+		_, _ = w.Write([]byte(`{"data":[{"id":"one","context_length":32768,"architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools"]},{"id":"two"}]}`))
 	}))
 	defer upstream.Close()
 	original := http.DefaultTransport
@@ -28,9 +30,12 @@ func TestDiscoverBeforeSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer k.Close()
-	var catalog struct{ Models []string }
+	var catalog protocol.ProviderModelsResult
 	if err := json.Unmarshal(call(t, k, frames, "provider/discover", map[string]string{"apiKey": "fixture", "baseUrl": upstream.URL + "/v1", "apiProtocol": "chat-completions"}), &catalog); err != nil || len(catalog.Models) != 2 {
 		t.Fatalf("catalog: %v %v", catalog, err)
+	}
+	if cap := catalog.Capabilities["one"]; cap.Vision != "supported" || cap.Tools != "supported" || cap.ContextWindow != 32768 || catalog.Provider != nil {
+		t.Fatalf("draft endpoint capabilities: %+v", catalog)
 	}
 	var list struct{ Providers []any }
 	if err := json.Unmarshal(call(t, k, frames, "provider/list", nil), &list); err != nil || len(list.Providers) != 0 {

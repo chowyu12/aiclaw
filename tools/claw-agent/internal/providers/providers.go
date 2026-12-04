@@ -244,7 +244,7 @@ func resolveProvider(item *model.Provider, m *protocol.ModelConfig) (string, err
 
 // FetchModels 到端点的 /models 拉一遍模型名。给「从端点拉取」按钮用，
 // 结果由用户决定要不要写进模型清单，这里不落库。
-func (s *Store) FetchModels(ctx context.Context, id int64) ([]string, error) {
+func (s *Store) FetchModels(ctx context.Context, id int64) (*protocol.ProviderModelsResult, error) {
 	item, err := s.db.GetProvider(ctx, id)
 	if err != nil {
 		return nil, err
@@ -283,7 +283,9 @@ func (s *Store) FetchModels(ctx context.Context, id int64) ([]string, error) {
 	if !cached {
 		return nil, fmt.Errorf("model service configuration changed while fetching its catalog; refresh the model list again")
 	}
-	return names, nil
+	item.ModelMetadata = raw
+	provider := view(item)
+	return &protocol.ProviderModelsResult{Models: names, Capabilities: caps, Provider: &provider}, nil
 }
 
 func view(item *model.Provider) protocol.ProviderView {

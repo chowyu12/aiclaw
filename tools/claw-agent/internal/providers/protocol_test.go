@@ -59,7 +59,7 @@ func TestProviderProtocolPersistsResolvesAndControlsCatalog(t *testing.T) {
 				t.Fatal("saved provider did not own protocol/address", config, err)
 			}
 			names, err := store.FetchModels(ctx, p.ID)
-			if err != nil || !reflect.DeepEqual(names, []string{"native"}) {
+			if err != nil || !reflect.DeepEqual(names.Models, []string{"native"}) {
 				t.Fatal("native catalog parsing", names, err)
 			}
 			bad := model.APIProtocol("unknown")
