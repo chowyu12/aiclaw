@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 API = "https://api.github.com/repos/chowyu12/aiclaw/releases"
@@ -119,10 +120,25 @@ def upload(release, directory):
         except oss2.exceptions.ServerError as err:
             if err.status != 409 or err.code != "FileAlreadyExists":
                 raise
-        with urlopen(Request(ORIGIN + "/" + tag + "/" + name, method="HEAD"), timeout=30) as response:
-            if (response.headers.get("ETag", "").strip('"').lower() != md5.hexdigest()
-                    or response.headers.get("Content-Length") != str(size)):
-                raise ValueError("Public OSS checksum mismatch: " + name)
+        def check(headers):
+            if (headers.get("ETag", "").strip('"').lower() != md5.hexdigest()
+                    or headers.get("Content-Length") != str(size)):
+                raise ValueError("OSS content differs from release: " + name)
+
+        request = Request(ORIGIN + "/" + tag + "/" + name, method="HEAD")
+        try:
+            with urlopen(request, timeout=30) as response:
+                check(response.headers)
+                return
+        except HTTPError as err:
+            if err.code != 403:
+                raise
+            err.close()
+        # Only expose this verified release object, including on an idempotent retry.
+        check(bucket.head_object(key).headers)
+        bucket.put_object_acl(key, oss2.OBJECT_ACL_PUBLIC_READ)
+        with urlopen(request, timeout=30) as response:
+            check(response.headers)
 
     for asset in result["assets"]:
         name = asset["name"]

@@ -8,6 +8,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 m = runpy.run_path(str(Path(__file__).with_name("sync-release-mirror.py")))
@@ -36,19 +37,31 @@ class MirrorTest(unittest.TestCase):
         def put(key, source, headers):
             stored[key] = source.read() if hasattr(source, "read") else source
 
+        readable = set()
         def head(req, timeout):
+            key = req.full_url.split(".com/")[1]
+            if key not in readable:
+                raise HTTPError(req.full_url, 403, "private", {}, None)
             data = stored[req.full_url.split(".com/")[1]]
             response = MagicMock()
             response.__enter__.return_value.headers = {"ETag": hashlib.md5(data).hexdigest(), "Content-Length": str(len(data))}
             return response
 
-        sdk = SimpleNamespace(AuthV4=lambda *a: None, Bucket=lambda *a, **kw: SimpleNamespace(put_object=put))
+        def signed_head(key):
+            data = stored[key]
+            return SimpleNamespace(headers={"ETag": hashlib.md5(data).hexdigest(), "Content-Length": str(len(data))})
+        def publish_acl(key, acl):
+            self.assertEqual(acl, "public-read")
+            readable.add(key)
+        bucket = SimpleNamespace(put_object=put, head_object=signed_head, put_object_acl=publish_acl)
+        sdk = SimpleNamespace(AuthV4=lambda *a: None, Bucket=lambda *a, **kw: bucket, OBJECT_ACL_PUBLIC_READ="public-read")
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"oss2": sdk}), \
                 patch.dict("os.environ", OSS_ACCESS_KEY_ID="test", OSS_ACCESS_KEY_SECRET="test"), \
                 patch.dict(m["upload"].__globals__, urlopen=head):
             for a in raw["assets"]:
                 (Path(tmp) / a["name"]).write_bytes(b"x")
             m["upload"](raw, Path(tmp))
+            self.assertEqual(readable, set(stored))
             self.assertEqual(list(stored)[-1], "releases/v3.15.3/manifest.json")
             stored.clear()
             (Path(tmp) / "SHA256SUMS.txt").write_bytes(b"y")

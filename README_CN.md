@@ -229,7 +229,7 @@ GitHub Actions：测试 → 打包 → Windows runner 生成 NSIS 安装包并�
 建 Release（tag 注释作发布说明，附桌面和 CLI ZIP、Windows Setup.exe 和 SHA256SUMS）。
 官网发布任务按 GitHub Release 的 SHA-256 校验文件，将桌面、CLI 和移动端安装包上传至上海 OSS 的 `goaiclaw/releases/<tag>/`。所有文件公开可读并通过校验后才写入该版本的 `manifest.json`。网站同步任务核对这份清单后更新 `/downloads/latest.json` 和首页，旧版客户端的官网文件链接通过 `scripts/aiclaw-oss-downloads.conf` 跳转至 OSS。可以在 Actions 的 **Publish release to aiclaw.homes** 中指定已发布的稳定标签重试。
 
-上传使用仓库 Secrets `AICLAW_OSS_ACCESS_KEY_ID`、`AICLAW_OSS_ACCESS_KEY_SECRET`，仅需发布前缀的读取和写入权限。网站使用 `scripts/sync-release-mirror.py 下载目录 首页路径` 定时同步公开清单。
+上传使用仓库 Secrets `AICLAW_OSS_ACCESS_KEY_ID`、`AICLAW_OSS_ACCESS_KEY_SECRET`，为发布前缀授予 GetObject、PutObject；若对象默认私有，还需要 PutObjectAcl 以公开已校验的发布文件。网站使用 `scripts/sync-release-mirror.py 下载目录 首页路径` 定时同步公开清单。
 本地可在 `make package-win` 后运行 `npm run package:win-installer`；推荐在 Windows 上构建和验收安装器。
 
 macOS 包未签名：用上面的安装脚本装不用管；手动解压的话第一次打开要右键「打开」，
