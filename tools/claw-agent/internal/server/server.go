@@ -293,6 +293,16 @@ func (s *Server) dispatch(ctx context.Context, f frame) {
 			return
 		}
 		s.writeResult(f.ID, summary)
+	case protocol.MethodConfigLocale:
+		var params protocol.ConfigLocaleParams
+		if err := json.Unmarshal(f.Params, &params); err != nil {
+			s.writeError(f.ID, codeInvalidParams, "invalid params")
+			return
+		}
+		i18n.SetDefault(params.Locale)
+		// 之后拉起的子进程（随内核分发的联网搜索 MCP server）跟着用新的语言。
+		_ = os.Setenv("AICLAW_LOCALE", i18n.Default())
+		s.writeResult(f.ID, struct{}{})
 	case protocol.MethodChannelMedia:
 		var params protocol.ChannelMediaParams
 		if err := json.Unmarshal(f.Params, &params); err != nil {
@@ -1157,16 +1167,6 @@ func (s *Server) handlePlugin(ctx context.Context, f frame) {
 			return
 		}
 		s.writeResult(f.ID, result)
-	case protocol.MethodConfigLocale:
-		var params protocol.ConfigLocaleParams
-		if err := json.Unmarshal(f.Params, &params); err != nil {
-			s.writeError(f.ID, codeInvalidParams, "invalid params")
-			return
-		}
-		i18n.SetDefault(params.Locale)
-		// 之后拉起的子进程（随内核分发的联网搜索 MCP server）跟着用新的语言。
-		_ = os.Setenv("AICLAW_LOCALE", i18n.Default())
-		s.writeResult(f.ID, struct{}{})
 	case protocol.MethodEmailTest:
 		var params protocol.PluginUUIDParams
 		if err := json.Unmarshal(f.Params, &params); err != nil || params.UUID == "" {

@@ -1,0 +1,4 @@
+"NSCameraUsageDescription" = "Take a photo to attach to your chat.";
+"NSMicrophoneUsageDescription" = "Use the microphone for voice input.";
+"NSSpeechRecognitionUsageDescription" = "Turn your speech into an editable chat draft.";
+"NSLocationWhenInUseUsageDescription" = "Share your location when you choose Send location.";

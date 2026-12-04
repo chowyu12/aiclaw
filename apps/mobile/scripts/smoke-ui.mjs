@@ -12,6 +12,7 @@ import { JSDOM } from 'jsdom'
 const temp = await mkdtemp(join(tmpdir(), 'aiclaw-mobile-ui-'))
 const workspace = join(temp, 'workspace')
 await mkdir(workspace)
+let autoMarkCalls=0
 let searches=0, calls=0, dictations=0, locations=0, sawImage=false
 const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHfgAAAAASUVORK5CYII='
 const fixture = createServer(async (req, res) => {
@@ -76,6 +77,7 @@ const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-ag
 const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:'https://tauri.localhost'})
 const { window } = dom
 window.Date.prototype.getTimezoneOffset = () => -345
+Object.defineProperty(window.navigator, 'language', {value:'zh-CN', configurable:true})
 Object.defineProperty(window.navigator, 'userAgent', {value:'Android WebView'})
 window.URL.createObjectURL=()=> 'blob:fixture'
 window.URL.revokeObjectURL=()=>{}
@@ -84,10 +86,13 @@ window.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){}})
 window.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,'+pixel
 Object.defineProperty(window.navigator,'geolocation',{value:{getCurrentPosition(success, failure){locations++;if (locations===1) return failure({code:1});success({coords:{latitude:31.2,longitude:121.5}})}}})
 const openedLinks = []
+const spoken = []
+let finishSpeech
 let minimizeCalls = 0
 let nativeTag = ''
 let openedRelease = false
-let pressBack, receive
+let pressBack, receive, sessionId
+const exports = [], mediaLoads = []
 const callbacks = []
 createInterface({input:kernel.stdout}).on('line', payload => receive({payload}))
 window.__TAURI_INTERNALS__ = {
@@ -104,6 +109,16 @@ window.__TAURI_INTERNALS__ = {
     if(command==='latest_release_tag'){ if(nativeTag)return nativeTag; throw Error('发布页连接失败') }
     if(command==='open_release_page'){assert.equal(args.tag,'v999.0.0');assert.equal(args.backup,false);openedRelease=true;return}
     if(command==='plugin:device-permissions|dictate'){dictations++;return {text:'语音草稿'}}
+    if(command==='generated_media') {
+      mediaLoads.push(args.name)
+      return 'data:image/png;base64,' + pixel
+    }
+    if(command==='export_file') { exports.push(args.name); return true }
+    if(command==='plugin:device-permissions|speak'){
+      spoken.push(args.text)
+      return new Promise(resolve => { finishSpeech = resolve })
+    }
+    if(command==='plugin:device-permissions|silence'){ finishSpeech?.(); finishSpeech=null; return }
     if(command==='workspace_files') return ['notes.md']
     if(command==='import_file'){
       assert.equal(args.name,'notes.md')
@@ -113,10 +128,15 @@ window.__TAURI_INTERNALS__ = {
     if(command==='kernel_start') return workspace
     if(command==='kernel_send') {
       const frame=JSON.parse(args.frame)
+      if(frame.method==='session/history') sessionId = frame.params.sessionId
       if(frame.method==='provider/discover'){
         assert.equal(frame.params.apiKey,'mobile-test')
         assert.equal(frame.params.baseUrl,'https://example.test/v1')
-        receive({payload:JSON.stringify({id:frame.id,result:{models:['fixture-model','second-model']}})})
+        receive({payload:JSON.stringify({id:frame.id,result:{models:['fixture-model#vision@32768','second-model@65536']}})})
+      } else if(frame.method==='provider/autoMark'){
+        autoMarkCalls++
+        const result = {provider:{id:frame.params.id,name:'Fixture channel',baseUrl:'https://example.test/v1',enabled:true,apiKeySet:true,models:['fixture-model#vision@32768','second-model#image@65536']},matched:2,unmatched:0}
+        receive({payload:JSON.stringify({id:frame.id,result})})
       } else {
         if(frame.method==='provider/create')frame.params.baseUrl='http://127.0.0.1:'+fixture.address().port
         const local='http://127.0.0.1:'+fixture.address().port
@@ -154,9 +174,47 @@ try {
   input(fields[2],'mobile-test')
   button('连接并拉取模型').click()
   await until(()=>doc.querySelectorAll('input[type=checkbox]').length===2)
+  const modelRow = name => [...doc.querySelectorAll('.channel-model')].find(row =>
+    row.querySelector('.model-description')?.firstChild.textContent.trim() === name)
+  const secondRow = () => modelRow('second-model')
+  assert.equal(secondRow().querySelectorAll('input').length,1)
+  assert.ok(!secondRow().querySelector('button'))
+  assert.ok(modelRow('fixture-model').textContent.includes('图片理解'))
   doc.querySelector('form').dispatchEvent(new window.Event('submit',{cancelable:true}))
-  await until(()=>doc.querySelector('select'))
-  const picker=doc.querySelector('select')
+  await until(()=>doc.querySelector('[aria-label="新对话默认模型"]'))
+  const languagePicker = () => doc.querySelector('select[aria-label="界面语言"], select[aria-label="App language"]')
+  function changeLanguage(value) {
+    languagePicker().value = value
+    languagePicker().dispatchEvent(new window.Event('change', {bubbles:true}))
+  }
+  changeLanguage('en')
+  await until(()=>doc.documentElement.lang === 'en' && doc.querySelector('[aria-label="App language"]'))
+  assert.equal(window.localStorage.getItem('mobile-language'), 'en')
+  assert.ok(doc.body.textContent.includes('Model providers'))
+  assert.ok(doc.body.textContent.includes('Fixture channel'))
+  const settingsRow = prefix => [...doc.querySelectorAll('button')].find(b=>b.textContent.trim().startsWith(prefix))
+  settingsRow('Fixture channel').click()
+  await until(()=>secondRow())
+  assert.equal(autoMarkCalls,1)
+  assert.ok(!secondRow().querySelector('button'))
+  assert.ok(secondRow().textContent.includes('Image generation'))
+  assert.ok(secondRow().textContent.includes('65,536 context tokens'))
+  pressBack()
+  await until(languagePicker)
+  settingsRow('Web search and MCP').click()
+  await until(()=>doc.querySelector('.tool-header')?.textContent.includes('Online tools'))
+  pressBack()
+  await until(languagePicker)
+  settingsRow('Multimodal').click()
+  await until(()=>doc.body.textContent.includes('Email accounts'))
+  assert.ok(doc.body.textContent.includes('Multimodal models'))
+  pressBack()
+  await until(languagePicker)
+  changeLanguage('zh-CN')
+  await until(()=>doc.documentElement.lang === 'zh-CN')
+  changeLanguage('system')
+  const picker=doc.querySelector('[aria-label="新对话默认模型"]')
+  assert.ok(picker.options[0].textContent.includes('32,768 上下文'))
   picker.selectedIndex=1
   picker.dispatchEvent(new window.Event('change'))
   pressBack()
@@ -178,8 +236,9 @@ try {
     doc.querySelector('[aria-label="附件与文件"]').click()
     await until(()=>doc.querySelector('input[capture]'))
   }
-  await openTools()
-  ;[...doc.querySelectorAll('.file-action')].find(el=>el.textContent.includes('语音输入')).click()
+  const mic = doc.querySelector('[aria-label="语音输入"]')
+  assert.equal(mic.nextElementSibling.getAttribute('aria-label'), '发送')
+  mic.click()
   await until(()=>doc.querySelector('textarea').value.includes('语音草稿'))
   assert.equal(locations,0)
   await openTools()
@@ -206,6 +265,11 @@ try {
   const searchBox = () => doc.querySelector('[aria-label="搜索模型或渠道"]')
   const results = () => [...doc.querySelectorAll('.model-results button')]
   await until(searchBox)
+  input(searchBox(),'图片生成')
+  await until(()=>results().length===1 && results()[0].textContent.includes('second-model'))
+  assert.equal(results()[0].getAttribute('aria-pressed'),'true')
+  input(searchBox(),'图片理解')
+  await until(()=>results().length===1 && results()[0].textContent.includes('fixture-model'))
   input(searchBox(),'missing')
   await until(()=>doc.body.textContent.includes('没有匹配的模型'))
   input(searchBox(),' FIXTURE CHANNEL ')
@@ -224,7 +288,15 @@ try {
   pressBack()
   await until(()=>minimizeCalls===1)
   assert.equal(doc.querySelector('textarea').value,'未发送的草稿')
-  doc.querySelector('[aria-label="设置"]').click()
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>button('＋ 新对话'))
+  pressBack()
+  await until(()=>minimizeCalls===2 && !button('＋ 新对话'))
+  assert.equal(doc.querySelector('textarea').value,'未发送的草稿')
+  assert.equal(doc.querySelector('header [aria-label="设置"]'),null)
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>doc.querySelector('.mobile-sidebar [aria-label="设置"]'))
+  doc.querySelector('.mobile-sidebar [aria-label="设置"]').click()
   await until(()=>[...doc.querySelectorAll('button')].some(b=>b.textContent.includes('联网搜索与 MCP')))
   const currentVersion=JSON.parse(await readFile('apps/mobile/package.json','utf8')).version
   let updateTag='v'+currentVersion
@@ -282,12 +354,26 @@ try {
   await until(()=>button('‹ 对话'))
   pressBack()
   await until(()=>doc.querySelector('textarea'))
+  const readSwitch = doc.querySelector('header [role="switch"]')
+  assert.equal(readSwitch.getAttribute('aria-checked'),'false')
+  readSwitch.click()
+  await until(()=>spoken.length===1)
+  assert.ok(spoken[0].includes('Verified mobile reply'))
+  readSwitch.click()
+  await until(()=>!finishSpeech && readSwitch.getAttribute('aria-checked')==='false')
+  readSwitch.click()
+  await until(()=>spoken.length===2)
   input(doc.querySelector('textarea'),'Exercise network tools')
   await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
   doc.querySelector('[aria-label="发送"]').click()
   await until(()=>button('允许一次'))
   button('允许一次').click()
   await until(()=>calls===1 && !button('停止'))
+  await until(()=>spoken.length===3)
+  assert.ok(spoken[2].includes('Verified mobile reply') && !spoken[2].includes('Fixture reasoning detail'))
+  assert.equal(window.localStorage.getItem('mobile-auto-read'),'on')
+  readSwitch.click()
+  await until(()=>!finishSpeech)
   assert.equal(searches,1)
   assert.equal(doc.querySelector('section').textContent.split('Verified mobile reply').length,4)
   assert.ok(sawImage,'photo bytes should reach the model')
@@ -325,11 +411,70 @@ try {
   button('＋ 新对话').click()
   await until(()=>!doc.querySelector('.message-markdown'))
   doc.querySelector('[aria-label="会话历史"]').click()
-  await until(()=>doc.querySelector('.sheet button.row'))
-  doc.querySelector('.sheet button.row').click()
+  await until(()=>doc.querySelector('.mobile-sidebar nav button'))
+  doc.querySelector('.mobile-sidebar nav button').click()
   await until(()=>doc.querySelector('.message-markdown li strong'))
   await checkMarkdown()
-  console.log('Mobile UI passed channel discovery, streamed replies, current-session web search and approved remote MCP calls')
+  const generated = 'generated/dog.png'
+  const deliver = item => receive({payload:JSON.stringify({method:'item/started',params:{sessionId,item}})})
+  deliver({kind:'userMessage', id:'photo-task', text:'画一只小狗'})
+  for (const toolName of ['exec','generate_image']) {
+    deliver({kind:'tool', id:toolName, toolName, artifacts:[generated]})
+  }
+  const thumb = () => doc.querySelector('button[aria-label="生成的图片"]')
+  await until(()=>thumb()?.querySelector('img'))
+  assert.equal(doc.querySelectorAll('img[alt="生成的图片"]').length,1)
+  const activity = thumb().closest('article').querySelector('.tool-activity')
+  assert.equal(activity.querySelector('summary').textContent.trim(),'生成图片')
+  assert.equal(activity.open,false)
+  activity.querySelector('summary').click()
+  assert.deepEqual([...activity.querySelectorAll('code')].map(node=>node.textContent),['exec','generate_image'])
+  activity.querySelector('summary').click()
+  Object.defineProperty(window.navigator,'language',{value:'en-US',configurable:true})
+  window.dispatchEvent(new window.Event('languagechange'))
+  await until(()=>activity.querySelector('summary').textContent.trim()==='Generate image')
+  Object.defineProperty(window.navigator,'language',{value:'zh-CN',configurable:true})
+  window.dispatchEvent(new window.Event('languagechange'))
+  await until(()=>activity.querySelector('summary').textContent.trim()==='生成图片')
+  deliver({kind:'agentMessage', id:'dog-reply', text:'完成。\n\n![小狗]('+workspace+'/'+generated+')\n\n[笔记]('+workspace+'/notes.md)'})
+  const noteLink = () => doc.querySelector('.message-markdown [data-file="notes.md"]')
+  await until(noteLink)
+  const result = noteLink().closest('article')
+  assert.equal(doc.querySelectorAll('img[alt="生成的图片"]').length,1)
+  assert.ok(!result.textContent.includes(workspace) && !button('另存为'))
+  result.querySelector('a').click()
+  await until(()=>exports.includes('notes.md'))
+  thumb().click()
+  await until(()=>doc.querySelector('.chat-preview img'))
+  pressBack()
+  await until(()=>!doc.querySelector('.chat-preview'))
+  const point = (type,x) => {
+    const e = new window.MouseEvent(type,{bubbles:true,button:0,clientX:x})
+    Object.defineProperty(e,'isPrimary',{value:true})
+    thumb().dispatchEvent(e)
+  }
+  point('pointerdown',0); point('pointermove',32); point('pointerup',32)
+  await delay(550)
+  assert.ok(!button('另存为'))
+  point('pointerdown',5)
+  await until(()=>button('另存为'))
+  point('pointerup',5); thumb().click()
+  assert.ok(!doc.querySelector('.chat-preview'))
+  button('另存为').click()
+  await until(()=>exports.includes(generated) && !button('另存为'))
+  assert.deepEqual(mediaLoads,[generated])
+  deliver({kind:'userMessage', id:'repeat-task', text:'再看看这张图'})
+  deliver({kind:'agentMessage', id:'history-image', text:'![小狗](generated/dog.png)'})
+  await until(()=>doc.querySelectorAll('img[alt="生成的图片"]').length===2)
+  assert.deepEqual(mediaLoads,[generated,generated], 'Markdown-only replies can reuse media in a later turn')
+  deliver({kind:'agentMessage', id:'outside-file', text:'[文件](../private/settings.db) 和 `![示例](generated/example.png)`'})
+  await until(()=>doc.querySelector('[data-item-id="outside-file"] code'))
+  assert.equal(doc.querySelector('[data-item-id="outside-file"] a'),null)
+  assert.ok(!mediaLoads.includes('generated/example.png'))
+  deliver({kind:'toolCall', id:'script', toolName:'exec'})
+  deliver({kind:'toolCall', id:'lookup', parentId:'script', toolName:'web_search', toolFailed:true, toolResult:'offline'})
+  await until(()=>[...doc.querySelectorAll('.tool-activity summary')].some(node=>node.textContent.includes('搜索网页') && node.textContent.includes('未完成')))
+  console.log('Mobile UI passed conversation, model selection, voice, sidebar navigation and generated media checks')
 } finally {
   kernel.stdin.end()
   kernel.kill()

@@ -1,3 +1,4 @@
+import { t } from './locale.js'
 // Original files are scoped to their owning conversation, including after restart.
 let database
 function openDatabase() {
@@ -51,7 +52,7 @@ export async function readAttachment({ sessionId, attachmentId, ...query }) {
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => reject(req.error)
   })
-  if (!entry) throw Error('此会话中找不到附件')
+  if (!entry) throw Error(t('此会话中找不到附件'))
   return new Promise((resolve, reject) => {
     const worker = new Worker(
       new URL('./document-worker.js', import.meta.url),
@@ -62,11 +63,11 @@ export async function readAttachment({ sessionId, attachmentId, ...query }) {
       worker.terminate()
       error ? reject(Error(error)) : resolve({ text: JSON.stringify(result) })
     }
-    const timer = setTimeout(() => finish(null, '文档解析超时'), 45000)
+    const timer = setTimeout(() => finish(null, t('文档解析超时')), 45000)
     worker.onmessage = ({ data }) => {
       if (data.result || data.error) finish(data.result, data.error)
     }
-    worker.onerror = (e) => finish(null, e.message || '无法解析文档')
+    worker.onerror = (e) => finish(null, e.message || t('无法解析文档'))
     worker.postMessage({ file: entry.file, query })
   })
 }

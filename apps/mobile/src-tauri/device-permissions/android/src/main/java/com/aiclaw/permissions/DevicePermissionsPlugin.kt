@@ -20,7 +20,10 @@ import app.tauri.PermissionState
 import app.tauri.plugin.Plugin
 
 @InvokeArg
-class SpeechArgs { lateinit var text: String }
+class SpeechArgs { lateinit var text: String; var locale: String = "" }
+
+@InvokeArg
+class DictationArgs { var locale: String = "" }
 
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")])
 class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity) {
@@ -46,7 +49,7 @@ class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity)
 
     @Command
     fun speak(invoke: Invoke) {
-        val text = invoke.parseArgs(SpeechArgs::class.java).text
+        val args = invoke.parseArgs(SpeechArgs::class.java)
         activity.runOnUiThread {
             speaking?.let { finishSpeech(it) }
             speaking = invoke
@@ -57,12 +60,13 @@ class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity)
                         if (status != TextToSpeech.SUCCESS || engine == null) {
                             finishSpeech(invoke, "系统朗读引擎不可用")
                         } else {
+                            if (args.locale.isNotEmpty()) engine.language = java.util.Locale.forLanguageTag(args.locale)
                             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                 override fun onStart(id: String?) {}
                                 override fun onDone(id: String?) { activity.runOnUiThread { finishSpeech(invoke) } }
                                 override fun onError(id: String?) { activity.runOnUiThread { finishSpeech(invoke, "朗读失败") } }
                             })
-                            if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply") == TextToSpeech.ERROR)
+                            if (engine.speak(args.text, TextToSpeech.QUEUE_FLUSH, null, "reply") == TextToSpeech.ERROR)
                                 finishSpeech(invoke, "无法开始朗读")
                         }
                     }
@@ -94,6 +98,8 @@ class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity)
     private fun launchDictation(invoke: Invoke) {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        val locale = invoke.parseArgs(DictationArgs::class.java).locale
+        if (locale.isNotEmpty()) intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
         if (intent.resolveActivity(activity.packageManager) == null) {
             invoke.reject("设备未安装语音识别服务")
             return

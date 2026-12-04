@@ -1,0 +1,4 @@
+"NSCameraUsageDescription" = "拍摄要附在对话中的照片。";
+"NSMicrophoneUsageDescription" = "允许 AIClaw 使用麦克风进行语音输入。";
+"NSSpeechRecognitionUsageDescription" = "将你主动录入的语音转换为可编辑的聊天草稿。";
+"NSLocationWhenInUseUsageDescription" = "允许 AIClaw 在使用 App 时访问位置。";

@@ -1,9 +1,11 @@
 <script setup>
+import { t } from './locale.js'
 import { ref, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import MediaImage from './MediaImage.vue'
 const canShare = typeof navigator.share === 'function'
 const props = defineProps({ name: String })
-defineEmits(['preview'])
+defineEmits(['preview', 'actions'])
 const url = ref(''),
   error = ref('')
 async function load() {
@@ -21,38 +23,19 @@ async function save() {
     error.value = String(e)
   }
 }
-async function share() {
-  try {
-    const [head, encoded] = url.value.split(',')
-    const file = new File(
-      [Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))],
-      props.name.split('/').pop(),
-      { type: head.slice(5, -7) },
-    )
-    if (navigator.canShare?.({ files: [file] }))
-      await navigator.share({ files: [file] })
-    else await save()
-  } catch (e) {
-    if (e.name !== 'AbortError') error.value = String(e)
-  }
-}
 onMounted(load)
 </script>
 <template>
-  <button
-    v-if="url.startsWith('data:image/')"
-    class="photo-open"
-    @click="$emit('preview', { type: 'image', url })"
-  >
-    <img class="chat-photo" :src="url" alt="生成的图片" />
-  </button>
+  <MediaImage v-if="url.startsWith('data:image/')" :url="url" :alt="t('生成的图片')"
+    @preview="$emit('preview', { type: 'image', url, name })"
+    @actions="$emit('actions', { url, name })" />
   <audio v-else-if="url" :src="url" controls preload="none"></audio>
   <button v-else-if="error" @click="load">
-    重新加载 {{ name }} · {{ error }}
+    {{ t('重新加载') }} {{ name }} · {{ t(error) }}
   </button>
-  <div v-if="url">
-    <button @click="save">另存为</button
-    ><button v-if="canShare" @click="share">分享</button
-    ><small v-if="error">{{ error }}</small>
+  <div v-if="url && !url.startsWith('data:image/')">
+    <button @click="save">{{ t('另存为') }}</button>
+    <button v-if="canShare" @click="$emit('actions', { url, name })">{{ t('更多') }}</button>
+    <small v-if="error">{{ t(error) }}</small>
   </div>
 </template>

@@ -3,6 +3,8 @@ import Speech
 import Tauri
 import UIKit
 
+private struct DictationArgs: Decodable { let locale: String? }
+
 class DevicePermissionsPlugin: Plugin {
     private var pending: Invoke?
     private var alert: UIAlertController?
@@ -14,6 +16,8 @@ class DevicePermissionsPlugin: Plugin {
     @objc public func dictate(_ invoke: Invoke) {
         DispatchQueue.main.async {
             guard self.pending == nil else { invoke.reject("语音输入进行中"); return }
+            let args = try? invoke.parseArgs(DictationArgs.self)
+            let locale = args?.locale.map { Locale(identifier: $0) } ?? Locale.current
             self.pending = invoke
             AVAudioSession.sharedInstance().requestRecordPermission { allowed in
                 DispatchQueue.main.async {
@@ -21,7 +25,7 @@ class DevicePermissionsPlugin: Plugin {
                     SFSpeechRecognizer.requestAuthorization { state in
                         DispatchQueue.main.async {
                             guard state == .authorized else { self.finish(error: "未获得语音识别权限"); return }
-                            self.begin()
+                            self.begin(locale: locale)
                         }
                     }
                 }
@@ -29,8 +33,8 @@ class DevicePermissionsPlugin: Plugin {
         }
     }
 
-    private func begin() {
-        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable,
+    private func begin(locale: Locale) {
+        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable,
               let controller = manager.viewController, controller.viewIfLoaded?.window != nil,
               UIApplication.shared.applicationState == .active else {
             finish(error: "语音识别当前不可用"); return
@@ -49,9 +53,10 @@ class DevicePermissionsPlugin: Plugin {
             self.request = buffer
             try engine.start()
         } catch { finish(error: "无法启动麦克风"); return }
-        let dialog = UIAlertController(title: "语音输入", message: "请说话…", preferredStyle: .alert)
-        dialog.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in self.finish(text: "") })
-        dialog.addAction(UIAlertAction(title: "完成", style: .default) { _ in
+        let chinese = locale.identifier.hasPrefix("zh")
+        let dialog = UIAlertController(title: chinese ? "语音输入" : "Voice input", message: chinese ? "请说话…" : "Speak now…", preferredStyle: .alert)
+        dialog.addAction(UIAlertAction(title: chinese ? "取消" : "Cancel", style: .cancel) { _ in self.finish(text: "") })
+        dialog.addAction(UIAlertAction(title: chinese ? "完成" : "Done", style: .default) { _ in
             self.engine?.stop()
             buffer.endAudio()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {

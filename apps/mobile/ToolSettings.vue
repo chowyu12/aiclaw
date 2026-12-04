@@ -1,4 +1,5 @@
 <script setup>
+import { t } from './locale.js'
 import { computed, reactive, ref } from 'vue'
 import { rpc } from './kernel.js'
 
@@ -49,7 +50,7 @@ function back() {
 }
 async function probe(url) {
   const result = await rpc('mcp/probe', { server: { url } })
-  if (!result.ok) throw Error(result.error || '连接失败')
+  if (!result.ok) throw Error(result.error || t('连接失败'))
   return (result.tools || []).map((t) => t.name)
 }
 async function test(kind, item) {
@@ -60,18 +61,18 @@ async function test(kind, item) {
     let text
     if (kind === 'search') {
       const result = await rpc('search/test', { id: item.id, query: 'AIClaw' })
-      text = '试搜成功 · ' + (result.results?.length || 0) + ' 条结果'
+      text = t('试搜成功 · {count} 条结果', {count:result.results?.length || 0})
     } else {
       const tools = await probe(item.url)
       emit(
         'servers',
         props.servers.map((s) => (s.name === item.name ? { ...s, tools } : s)),
       )
-      text = '连接成功 · ' + tools.length + ' 个工具'
+      text = t('连接成功 · {count} 个工具', {count:tools.length})
     }
     tests[id] = { text }
   } catch (e) {
-    tests[id] = { failed: true, text: '测试失败 · ' + (e.message || String(e)) }
+    tests[id] = { failed: true, text: t('测试失败 · ') + (e.message || String(e)) }
   }
 }
 async function persist(remove = false) {
@@ -96,7 +97,7 @@ async function persist(remove = false) {
         }
         if (f.key.trim()) fields.apiKey = f.key.trim()
         if ((!old?.apiKeySet || old.provider !== f.provider) && !fields.apiKey)
-          throw Error('请填写所选引擎的 API Key')
+          throw Error(t('请填写所选引擎的 API Key'))
         if (old && old.provider !== f.provider) fields.baseUrl = ''
         const saved = await rpc(old ? 'search/update' : 'search/create', {
           ...fields,
@@ -117,14 +118,14 @@ async function persist(remove = false) {
     } else {
       const name = f.name.trim()
       if (!/^[A-Za-z0-9_-]{1,40}$/.test(name))
-        throw Error('服务名称限 1–40 位字母、数字、下划线或短横线')
+        throw Error(t('服务名称限 1–40 位字母、数字、下划线或短横线'))
       if (props.servers.some((s) => s.name === name && s.name !== old?.name))
-        throw Error('服务名称已存在')
+        throw Error(t('服务名称已存在'))
       let url
       try {
         url = new URL(f.url.trim())
       } catch {
-        throw Error('请输入完整的 HTTPS 地址')
+        throw Error(t('请输入完整的 HTTPS 地址'))
       }
       if (
         url.protocol !== 'https:' ||
@@ -133,10 +134,10 @@ async function persist(remove = false) {
         url.search ||
         url.hash
       )
-        throw Error('请输入不含凭据和查询参数的 HTTPS 地址')
+        throw Error(t('请输入不含凭据和查询参数的 HTTPS 地址'))
       const tools = old?.url === url.href ? old.tools : await probe(url.href)
       if (!tools.length && old?.url !== url.href)
-        throw Error('该服务未提供工具')
+        throw Error(t('该服务未提供工具'))
       const saved = { name, url: url.href, enabled: f.enabled, tools }
       emit(
         'servers',
@@ -157,24 +158,23 @@ async function persist(remove = false) {
 <template>
   <header class="tool-header">
     <button :disabled="saving" @click="back">
-      ‹ {{ form ? '列表' : '设置' }}</button
+      ‹ {{ form ? t('列表') : t('设置') }}</button
     ><b>{{
       form
-        ? (form.item ? '编辑' : '添加') +
-          (form.kind === 'search' ? '搜索引擎' : 'MCP 服务')
-        : '联网工具'
+        ? (form.kind === 'search' ? (form.item ? t('编辑搜索引擎') : t('添加搜索引擎')) : (form.item ? t('编辑 MCP 服务') : t('添加 MCP 服务')))
+        : t('联网工具')
     }}</b>
   </header>
   <div v-if="!form" class="page tool-list">
     <section v-for="{ kind, title } in sections" :key="kind">
       <div class="row">
-        <h2>{{ title }}</h2>
-        <button class="accent" @click="edit(kind)" :aria-label="'添加' + title">
-          ＋ 添加
+        <h2>{{ t(title) }}</h2>
+        <button class="accent" @click="edit(kind)" :aria-label="t('添加{title}', { title:t(title) })">
+          {{ t('＋ 添加') }}
         </button>
       </div>
       <p v-if="!entries(kind).length" class="empty">
-        {{ kind === 'search' ? '还没有搜索引擎' : '还没有 MCP 服务' }}
+        {{ kind === 'search' ? t('还没有搜索引擎') : t('还没有 MCP 服务') }}
       </p>
       <div
         v-for="item in entries(kind)"
@@ -184,33 +184,33 @@ async function persist(remove = false) {
         <div class="row">
           <button
             class="tool-name"
-            :aria-label="'编辑 ' + item.name"
+            :aria-label="t('编辑 ') + item.name"
             :disabled="tests[rowKey(kind, item)]?.pending"
             @click="edit(kind, item)"
           >
             <b>{{ item.name }}</b
             ><small>{{
-              kind === 'search' ? labels[item.provider] : item.url
+              kind === 'search' ? t(labels[item.provider]) : item.url
             }}</small
             ><small>{{
               kind === 'search' && current?.id === item.id
-                ? '对话使用中'
+                ? t('对话使用中')
                 : item.enabled
-                  ? '已启用'
-                  : '已停用'
+                  ? t('已启用')
+                  : t('已停用')
             }}</small>
           </button>
           <button
             class="test-btn"
-            :aria-label="'测试 ' + item.name"
+            :aria-label="t('测试 ') + item.name"
             :disabled="tests[rowKey(kind, item)]?.pending"
             @click="test(kind, item)"
           >
-            {{ tests[rowKey(kind, item)]?.pending ? '测试中…' : '测试' }}
+            {{ tests[rowKey(kind, item)]?.pending ? t('测试中…') : t('测试') }}
           </button>
         </div>
         <details v-if="kind === 'mcp' && item.tools.length">
-          <summary>{{ item.tools.length }} 个工具</summary>
+          <summary>{{ t('{count} 个工具', {count:item.tools.length}) }}</summary>
           {{ item.tools.join(' · ') }}
         </details>
         <p
@@ -222,28 +222,28 @@ async function persist(remove = false) {
         </p>
       </div>
       <small v-if="kind === 'search' && engines.length > 1"
-        >对话使用列表中首个已启用且已配置密钥的引擎。</small
+        >{{ t('对话使用列表中首个已启用且已配置密钥的引擎。') }}</small
       >
     </section>
   </div>
   <form v-else class="page" @submit.prevent="persist()">
     <fieldset :disabled="saving">
       <label
-        >配置名称<input
+        >{{ t('配置名称') }}<input
           v-model="form.name"
           :placeholder="
-            form.kind === 'search' ? labels[form.provider] : '例如：docs'
+            form.kind === 'search' ? t(labels[form.provider]) : t('例如：docs')
           "
       /></label>
       <template v-if="form.kind === 'search'"
         ><label
-          >搜索服务<select v-model="form.provider">
+          >{{ t('搜索服务') }}<select v-model="form.provider">
             <option
               v-for="(label, value) in labels"
               :value="value"
               :key="value"
             >
-              {{ label }}
+              {{ t(label) }}
             </option>
           </select></label
         ><label
@@ -253,24 +253,24 @@ async function persist(remove = false) {
             autocomplete="off"
             :placeholder="
               form.item?.apiKeySet && form.item.provider === form.provider
-                ? '留空保留现有密钥'
-                : '输入搜索服务密钥'
+                ? t('留空保留现有密钥')
+                : t('输入搜索服务密钥')
             " /></label
       ></template>
       <template v-else
         ><label
-          >Streamable HTTP 地址<input
+          >{{ t('Streamable HTTP 地址') }}<input
             v-model="form.url"
             required
             type="url"
             placeholder="https://example.com/mcp" /></label
-        ><small>支持无需登录的 HTTPS 服务。</small></template
+        ><small>{{ t('支持无需登录的 HTTPS 服务。') }}</small></template
       >
       <label class="row group"
-        >允许对话使用<input type="checkbox" v-model="form.enabled"
+        >{{ t('允许对话使用') }}<input type="checkbox" v-model="form.enabled"
       /></label>
       <p v-if="problem" class="failure" role="alert">{{ problem }}</p>
-      <button class="solid wide">{{ saving ? '处理中…' : '保存配置' }}</button>
+      <button class="solid wide">{{ saving ? t('处理中…') : t('保存配置') }}</button>
       <template v-if="form.item"
         ><button
           v-if="!confirming"
@@ -278,13 +278,13 @@ async function persist(remove = false) {
           class="failure"
           @click="confirming = true"
         >
-          删除配置
+          {{ t('删除配置') }}
         </button>
         <div v-else>
-          <p>删除「{{ form.item.name }}」？</p>
-          <button type="button" @click="confirming = false">取消</button
+          <p>{{ t('删除「{name}」？', {name:form.item.name}) }}</p>
+          <button type="button" @click="confirming = false">{{ t('取消') }}</button
           ><button type="button" class="failure" @click="persist(true)">
-            确认删除
+            {{ t('确认删除') }}
           </button>
         </div></template
       >

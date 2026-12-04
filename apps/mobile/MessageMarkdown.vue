@@ -1,26 +1,12 @@
-<script>
-import MarkdownIt from 'markdown-it'
-
-const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true })
-markdown.renderer.rules.image = (tokens, index) => {
-  const token = tokens[index]
-  const src = token.attrGet('src') || ''
-  const escape = markdown.utils.escapeHtml
-  if (!/^https?:\/\//i.test(src)) return escape(token.content)
-  return `<button type="button" data-image="${escape(src)}">查看图片 · ${escape(token.content || '图片')}</button>`
-}
-markdown.validateLink = href => /^https?:\/\//i.test(href)
-</script>
 <script setup>
-import { computed } from 'vue'
-const emit = defineEmits(['preview'])
-const props = defineProps({ text: { type: String, required: true } })
-const html = computed(() => markdown.render(props.text))
+const emit = defineEmits(['preview', 'file'])
+defineProps({ html: String })
 
 function openLink(event) {
   const target = event.target.closest('[data-image], a[href]')
   if (!target) return
   event.preventDefault()
+  if (target.dataset.file) return emit('file', target.dataset.file)
   const image = target.dataset.image
   emit('preview', { type: image ? 'image' : 'web', url: image || target.href })
 }

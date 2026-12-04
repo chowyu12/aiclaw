@@ -1,3 +1,4 @@
+import { t, locale } from './locale.js'
 import { invoke } from '@tauri-apps/api/core'
 
 const nativeAndroid = () => /Android/i.test(navigator.userAgent)
@@ -14,17 +15,17 @@ export async function readAloud(text) {
   ) || []) {
     if (ticket !== generation) break
     if (nativeAndroid())
-      await invoke('plugin:device-permissions|speak', { text: chunk })
+      await invoke('plugin:device-permissions|speak', { text: chunk, locale:locale.value })
     else {
-      if (!globalThis.speechSynthesis) throw Error('设备未提供语音朗读服务')
+      if (!globalThis.speechSynthesis) throw Error(t('设备未提供语音朗读服务'))
       await new Promise((resolve, reject) => {
         const utterance = new SpeechSynthesisUtterance(chunk)
-        utterance.lang = navigator.language
+        utterance.lang = locale.value
         utterance.onend = resolve
         utterance.onerror = (e) =>
           ticket !== generation
             ? resolve()
-            : reject(Error('朗读失败：' + e.error))
+            : reject(Error(t('朗读失败：') + e.error))
         speechSynthesis.speak(utterance)
       })
     }

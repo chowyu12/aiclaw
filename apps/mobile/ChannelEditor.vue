@@ -1,5 +1,8 @@
 <script setup>
-import { ref, watch } from 'vue'
+import { t } from './locale.js'
+import { computed, ref, watch } from 'vue'
+import { describeModel } from './model-labels.js'
+import { parseModelMark } from '../desktop/src/renderer/model-roles.ts'
 import { rpc } from './kernel.js'
 const props = defineProps({ channel: Object })
 const emit = defineEmits(['saved', 'back'])
@@ -7,11 +10,12 @@ const c = props.channel
 const name = ref(c?.name || ''),
   url = ref(c?.baseUrl || ''),
   key = ref('')
-const available = ref(c?.models || []),
+const available = ref([...(c?.models || [])]),
   selected = ref([...(c?.models || [])]),
   msg = ref(''),
   busy = ref(false),
   manual = ref('')
+const modelRows = computed(() => available.value.map(entry => ({ entry, ...describeModel(entry, c?.modelRoutes) })))
 watch([url, key], () => {
   available.value = []
   selected.value = []
@@ -21,9 +25,9 @@ function endpoint() {
   const raw = url.value.trim(),
     u = new URL(raw)
   if (u.protocol !== 'https:' || u.username || u.password)
-    throw Error('请输入 HTTPS 服务地址')
+    throw Error(t('请输入 HTTPS 服务地址'))
   if (c && raw !== c.baseUrl && !key.value.trim())
-    throw Error('更换地址后，请重新填写 API Key')
+    throw Error(t('更换地址后，请重新填写 API Key'))
   return raw
 }
 async function run(fn) {
@@ -39,7 +43,7 @@ async function run(fn) {
 }
 async function discover() {
   const address = endpoint()
-  if (!c && !key.value.trim()) throw Error('请填写 API Key')
+  if (!c && !key.value.trim()) throw Error(t('请填写 API Key'))
   const stored = c && !key.value && address === c.baseUrl
   const data = stored
     ? await rpc('provider/models', { id: c.id })
@@ -48,21 +52,26 @@ async function discover() {
         apiKey: key.value.trim(),
         apiProtocol: c?.apiProtocol || 'chat-completions',
       })
-  const models = [...new Set(data.models || [])]
-  const kept = new Map((c?.models || []).map((m) => [m.split('#')[0], m]))
-  available.value = models.map((m) => kept.get(m) || m)
-  selected.value = c
-    ? available.value.filter((m) => kept.has(m.split('#')[0]))
-    : [...available.value]
-  msg.value = models.length
-    ? '已连接 · 发现 ' + models.length + ' 个模型'
-    : '渠道没有返回模型，可手动填写模型 ID'
+  const models = new Map((data.models || []).map(entry => [parseModelMark(entry).name, entry]))
+  const existing = available.value.length ? available.value : c?.models || []
+  const kept = new Map(existing.map(entry => [parseModelMark(entry).name, entry]))
+  const enabled = new Set((available.value.length ? selected.value : existing).map(entry => parseModelMark(entry).name))
+  available.value = Array.from(models, ([name, entry]) => kept.get(name) || entry)
+  selected.value = available.value.filter(entry => {
+    const { name } = parseModelMark(entry)
+    return kept.has(name) ? enabled.has(name) : !c
+  })
+  msg.value = models.size
+    ? t('已连接 · 发现 {count} 个模型', {count:models.size})
+    : t('渠道没有返回模型，可手动填写模型 ID')
 }
 function addManual() {
   const m = manual.value.trim()
-  if (!m) return
-  if (!available.value.includes(m)) available.value.push(m)
-  if (!selected.value.includes(m)) selected.value.push(m)
+  const name = parseModelMark(m).name
+  if (!name) return
+  const entry = available.value.find(existing => parseModelMark(existing).name === name) || name
+  if (!available.value.includes(entry)) available.value.push(entry)
+  if (!selected.value.includes(entry)) selected.value.push(entry)
   manual.value = ''
 }
 async function save() {
@@ -72,8 +81,8 @@ async function save() {
     models: selected.value,
   }
   if (!fields.name || !fields.models.length)
-    throw Error('请填写渠道名称并启用至少一个模型')
-  if (!c && !key.value.trim()) throw Error('请填写 API Key')
+    throw Error(t('请填写渠道名称并启用至少一个模型'))
+  if (!c && !key.value.trim()) throw Error(t('请填写 API Key'))
   if (key.value.trim()) fields.apiKey = key.value.trim()
   const saved = c
     ? await rpc('provider/update', { id: c.id, ...fields })
@@ -93,17 +102,17 @@ defineExpose({ back })
 </script>
 <template>
   <header>
-    <button :disabled="busy" @click="back">‹ 设置</button
-    ><small>渠道管理</small>
+    <button :disabled="busy" @click="back">{{ t('‹ 设置') }}</button
+    ><small>{{ t('渠道管理') }}</small>
   </header>
   <form class="page" @submit.prevent="run(save)">
-    <h1>{{ channel ? '编辑' : '添加' }}模型渠道</h1>
+    <h1>{{ channel ? t('编辑模型渠道') : t('添加模型渠道') }}</h1>
     <fieldset :disabled="busy">
       <label
-        >渠道名称<input v-model="name" required placeholder="例如：DeepSeek"
+        >{{ t('渠道名称') }}<input v-model="name" required :placeholder="t('例如：DeepSeek')"
       /></label>
       <label
-        >服务地址<input
+        >{{ t('服务地址') }}<input
           v-model="url"
           type="url"
           required
@@ -114,28 +123,28 @@ defineExpose({ back })
           v-model="key"
           type="password"
           autocomplete="off"
-          :placeholder="channel ? '留空保留已保存的密钥' : '输入渠道密钥'"
+          :placeholder="channel ? t('留空保留已保存的密钥') : t('输入渠道密钥')"
       /></label>
       <button type="button" class="solid" @click="run(discover)">
-        {{ busy ? '处理中…' : '连接并拉取模型' }}
+        {{ busy ? t('处理中…') : t('连接并拉取模型') }}
       </button>
       <p role="status">{{ msg }}</p>
       <div v-if="available.length" class="group">
-        <small>启用的模型</small
-        ><label v-for="m in available" class="row" :key="m"
-          >{{ m.split('#')[0]
-          }}<input type="checkbox" v-model="selected" :value="m"
-        /></label>
+        <small>{{ t('启用的模型') }}</small>
+        <label v-for="m in modelRows" class="row channel-model" :key="m.name">
+          <span class="model-description">{{ m.name }}<small>{{ m.label }}</small></span>
+          <input type="checkbox" v-model="selected" :value="m.entry" />
+        </label>
       </div>
       <details>
-        <summary>手动添加模型 ID</summary>
+        <summary>{{ t('手动添加模型 ID') }}</summary>
         <label
-          >模型 ID<input
+          >{{ t('模型 ID') }}<input
             v-model="manual"
             @keydown.enter.prevent="addManual" /></label
-        ><button type="button" @click="addManual">添加到列表</button>
+        ><button type="button" @click="addManual">{{ t('添加到列表') }}</button>
       </details>
-      <button class="solid wide" :disabled="!selected.length">保存渠道</button>
+      <button class="solid wide" :disabled="!selected.length">{{ t('保存渠道') }}</button>
     </fieldset>
   </form>
 </template>

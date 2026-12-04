@@ -13,4 +13,14 @@ app.build_configurations.each do |config|
     (existing + ['-lresolv']).uniq
   end
 end
+# Permission dialogs use the language selected by iOS for the app.
+strings = project.main_group.children.find { |g| g.isa == 'PBXVariantGroup' && g.name == 'InfoPlist.strings' }
+strings ||= project.main_group.new_variant_group('InfoPlist.strings')
+%w[en zh-Hans].each do |language|
+  next if strings.children.any? { |ref| ref.name == language }
+  ref = strings.new_file("../../#{language}.lproj/InfoPlist.strings")
+  ref.name = language
+end
+project.root_object.known_regions |= %w[en zh-Hans]
+app.resources_build_phase.add_file_reference(strings, true)
 project.save

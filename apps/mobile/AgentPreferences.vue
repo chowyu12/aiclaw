@@ -1,4 +1,5 @@
 <script setup>
+import { t } from './locale.js'
 import { ref, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { rpc } from './kernel.js'
@@ -40,11 +41,11 @@ async function install(e) {
   const f = e.target.files?.[0]
   e.target.value = ''
   if (!f) return
-  if (f.size > 256 * 1024) throw Error('技能超过 256 KiB')
+  if (f.size > 256 * 1024) throw Error(t('技能超过 256 KiB'))
   const text = await f.text()
   const name = text.match(/^name:\s*(.+)$/m)?.[1]?.trim() || f.name
   if (props.settings.skills.some((s) => s.name === name))
-    throw Error('已导入同名技能')
+    throw Error(t('已导入同名技能'))
   const dir = await invoke('import_skill', { text })
   set('skills', [...props.settings.skills, { name, dir, enabled: true }])
 }
@@ -58,32 +59,32 @@ function toggle(skill) {
 }
 async function test(a) {
   const result = await rpc('mobile/mail/test', { Address: a.Address })
-  tests.value[a.Address] = '收信：' + result.imap + ' · 发信：' + result.smtp
+  tests.value[a.Address] = t('收信：{imap} · 发信：{smtp}', result)
 }
 </script>
 <template>
   <header>
-    <button @click="$emit('back')">‹ 设置</button><b>本机 Agent</b><i />
+    <button @click="$emit('back')">{{ t('‹ 设置') }}</button><b>{{ t('本机 Agent') }}</b><i />
   </header>
   <div class="page">
-    <small>多模态模型</small>
+    <small>{{ t('多模态模型') }}</small>
     <div class="group">
       <label v-for="(label, key) in roles" :key="key"
-        >{{ label }}
+        >{{ t(label) }}
         <select
           :value="settings.roles[key] || ''"
           @change="
             set('roles', { ...settings.roles, [key]: $event.target.value })
           "
         >
-          <option value="">未指定</option>
+          <option value="">{{ t('未指定') }}</option>
           <option v-for="m in choices" :value="m.key" :key="m.key">
-            {{ m.channel }} · {{ m.name }}
+            {{ m.channel }} · {{ m.name }} · {{ m.label }}
           </option>
         </select></label
       >
     </div>
-    <small>工具执行</small>
+    <small>{{ t('工具执行') }}</small>
     <div class="group">
       <label class="row"
         >Code Mode<input
@@ -92,21 +93,21 @@ async function test(a) {
           @change="set('codeMode', $event.target.checked)"
       /></label>
     </div>
-    <small>本地技能</small>
+    <small>{{ t('本地技能') }}</small>
     <div class="group">
       <label v-for="s in settings.skills" class="row" :key="s.dir"
         >{{ s.name
         }}<input type="checkbox" :checked="s.enabled" @change="toggle(s)"
       /></label>
       <label
-        >导入指令技能 SKILL.md<input
+        >{{ t('导入指令技能 SKILL.md') }}<input
           type="file"
           accept=".md"
           :disabled="busy"
           @change="(e) => run(() => install(e))"
       /></label>
     </div>
-    <small>邮箱连接</small>
+    <small>{{ t('邮箱连接') }}</small>
     <div class="group">
       <div v-for="a in accounts" :key="a.Address">
         <b>{{ a.Address }}</b>
@@ -115,13 +116,13 @@ async function test(a) {
             :disabled="busy || selected === a.Address"
             @click="run(() => mail('select', { Address: a.Address }))"
           >
-            {{ selected === a.Address ? '对话使用中' : '用于对话' }}</button
-          ><button :disabled="busy" @click="run(() => test(a))">测试</button
-          ><button @click="form = { ...a, existing: true }">编辑</button>
+            {{ selected === a.Address ? t('对话使用中') : t('用于对话') }}</button
+          ><button :disabled="busy" @click="run(() => test(a))">{{ t('测试') }}</button
+          ><button @click="form = { ...a, existing: true }">{{ t('编辑') }}</button>
         </div>
         <small>{{ tests[a.Address] }}</small>
       </div>
-      <button @click="form = { Address: '', Password: '' }">＋ 添加邮箱</button>
+      <button @click="form = { Address: '', Password: '' }">{{ t('＋ 添加邮箱') }}</button>
       <form
         v-if="form"
         @submit.prevent="
@@ -132,41 +133,41 @@ async function test(a) {
         "
       >
         <label
-          >邮箱地址<input
+          >{{ t('邮箱地址') }}<input
             type="email"
             v-model="form.Address"
             required
             :readonly="form.existing"
         /></label>
         <label
-          >授权码<input
+          >{{ t('授权码') }}<input
             type="password"
             v-model="form.Password"
             autocomplete="new-password"
             :required="!form.existing"
-            placeholder="编辑时留空保留"
+            :placeholder="t('编辑时留空保留')"
         /></label>
         <details>
-          <summary>服务器和登录名</summary>
-          <label>登录名<input v-model="form.Username" /></label
-          ><label>IMAP 服务器<input v-model="form.IMAPHost" /></label
+          <summary>{{ t('服务器和登录名') }}</summary>
+          <label>{{ t('登录名') }}<input v-model="form.Username" /></label
+          ><label>{{ t('IMAP 服务器') }}<input v-model="form.IMAPHost" /></label
           ><label
-            >IMAP 端口<input
+            >{{ t('IMAP 端口') }}<input
               type="number"
               min="1"
               max="65535"
               v-model.number="form.IMAPPort" /></label
-          ><label>SMTP 服务器<input v-model="form.SMTPHost" /></label
+          ><label>{{ t('SMTP 服务器') }}<input v-model="form.SMTPHost" /></label
           ><label
-            >SMTP 端口<input
+            >{{ t('SMTP 端口') }}<input
               type="number"
               min="1"
               max="65535"
               v-model.number="form.SMTPPort"
           /></label>
         </details>
-        <button class="solid" :disabled="busy">保存</button
-        ><button type="button" @click="form = null">取消</button>
+        <button class="solid" :disabled="busy">{{ t('保存') }}</button
+        ><button type="button" @click="form = null">{{ t('取消') }}</button>
         <button
           v-if="form.existing"
           type="button"
@@ -178,10 +179,10 @@ async function test(a) {
             })
           "
         >
-          移除连接
+          {{ t('移除连接') }}
         </button>
       </form>
     </div>
-    <p role="status">{{ busy ? '处理中…' : error }}</p>
+    <p role="status">{{ busy ? t('处理中…') : error }}</p>
   </div>
 </template>
