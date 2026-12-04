@@ -369,7 +369,7 @@ try {
   const currentVersion=JSON.parse(await readFile('apps/mobile/package.json','utf8')).version
   let updateTag='v'+currentVersion
   window.fetch=async url=>{
-    assert.equal(url,'https://api.github.com/repos/chowyu12/aiclaw/releases/latest')
+    assert.equal(url,'https://aiclaw.homes/downloads/latest.json')
     if(!updateTag)throw Error('offline')
     return {ok:true,json:async()=>({tag_name:updateTag})}
   }

@@ -269,6 +269,49 @@ test("macOS replacement preserves the previous application across installation f
 });
 
 
+test("desktop version checks use only the official manifest for both current and newer versions", async () => {
+  const root = "https://aiclaw.homes/downloads";
+  for (const tag of ["v3.7.14", "v3.7.15"]) {
+    const requests: string[] = [];
+    const name = "AIClaw-" + tag + "-win-x64-setup.exe";
+    globalThis.fetch = async input => {
+      requests.push(String(input));
+      return Response.json({
+        tag_name: tag,
+        assets: [{ name, browser_download_url: root + "/" + tag + "/" + name, digest: "sha256:" + digest }],
+      });
+    };
+    const status = await new Updater().check();
+    assert.equal(status.error, "");
+    assert.equal(status.latest, tag.slice(1));
+    assert.equal(status.hasUpdate, tag === "v3.7.15");
+    assert.deepEqual(requests, [root + "/latest.json"]);
+  }
+});
+
+test("the official manifest can direct a verified download to the Shanghai release bucket", async () => {
+  const root = "https://aiclaw.homes/downloads";
+  const oss = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases";
+  const requests: string[] = [];
+  globalThis.fetch = async input => {
+    const url = String(input);
+    requests.push(url);
+    if (url === root + "/latest.json") return Response.json({
+      tag_name: latest, assets: [...files.entries()].map(([name, bytes]) => ({
+        name, browser_download_url: root + "/" + latest + "/" + name,
+        oss_download_url: oss + "/" + latest + "/" + name,
+        digest: "sha256:" + createHash("sha256").update(bytes).digest("hex"),
+      })),
+    });
+    const bytes = files.get(url.split("/").at(-1)!);
+    return bytes === undefined ? new Response(null, {status: 404}) : new Response(bytes);
+  };
+  assert.equal((await new Updater().install()).started, true);
+  assert.ok(requests.includes(oss + "/" + latest + "/" + installerName));
+  assert.deepEqual(await readFile(opened[0]!), installerBytes);
+  await rm(dirname(opened[0]!), {recursive:true, force:true});
+});
+
 test("official mirror is preferred and a corrupt package is retried from the same GitHub tag", async () => {
   const root = "https://aiclaw.homes/downloads";
   const requests:string[] = [];

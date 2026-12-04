@@ -262,3 +262,12 @@ jobs:
         with:
           body_path: RELEASE_NOTES.md
           files: dist-release/*
+
+  publish-mirror:
+    needs: release
+    uses: ./.github/workflows/release-mirror.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      AICLAW_OSS_ACCESS_KEY_ID: ${{ secrets.AICLAW_OSS_ACCESS_KEY_ID }}
+      AICLAW_OSS_ACCESS_KEY_SECRET: ${{ secrets.AICLAW_OSS_ACCESS_KEY_SECRET }}

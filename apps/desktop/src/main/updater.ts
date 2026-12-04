@@ -18,7 +18,7 @@ import { isNewer, normalizeVersion } from "./version.js";
  * 提示 → 用户点一下 → 下载 zip → 一段脱离父进程的脚本替换 .app 并重开。
  * Windows 下载并校验 Setup.exe，启动交互安装器后退出，由用户确认安装；Linux 下载 ZIP。
  *
- * 检查走 GitHub Releases 的公开接口，**不需要任何凭据**。包名与
+ * 检查优先读取 aiclaw.homes 的公开清单，清单不可用时回退到 GitHub Releases。包名与
  * .github/workflows/release.yml 与 package-win-installer.mjs 的产物命名一致。
  */
 
@@ -26,7 +26,8 @@ const REPO = "chowyu12/aiclaw";
 const LATEST_RELEASE = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
 const MIRROR = "https://aiclaw.homes/downloads";
-type Release = {tag_name?: string; assets?: {name?: string; browser_download_url?: string; digest?: string}[]};
+const OSS = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases";
+type Release = {tag_name?: string; assets?: {name?: string; browser_download_url?: string; oss_download_url?: string; digest?: string}[]};
 
 async function releaseMetadata(url: string): Promise<Release> {
   const response = await fetch(url, {signal: AbortSignal.timeout(8000), headers: { Accept:"application/json", "Cache-Control":"no-cache" }});
@@ -97,6 +98,10 @@ export class Updater {
           if (!asset.name || !/^[a-zA-Z0-9._-]+$/.test(asset.name) ||
               asset.browser_download_url !== MIRROR + "/" + release.tag_name + "/" + asset.name ||
               !/^sha256:[a-f0-9]{64}$/.test(asset.digest || "")) throw Error("Invalid mirror asset");
+          if (asset.oss_download_url !== undefined) {
+            if (asset.oss_download_url !== OSS + "/" + release.tag_name + "/" + asset.name) throw Error("Invalid OSS asset");
+            asset.browser_download_url = asset.oss_download_url;
+          }
           mirrored.set(asset.name, {fallback: RELEASES_PAGE + "/download/" + release.tag_name + "/" + asset.name, digest: asset.digest!.slice(7)});
         }
       } catch {

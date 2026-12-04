@@ -27,6 +27,7 @@ set -euo pipefail
 APP_NAME="AIClaw"
 REPO="chowyu12/aiclaw"
 RELEASES_URL="https://github.com/${REPO}/releases"
+MIRROR_URL="https://aiclaw.homes/downloads"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
 
 # 全部写到 stderr。函数里既打日志又用 $(...) 取返回值，日志走 stdout 的话
@@ -78,11 +79,12 @@ esac
 
 # 查最新版本号。
 #
-# 先走网页的跳转：`/releases/latest` 会 302 到 `/releases/tag/<tag>`，只看响应头
-# 就拿到 tag，**不经 GitHub API**——匿名 API 每小时只有 60 次，公司出口共用一个
-# IP 时几个人一起装就会撞上「rate limit exceeded」。API 只作后备。
+# 官网优先。备用源先看 GitHub 网页跳转，最后才用有匿名限额的 API。
 latest_tag() {
   local location tag
+  tag=$(curl -fsSL --max-time 10 "${MIRROR_URL}/latest.json" 2>/dev/null |
+    /usr/bin/plutil -extract tag_name raw -o - -- - 2>/dev/null) || tag=""
+  if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then printf '%s' "$tag"; return 0; fi
   location=$(curl -fsSIL --max-time 20 -o /dev/null -w '%{url_effective}' "${RELEASES_URL}/latest" 2>/dev/null || true)
   tag=${location##*/releases/tag/}
   if [ -n "$tag" ] && [ "$tag" != "$location" ]; then printf '%s' "$tag"; return 0; fi
@@ -96,12 +98,14 @@ download_zip() {
   local tag="$1"
   local file="${APP_NAME}-${tag}-mac-${pkg_arch}.zip"
   local out="${TMPDIR:-/tmp}/${file}"
-  local url="${RELEASES_URL}/download/${tag}/${file}"
+  local url="${MIRROR_URL}/${tag}/${file}"
+  local fallback="${RELEASES_URL}/download/${tag}/${file}"
   say "Downloading ${file} (over 100 MB; this may take a while)..."
   # 到 GitHub 的下载在国内网络上常常中途断掉：断了就续传（-C -），最多重试 8 次。
   # 没有 --retry-all-errors 的话 curl 只重试少数几种错误，连接被重置不在其中。
+  curl -fL --progress-bar --connect-timeout 10 --max-time 1800 -C - -o "$out" "$url" ||
   curl -fL --progress-bar --max-time 1800 -C - --retry 8 --retry-delay 3 --retry-all-errors \
-    -o "$out" "$url" \
+    -o "$out" "$fallback" \
     || die "Download failed: ${url}
 If your connection to GitHub is unstable, download this file to ~/Downloads in your browser, then run: $0 -l
 The mac-${pkg_arch} package may not be available for this release yet. Check ${RELEASES_URL}."

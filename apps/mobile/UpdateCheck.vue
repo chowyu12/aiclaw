@@ -30,12 +30,12 @@ async function check() {
       if (controller.signal.aborted) return
       timer = setTimeout(() => controller.abort(), 8000)
       try {
-        const response = await fetch('https://api.github.com/repos/chowyu12/aiclaw/releases/latest', {
-          signal: controller.signal, credentials: 'omit',
+        const response = await fetch('https://aiclaw.homes/downloads/latest.json', {
+          signal: controller.signal, credentials: 'omit', cache: 'no-cache',
         })
         if (!response.ok) throw Error('HTTP ' + response.status)
         const release = await response.json()
-        if (release.draft || release.prerelease || !/^v?\d+\.\d+\.\d+$/.test(release.tag_name))
+        if (release.draft || release.prerelease || !/^v\d+\.\d+\.\d+$/.test(release.tag_name))
           throw Error(t('版本信息无效'))
         tag = release.tag_name
       } catch (apiError) {

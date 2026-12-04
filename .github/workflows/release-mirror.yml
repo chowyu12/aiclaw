@@ -1,0 +1,68 @@
+name: Publish release to aiclaw.homes
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      AICLAW_OSS_ACCESS_KEY_ID:
+        required: true
+      AICLAW_OSS_ACCESS_KEY_SECRET:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 scripts/test-release-mirror.py
+      - name: Check OSS deployment credentials
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.AICLAW_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.AICLAW_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          : "${OSS_ACCESS_KEY_ID:?Configure the AICLAW_OSS_ACCESS_KEY_ID repository secret}"
+          : "${OSS_ACCESS_KEY_SECRET:?Configure the AICLAW_OSS_ACCESS_KEY_SECRET repository secret}"
+      - name: Download final signed packages and their GitHub digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/packages"
+      - run: python3 -m pip install 'oss2==2.19.1'
+      - name: Publish verified packages and then the OSS manifest
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.AICLAW_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.AICLAW_OSS_ACCESS_KEY_SECRET }}
+        run: python3 scripts/sync-release-mirror.py --upload "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/packages"
+      - name: Verify the website has picked up the release
+        run: |
+          python3 - <<'PY'
+          import os, runpy, time
+          mirror = runpy.run_path("scripts/sync-release-mirror.py")
+          expected = mirror["read_json"](mirror["ORIGIN"] + "/" + os.environ["RELEASE_TAG"] + "/manifest.json")
+          for attempt in range(22):
+              live = mirror["read_json"](mirror["SITE"] + "/latest.json?run=" + os.environ["GITHUB_RUN_ID"] + "-" + str(attempt))
+              if live == expected or mirror["version"](live["tag_name"]) > mirror["version"](expected["tag_name"]):
+                  print("Website serves", live["tag_name"])
+                  break
+              time.sleep(60)
+          else:
+              raise SystemExit("Website still serves an old or incomplete manifest")
+          PY
