@@ -6,7 +6,7 @@ bash scripts/build-kernel.sh android-sim
 libs=src-tauri/gen/android/app/src/main/jniLibs/x86_64
 mkdir -p "$libs"
 cp src-tauri/native/x86_64-linux-android/libagent.so "$libs/"
-npx --no-install tauri android build --apk --debug --target x86_64 --ci
+bash scripts/build-android-apk.sh --debug --target x86_64
 apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*debug*.apk' -print -quit)
 test -s "$apk"
 adb install -r "$apk"

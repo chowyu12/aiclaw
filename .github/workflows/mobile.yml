@@ -59,7 +59,7 @@ jobs:
           libs=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$libs"
           cp src-tauri/native/aarch64-linux-android/libagent.so "$libs/"
-          npx --no-install tauri android build --apk --target aarch64 --ci
+          bash scripts/build-android-apk.sh --target aarch64
           apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
           test -s "$apk"
           unzip -Z1 "$apk" | grep -Fx lib/arm64-v8a/libagent.so
@@ -79,6 +79,7 @@ jobs:
             export GEM_HOME="$RUNNER_TEMP/aiclaw-ruby"
             gem install xcodeproj --version 1.27.0 --no-document
           fi
+          ruby scripts/test-configure-ios.rb
           ruby scripts/configure-ios.rb
           npx --no-install tauri ios build --ci --no-sign --archive-only
           app=$(find src-tauri/gen/apple -path '*.xcarchive/Products/Applications/*.app' -type d -print -quit)

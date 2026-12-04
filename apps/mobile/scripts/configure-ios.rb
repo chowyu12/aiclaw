@@ -47,8 +47,13 @@ app.build_configurations.each do |config|
   end
 end
 version = JSON.parse(File.read('package.json')).fetch('version')
-share.build_configurations.each do |config|
-  host = app.build_configurations.find { |c| c.name == config.name }
+# xcodeproj creates Debug/Release even when Tauri's project uses debug/release.
+share.build_configurations.dup.each do |config|
+  config.remove_from_project unless app.build_configuration_list[config.name]
+end
+share.build_configuration_list.default_configuration_name = app.build_configuration_list.default_configuration_name
+app.build_configurations.each do |host|
+  config = share.add_build_configuration(host.name, host.type)
   config.build_settings.merge!({
     'PRODUCT_BUNDLE_IDENTIFIER' => 'com.aiclaw.mobile.share',
     'SKIP_INSTALL' => 'YES', 'SWIFT_VERSION' => '5.0',
