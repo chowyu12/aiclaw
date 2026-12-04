@@ -77,6 +77,9 @@ func TestRetiredSessionCannotReturnAfterColdMount(t *testing.T) {
 				}
 			case "shutdown":
 				s.closeAll()
+				if err := s.mountSession(root); err == nil {
+					t.Fatal("shutdown admitted a late mount")
+				}
 			}
 			close(release)
 			select {

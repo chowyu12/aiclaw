@@ -195,9 +195,10 @@ func (h *collabHub) Spawn(ctx context.Context, parent *agent.Session, request ag
 	child.ForkFrom(parent, request.ForkTurns)
 	generation := child.ReserveFollowup()
 	h.server.guard(child)
-	h.server.sessMu.Lock()
-	h.server.sessions[id] = child
-	h.server.sessMu.Unlock()
+	if err := h.server.mountSession(child); err != nil {
+		child.Close()
+		return agent.SpawnResult{}, err
+	}
 
 	// 开出来就存一次档：会话列表是从库里读的，不存的话它跑完之前侧边栏里看不到，
 	// 用户没法点进去看它在干什么——跑得久的时候看上去就像没动静。
@@ -321,13 +322,7 @@ func (s *Server) sessionTree(ctx context.Context, rootID string) ([]string, erro
 
 // unload 把会话从内存里摘掉：停下正在跑的轮次、关掉 MCP、从协作树上摘下节点。
 func (s *Server) unload(id string) {
-	s.sessMu.Lock()
-	session := s.sessions[id]
-	delete(s.sessions, id)
-	s.sessMu.Unlock()
-	if session != nil {
-		session.Close()
-	}
+	s.retireSession(id)
 	s.collab.forget(id)
 }
 

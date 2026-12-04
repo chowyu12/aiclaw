@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -53,6 +54,20 @@ func call(t *testing.T, k *Kernel, frames inbox, method string, params any) json
 	}
 }
 
+// Hold the turn in its final notification after the host has received the frame.
+type completionGate struct {
+	inbox
+	release <-chan struct{}
+}
+
+func (g completionGate) OnFrame(frame string) {
+	g.inbox.OnFrame(frame)
+	var f rpcFrame
+	if json.Unmarshal([]byte(frame), &f) == nil && f.Method == "turn/completed" {
+		<-g.release
+	}
+}
+
 func TestLocalTurnAndSavedHistory(t *testing.T) {
 	started, interrupted := make(chan struct{}), make(chan struct{})
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,11 +101,14 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 	cache := t.TempDir()
 	work := t.TempDir()
 	frames := make(inbox, 128)
-	k, err := OpenWithCache(home, cache, "test", frames)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	k, err := OpenWithCache(home, cache, "test", completionGate{frames, gate})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer k.Close()
+	defer release()
 	var p struct{ ID int }
 	if err = json.Unmarshal(call(t, k, frames, "provider/create", map[string]any{"name": "fixture", "apiProtocol": "chat-completions", "type": "openai-compatible", "baseUrl": model.URL, "apiKey": "mobile-token", "models": []string{"fixture"}, "enabled": true}), &p); err != nil {
 		t.Fatal(err)
@@ -130,7 +148,23 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 	if err != nil || string(content) != "approved content" {
 		t.Fatalf("local tool did not complete: %v", err)
 	}
-	k.Close()
+	closed := make(chan struct{})
+	go func() {
+		k.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("kernel closed before the active turn released its scratch directory")
+	case <-time.After(100 * time.Millisecond):
+	}
+	checkScratch(1)
+	release()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("kernel did not close after the turn finished")
+	}
 	checkScratch(0)
 	k, err = OpenWithCache(home, cache, "test", frames)
 	if err != nil {

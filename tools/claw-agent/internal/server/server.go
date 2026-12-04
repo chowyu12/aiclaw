@@ -67,6 +67,7 @@ type Options struct {
 
 type Server struct {
 	mobileConfigMu sync.Mutex
+	sessionCleanup sync.WaitGroup
 	lifecycleMu    sync.Mutex
 	lifecycleEpoch map[string]uint64
 	closing        bool
@@ -843,12 +844,32 @@ func (s *Server) dropSession(id string) {
 	delete(s.turnCancels, id)
 	delete(s.activeTurns, id)
 	delete(s.queuedTurns, id)
+	s.retireSession(id)
+}
+
+// A mount that finished after shutdown took its snapshot cannot start a turn.
+func (s *Server) mountSession(session *agent.Session) error {
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	if s.sessions == nil {
+		return errors.New("runtime is closing")
+	}
+	s.sessions[session.ID] = session
+	return nil
+}
+
+// Register retirement before removing the session from shutdown's snapshot.
+func (s *Server) retireSession(id string) {
 	s.sessMu.Lock()
 	session := s.sessions[id]
-	delete(s.sessions, id)
+	if session != nil {
+		s.sessionCleanup.Add(1)
+		delete(s.sessions, id)
+	}
 	s.sessMu.Unlock()
 	if session != nil {
-		session.Close()
+		defer s.sessionCleanup.Done()
+		session.CloseWithCleanup(s.sessionCleanup.Go)
 	}
 }
 
@@ -918,8 +939,8 @@ func (s *Server) closeAll() {
 	}
 	s.searchMu.Unlock()
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
 	if s.closing {
+		s.lifecycleMu.Unlock()
 		return
 	}
 	s.closing = true
@@ -927,12 +948,16 @@ func (s *Server) closeAll() {
 		s.oauth.Close()
 	}
 	s.sessMu.Lock()
-	for id, session := range s.sessions {
-		session.Close()
-		delete(s.sessions, id)
-	}
+	sessions := s.sessions
+	s.sessions = nil
 	s.sessMu.Unlock()
-	// 库放在最后关：上面那些 Close 不写库，但顺序反了以后加的代码就会踩坑。
+	s.lifecycleMu.Unlock()
+	for _, session := range sessions {
+		session.CloseWithCleanup(s.sessionCleanup.Go)
+	}
+	// A finishing turn can still need the session locks and database after
+	// publishing turn/completed. Join its cleanup without holding either lock.
+	s.sessionCleanup.Wait()
 	if s.db != nil {
 		if err := s.db.Close(); err != nil {
 			s.options.Logf("关闭会话库失败：%v", err)

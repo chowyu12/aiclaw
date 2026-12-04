@@ -122,9 +122,10 @@ func (g *channelGateway) sessionFor(ctx context.Context, binding *model.ChannelB
 		loaded, err := agent.Load(ctx, s.db, id, s.keyFor, refresh)
 		if err == nil {
 			s.guard(loaded)
-			s.sessMu.Lock()
-			s.sessions[id] = loaded
-			s.sessMu.Unlock()
+			if err := s.mountSession(loaded); err != nil {
+				loaded.Close()
+				return nil, err
+			}
 			return loaded, nil
 		}
 		// 旧会话丢了（用户删了它）就重建一个，别让这个外部会话从此聊不了。
@@ -146,9 +147,10 @@ func (g *channelGateway) sessionFor(ctx context.Context, binding *model.ChannelB
 	}
 	s.guard(session)
 	session.Title = g.sessionTitle(ctx, binding)
-	s.sessMu.Lock()
-	s.sessions[id] = session
-	s.sessMu.Unlock()
+	if err := s.mountSession(session); err != nil {
+		session.Close()
+		return nil, err
+	}
 	if err := session.Save(ctx, s.db); err != nil {
 		return nil, err
 	}

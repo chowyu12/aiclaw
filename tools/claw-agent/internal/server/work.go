@@ -85,9 +85,9 @@ func (s *Server) handleWork(ctx context.Context, f frame) {
 			s.guard(child)
 			err = child.Checkpoint()
 			if err == nil {
-				s.sessMu.Lock()
-				s.sessions[id] = child
-				s.sessMu.Unlock()
+				err = s.mountSession(child)
+			}
+			if err == nil {
 				result = map[string]any{"sessionId": id}
 			} else {
 				child.Close()

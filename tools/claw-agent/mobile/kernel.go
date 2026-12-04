@@ -87,7 +87,7 @@ func (k *Kernel) Send(frame string) error {
 	return err
 }
 
-// Close interrupts active work and waits for the databases to close.
+// Close interrupts active work and waits for session scratch cleanup and database closure.
 func (k *Kernel) Close() {
 	k.once.Do(func() {
 		k.cancel()

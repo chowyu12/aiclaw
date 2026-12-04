@@ -1322,6 +1322,11 @@ func (s *Session) Busy() bool {
 
 // Close 关闭所有 MCP 子进程。
 func (s *Session) Close() {
+	s.CloseWithCleanup(func(clean func()) { go clean() })
+}
+
+// CloseWithCleanup lets the host join deferred directory removal at shutdown.
+func (s *Session) CloseWithCleanup(schedule func(func())) {
 	s.Interrupt()
 	s.mu.Lock()
 	s.scratchClosed = true
@@ -1338,11 +1343,11 @@ func (s *Session) Close() {
 			_ = os.RemoveAll(scratch)
 			s.runMu.Unlock()
 		} else {
-			go func() {
+			schedule(func() {
 				s.runMu.Lock()
 				defer s.runMu.Unlock()
 				_ = os.RemoveAll(scratch)
-			}()
+			})
 		}
 	}
 	// 归还而不是直接关：同一条连接可能还有别的会话在用，
