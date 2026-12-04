@@ -71,3 +71,15 @@ export async function readAttachment({ sessionId, attachmentId, ...query }) {
     worker.postMessage({ file: entry.file, query })
   })
 }
+
+export async function sourcePage(session, id, number) {
+  const db = await openDatabase()
+  const entry = await new Promise((resolve, reject) => {
+    const req = db.transaction('files').objectStore('files').get([session,id])
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+  if (!entry?.file || !/\.pdf$/i.test(entry.file.name)) throw Error(t('此会话中找不到附件'))
+  const { withPDF, renderPage } = await import('./scan-pages.js')
+  return withPDF(entry.file, pdf => renderPage(pdf, number))
+}

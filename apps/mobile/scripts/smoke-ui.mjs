@@ -84,6 +84,7 @@ const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-ag
 ], {stdio:['pipe','pipe','inherit']})
 const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:'https://tauri.localhost'})
 const { window } = dom
+window.indexedDB = (await import('fake-indexeddb')).indexedDB
 window.Date.prototype.getTimezoneOffset = () => -345
 Object.defineProperty(window.navigator, 'language', {value:'zh-CN', configurable:true})
 Object.defineProperty(window.navigator, 'userAgent', {value:'Android WebView'})
@@ -139,6 +140,7 @@ window.__TAURI_INTERNALS__ = {
     if(command==='latest_release_tag'){ if(nativeTag)return nativeTag; throw Error('发布页连接失败') }
     if(command==='open_release_page'){assert.equal(args.tag,'v999.0.0');assert.equal(args.backup,false);openedRelease=true;return}
     if(command==='plugin:device-permissions|dictate'){dictations++;return {text:'语音草稿'}}
+    if(command==='plugin:device-permissions|inbox') return {}
     if(command==='generated_media') {
       mediaLoads.push(args.name)
       return 'data:image/png;base64,' + pixel

@@ -57,7 +57,8 @@ type Summary struct {
 	Model     string
 	TurnCount int
 	/** 搜索时命中的那一小段正文。只有 Search 会填。 */
-	Snippet string
+	Snippet     string
+	MatchItemID string
 	/** 子 agent 的父会话 id（存在 config 的 parentId 里）；普通会话为空。 */
 	ParentID string
 	/** 归档的时刻；没归档是零值。 */
@@ -383,7 +384,7 @@ ORDER BY updated_at DESC`)
 		}
 		summary.CreatedAt = time.UnixMilli(created)
 		summary.UpdatedAt = time.UnixMilli(updated)
-		summary.Snippet = snippet(messages, keyword)
+		summary.Snippet, summary.MatchItemID = snippet(messages, keyword)
 		if foldedIndex(summary.Title, keyword) < 0 && foldedIndex(summary.Workdir, keyword) < 0 && summary.Snippet == "" {
 			continue
 		}
@@ -404,18 +405,30 @@ ORDER BY updated_at DESC`)
 //
 // 解析成消息数组再找，而不是在原始 JSON 上找：后者会把转义序列、字段名、
 // base64 的图片一起搜进去，显示出来是一串乱码。
-func snippet(messages, keyword string) string {
+func snippet(messages, keyword string) (string, string) {
 	var parsed []struct {
+		ID         string
+		ToolCallID string
+		Shown      *struct {
+			Text   string
+			Hidden bool
+		}
 		Role    string `json:"Role"`
 		Content string `json:"Content"`
 	}
 	if json.Unmarshal([]byte(messages), &parsed) != nil {
-		return ""
+		return "", ""
 	}
 	for _, message := range parsed {
 		// 系统提示词里有工作目录、工具名这些，命中了对用户没有意义。
 		if strings.EqualFold(message.Role, "system") {
 			continue
+		}
+		if message.Shown != nil {
+			if message.Shown.Hidden {
+				continue
+			}
+			message.Content = message.Shown.Text
 		}
 		at := foldedIndex(message.Content, keyword)
 		if at < 0 {
@@ -433,9 +446,12 @@ func snippet(messages, keyword string) string {
 		if to < len(runes) {
 			text += "…"
 		}
-		return text
+		if message.Role == "tool" {
+			return text, message.ToolCallID
+		}
+		return text, message.ID
 	}
-	return ""
+	return "", ""
 }
 
 // Delete 删除一个会话。不存在时不算错误——调用方多半只是想确保它没了。

@@ -1,11 +1,12 @@
 <script setup>
-const emit = defineEmits(['preview', 'file'])
+const emit = defineEmits(['preview', 'file', 'source'])
 defineProps({ html: String })
 
 function openLink(event) {
   const target = event.target.closest('[data-image], a[href]')
   if (!target) return
   event.preventDefault()
+  if (target.dataset.source) return emit('source', target.dataset.source)
   if (target.dataset.file) return emit('file', target.dataset.file)
   const image = target.dataset.image
   emit('preview', { type: image ? 'image' : 'web', url: image || target.href })

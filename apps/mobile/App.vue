@@ -1,6 +1,11 @@
 <script setup>
 import { t, locale, preference, setPreference } from './locale.js'
 import { onMounted, onUnmounted, ref, computed, watch, nextTick } from 'vue'
+import { loadDraft, writeDraftPart, replaceDraft, alreadyImported, forgetImport } from './draft-store.js'
+import { pageNumbers, checkImages, withPDF, renderPage, scanLink, sourceLink, scanPrompt } from './scan-pages.js'
+import { sourcePage } from './documents.js'
+import HistorySearch from './HistorySearch.vue'
+import RecoveryCard from './RecoveryCard.vue'
 import ToolActivity from './ToolActivity.vue'
 import MessageMarkdown from './MessageMarkdown.vue'
 import { mobileOutput } from './chat-output.js'
@@ -128,6 +133,117 @@ function toolConfig() {
 }
 const settingsView = ref(null)
 const photos = ref([])
+let draftKey, restoring = false
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')
+function snapshot() {
+  return {text:draft.value, photos:[...photos.value], attachments:attachments.value.map(a => ({...a}))}
+}
+function showDraft(key, data) {
+  restoring = true
+  draftKey = key
+  draft.value = data?.text || ''
+  photos.value = data?.photos || []
+  attachments.value = data?.attachments || []
+  restoring = false
+}
+function saveError(e) { error.value = t('草稿保存失败') + ' · ' + (e.message || e) }
+watch(draft, text => {
+  if (!restoring && draftKey !== undefined) writeDraftPart(draftKey, 'text', text).catch(saveError)
+}, {flush:'sync'})
+watch([photos,attachments], () => {
+  if (restoring || draftKey === undefined) return
+  const {photos, attachments} = snapshot()
+  writeDraftPart(draftKey, 'assets', photos.length || attachments.length ? {photos,attachments} : null).catch(saveError)
+}, {deep:true, flush:'sync'})
+
+const pending = ref([]), shared = ref(null), focusedItem = ref('')
+let workSequence = 0
+async function updateWork(id) {
+  const request = ++workSequence
+  if (!id) return
+  const work = await rpc('session/work', {sessionId:id})
+  if (current.value === id && request === workSequence) pending.value = (work.pending || []).filter(p =>
+    !(work.queuedRequestIds || []).includes(p.requestId))
+}
+async function recover(record, proceed) {
+  const id = current.value
+  if (proceed && record.state !== 'queued') {
+    const suggestion = t('请核对上次执行的结果，只继续尚未完成的步骤。发送或写入操作若无法确认结果，请先询问我。')
+    if (!draft.value.includes(suggestion)) appendDraft(suggestion)
+    await replaceDraft(id, snapshot())
+    await nextTick()
+    document.querySelector('.composer textarea')?.focus()
+    return
+  }
+  await rpc('session/recover', {sessionId:id, requestId:record.requestId || '', action:proceed ? 'resume' : 'dismiss'})
+  await updateWork(id)
+}
+const inbox = (cmd, args) => invoke('plugin:device-permissions|' + cmd, args)
+let checkingShare = false
+async function checkInbox() {
+  if (!ready.value || checkingShare || shared.value) return
+  checkingShare = true
+  try {
+    for (;;) {
+      const response = await inbox('inbox')
+      if (!response?.manifest) return
+      const entry = JSON.parse(response.manifest)
+      if (!await alreadyImported(entry.id)) { shared.value = entry; return }
+      await inbox('ackshare', {id:entry.id})
+      await forgetImport(entry.id)
+    }
+  } finally { checkingShare = false }
+}
+async function acceptShare(id) {
+  const entry = shared.value
+  const base = id === current.value ? snapshot() : await loadDraft(id)
+  const next = {text:[base.text,entry.text].filter(Boolean).join('\n'), photos:[...base.photos], attachments:[...base.attachments]}
+  for (const [index, meta] of entry.files.entries()) {
+    const {encoded} = await inbox('sharedfile', {id:entry.id,index})
+    const file = new File([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], meta.name, {type:meta.type})
+    if (file.type.startsWith('image/')) {
+      next.photos.push(await preparePhoto(file)); checkImages(next.photos)
+    } else {
+      if (next.attachments.length >= 32) throw Error(t('每次最多添加 32 个附件'))
+      next.attachments.push(await importDocument(file, encoded))
+    }
+  }
+  await replaceDraft(id, next, {shareId:entry.id})
+  if (id === current.value) showDraft(id,next)
+  shared.value = null
+  navigate('chat')
+  await select(id)
+  await inbox('ackshare', {id:entry.id})
+  await forgetImport(entry.id)
+  await checkInbox()
+}
+async function discardShare() {
+  await inbox('ackshare', {id:shared.value.id})
+  shared.value = null
+  await checkInbox()
+}
+let timelineRevision = 0
+async function refreshTimeline() {
+  const id = current.value, revision = timelineRevision
+  if (!id || busy.value) return
+  const session = await rpc('session/resume', {sessionId:id})
+  const history = await rpc('session/history', {sessionId:id})
+  // A streaming event or chat switch since the snapshot wins over the readback.
+  if (current.value === id && timelineRevision === revision && !busy.value) {
+    active.value = !!session.turnId
+    if (!active.value) items.value = history.items || []
+  }
+}
+function foreground(e) {
+  if (document.visibilityState === 'hidden' || !ready.value) return
+  const report = e => { error.value = String(e.message || e) }
+  checkInbox().catch(report)
+  updateWork(current.value).catch(report)
+  if (e.type === 'visibilitychange') refreshTimeline().catch(report)
+}
+onMounted(() => { document.addEventListener('visibilitychange', foreground); window.addEventListener('focus', foreground) })
+onUnmounted(() => { document.removeEventListener('visibilitychange', foreground); window.removeEventListener('focus', foreground) })
+
 const prefs = ref(JSON.parse(localStorage.getItem('mobile-agent-prefs') || '{"skills":[],"roles":{},"codeMode":false}'))
 for (const role of Object.keys(prefs.value.roles)) prefs.value.roles[role] = storedModelKey(prefs.value.roles[role])
 function savePrefs(value) {
@@ -372,6 +488,8 @@ function event(f) {
     return
   }
   if (p.sessionId !== current.value) return
+  timelineRevision++
+  if (f.method === 'session/queueUpdated' || f.method === 'turn/completed') updateWork(p.sessionId).catch(e => { error.value = String(e) })
   if (f.method === 'turn/started') active.value = true
   if (f.method === 'turn/completed') {
     active.value = false
@@ -405,14 +523,18 @@ function configureRestoredModel(session, model) {
     model: { providerId: model.provider, model: model.name, reasoningEffort: session.reasoningEffort },
   })
 }
-async function select(id) {
+async function select(id, keyword = '', matchItemId) {
+  timelineRevision++
   latestReply = null
   silence()
   panel.value = ''
-  attachments.value = []
-  photos.value = []
-  draft.value = ''
+  const saved = await loadDraft(id)
+  focusedItem.value = ''
   if (!id) {
+    localStorage.setItem('mobile-last-chat', '')
+    showDraft('', saved)
+    pending.value = []
+    active.value = false
     current.value = ''
     items.value = []
     selected.value = defaultChoice.value?.key || ''
@@ -428,6 +550,9 @@ async function select(id) {
       workspace: paths.workspace,
     })
   current.value = id
+  localStorage.setItem('mobile-last-chat', id)
+  showDraft(id, saved)
+  pending.value = []
   active.value = !!session.turnId
   const restored = restoredModel(session)
   selected.value = restored?.key || modelId(session.providerId, session.model || '')
@@ -439,6 +564,19 @@ async function select(id) {
       approvalPolicy: approval.value ? 'always' : 'on-write',
     })
   items.value = (await rpc('session/history', { sessionId: id })).items || []
+  await updateWork(id)
+  if (keyword) {
+    const needle = keyword.toLocaleLowerCase()
+    const match = (matchItemId && visibleItems.value.find(({item,steps}) => [item,...steps].some(i => i.id === matchItemId || i.callId === matchItemId)))
+      || visibleItems.value.find(({item,steps}) => [item,...steps].some(i =>
+      [i.text,i.toolResult,i.summary].some(value => value?.toLocaleLowerCase().includes(needle))))
+    if (match) {
+      focusedItem.value = match.item.id
+      await nextTick()
+      const node = scroller.value?.querySelector('.search-hit')
+      if (node) { node.querySelector('details')?.setAttribute('open',''); node.scrollIntoView?.({block:'center'}) }
+    }
+  }
 }
 onMounted(() =>
   action(async () => {
@@ -450,23 +588,38 @@ onMounted(() =>
     selected.value = defaultChoice.value?.key || ''
     engines.value = (await rpc('search/list')).engines || []
     await refresh()
-    if (sessions.value.length) await select(sessions.value[0].id)
+    const last = localStorage.getItem('mobile-last-chat')
+    await select(last === '' || sessions.value.some(s => s.id === last) ? last : sessions.value[0]?.id || '')
+    await checkInbox()
   }),
 )
 async function submit() {
-  const text = [
-    draft.value.trim(),
-    ...attachments.value.map(a=>t('附件：')+a.name),
-  ]
-    .filter(Boolean)
-    .join('\n')
-  if (!text && !photos.value.length) return
-  await startTurn(text, photos.value, attachments.value)
-  draft.value = ''
-  attachments.value = []
-  photos.value = []
+  const input = snapshot(), requestId = newId()
+  const images = [...input.photos], docs = [...input.attachments], labels = []
+  const parts = [input.text.trim(), ...docs.map(a => t('附件：') + a.name)]
+  if (images.length > 1 || docs.some(doc => doc.pages?.trim()))
+    images.forEach((_, i) => labels.push(t('照片 · 第 {n} 页', {n:i+1}) + ' ' + sourceLink(requestId,i+1)))
+  for (const doc of input.attachments.filter(a => a.pages?.trim())) {
+    await withPDF(doc.file, async pdf => {
+      const pages = pageNumbers(doc.pages,pdf.numPages)
+      if (images.length + pages.length > 4) throw Error(t('请选择有效页码，每次最多 4 页'))
+      for (const n of pages) {
+        images.push(await renderPage(pdf,n))
+        labels.push(doc.name + ' · ' + t('第 {n} 页',{n}) + ' ' + sourceLink(doc.id,n))
+      }
+    })
+  }
+  if (labels.length) {
+    parts.push(scanPrompt(labels))
+  }
+  checkImages(images)
+  const text = parts.filter(Boolean).join('\n')
+  if (!text && !images.length) return
+  await startTurn(text, images, docs, requestId)
+  showDraft(current.value,null)
+  await replaceDraft(current.value,null)
 }
-async function startTurn(text, images, documents=[]) {
+async function startTurn(text, images, documents=[], requestId=newId()) {
   silence()
   if (images?.length && !toolConfig().roles.vision) {
     if (chosen.value?.inferredVision)
@@ -483,7 +636,10 @@ async function startTurn(text, images, documents=[]) {
       protectedPaths: [paths.dataHome],
       ...toolConfig(),
     })
+    await replaceDraft(r.sessionId, snapshot(), {previous:''})
+    draftKey = r.sessionId
     current.value = r.sessionId
+    localStorage.setItem('mobile-last-chat', r.sessionId)
     await refresh()
   } else {
     const session = await rpc('session/resume', {
@@ -503,9 +659,7 @@ async function startTurn(text, images, documents=[]) {
       images,
       audioPaths:documents.filter(a=>/^(audio\/)/.test(a.file.type)).map(a=>paths.workspace+'/'+a.name),
       utcOffsetMinutes: -new Date().getTimezoneOffset(),
-      requestId: Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
-        n.toString(16).padStart(2, '0'),
-      ).join(''),
+      requestId,
     })
     bottom()
   } catch (e) {
@@ -518,18 +672,30 @@ async function importFile(e) {
   e.target.value=''
   if(files.length+attachments.value.length>32) throw Error(t('每次最多添加 32 个附件'))
   for(const f of files){
-    if(!f.size||f.size>25*1024*1024) throw Error(t('文件应在 1 字节至 25 MiB 之间'))
-    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')
-    const reader=new FileReader()
-    const encoded=await new Promise((resolve,reject)=>{
-      reader.onload=()=>resolve(String(reader.result).split(',')[1])
-      reader.onerror=()=>reject(reader.error)
-      reader.readAsDataURL(f)
-    })
-    const name=await invoke('import_file',{name:f.name,encoded}) || f.name
-    attachments.value.push({id,file:f,name})
+    attachments.value.push(await importDocument(f))
   }
   panel.value = ''
+}
+async function importDocument(f, encoded) {
+  if (!f.size || f.size > 25*1024*1024) throw Error(t('文件应在 1 字节至 25 MiB 之间'))
+  if (!encoded) {
+    const reader = new FileReader()
+    encoded = await new Promise((resolve,reject) => {
+      reader.onload = () => resolve(String(reader.result).split(',')[1])
+      reader.onerror = () => reject(reader.error)
+      reader.readAsDataURL(f)
+    })
+  }
+  const name = await invoke('import_file',{name:f.name, encoded}) || f.name
+  return {id:newId(),file:f,name}
+}
+async function openSource(link) {
+  const match = scanLink.exec(link)
+  if (!match) return
+  const page = Number(match[2])
+  const message = items.value.find(i => i.kind === 'userMessage' && i.requestId === match[1])
+  const data = message?.images?.[page - 1] || await sourcePage(current.value, match[1], page)
+  preview.value = {type:'image',url:'data:image/png;base64,' + data, title:t('第 {n} 页',{n:match[2]})}
 }
 async function answer(f, approved) {
   await send({ id: f.id, result: { approved, scope: 'once' } })
@@ -655,9 +821,9 @@ async function answer(f, approved) {
           </div>
         </div>
         <article
-          v-for="{ item: i, html, media, steps } in visibleItems"
+          v-for="{ item: i, html, media, steps, sourceMessage } in visibleItems"
           :key="i.id"
-          :class="{ mine: i.kind === 'userMessage', reply: i.kind === 'agentMessage' }"
+          :class="{ 'search-hit': focusedItem === i.id, mine: i.kind === 'userMessage', reply: i.kind === 'agentMessage' }"
         >
           <template v-if="i.kind === 'userMessage'"><button v-for="(image, n) in i.images" :key="n" class="photo-open" :aria-label="t('预览照片')" @click="preview = { type: 'image', url: 'data:image/png;base64,' + image }"><img class="chat-photo" :src="'data:image/png;base64,'+image" :alt="t('发送的照片')" /></button></template>
           <template v-if="i.kind === 'agentMessage'"
@@ -673,18 +839,26 @@ async function answer(f, approved) {
             <div class="reasoning-text">{{ i.text }}</div>
           </details>
           <ToolActivity v-else-if="i.toolName" :steps="steps" />
-          <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :html="html" :data-item-id="i.id" @preview="preview = $event" @file="name => action(() => invoke('export_file', { name }))" />
-          <div v-else>{{ i.text }}</div>
+          <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :html="html" @source="link => action(() => openSource(link))" :data-item-id="i.id" @preview="preview = $event" @file="name => action(() => invoke('export_file', { name }))" />
+          <div v-else>{{ sourceMessage?.text ?? i.text }}</div>
+          <button v-for="source in sourceMessage?.links" :key="source.link" class="page-source"
+            @click="action(() => openSource(source.link))">{{ source.label }}</button>
           <GeneratedMedia v-for="path in media" :name="path" :key="path" @preview="preview=$event" @actions="mediaActions=$event"/>
         </article>
+        <RecoveryCard v-for="r in pending" :key="r.requestId || r.turnId" :record="r" :items="items" :disabled="busy || active"
+          @continue="action(() => recover(r,true))" @dismiss="action(() => recover(r,false))" />
       </section>
       <footer>
         <div class="composer">
-          <button v-for="(photo,index) in photos" :key="index" class="composer-attachment" :aria-label="t('移除照片')" @click="photos.splice(index,1)"><img class="photo-thumb" :src="'data:image/png;base64,'+photo" alt=""> {{ t('照片 ×') }}</button>
-          <button v-for="a in attachments" :key="a.id" class="composer-attachment" @click="attachments.splice(attachments.indexOf(a),1)">{{ a.file.name }} ×</button>
+          <button v-for="(photo,index) in photos" :key="index" class="composer-attachment" :disabled="busy" :aria-label="t('移除照片')" @click="photos.splice(index,1)"><img class="photo-thumb" :src="'data:image/png;base64,'+photo" alt=""> {{ t('照片 ×') }}</button>
+          <button v-for="a in attachments" :key="a.id" class="composer-attachment" :disabled="busy" @click="attachments.splice(attachments.indexOf(a),1)">{{ a.file.name }} ×</button>
+          <label v-for="a in attachments.filter(a => /\.pdf$/i.test(a.file.name))" :key="'scan-'+a.id" class="scan-picker">
+            {{ t('扫描识别页') }} · {{ a.file.name }}
+            <input v-model="a.pages" :disabled="busy" :placeholder="t('例如 1,3-4（可选）')" />
+          </label>
           <div class="composer-field">
             <span aria-hidden="true">{{ draft + ' ' }}</span>
-            <textarea v-model="draft" rows="1" :placeholder="t('给 AIClaw 发消息…')" :aria-label="t('消息')"></textarea>
+            <textarea :readonly="busy || !ready" v-model="draft" rows="1" :placeholder="t('给 AIClaw 发消息…')" :aria-label="t('消息')"></textarea>
           </div>
           <div class="composer-toolbar">
             <button class="composer-add" :aria-label="t('附件与文件')" @click="panel = 'tools'">
@@ -726,12 +900,7 @@ async function answer(f, approved) {
         <button class="sidebar-settings" :aria-label="t('设置')" @click="navigate('settings')">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m6 0h8M3 17h9m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>{{ t('设置') }}
         </button>
-        <nav :aria-label="t('会话列表')">
-          <button v-for="s in sessions" :key="s.id" :aria-current="current === s.id ? 'page' : undefined"
-            :disabled="active || busy" @click="action(() => select(s.id))">
-            {{ s.title || t('未命名会话') }}
-          </button>
-        </nav>
+        <HistorySearch :sessions="sessions" :current="current" :disabled="active || busy" @select="(id,keyword,match) => action(() => select(id,keyword,match))" />
         <button class="sidebar-new" :disabled="active || busy" @click="action(() => select(''))">{{ t('＋ 新对话') }}</button>
       </aside>
     </div>
@@ -818,9 +987,18 @@ async function answer(f, approved) {
       {{ t(error) }} <button @click="error = ''">{{ t('关闭') }}</button>
     </div>
   </div>
+  <div v-if="shared" class="veil" @keydown.esc.prevent>
+    <aside class="sheet" role="dialog" aria-modal="true" :aria-label="t('将分享添加到草稿')">
+      <h2>{{ t('将分享添加到草稿') }}</h2>
+      <p>{{ [shared.text, ...shared.files.map(f => f.name)].filter(Boolean).join(' · ').slice(0,180) }}</p>
+      <button class="row wide" :disabled="busy || active" @click="action(() => acceptShare(''))">{{ t('＋ 新对话') }}</button>
+      <button v-for="s in sessions.filter(s => !s.archivedAt && !s.parentId)" :key="s.id" class="row wide" :disabled="busy || active" @click="action(() => acceptShare(s.id))">{{ s.title || t('未命名会话') }}</button>
+      <button :disabled="busy" @click="action(discardShare)">{{ t('忽略') }}</button>
+    </aside>
+  </div>
   <div v-if="preview" class="preview-backdrop" @click.self="preview = null">
     <section class="chat-preview" role="dialog" aria-modal="true" :aria-label="preview.type === 'web' ? t('网页预览') : t('图片预览')" @keydown.esc="preview = null">
-      <header><strong>{{ preview.type === 'web' ? t('网页预览') : t('图片预览') }}</strong><button autofocus @click="preview = null">{{ t('关闭') }}</button></header>
+      <header><strong>{{ preview.title || (preview.type === 'web' ? t('网页预览') : t('图片预览')) }}</strong><button autofocus @click="preview = null">{{ t('关闭') }}</button></header>
       <iframe v-if="preview.type === 'web'" :src="preview.url" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" :title="t('网页预览')"></iframe>
       <MediaImage v-else-if="preview.name" :url="preview.url" :alt="t('图片预览')" @actions="mediaActions=preview" />
       <img v-else :src="preview.url" :alt="t('图片预览')" referrerpolicy="no-referrer">

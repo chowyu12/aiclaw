@@ -261,7 +261,7 @@ func (s *Session) describeImages(ctx context.Context, images [][]byte) string {
 	messages := []llm.Message{{
 		Role: llm.RoleUser,
 		Content: "Describe the contents of these images in detail, including any text, data, UI elements and error messages. " +
-			"This description will be given to another model in place of the images themselves, so don't leave out details and don't add speculation.",
+			"Keep each image in a separate numbered section in input order so page references can be traced back to the source. This description will be given to another model in place of the images themselves, so don't leave out details and don't add speculation.",
 		Images: images,
 	}}
 	// 不流式往外发：这段转述是给模型看的中间结果，不该出现在用户的时间线上。

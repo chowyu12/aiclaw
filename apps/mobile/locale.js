@@ -15,6 +15,28 @@ export function setPreference(value) {
 }
 
 const english = {
+  "搜索历史对话": "Search chat history",
+  "正在搜索…": "Searching…",
+  "没有匹配的对话": "No matching chats",
+  "草稿保存失败": "Could not save draft",
+  "有一条尚未执行的输入": "A message is waiting to run",
+  "任务中断，结果待核对": "Task interrupted · review the outcome",
+  "已记录的步骤与文件": "Recorded steps and files",
+  "请先核对历史记录和工作区文件，再补充后续指令。": "Check the chat and workspace files before following up.",
+  "继续执行": "Continue",
+  "编写后续指令": "Write a follow-up",
+  "忽略": "Dismiss",
+  "请核对上次执行的结果，只继续尚未完成的步骤。发送或写入操作若无法确认结果，请先询问我。": "Review the previous results and continue only the unfinished steps. Ask me before sending or writing anything whose outcome is uncertain.",
+  "将分享添加到草稿": "Add shared items to a draft",
+  "请选择有效页码，每次最多 4 页": "Enter valid page numbers, up to four pages at a time",
+  "所选页面超过图片限制，请减少页数或缩小图片": "The selected images exceed the limit. Choose fewer pages or smaller images.",
+  "扫描识别页": "Read scanned pages",
+  "例如 1,3-4（可选）": "e.g. 1,3-4 (optional)",
+  "照片 · 第 {n} 页": "Photo · page {n}",
+  "第 {n} 页": "Page {n}",
+  "照片": "Photo",
+  "图片按以下顺序排列。请用 Markdown 链接引用依据的原页，例如 [第 2 页](对应的页链接)。": "The images are in this order. Cite the source pages using Markdown links, e.g. [page 2](its page link).",
+
   "最近对话": "Recent chats",
   '请先选择用于对话的邮箱': 'Choose an email account for chat first',
   '请输入邮箱授权码': 'Enter the email authorization code',

@@ -469,6 +469,7 @@ export interface SessionSummary {
   model: string;
   /** 搜索命中的那一小段正文。只有 sessionSearch 会给。 */
   snippet?: string;
+  matchItemId?: string;
   /** 子 agent 的父会话 id；普通会话没有。 */
   parentId?: string;
   agentStatus?: string;

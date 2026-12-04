@@ -132,7 +132,7 @@ onMounted(() => {
     <div v-if="isMac" class="window-titlebar" aria-hidden="true"></div>
     <SessionSidebar v-show="sessionsOpen || store.view !== 'chat'" id="session-sidebar" @keydown.esc="closeSessions"><ActivityRail v-show="store.view === 'chat'" /></SessionSidebar>
 
-    <main class="pane">
+    <main class="pane" :class="{ 'chat-pane': store.view === 'chat' }">
       <header class="workspace-toolbar">
         <button class="sidebar-toggle" :aria-label="t('会话列表')" :title="t('会话列表')" :aria-expanded="sessionsOpen && store.view === 'chat'" aria-controls="session-sidebar" @click="toggleSessions">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
@@ -220,6 +220,27 @@ onMounted(() => {
   border-inline-start: 1px solid var(--chrome-rule);
   background: var(--surface);
   overflow: hidden;
+}
+
+.chat-pane {
+  margin: 2px 2px 2px 0;
+  border: 0;
+  border-radius: var(--r-lg);
+  background: var(--ground);
+}
+.chat-pane > .workspace-toolbar {
+  position: relative;
+  border-bottom: 0;
+  background: var(--ground);
+}
+.chat-pane > .workspace-toolbar::after {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto;
+  z-index: 1;
+  height: 10px;
+  background: linear-gradient(var(--ground), transparent);
+  pointer-events: none;
 }
 
 .content {

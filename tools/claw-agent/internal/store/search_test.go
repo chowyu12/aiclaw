@@ -176,7 +176,7 @@ func TestSearchFindsAndStreamsSnippetsWithLiteralWhitespace(t *testing.T) {
 func TestFoldedSnippetUsesOriginalRunePositions(t *testing.T) {
 	body := "K" + strings.Repeat("前", 60) + "Straße😀" + strings.Repeat("后", 60)
 	raw, _ := json.Marshal([]map[string]string{{"Role": "user", "Content": body}})
-	got := snippet(string(raw), "STRASSE")
+	got, _ := snippet(string(raw), "STRASSE")
 	if !utf8.ValidString(got) || !strings.Contains(got, "Straße😀") || !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "…") {
 		t.Fatal(got)
 	}
@@ -197,5 +197,15 @@ func TestSearchStreamsMetadataBeforeBodyAndHonorsCancellation(t *testing.T) {
 	_, err = s.SearchStream(ctx, "needle", 50, func([]Summary) { count++; cancel() })
 	if !errors.Is(err, context.Canceled) || count != 1 {
 		t.Fatal("cancel continued scan", err, count)
+	}
+}
+
+func TestSearchSelectsVisibleMessageAnchor(t *testing.T) {
+	messages := `[{"Role":"user","Content":"secret","Shown":{"Hidden":true}},{"ID":"user1","Role":"user","Content":"transcript","Shown":{"Text":"invoice receipt"}},{"Role":"tool","ToolCallID":"call-4","Content":"output.pdf"}]`
+	for _, tc := range []struct{ query, text, id string }{{"invoice", "invoice receipt", "user1"}, {"output", "output.pdf", "call-4"}, {"secret", "", ""}, {"transcript", "", ""}} {
+		text, id := snippet(messages, tc.query)
+		if text != tc.text || id != tc.id {
+			t.Errorf("%q matched %q (%q)", tc.query, text, id)
+		}
 	}
 }

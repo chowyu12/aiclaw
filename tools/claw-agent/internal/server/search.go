@@ -69,7 +69,7 @@ func (s *Server) handleSessionSearch(parent context.Context, f frame) {
 func searchSummaries(items []store.Summary) []agent.Summary {
 	out := make([]agent.Summary, 0, len(items))
 	for _, item := range items {
-		out = append(out, agent.Summary{ID: item.ID, Title: item.Title, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt, Workdir: item.Workdir, TurnCount: item.TurnCount, Model: item.Model, Snippet: item.Snippet, ParentID: item.ParentID})
+		out = append(out, agent.Summary{ID: item.ID, Title: item.Title, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt, Workdir: item.Workdir, TurnCount: item.TurnCount, Model: item.Model, Snippet: item.Snippet, MatchItemID: item.MatchItemID, ParentID: item.ParentID})
 	}
 	return out
 }

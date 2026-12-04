@@ -12,11 +12,9 @@ export default defineConfig({
     {
       name: 'bundle-pdf-character-maps',
       async writeBundle({ dir }) {
-        await cp(
-          join(dirname(resolve('pdfjs-dist/package.json')), 'cmaps'),
-          join(dir, 'cmaps'),
-          { recursive: true },
-        )
+        const pdfjs = dirname(resolve('pdfjs-dist/package.json'))
+        await Promise.all(['cmaps', 'wasm', 'standard_fonts'].map(resource =>
+          cp(join(pdfjs, resource), join(dir, resource), {recursive:true})))
       },
     },
   ],

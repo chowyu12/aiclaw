@@ -35,7 +35,17 @@ for _ in {1..60}; do
     focused | grep -F 'com.aiclaw.mobile/'
     test "$(adb shell pidof com.aiclaw.mobile)" = "$pid"
     echo "Android backgrounded and resumed the app after Back"
-    exit 0
+    # Deliver a real system share to the running app and verify the durable handoff.
+    adb shell am start -W -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT share-fixture \
+      -n com.aiclaw.mobile/com.aiclaw.permissions.ReceiveShareActivity
+    for _ in {1..20}; do
+      if adb shell "run-as com.aiclaw.mobile sh -c 'cat files/share-inbox/*/manifest.json'" 2>/dev/null | grep -q share-fixture; then
+        echo "Android received a shared draft"
+        exit 0
+      fi
+      sleep 0.5
+    done
+    exit 1
   fi
   sleep 1
 done

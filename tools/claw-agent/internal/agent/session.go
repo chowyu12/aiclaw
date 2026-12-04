@@ -1595,7 +1595,8 @@ type Summary struct {
 	TurnCount int       `json:"turnCount"`
 	Model     string    `json:"model"`
 	/** 搜索命中的那一小段正文。只有 Search 会填。 */
-	Snippet string `json:"snippet,omitempty"`
+	Snippet     string `json:"snippet,omitempty"`
+	MatchItemID string `json:"matchItemId,omitempty"`
 	/** 子 agent 的父会话；普通会话为空。 */
 	ParentID    string `json:"parentId,omitempty"`
 	AgentStatus string `json:"agentStatus,omitempty"`

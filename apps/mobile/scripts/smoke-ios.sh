@@ -15,6 +15,7 @@ if [ -z "$app" ]; then
   done | head -1)
 fi
 test -d "$app"
+test -x "$app/PlugIns/AIClawShare.appex/AIClawShare"
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
 xcrun simctl launch "$device" com.aiclaw.mobile

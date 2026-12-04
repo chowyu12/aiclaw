@@ -5,7 +5,46 @@ import UIKit
 
 private struct DictationArgs: Decodable { let locale: String? }
 
+private struct ShareArgs: Decodable { let id: String; let index: Int? }
+
 class DevicePermissionsPlugin: Plugin {
+    private func shareRoot() throws -> URL {
+        guard let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.aiclaw.mobile")
+            else { throw CocoaError(.fileNoSuchFile) }
+        return group.appendingPathComponent("share-inbox")
+    }
+    private func envelope(_ args: ShareArgs) throws -> URL {
+        guard UUID(uuidString: args.id)?.uuidString.lowercased() == args.id else { throw CocoaError(.fileReadInvalidFileName) }
+        return try shareRoot().appendingPathComponent(args.id)
+    }
+    @objc public func inbox(_ invoke: Invoke) {
+        do {
+            let root = try shareRoot()
+            guard FileManager.default.fileExists(atPath: root.path) else { invoke.resolve(); return }
+            let entries = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey], options:.skipsHiddenFiles)
+            guard let dir = entries.sorted(by: { lhs, rhs in
+                ((try? lhs.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast) <
+                ((try? rhs.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast)
+            }).first else { invoke.resolve(); return }
+            invoke.resolve(["manifest":try String(contentsOf: dir.appendingPathComponent("manifest.json"), encoding:.utf8)])
+        } catch { invoke.reject(error.localizedDescription) }
+    }
+    @objc public func sharedfile(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(ShareArgs.self)
+            guard let index = args.index, (0..<32).contains(index) else { throw CocoaError(.fileReadInvalidFileName) }
+            let file = try envelope(args).appendingPathComponent(String(index))
+            invoke.resolve(["encoded":try Data(contentsOf:file).base64EncodedString()])
+        } catch { invoke.reject(error.localizedDescription) }
+    }
+    @objc public func ackshare(_ invoke: Invoke) {
+        do {
+            let dir = try envelope(invoke.parseArgs(ShareArgs.self))
+            if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at:dir) }
+            invoke.resolve()
+        } catch { invoke.reject(error.localizedDescription) }
+    }
+
     private var pending: Invoke?
     private var alert: UIAlertController?
     private var engine: AVAudioEngine?

@@ -25,8 +25,45 @@ class SpeechArgs { lateinit var text: String; var locale: String = "" }
 @InvokeArg
 class DictationArgs { var locale: String = "" }
 
+@InvokeArg
+class InboxArgs { lateinit var id: String; var index: Int = -1 }
+
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")])
 class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity) {
+    private val inboxRoot get() = java.io.File(activity.filesDir, "share-inbox")
+    private fun envelope(args: InboxArgs): java.io.File {
+        require(java.util.UUID.fromString(args.id).toString() == args.id)
+        return java.io.File(inboxRoot, args.id)
+    }
+
+    @Command
+    fun inbox(invoke: Invoke) {
+        try {
+            val next = inboxRoot.listFiles()?.filter { java.io.File(it, "manifest.json").isFile && !it.name.startsWith(".") }
+                ?.minByOrNull { it.lastModified() }
+            invoke.resolve(JSObject().put("manifest", next?.let { java.io.File(it, "manifest.json").readText() }))
+        } catch (e: Exception) { invoke.reject(e.message ?: "Cannot open shared content") }
+    }
+
+    @Command
+    fun sharedfile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(InboxArgs::class.java)
+            require(args.index in 0..31)
+            val data = java.io.File(envelope(args), args.index.toString()).readBytes()
+            invoke.resolve(JSObject().put("encoded", android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP)))
+        } catch (e: Exception) { invoke.reject(e.message ?: "Cannot read shared file") }
+    }
+
+    @Command
+    fun ackshare(invoke: Invoke) {
+        try {
+            val dir = envelope(invoke.parseArgs(InboxArgs::class.java))
+            require(!dir.exists() || dir.deleteRecursively())
+            invoke.resolve()
+        } catch (e: Exception) { invoke.reject(e.message ?: "Cannot remove shared content") }
+    }
+
     private var voice: TextToSpeech? = null
     private var speaking: Invoke? = null
 
