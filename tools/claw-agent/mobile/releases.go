@@ -8,6 +8,8 @@ import (
 	"path"
 	"regexp"
 	"time"
+
+	"golang.org/x/mod/semver"
 )
 
 const mirrorURL = "https://zhouyimo.cn/downloads"
@@ -17,6 +19,7 @@ var stableTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 var releaseClient = &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func LatestReleaseTag() (string, error) {
+	var mirrorTag string
 	resp, err := releaseClient.Get(mirrorURL + "/latest.json")
 	if err == nil {
 		var release struct {
@@ -27,20 +30,26 @@ func LatestReleaseTag() (string, error) {
 		}
 		resp.Body.Close()
 		if err == nil && stableTag.MatchString(release.Tag) {
-			return release.Tag, nil
+			mirrorTag = release.Tag
 		}
 	}
 	resp, err = releaseClient.Head(githubReleases + "/latest")
 	if err != nil {
+		if mirrorTag != "" {
+			return mirrorTag, nil
+		}
 		return "", err
 	}
 	defer resp.Body.Close()
 	location, err := resp.Location()
 	if err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 && location.Scheme == "https" && location.Host == "github.com" {
 		tag := path.Base(location.Path)
-		if stableTag.MatchString(tag) && location.String() == githubReleases+"/tag/"+tag {
+		if stableTag.MatchString(tag) && location.String() == githubReleases+"/tag/"+tag && semver.Compare(tag, mirrorTag) > 0 {
 			return tag, nil
 		}
+	}
+	if mirrorTag != "" {
+		return mirrorTag, nil
 	}
 	return "", errors.New("无法从官网或 GitHub 获取稳定版本")
 }

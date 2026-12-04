@@ -269,23 +269,27 @@ test("macOS replacement preserves the previous application across installation f
 });
 
 
-test("desktop version checks use only the official manifest for both current and newer versions", async () => {
+test("a stale official manifest cannot hide a published stable desktop package", async () => {
   const root = "https://zhouyimo.cn/downloads";
-  for (const tag of ["v3.7.14", "v3.7.15"]) {
-    const requests: string[] = [];
-    const name = "AIClaw-" + tag + "-win-x64-setup.exe";
+  const mirrorTag = "v3.7.14";
+  const mirrorName = "AIClaw-" + mirrorTag + "-win-x64-setup.exe";
+  for (const [upstream, expected] of [
+    ["v3.7.15", "3.7.15"], ["v3.7.9", "3.7.14"], ["v3.7.14", "3.7.14"],
+    ["v3.8.0-beta", "3.7.14"], ["offline", "3.7.14"], ["draft", "3.7.14"], ["incomplete", "3.7.14"],
+  ]) {
     globalThis.fetch = async input => {
-      requests.push(String(input));
-      return Response.json({
-        tag_name: tag,
-        assets: [{ name, browser_download_url: root + "/" + tag + "/" + name, digest: "sha256:" + digest }],
+      if (String(input) === root + "/latest.json") return Response.json({
+        tag_name: mirrorTag, assets: [{ name: mirrorName, browser_download_url: root + "/" + mirrorTag + "/" + mirrorName, digest: "sha256:" + digest }],
       });
+      if (upstream === "offline") throw Error("offline");
+      const tag = ["draft", "incomplete"].includes(upstream!) ? "v3.8.0" : upstream;
+      const name = upstream === "incomplete" ? "SHA256SUMS.txt" : "AIClaw-" + tag + "-win-x64-setup.exe";
+      return Response.json({tag_name: tag, draft: upstream === "draft", assets: [{name, browser_download_url: "https://example.test/" + name}]});
     };
     const status = await new Updater().check();
     assert.equal(status.error, "");
-    assert.equal(status.latest, tag.slice(1));
-    assert.equal(status.hasUpdate, tag === "v3.7.15");
-    assert.deepEqual(requests, [root + "/latest.json"]);
+    assert.equal(status.latest, expected);
+    assert.equal(status.hasUpdate, expected === "3.7.15");
   }
 });
 

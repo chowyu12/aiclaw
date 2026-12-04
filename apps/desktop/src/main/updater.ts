@@ -18,7 +18,7 @@ import { isNewer, normalizeVersion } from "./version.js";
  * 提示 → 用户点一下 → 下载 zip → 一段脱离父进程的脚本替换 .app 并重开。
  * Windows 下载并校验 Setup.exe，启动交互安装器后退出，由用户确认安装；Linux 下载 ZIP。
  *
- * 检查优先读取 zhouyimo.cn 的公开清单，清单不可用时回退到 GitHub Releases。包名与
+ * 检查官网清单和 GitHub 稳定版，同版本优先使用官网安装包。包名与
  * .github/workflows/release.yml 与 package-win-installer.mjs 的产物命名一致。
  */
 
@@ -27,7 +27,7 @@ const LATEST_RELEASE = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
 const MIRROR = "https://zhouyimo.cn/downloads";
 const OSS = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases";
-type Release = {tag_name?: string; assets?: {name?: string; browser_download_url?: string; oss_download_url?: string; digest?: string}[]};
+type Release = {tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: {name?: string; browser_download_url?: string; oss_download_url?: string; digest?: string}[]};
 
 async function releaseMetadata(url: string): Promise<Release> {
   const response = await fetch(url, {signal: AbortSignal.timeout(8000), headers: { Accept:"application/json", "Cache-Control":"no-cache" }});
@@ -75,7 +75,7 @@ export class Updater {
    */
   private prepared = { tag: "", path: "" };
   /** 最近一次查到的各资源下载地址，按文件名。 */
-  private assets = new Map<string, string>();
+  private assets = new Map<string, {url: string; digest?: string}>();
   private mirrorAssets = new Map<string, {fallback:string; digest:string}>();
   private downloads = new Map<string, { promise: Promise<string>; listeners: Set<Progress>; received: number; total: number }>();
   private installing: Promise<{ started: boolean; detail: string }> | undefined;
@@ -89,10 +89,14 @@ export class Updater {
     const canInstall = true;
     let installLabel = process.platform === "darwin" ? tr("升级并重启") : tr("下载新版本");
     try {
-      let release: Release;
+      const [site, github] = await Promise.allSettled([
+        releaseMetadata(MIRROR + "/latest.json"), releaseMetadata(LATEST_RELEASE),
+      ]);
+      let release: Release | undefined;
       const mirrored = new Map<string, {fallback:string; digest:string}>();
       try {
-        release = await releaseMetadata(MIRROR + "/latest.json");
+        if (site.status === "rejected") throw site.reason;
+        release = site.value;
         if (!/^v\d+\.\d+\.\d+$/.test(release.tag_name ?? "") || !release.assets?.length) throw Error("Invalid release manifest");
         for (const asset of release.assets) {
           if (!asset.name || !/^[a-zA-Z0-9._-]+$/.test(asset.name) ||
@@ -106,11 +110,29 @@ export class Updater {
         }
       } catch {
         mirrored.clear();
-        release = await releaseMetadata(LATEST_RELEASE);
+        release = undefined;
+      }
+      const published = github.status === "fulfilled" ? github.value : undefined;
+      const tag = published?.tag_name;
+      if (published && tag && !published.draft && !published.prerelease && /^v\d+\.\d+\.\d+$/.test(tag) &&
+          published.assets?.some(asset => asset.browser_download_url && (asset.name === assetName(tag) ||
+            (process.platform === "win32" && asset.name === this.windowsInstallerName(normalizeVersion(tag))))) &&
+          (!release || isNewer(tag, release.tag_name!))) {
+        release = published;
+        mirrored.clear();
+      }
+      if (!release) {
+        throw github.status === "rejected" ? github.reason : Error("Invalid release metadata");
       }
       const latest = normalizeVersion(release.tag_name ?? "");
       this.mirrorAssets = mirrored;
-      this.assets = new Map((release.assets ?? []).filter(a => a.name && a.browser_download_url).map(a => [a.name!, a.browser_download_url!]));
+      this.assets = new Map();
+      for (const asset of release.assets ?? []) {
+        if (asset.name && asset.browser_download_url) {
+          const digest = asset.digest?.match(/^sha256:([a-f0-9]{64})$/)?.[1];
+          this.assets.set(asset.name, {url: asset.browser_download_url, digest});
+        }
+      }
       if (process.platform === "win32" && this.assets.has(this.windowsInstallerName(latest))) {
         installLabel = tr("下载安装更新");
       }
@@ -185,10 +207,10 @@ export class Updater {
   }
 
   private async downloadFile(file: string, onProgress: Progress, directory?: string): Promise<string> {
-    const url = this.assets.get(file);
-    if (!url) throw new Error(tr("最新版本里没有 {file}", { file }));
+    const asset = this.assets.get(file);
+    if (!asset) throw new Error(tr("最新版本里没有 {file}", { file }));
     const mirror = this.mirrorAssets.get(file);
-    try { return await this.downloadFrom(file, url, onProgress, directory, mirror?.digest); }
+    try { return await this.downloadFrom(file, asset.url, onProgress, directory, asset.digest); }
     catch (error) {
       if (!mirror) throw error;
       this.log("Retrying download from GitHub: " + file);
