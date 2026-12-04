@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	stdlog "log"
+	"os"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -42,7 +45,12 @@ func New(cfg config.DatabaseConfig) (*GormStore, error) {
 	}
 
 	db, err := gorm.Open(dialector, &gorm.Config{
-		Logger:                 logger.Default.LogMode(logger.Warn),
+		// The kernel reserves stdout for JSON-RPC frames.
+		Logger: logger.New(stdlog.New(os.Stderr, "", stdlog.LstdFlags), logger.Config{
+			LogLevel:             logger.Warn,
+			SlowThreshold:        200 * time.Millisecond,
+			ParameterizedQueries: true,
+		}),
 		SkipDefaultTransaction: true,
 	})
 	if err != nil {

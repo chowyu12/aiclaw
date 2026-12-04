@@ -205,6 +205,8 @@ async function until(condition){
 }
 function input(el, value){ el.value=value; el.dispatchEvent(new window.Event('input',{bubbles:true})) }
 try {
+  // A missing provider produces a database diagnostic; stdout must still carry only RPC frames.
+  await assert.rejects(kernelRPC('session/start', {model:{providerId:999, model:'missing'}}), /999/)
   const base='apps/mobile/dist/assets'
   const bundle=(await readdir(base)).find(file=>/^index-.+\.js$/.test(file))
   window.eval((await readFile(join(base,bundle),'utf8')).replaceAll('import.meta.url', JSON.stringify('https://tauri.localhost/assets/'+bundle)))
