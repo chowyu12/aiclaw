@@ -133,6 +133,17 @@ type Execution struct {
 	StartedAt int64  `json:"startedAt"`
 }
 
+func (s *Store) ReviewExecution(ctx context.Context, id, turnID string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `UPDATE work_state SET body=json_set(body,'$.state','reviewed')
+		WHERE session_id=? AND kind='execution' AND json_extract(body,'$.state')='uncertain'
+		AND (?='' OR json_extract(body,'$.turnId')=?)`, id, turnID, turnID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
+}
+
 func (s *Store) HasRunningSubmission(ctx context.Context, id string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM submissions WHERE session_id=? AND state='running'`, id).Scan(&n)

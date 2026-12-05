@@ -1,6 +1,6 @@
 <script setup>
 import { t } from './locale.js'
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { describeModel } from './model-labels.js'
 import { parseModelMark } from '../desktop/src/renderer/model-roles.ts'
 import { rpc } from './kernel.js'
@@ -14,11 +14,16 @@ const available = ref([...(c?.models || [])]),
   selected = ref([...(c?.models || [])]),
   msg = ref(''),
   busy = ref(false),
+  discovering = ref(false),
   manual = ref('')
 const routes = ref(c?.modelRoutes || {})
+const reported = ref(null)
+let mounted = true
+onUnmounted(() => { mounted = false })
 const modelRows = computed(() => available.value.map(entry => ({ entry, ...describeModel(entry, routes.value) })))
 watch([url, key], ([address]) => {
   routes.value = {}
+  reported.value = null
   if (!c || address !== c.baseUrl) {
     available.value = []
     selected.value = []
@@ -35,7 +40,9 @@ function endpoint() {
   return raw
 }
 async function run(fn) {
+  if (busy.value) return
   busy.value = true
+  discovering.value = fn === discover
   msg.value = ''
   try {
     await fn()
@@ -43,6 +50,7 @@ async function run(fn) {
     msg.value = e.message || String(e)
   } finally {
     busy.value = false
+    discovering.value = false
   }
 }
 async function discover() {
@@ -56,15 +64,17 @@ async function discover() {
         apiKey: key.value.trim(),
         apiProtocol: c?.apiProtocol || 'chat-completions',
       })
+  if (!mounted) return
   routes.value = {
+    ...routes.value,
     ...Object.fromEntries(Object.entries(data.capabilities || {}).map(([name, capabilities]) => [name, { capabilities }])),
     ...data.provider?.modelRoutes,
   }
   const models = new Map((data.models || []).map(entry => [parseModelMark(entry).name, entry]))
-  const existing = available.value.length ? available.value : c?.models || []
-  const kept = new Map(existing.map(entry => [parseModelMark(entry).name, entry]))
-  const enabled = new Set((available.value.length ? selected.value : existing).map(entry => parseModelMark(entry).name))
-  available.value = Array.from(models, ([name, entry]) => kept.get(name) || entry)
+  reported.value = new Set(models.keys())
+  const kept = new Map(available.value.map(entry => [parseModelMark(entry).name, entry]))
+  const enabled = new Set(selected.value.map(entry => parseModelMark(entry).name))
+  available.value = [...new Map([...models, ...kept]).values()]
   selected.value = available.value.filter(entry => {
     const { name } = parseModelMark(entry)
     return kept.has(name) ? enabled.has(name) : !c
@@ -104,13 +114,13 @@ async function save() {
   emit('saved', saved, !!fields.apiKey)
 }
 function back() {
-  if (!busy.value) emit('back')
+  if (!busy.value || discovering.value) emit('back')
 }
 defineExpose({ back })
 </script>
 <template>
   <header>
-    <button :disabled="busy" @click="back">{{ t('‹ 设置') }}</button
+    <button :disabled="busy && !discovering" @click="back">{{ t('‹ 设置') }}</button
     ><small>{{ t('渠道管理') }}</small>
   </header>
   <form class="page" @submit.prevent="run(save)">
@@ -140,7 +150,9 @@ defineExpose({ back })
       <div v-if="available.length" class="group">
         <small>{{ t('启用的模型') }}</small>
         <label v-for="m in modelRows" class="row channel-model" :key="m.name">
-          <span class="model-description">{{ m.name }}<small>{{ m.label }}</small></span>
+          <span class="model-description">{{ m.name }}<small>{{ m.label }}</small>
+            <small v-if="reported && !reported.has(m.name)">{{ t('本次未发现') }}</small>
+          </span>
           <input type="checkbox" v-model="selected" :value="m.entry" />
         </label>
       </div>

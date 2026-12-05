@@ -547,6 +547,7 @@ pre {
   letter-spacing: normal;
 }
 .settings-page .group { margin: 0; }
+.tool-settings-links { display: grid; gap: 8px; }
 @media (min-width: 680px) {
   .settings-page { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 16px; }
   .settings-page > label, .settings-about { grid-column: 1 / -1; }

@@ -5,7 +5,6 @@ import { invoke } from '@tauri-apps/api/core'
 import { rpc } from './kernel.js'
 const props = defineProps({ choices: Array, settings: Object })
 const emit = defineEmits(['update', 'back'])
-defineExpose({ back: () => emit('back') })
 const set = (key, value) => emit('update', { ...props.settings, [key]: value })
 const roles = {
   vision: '图片理解',
@@ -19,6 +18,11 @@ const accounts = ref([]),
   busy = ref(false),
   error = ref(''),
   tests = ref({})
+function back() {
+  if (form.value) form.value = null
+  else emit('back')
+}
+defineExpose({ back })
 async function run(fn) {
   if (busy.value) return
   busy.value = true
@@ -67,7 +71,7 @@ function testSummary({imap, smtp}) {
 </script>
 <template>
   <header>
-    <button @click="$emit('back')">{{ t('‹ 设置') }}</button><b>{{ t('本机 Agent') }}</b><i />
+    <button @click="back">{{ t('‹ 设置') }}</button><b>{{ t('本机 Agent') }}</b><i />
   </header>
   <div class="page">
     <small>{{ t('多模态模型') }}</small>

@@ -2,18 +2,16 @@
 import { t } from './locale.js'
 import { computed, reactive, ref } from 'vue'
 import { rpc } from './kernel.js'
+import MCPMarket from './MCPMarket.vue'
 
-const props = defineProps({ engines: Array, servers: Array })
+const props = defineProps({ kind: String, engines: Array, servers: Array })
 const emit = defineEmits(['engines', 'servers', 'back'])
 const labels = {
   tavily: 'Tavily',
   serpapi: 'SerpAPI',
   'aliyun-iqs': '阿里云 IQS',
 }
-const sections = [
-  { kind: 'search', title: '联网搜索' },
-  { kind: 'mcp', title: '远程 MCP' },
-]
+const title = computed(() => props.kind === 'search' ? '联网搜索' : '远程 MCP')
 const current = computed(() =>
   props.engines.find((e) => e.enabled && e.apiKeySet),
 )
@@ -22,6 +20,7 @@ const form = ref(null),
   problem = ref(''),
   confirming = ref(false)
 const tests = reactive({})
+const market = ref(false), marketSelection = ref(null)
 function entries(kind) {
   return kind === 'search' ? props.engines : props.servers
 }
@@ -46,12 +45,31 @@ function back() {
   if (saving.value) return
   if (form.value && confirming.value) confirming.value = false
   else if (form.value) form.value = null
+  else if (marketSelection.value) marketSelection.value = null
+  else if (market.value) market.value = false
   else emit('back')
 }
-async function probe(url) {
+async function probeTools(url) {
   const result = await rpc('mcp/probe', { server: { url } })
   if (!result.ok) throw Error(result.error || t('连接失败'))
-  return (result.tools || []).map((t) => t.name)
+  return result.tools || []
+}
+async function probe(url) {
+  return (await probeTools(url)).map(tool => tool.name)
+}
+function toggleMarket(entry, tools) {
+  const existing = props.servers.find(s => s.url === entry.url)
+  if (!existing?.enabled && !tools?.length) return
+  if (existing) {
+    emit('servers', props.servers.map(s => s === existing
+      ? { ...s, enabled: !s.enabled, tools: tools?.length ? tools.map(tool => tool.name) : s.tools }
+      : s))
+    return
+  }
+  const base = entry.id.split('/').at(-1).replace(/[^A-Za-z0-9_-]/g, '-').slice(0,32) || 'mcp'
+  let name = base
+  for (let suffix = 2; props.servers.some(s => s.name === name); suffix++) name = base + '-' + suffix
+  emit('servers', [...props.servers, { name, title: entry.title, url: entry.url, enabled: true, tools: tools.map(tool => tool.name) }])
 }
 async function test(kind, item) {
   const id = rowKey(kind, item)
@@ -138,7 +156,7 @@ async function persist(remove = false) {
       const tools = old?.url === url.href ? old.tools : await probe(url.href)
       if (!tools.length && old?.url !== url.href)
         throw Error(t('该服务未提供工具'))
-      const saved = { name, url: url.href, enabled: f.enabled, tools }
+      const saved = { ...old, name, url: url.href, enabled: f.enabled, tools }
       emit(
         'servers',
         old
@@ -158,17 +176,19 @@ async function persist(remove = false) {
 <template>
   <header class="tool-header">
     <button :disabled="saving" @click="back">
-      ‹ {{ form ? t('列表') : t('设置') }}</button
+      ‹ {{ marketSelection ? t('MCP 市场') : form || market ? t('列表') : t('设置') }}</button
     ><b>{{
       form
         ? (form.kind === 'search' ? (form.item ? t('编辑搜索引擎') : t('添加搜索引擎')) : (form.item ? t('编辑 MCP 服务') : t('添加 MCP 服务')))
-        : t('联网工具')
+        : market ? t('MCP 市场') : t(title)
     }}</b>
   </header>
-  <div v-if="!form" class="page tool-list">
-    <section v-for="{ kind, title } in sections" :key="kind">
+  <MCPMarket v-if="market" :servers="servers" :probe="probeTools" :selected="marketSelection"
+    @select="marketSelection = $event" @toggle="toggleMarket" />
+  <div v-else-if="!form" class="page tool-list">
+    <section>
       <div class="row">
-        <h2>{{ t(title) }}</h2>
+        <button v-if="kind === 'mcp'" class="accent" @click="market = true">{{ t('MCP 市场') }}</button>
         <button class="accent" @click="edit(kind)" :aria-label="t('添加{title}', { title:t(title) })">
           {{ t('＋ 添加') }}
         </button>
@@ -188,7 +208,7 @@ async function persist(remove = false) {
             :disabled="tests[rowKey(kind, item)]?.pending"
             @click="edit(kind, item)"
           >
-            <b>{{ item.name }}</b
+            <b>{{ item.title || item.name }}</b
             ><small>{{
               kind === 'search' ? t(labels[item.provider]) : item.url
             }}</small
@@ -207,6 +227,10 @@ async function persist(remove = false) {
             @click="test(kind, item)"
           >
             {{ tests[rowKey(kind, item)]?.pending ? t('测试中…') : t('测试') }}
+          </button>
+          <button v-if="kind === 'mcp'" :disabled="tests[rowKey(kind, item)]?.pending"
+            @click="emit('servers', servers.map(server => server === item ? { ...server, enabled: !server.enabled } : server))">
+            {{ item.enabled ? t('停用') : t('启用') }}
           </button>
         </div>
         <details v-if="kind === 'mcp' && item.tools.length">
@@ -299,12 +323,6 @@ async function persist(remove = false) {
 }
 .tool-header button {
   justify-self: start;
-}
-.tool-list section + section {
-  margin-top: 28px;
-}
-.tool-list h2 {
-  margin: 0;
 }
 .empty,
 .tool-row {

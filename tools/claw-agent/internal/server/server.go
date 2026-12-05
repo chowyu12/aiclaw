@@ -262,6 +262,17 @@ func (s *Server) dispatch(ctx context.Context, f frame) {
 			return
 		}
 		s.writeResult(f.ID, result)
+	case "mobile/mcp/catalog":
+		if !s.options.Mobile {
+			s.writeError(f.ID, codeInvalidParams, "mobile runtime required")
+			return
+		}
+		result, err := s.mobileMCPCatalog(ctx, f)
+		if err != nil {
+			s.writeError(f.ID, codeInternal, err.Error())
+			return
+		}
+		s.writeResult(f.ID, result)
 	case "diagnostics/network":
 		s.handleNetworkDiagnostics(ctx, f)
 	case "session/work", "session/context", "session/fork", "session/recover", "session/queueEdit", "goal/set", "goal/update", "changes/list", "changes/undo":

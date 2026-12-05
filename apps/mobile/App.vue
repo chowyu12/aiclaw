@@ -159,6 +159,7 @@ watch([photos,attachments], () => {
 }, {deep:true, flush:'sync'})
 
 const pending = ref([]), shared = ref(null), focusedItem = ref('')
+const shareBusy = ref(false)
 let workSequence = 0
 async function updateWork(id) {
   const request = ++workSequence
@@ -177,7 +178,7 @@ async function recover(record, proceed) {
     document.querySelector('.composer textarea')?.focus()
     return
   }
-  await rpc('session/recover', {sessionId:id, requestId:record.requestId || '', action:proceed ? 'resume' : 'dismiss'})
+  await rpc('session/recover', {sessionId:id, requestId:record.requestId || '', turnId:record.turnId, action:proceed ? 'resume' : 'dismiss'})
   await updateWork(id)
 }
 const inbox = (cmd, args) => invoke('plugin:device-permissions|' + cmd, args)
@@ -223,6 +224,17 @@ async function discardShare() {
   await inbox('ackshare', {id:shared.value.id})
   shared.value = null
   await checkInbox()
+}
+async function handleShare(fn) {
+  if (shareBusy.value || !shared.value) return
+  shareBusy.value = true
+  try {
+    await fn()
+  } catch (e) {
+    error.value = String(e.message || e)
+  } finally {
+    shareBusy.value = false
+  }
 }
 let timelineRevision = 0
 async function refreshTimeline() {
@@ -294,15 +306,33 @@ async function dictate() {
   appendDraft(result.text)
   panel.value = ''
 }
+const locationCoordinates = ref(''), locationError = ref('')
+let locationRequest = 0
+watch(panel, value => {
+  if (value !== 'location') locationRequest++
+}, { flush: 'sync' })
+async function previewLocation() {
+  panel.value = 'location'
+  locationCoordinates.value = ''
+  locationError.value = ''
+  const request = ++locationRequest
+  try {
+    if (!navigator.geolocation) throw Error(t('设备不支持定位'))
+    const position = await new Promise((resolve,reject) =>
+      navigator.geolocation.getCurrentPosition(resolve, err => reject(Error(
+        err.code === 1 ? t('未获得定位权限，可在系统设置中允许') : t('未能获取位置，请确认定位已开启后重试')
+      )), {enableHighAccuracy:false,timeout:12000,maximumAge:60000}))
+    if (request === locationRequest)
+      locationCoordinates.value = position.coords.latitude.toFixed(4) + ', ' + position.coords.longitude.toFixed(4)
+  } catch (e) {
+    if (request === locationRequest) locationError.value = e.message
+  }
+}
 async function sendLocation() {
-  if (!chosen.value) throw Error(t('请先选择模型'))
-  if (!navigator.geolocation) throw Error(t('设备不支持定位'))
-  const position = await new Promise((resolve,reject) =>
-    navigator.geolocation.getCurrentPosition(resolve, err => reject(Error(
-      err.code === 1 ? t('未获得定位权限，可在系统设置中允许') : t('未能获取位置，请确认定位已开启后重试')
-    )), {enableHighAccuracy:false,timeout:12000,maximumAge:60000}))
-  await startTurn(t('我的位置：') + position.coords.latitude.toFixed(4) + ', ' + position.coords.longitude.toFixed(4))
-  panel.value = ''
+  if (!locationCoordinates.value || active.value || !chosen.value) return
+  const request = locationRequest
+  await startTurn(t('我的位置：') + locationCoordinates.value)
+  if (request === locationRequest) panel.value = ''
 }
 async function capturePhoto(e) {
   const files = Array.from(e.target.files || [])
@@ -338,41 +368,104 @@ async function openPreviewInBrowser() {
   catch { error.value = t('无法打开浏览器'); preview.value = null }
 }
 const canSwipeHistory = computed(() => page.value === 'chat' && !panel.value && !preview.value &&
-  !mediaActions.value && !error.value && !approvals.value.length)
+  !mediaActions.value && !shared.value && !approvals.value.length)
 let edgeStart
 function beginHistorySwipe(event) {
   edgeStart = null
+  if (!canSwipeHistory.value || event.touches.length !== 1) return
   const touch = event.touches[0]
-  if (canSwipeHistory.value && event.touches.length === 1 && touch.clientX <= 48 &&
-      !event.target.closest('input, textarea, select, pre, table, audio, video')) {
-    edgeStart = { x: touch.clientX, y: touch.clientY }
+  const x = touch.clientX - event.currentTarget.getBoundingClientRect().left
+  if (x < 0 || x > 72 || event.target.closest('input, textarea, select, table, audio, video')) return
+  const code = event.target.closest('pre')
+  if (code && code.scrollWidth > code.clientWidth) return
+  edgeStart = { x: touch.clientX, y: touch.clientY, id: touch.identifier }
+}
+function updateHistorySwipe(event, touch) {
+  if (!edgeStart || !canSwipeHistory.value || !touch || touch.identifier !== edgeStart.id) return
+  const dx = touch.clientX - edgeStart.x
+  const dy = Math.abs(touch.clientY - edgeStart.y)
+  if (dx < -8 || (dy > 14 && dy > dx)) {
+    edgeStart = null
+  } else if (dx >= 12 && dx > dy * 1.35) {
+    // Claim a horizontal drag before WebView interprets it as a page pan.
+    if (event.cancelable) event.preventDefault()
+    if (dx >= 36) {
+      edgeStart = null
+      panel.value = 'history'
+    }
   }
 }
 function moveHistorySwipe(event) {
-  if (!edgeStart) return
-  const dx = event.touches[0].clientX - edgeStart.x
-  const dy = Math.abs(event.touches[0].clientY - edgeStart.y)
-  if (!canSwipeHistory.value || event.touches.length !== 1 || dx < -8 || (dy > 10 && dy > dx)) {
-    edgeStart = null
-  } else if (dx >= 52 && dx > dy * 2) {
-    if (event.cancelable) event.preventDefault()
-    edgeStart = null
-    panel.value = 'history'
-  }
+  if (event.touches.length !== 1) edgeStart = null
+  else updateHistorySwipe(event, event.touches[0])
+}
+function endHistorySwipe(event) {
+  if (!event.touches.length) updateHistorySwipe(event, event.changedTouches[0])
+  edgeStart = null
 }
 
-function androidBack() {
-  if (mediaActions.value) { mediaActions.value = null; return }
-  if (preview.value) { preview.value = null; return }
+function closeOverlay() {
+  if (mediaActions.value) { mediaActions.value = null; return true }
+  if (preview.value) { preview.value = null; return true }
   if (error.value) {
     error.value = ''
-    return
+    return true
   }
-  if (approvals.value.length) return
+  if (shared.value) {
+    if (!shareBusy.value) shared.value = null
+    return true
+  }
+  if (approvals.value.length) {
+    void answer(approvals.value[0], false)
+    return true
+  }
   if (panel.value) {
-    panel.value = panel.value === 'files' ? 'tools' : ''
+    panel.value = ['files', 'location'].includes(panel.value) ? 'tools' : ''
+    return true
+  }
+  return false
+}
+const dialogSelector = '[role="dialog"][aria-modal="true"]'
+const dialogOpeners = new WeakMap()
+let topDialog, clickedControl
+function rememberClickedControl(event) {
+  const control = event.target.closest?.('button, input, a[href], summary')
+  clickedControl = control
+  setTimeout(() => { if (clickedControl === control) clickedControl = null }, 0)
+}
+function focusable(dialog) {
+  return [...dialog.querySelectorAll('button, input, select, textarea, a[href], summary, iframe, [tabindex]')]
+    .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[hidden]'))
+}
+watch([panel, () => approvals.value[0]?.id, shared, preview, mediaActions], () => {
+  const previous = topDialog
+  topDialog = [...document.querySelectorAll(dialogSelector)].at(-1)
+  if (topDialog === previous) return
+  const opener = previous && dialogOpeners.get(previous)
+  if (!topDialog) {
+    if (opener?.isConnected) opener.focus()
     return
   }
+  if (!dialogOpeners.has(topDialog)) {
+    const focused = clickedControl?.isConnected ? clickedControl : document.activeElement
+    dialogOpeners.set(topDialog, previous && !previous.isConnected ? opener : focused)
+  }
+  if (opener && topDialog.contains(opener)) opener.focus()
+  else (topDialog.querySelector('.model-query') || focusable(topDialog)[0] || topDialog).focus()
+}, { flush: 'post' })
+function overlayKeys(event) {
+  if (event.key === 'Escape' && closeOverlay()) event.preventDefault()
+  if (event.key !== 'Tab' || !topDialog) return
+  const controls = focusable(topDialog)
+  const index = controls.indexOf(document.activeElement)
+  if (index < 0 || index === (event.shiftKey ? 0 : controls.length - 1)) {
+    event.preventDefault()
+    const target = controls.at(event.shiftKey ? -1 : 0) || topDialog
+    target.focus()
+  }
+}
+function androidBack() {
+  if (closeOverlay()) return
   if (settingsView.value) settingsView.value.back()
   else if (page.value === 'settings') navigate('chat')
   else if (page.value === 'chat') {
@@ -383,6 +476,8 @@ function androidBack() {
 
 let backListener
 onMounted(() => {
+  window.addEventListener('click', rememberClickedControl, true)
+  window.addEventListener('keydown', overlayKeys)
   if (/Android/i.test(navigator.userAgent)) {
     watch(canSwipeHistory, enabled => {
       invoke('plugin:device-permissions|historyedge', { enabled }).catch(console.error)
@@ -392,6 +487,8 @@ onMounted(() => {
   }
 })
 onUnmounted(() => {
+  window.removeEventListener('click', rememberClickedControl, true)
+  window.removeEventListener('keydown', overlayKeys)
   silence()
   backListener?.then(listener => listener.unregister()).catch(console.error)
 })
@@ -470,20 +567,18 @@ function saved(c, keyChanged) {
 }
 async function openFiles() {
   files.value = await invoke('workspace_files')
-  panel.value = 'files'
+  if (panel.value === 'tools') panel.value = 'files'
 }
 function bottom() {
   nextTick(() => {
     if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
   })
 }
-watch(
-  () => items.value.at(-1)?.text,
-  () => {
-    const el = scroller.value
-    if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 180) bottom()
-  },
-)
+// Check proximity before Vue renders a larger tool result or message.
+watch(visibleItems, () => {
+  const el = scroller.value
+  if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 180) bottom()
+})
 let paths
 async function action(fn) {
   if (busy.value) return
@@ -495,6 +590,21 @@ async function action(fn) {
     error.value = String(e.message || e)
   } finally {
     busy.value = false
+  }
+}
+const stopping = ref(null)
+watch(active, value => { if (!value) stopping.value = null }, { flush: 'sync' })
+async function stopTurn() {
+  if (!active.value || stopping.value) return
+  const request = Symbol()
+  stopping.value = request
+  try {
+    const result = await rpc('turn/interrupt', { sessionId: current.value, turnId: activeTurnId.value })
+    if (!result.interrupted && stopping.value === request) stopping.value = null
+  } catch (e) {
+    if (stopping.value !== request) return
+    stopping.value = null
+    error.value = String(e.message || e)
   }
 }
 async function refresh() {
@@ -735,17 +845,28 @@ async function openSource(link) {
   const data = message?.images?.[page - 1] || await sourcePage(current.value, match[1], page)
   preview.value = {type:'image',url:'data:image/png;base64,' + data, title:t('第 {n} 页',{n:match[2]})}
 }
+const answering = ref(false)
 async function answer(f, approved) {
-  await send({ id: f.id, result: { approved, scope: 'once' } })
-  approvals.value = approvals.value.filter((x) => x.id !== f.id)
+  if (answering.value) return
+  answering.value = true
+  try {
+    await send({ id: f.id, result: { approved, scope: 'once' } })
+    approvals.value = approvals.value.filter((x) => x.id !== f.id)
+  } catch (e) {
+    error.value = String(e.message || e)
+  } finally {
+    answering.value = false
+  }
 }
 </script>
 <template>
   <div class="shell" @touchstart.passive="beginHistorySwipe" @touchmove="moveHistorySwipe"
-    @touchend="edgeStart = null" @touchcancel="edgeStart = null">
+    @touchend="endHistorySwipe" @touchcancel="edgeStart = null">
     <ToolSettings
       ref="settingsView"
-      v-if="page === 'network'"
+      v-if="page === 'search' || page === 'mcp'"
+      :key="page"
+      :kind="page"
       :engines="engines"
       :servers="remoteServers"
       @engines="engines = $event"
@@ -811,10 +932,16 @@ async function answer(f, approved) {
         </section>
         <section>
           <h2>{{ t('工具与连接') }}</h2>
-          <button class="row group wide" @click="navigate('network')">
-            {{ t('联网搜索与 MCP') }}
-            <small>{{ searchEnabled ? t('搜索已启用 · ') : '' }}{{ t('{count} 个服务', {count:remoteServers.filter(s => s.enabled).length}) }} ›</small>
-          </button>
+          <div class="tool-settings-links">
+            <button class="row group wide" @click="navigate('search')">
+              {{ t('联网搜索') }}
+              <small>{{ t(searchEnabled ? '已启用' : '已停用') }} ›</small>
+            </button>
+            <button class="row group wide" @click="navigate('mcp')">
+              {{ t('远程 MCP') }}
+              <small>{{ t('{count} 个服务', {count:remoteServers.filter(s => s.enabled).length}) }} ›</small>
+            </button>
+          </div>
         </section>
         <section>
           <h2>{{ t('本机 Agent') }}</h2>
@@ -884,7 +1011,7 @@ async function answer(f, approved) {
             @click="action(() => openSource(source.link))">{{ source.label }}</button>
           <GeneratedMedia v-for="path in media" :name="path" :key="path" @preview="preview=$event" @actions="mediaActions=$event"/>
         </article>
-        <RecoveryCard v-for="r in pending" :key="r.requestId || r.turnId" :record="r" :items="items" :disabled="busy || active"
+        <RecoveryCard v-for="r in pending" :key="r.requestId || r.turnId" :record="r" :items="items" :disabled="busy" :running="active"
           @continue="action(() => recover(r,true))" @dismiss="action(() => recover(r,false))" />
       </section>
       <footer>
@@ -913,11 +1040,10 @@ async function answer(f, approved) {
             <button
               v-if="active"
               class="composer-stop"
-              @click="
-                action(() => rpc('turn/interrupt', { sessionId: current }))
-              "
+              :disabled="!!stopping"
+              @click="stopTurn"
             >
-              {{ t('停止') }}</button
+              {{ stopping ? t('正在停止…') : t('停止') }}</button
             ><button
               v-else
               class="composer-send"
@@ -933,8 +1059,8 @@ async function answer(f, approved) {
         </div>
       </footer></template
     >
-    <div v-if="panel === 'history'" class="veil sidebar-veil" @click.self="panel = ''" @keydown.esc="panel = ''">
-      <aside id="mobile-sidebar" class="mobile-sidebar" role="dialog" aria-modal="true" :aria-label="t('会话导航')">
+    <div v-if="panel === 'history'" class="veil sidebar-veil" @click.self="panel = ''">
+      <aside id="mobile-sidebar" class="mobile-sidebar" role="dialog" aria-modal="true" tabindex="-1" :aria-label="t('会话导航')">
         <div class="sidebar-heading"><strong>AIClaw</strong><button class="nav-icon" :aria-label="t('关闭侧栏')" @click="panel = ''">×</button></div>
         <button class="sidebar-settings" :aria-label="t('设置')" @click="navigate('settings')">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m6 0h8M3 17h9m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>{{ t('设置') }}
@@ -944,7 +1070,7 @@ async function answer(f, approved) {
       </aside>
     </div>
     <div v-else-if="panel" class="veil" @click.self="panel = ''">
-      <aside class="sheet" role="dialog" aria-modal="true" aria-labelledby="picker-title" :class="{ 'model-picker': panel === 'models' }">
+      <aside :key="panel" class="sheet" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="picker-title" :class="{ 'model-picker': panel === 'models' }">
         <div class="row">
           <h2 id="picker-title">
             {{
@@ -952,6 +1078,7 @@ async function answer(f, approved) {
                 tools: t('附件与文件'),
                 files: t('工作区文件'),
                 models: t('切换模型'),
+                location: t('位置预览'),
               }[panel]
             }}
           </h2>
@@ -996,10 +1123,18 @@ async function answer(f, approved) {
             <span><b>{{ t('工作区文件') }}</b><small>{{ t('查看文件或另存到设备') }}</small></span>
             <i aria-hidden="true"></i>
           </button>
-          <button class="file-action" :disabled="busy || active" @click="action(sendLocation)">
+          <button class="file-action" :disabled="busy || active || !chosen" @click="previewLocation">
             <span class="file-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/></svg></span><span><b>{{ t('发送位置') }}</b><small>{{ t('将当前位置单独发送到对话') }}</small></span><i aria-hidden="true"></i>
           </button>
         </div>
+        <template v-if="panel === 'location'">
+          <p v-if="locationError" role="alert">{{ locationError }}</p>
+          <p v-else-if="locationCoordinates">{{ t('我的位置：') }}{{ locationCoordinates }}</p>
+          <p v-else role="status">{{ t('正在获取位置…') }}</p>
+          <button v-if="locationError" @click="previewLocation">{{ t('重试') }}</button>
+          <button v-if="locationCoordinates" class="solid" :disabled="busy || active || !chosen" @click="action(sendLocation)">{{ t('确认发送位置') }}</button>
+          <button @click="panel = 'tools'">{{ t('取消') }}</button>
+        </template>
         <template v-if="panel === 'files'">
           <p v-if="!files.length" class="file-empty">{{ t('工作区暂无文件') }}</p>
           <div class="workspace-file" v-for="f in files" :key="f">
@@ -1010,13 +1145,14 @@ async function answer(f, approved) {
       </aside>
     </div>
     <div v-if="approvals.length" class="veil">
-      <aside class="sheet">
-        <b>{{ approvals[0].params.title }}</b>
+      <aside class="sheet" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="approval-title">
+        <b id="approval-title">{{ approvals[0].params.title }}</b>
         <pre>{{ approvals[0].params.detail }}</pre>
-        <button @click="action(() => answer(approvals[0], false))">{{ t('拒绝') }}</button
+        <button :disabled="answering" @click="answer(approvals[0], false)">{{ t('拒绝') }}</button
         ><button
           class="solid"
-          @click="action(() => answer(approvals[0], true))"
+          :disabled="answering"
+          @click="answer(approvals[0], true)"
         >
           {{ t('允许一次') }}
         </button>
@@ -1026,17 +1162,17 @@ async function answer(f, approved) {
       {{ t(error) }} <button @click="error = ''">{{ t('关闭') }}</button>
     </div>
   </div>
-  <div v-if="shared" class="veil" @keydown.esc.prevent>
-    <aside class="sheet" role="dialog" aria-modal="true" :aria-label="t('将分享添加到草稿')">
+  <div v-if="shared" class="veil">
+    <aside class="sheet" role="dialog" aria-modal="true" tabindex="-1" :aria-label="t('将分享添加到草稿')">
       <h2>{{ t('将分享添加到草稿') }}</h2>
       <p>{{ [shared.text, ...shared.files.map(f => f.name)].filter(Boolean).join(' · ').slice(0,180) }}</p>
-      <button class="row wide" :disabled="busy || active" @click="action(() => acceptShare(''))">{{ t('＋ 新对话') }}</button>
-      <button v-for="s in sessions.filter(s => !s.archivedAt && !s.parentId)" :key="s.id" class="row wide" :disabled="busy || active" @click="action(() => acceptShare(s.id))">{{ s.title || t('未命名会话') }}</button>
-      <button :disabled="busy" @click="action(discardShare)">{{ t('忽略') }}</button>
+      <button class="row wide" :disabled="busy || active || shareBusy" @click="action(() => handleShare(() => acceptShare('')))">{{ t('＋ 新对话') }}</button>
+      <button v-for="s in sessions.filter(s => !s.archivedAt && !s.parentId)" :key="s.id" class="row wide" :disabled="busy || active || shareBusy" @click="action(() => handleShare(() => acceptShare(s.id)))">{{ s.title || t('未命名会话') }}</button>
+      <button :disabled="shareBusy" @click="handleShare(discardShare)">{{ t('忽略') }}</button>
     </aside>
   </div>
   <div v-if="preview" class="preview-backdrop" @click.self="preview = null">
-    <section class="chat-preview" role="dialog" aria-modal="true" :aria-label="preview.type === 'web' ? t('网页预览') : t('图片预览')" @keydown.esc="preview = null">
+    <section class="chat-preview" role="dialog" aria-modal="true" tabindex="-1" :aria-label="preview.type === 'web' ? t('网页预览') : t('图片预览')">
       <header><strong>{{ preview.title || (preview.type === 'web' ? t('网页预览') : t('图片预览')) }}</strong><button autofocus @click="preview = null">{{ t('关闭') }}</button></header>
       <iframe v-if="preview.type === 'web'" :src="preview.url" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" :title="t('网页预览')"></iframe>
       <MediaImage v-else-if="preview.name" :url="preview.url" :alt="t('图片预览')" @actions="mediaActions=preview" />
@@ -1044,8 +1180,8 @@ async function answer(f, approved) {
       <button v-if="/^https?:/.test(preview.url)" @click="openPreviewInBrowser">{{ t('在浏览器中打开') }}</button>
     </section>
   </div>
-  <div v-if="mediaActions" class="veil media-actions" @click.self="mediaActions=null" @keydown.esc="mediaActions=null">
-    <aside class="sheet" role="dialog" aria-modal="true" :aria-label="t('媒体操作')">
+  <div v-if="mediaActions" class="veil media-actions" @click.self="mediaActions=null">
+    <aside class="sheet" role="dialog" aria-modal="true" tabindex="-1" :aria-label="t('媒体操作')">
       <button class="row wide" @click="action(() => exportMedia())">{{ t('另存为') }}</button>
       <button v-if="canShare" class="row wide" @click="action(() => exportMedia(true))">{{ t('分享') }}</button>
       <button class="row wide" @click="mediaActions=null">{{ t('取消') }}</button>

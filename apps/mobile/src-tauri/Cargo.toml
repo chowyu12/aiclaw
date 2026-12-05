@@ -1,6 +1,6 @@
 [package]
 name = "aiclaw-mobile"
-version = "3.15.11"
+version = "3.15.12"
 edition = "2021"
 
 [lib]

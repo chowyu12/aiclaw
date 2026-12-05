@@ -18,6 +18,7 @@ func (s *Server) handleWork(ctx context.Context, f frame) {
 		SessionID    string                `json:"sessionId"`
 		ItemID       string                `json:"itemId"`
 		RequestID    string                `json:"requestId"`
+		TurnID       string                `json:"turnId"`
 		Text         *string               `json:"text"`
 		ExpectedText *string               `json:"expectedText"`
 		Action       string                `json:"action"`
@@ -169,19 +170,15 @@ func (s *Server) handleWork(ctx context.Context, f frame) {
 				break
 			}
 		}
-		if session.Busy() {
+		if p.Action != "dismiss" && session.Busy() {
 			err = i18n.E("请等待当前轮次结束")
 			break
 		}
 		if p.Action == "dismiss" && p.RequestID == "" {
-			var execution store.Execution
-			err = s.db.State(ctx, p.SessionID, "execution", &execution)
-			if err == nil && execution.State != "uncertain" {
+			var reviewed bool
+			reviewed, err = s.db.ReviewExecution(ctx, p.SessionID, p.TurnID)
+			if err == nil && !reviewed && p.TurnID == "" {
 				err = i18n.E("这次执行已无需恢复处理")
-			}
-			if err == nil {
-				execution.State = "reviewed"
-				err = s.db.PutState(ctx, p.SessionID, "execution", execution)
 			}
 			result = map[string]any{"dismissed": err == nil}
 			break
@@ -196,13 +193,10 @@ func (s *Server) handleWork(ctx context.Context, f frame) {
 			err = s.db.ResolveSubmission(ctx, p.SessionID, p.RequestID)
 			if err == nil {
 				session.RemovePending(p.RequestID)
-				pending, _ := s.db.PendingSubmissions(ctx, p.SessionID)
-				if len(pending) == 0 {
-					var execution store.Execution
-					if s.db.State(ctx, p.SessionID, "execution", &execution) == nil && execution.State == "uncertain" {
-						execution.State = "reviewed"
-						err = s.db.PutState(ctx, p.SessionID, "execution", execution)
-					}
+				var pending []store.Submission
+				pending, err = s.db.PendingSubmissions(ctx, p.SessionID)
+				if err == nil && len(pending) == 0 && record.TurnID != "" {
+					_, err = s.db.ReviewExecution(ctx, p.SessionID, record.TurnID)
 				}
 			}
 			result = map[string]any{"dismissed": err == nil}

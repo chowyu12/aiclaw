@@ -93,7 +93,12 @@ window.URL.revokeObjectURL=()=>{}
 window.Image=class { naturalWidth=1; naturalHeight=1; async decode(){} }
 window.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){}})
 window.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,'+pixel
-Object.defineProperty(window.navigator,'geolocation',{value:{getCurrentPosition(success, failure){locations++;if (locations===1) return failure({code:1});success({coords:{latitude:31.2,longitude:121.5}})}}})
+let finishLocation
+Object.defineProperty(window.navigator,'geolocation',{value:{getCurrentPosition(success, failure){
+  locations++
+  if (locations===1) return failure({code:1})
+  finishLocation = () => success({coords:{latitude:31.2,longitude:121.5}})
+}}})
 const openedLinks = []
 const spoken = []
 let finishSpeech
@@ -101,6 +106,10 @@ let minimizeCalls = 0
 let nativeTag = ''
 let openedRelease = false
 let pressBack, receive, sessionId
+let interruptedFixture
+let inboxFixture, finishListing
+let finishCatalog, delayCatalog = false, catalogPulls = 0, stoppedTurn
+const approvalResponses = []
 const exports = [], mediaLoads = []
 const callbacks = []
 let testId = 1000000
@@ -141,7 +150,8 @@ window.__TAURI_INTERNALS__ = {
     if(command==='latest_release_tag'){ if(nativeTag)return nativeTag; throw Error('发布页连接失败') }
     if(command==='open_release_page'){assert.equal(args.tag,'v999.0.0');assert.equal(args.backup,false);openedRelease=true;return}
     if(command==='plugin:device-permissions|dictate'){dictations++;return {text:'语音草稿'}}
-    if(command==='plugin:device-permissions|inbox') return {}
+    if(command==='plugin:device-permissions|inbox') return {manifest:inboxFixture && JSON.stringify(inboxFixture)}
+    if(command==='plugin:device-permissions|ackshare') { inboxFixture = null; return }
     if(command==='generated_media') {
       mediaLoads.push(args.name)
       return 'data:image/png;base64,' + pixel
@@ -152,7 +162,10 @@ window.__TAURI_INTERNALS__ = {
       return new Promise(resolve => { finishSpeech = resolve })
     }
     if(command==='plugin:device-permissions|silence'){ finishSpeech?.(); finishSpeech=null; return }
-    if(command==='workspace_files') return ['notes.md']
+    if(command==='workspace_files') {
+      if (finishListing === false) return new Promise(resolve => { finishListing = resolve })
+      return ['notes.md']
+    }
     if(command==='import_file'){
       assert.equal(args.name,'notes.md')
       assert.equal(Buffer.from(args.encoded,'base64').toString(),'hello')
@@ -161,11 +174,45 @@ window.__TAURI_INTERNALS__ = {
     if(command==='kernel_start') return workspace
     if(command==='kernel_send') {
       const frame=JSON.parse(args.frame)
+      if (frame.method === 'turn/interrupt') {
+        stoppedTurn = frame.params.turnId
+        receive({payload:JSON.stringify({id:frame.id,result:{interrupted:true}})})
+        return
+      }
+      if (frame.method === 'mobile/mcp/catalog') {
+        const {source,query,id} = frame.params
+        const entries = source === 'registry'
+          ? [{id:'dev.fixture/docs',title:'Registry Fixture',url:'https://registry.fixture.test/mcp'}]
+          : [{id:'demo/public',title:'ModelScope Fixture'}]
+        const result = id ? { ...entries[0], url:'https://modelscope.fixture.test/mcp' }
+          : {entries:query && !entries[0].title.toLowerCase().includes(query.toLowerCase()) ? [] : entries}
+        receive({payload:JSON.stringify({id:frame.id,result})})
+        return
+      }
+      if (String(frame.id).startsWith('approval-fixture-') && !frame.method) {
+        approvalResponses.push(frame.result)
+        return
+      }
       if(frame.method==='session/history') sessionId = frame.params.sessionId
-      if(frame.method==='provider/discover'){
+      if (interruptedFixture && frame.method === 'session/work') {
+        receive({payload:JSON.stringify({id:frame.id,result:{pending:[interruptedFixture]}})})
+        return
+      }
+      if (interruptedFixture && frame.method === 'session/recover') {
+        assert.equal(frame.params.action, 'dismiss')
+        assert.equal(frame.params.requestId, interruptedFixture.requestId)
+        interruptedFixture = null
+        receive({payload:JSON.stringify({id:frame.id,result:{dismissed:true}})})
+        return
+      }
+      if(frame.method==='provider/models' && delayCatalog){
+        delayCatalog = false
+        finishCatalog = () => receive({payload:JSON.stringify({id:frame.id,result:{models:[]}})})
+      } else if(frame.method==='provider/discover'){
         assert.equal(frame.params.apiKey,'mobile-test')
         assert.equal(frame.params.baseUrl,'https://example.test/v1')
-        receive({payload:JSON.stringify({id:frame.id,result:{models:['fixture-model','second-model@65536','legacy-vl#vision'], capabilities:{'fixture-model':{vision:'supported',contextWindow:32768}}}})})
+        const models = catalogPulls++ ? ['fixture-model'] : ['fixture-model','second-model@65536','legacy-vl#vision']
+        receive({payload:JSON.stringify({id:frame.id,result:{models, capabilities:{'fixture-model':{vision:'supported',contextWindow:32768}}}})})
       } else if(frame.method==='provider/autoMark'){
         autoMarkCalls++
         if (failCatalog) {
@@ -227,6 +274,13 @@ try {
   assert.equal(secondRow().querySelectorAll('input').length,1)
   assert.ok(!secondRow().querySelector('button'))
   assert.ok(modelRow('fixture-model').textContent.includes('图片理解'))
+  input(doc.querySelector('details input'),'manual-fixture')
+  button('添加到列表').click()
+  button('连接并拉取模型').click()
+  await until(()=>modelRow('manual-fixture')?.textContent.includes('本次未发现'))
+  assert.ok(modelRow('manual-fixture').querySelector('input').checked)
+  assert.ok(secondRow().querySelector('input').checked)
+  modelRow('manual-fixture').querySelector('input').click()
   doc.querySelector('form').dispatchEvent(new window.Event('submit',{cancelable:true}))
   await until(()=>doc.querySelector('[aria-label="新对话默认模型"]'))
   const languagePicker = () => doc.querySelector('select[aria-label="界面语言"], select[aria-label="App language"]')
@@ -240,6 +294,14 @@ try {
   assert.ok(doc.body.textContent.includes('Model providers'))
   assert.ok(doc.body.textContent.includes('Fixture channel'))
   const settingsRow = prefix => [...doc.querySelectorAll('button')].find(b=>b.textContent.trim().startsWith(prefix))
+  settingsRow('Fixture channel').click()
+  await until(()=>secondRow())
+  delayCatalog = true
+  button('Connect and fetch models').click()
+  await until(()=>finishCatalog)
+  pressBack()
+  await until(languagePicker)
+  finishCatalog()
   settingsRow('Fixture channel').click()
   await until(()=>secondRow())
   assert.equal(autoMarkCalls,1)
@@ -259,8 +321,9 @@ try {
   failCatalog = false
   button('Detect capabilities').click()
   await until(()=> autoMarkCalls === 3 && !settingsRow('Fixture channel').disabled)
-  settingsRow('Web search and MCP').click()
-  await until(()=>doc.querySelector('.tool-header')?.textContent.includes('Online tools'))
+  settingsRow('Web search').click()
+  await until(()=>doc.querySelector('.tool-header')?.textContent.includes('Web search'))
+  assert.ok(!button('MCP marketplace'))
   pressBack()
   await until(languagePicker)
   settingsRow('Multimodal').click()
@@ -293,6 +356,38 @@ try {
   await until(()=>doc.querySelector('.composer-attachment')?.textContent.includes('notes.md'))
   doc.querySelector('.composer-attachment').click()
   assert.equal(dictations+locations,0,'startup and file picking must not request voice or location')
+  doc.querySelector('[aria-label="附件与文件"]').click()
+  await until(()=>doc.querySelector('.file-actions button'))
+  finishListing = false
+  doc.querySelector('.file-actions button').click()
+  await until(()=>typeof finishListing === 'function')
+  receive({payload:JSON.stringify({id:'approval-fixture-busy',method:'approval/request',params:{title:'Fixture approval'}})})
+  await until(()=>button('拒绝'))
+  button('拒绝').click()
+  await until(()=>!button('拒绝'))
+  assert.equal(approvalResponses.at(-1).approved,false)
+  pressBack()
+  await until(()=>!doc.querySelector('.file-actions'))
+  finishListing(['notes.md'])
+  await delay(0)
+  assert.equal(doc.querySelector('.workspace-file'),null,'closed files panel stays closed after the request finishes')
+  receive({payload:JSON.stringify({id:'approval-fixture-back',method:'approval/request',params:{title:'Fixture approval'}})})
+  await until(()=>button('拒绝'))
+  pressBack()
+  await until(()=>!button('拒绝'))
+  assert.deepEqual(approvalResponses.map(response=>response.approved),[false,false])
+  inboxFixture = {id:'fixture-inbox',text:'Shared fixture',files:[]}
+  window.dispatchEvent(new window.Event('focus'))
+  await until(()=>doc.querySelector('[aria-label="将分享添加到草稿"]'))
+  const minimizedBeforeShare = minimizeCalls
+  pressBack()
+  await until(()=>!doc.querySelector('[aria-label="将分享添加到草稿"]'))
+  assert.equal(minimizeCalls,minimizedBeforeShare)
+  assert.ok(inboxFixture)
+  window.dispatchEvent(new window.Event('focus'))
+  await until(()=>button('忽略'))
+  button('忽略').click()
+  await until(()=>!inboxFixture && !doc.querySelector('[aria-label="将分享添加到草稿"]'))
   async function openTools(){
     doc.querySelector('[aria-label="附件与文件"]').click()
     await until(()=>doc.querySelector('input[capture]'))
@@ -303,12 +398,25 @@ try {
   await until(()=>doc.querySelector('textarea').value.includes('语音草稿'))
   assert.equal(locations,0)
   await openTools()
-  const locationButton = [...doc.querySelectorAll('.file-action')].find(el=>el.textContent.includes('发送位置'))
-  locationButton.click()
+  const locationButton = () => [...doc.querySelectorAll('.file-action')].find(el=>el.textContent.includes('发送位置'))
+  locationButton().click()
   await until(()=>doc.body.textContent.includes('未获得定位权限'))
   assert.ok(!doc.querySelector('.message-markdown'))
   pressBack()
-  locationButton.click()
+  await until(locationButton)
+  locationButton().click()
+  await until(()=>finishLocation)
+  pressBack()
+  finishLocation()
+  await until(locationButton)
+  assert.ok(!button('确认发送位置') && !doc.querySelector('.message-markdown'))
+  finishLocation = null
+  locationButton().click()
+  await until(()=>finishLocation)
+  finishLocation()
+  await until(()=>button('确认发送位置'))
+  assert.ok(!doc.querySelector('.message-markdown'))
+  button('确认发送位置').click()
   await until(()=>doc.querySelector('section').textContent.includes('我的位置：31.2000, 121.5000') && doc.querySelector('.message-markdown') && !button('停止'))
   assert.equal(doc.querySelector('textarea').value,'语音草稿')
   await openTools()
@@ -353,11 +461,19 @@ try {
   await until(()=>results().length===1)
   results()[0].click()
   await until(()=>button('fixture-model'))
-  button('fixture-model').click()
+  const modelOpener = button('fixture-model')
+  modelOpener.focus()
+  modelOpener.click()
   await until(()=>searchBox()?.value==='' && results().length===3)
   assert.equal(results()[0].getAttribute('aria-pressed'),'true')
+  assert.equal(doc.activeElement,searchBox())
+  const dialogControls = [...searchBox().closest('[role="dialog"]').querySelectorAll('button')]
+  dialogControls.at(-1).focus()
+  window.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Tab',cancelable:true}))
+  assert.equal(doc.activeElement,dialogControls[0])
   pressBack()
   await until(()=>!searchBox())
+  assert.equal(doc.activeElement,modelOpener)
   assert.equal(minimizeCalls,0,'closing panels should stay in the app')
   input(doc.querySelector('textarea'),'未发送的草稿')
   pressBack()
@@ -365,14 +481,24 @@ try {
   assert.equal(doc.querySelector('textarea').value,'未发送的草稿')
   function touch(type, x, y) {
     const event = new window.Event(type, {bubbles:true, cancelable:true})
-    Object.defineProperty(event, 'touches', {value:[{clientX:x, clientY:y}]})
+    const point = {clientX:x, clientY:y, identifier:1}
+    Object.defineProperties(event, {
+      touches:{value:type==='touchend' ? [] : [point]},
+      changedTouches:{value:[point]},
+    })
     doc.querySelector('.thread').dispatchEvent(event)
+    return event.defaultPrevented
   }
   touch('touchstart', 12, 200)
-  touch('touchmove', 18, 270)
+  assert.equal(touch('touchmove', 18, 270),false)
+  touch('touchend', 100, 271)
   assert.equal(doc.querySelector('.mobile-sidebar'), null)
-  touch('touchstart', 12, 200)
-  touch('touchmove', 90, 205)
+  touch('touchstart', 140, 230)
+  touch('touchend', 225, 232)
+  assert.equal(doc.querySelector('.mobile-sidebar'), null)
+  touch('touchstart', 62, 200)
+  assert.equal(touch('touchmove', 78, 203),true)
+  touch('touchend', 102, 218)
   await until(()=>button('＋ 新对话'))
   pressBack()
   await until(()=>!button('＋ 新对话'))
@@ -382,7 +508,7 @@ try {
   doc.querySelector('[aria-label="会话历史"]').click()
   await until(()=>doc.querySelector('.mobile-sidebar [aria-label="设置"]'))
   doc.querySelector('.mobile-sidebar [aria-label="设置"]').click()
-  await until(()=>[...doc.querySelectorAll('button')].some(b=>b.textContent.includes('联网搜索与 MCP')))
+  await until(()=>settingsRow('联网搜索') && settingsRow('远程 MCP'))
   const currentVersion=JSON.parse(await readFile('apps/mobile/package.json','utf8')).version
   let updateTag='v'+currentVersion
   window.fetch=async url=>{
@@ -401,7 +527,7 @@ try {
   await until(()=>doc.body.textContent.includes('发现新版本 v999.0.0'))
   button('前往下载').click()
   await until(()=>openedRelease)
-  ;[...doc.querySelectorAll('button')].find(b=>b.textContent.includes('联网搜索与 MCP')).click()
+  settingsRow('联网搜索').click()
   const byLabel = name => doc.querySelector('[aria-label="'+name+'"]')
   for (const [name, key] of [['主搜索','search-secret'],['备用搜索','backup-secret']]) {
     await until(()=>byLabel('添加联网搜索'))
@@ -415,6 +541,47 @@ try {
   byLabel('测试 备用搜索').click()
   await until(()=>byLabel('测试 备用搜索').closest('.tool-row').textContent.includes('试搜成功'))
   assert.ok(!byLabel('测试 主搜索').closest('.tool-row').textContent.includes('试搜成功'))
+  assert.ok(!button('MCP 市场') && !byLabel('添加远程 MCP'))
+  pressBack()
+  await until(()=>settingsRow('远程 MCP'))
+  settingsRow('远程 MCP').click()
+  await until(()=>button('MCP 市场'))
+  assert.ok(!byLabel('添加联网搜索') && !byLabel('测试 主搜索'))
+  button('MCP 市场').click()
+  await until(()=>byLabel('搜索 MCP 服务'))
+  const marketEntry = title => [...doc.querySelectorAll('.market-entry')].find(el=>el.querySelector('b').textContent===title)
+  assert.ok(marketEntry('Microsoft Learn') && marketEntry('DeepWiki'))
+  marketEntry('Microsoft Learn').click()
+  await until(()=>button('测试连接'))
+  assert.ok(!button('启用'))
+  button('测试连接').click()
+  await until(()=>button('启用') && doc.querySelector('.market-tools li'))
+  button('启用').click()
+  await until(()=>button('停用'))
+  const installed = () => JSON.parse(window.localStorage.getItem('mobile-mcp') || '[]')
+  assert.ok(installed().find(s=>s.name==='microsoft-learn')?.enabled)
+  button('停用').click()
+  await until(()=>installed().find(s=>s.name==='microsoft-learn')?.enabled===false)
+  pressBack()
+  await until(()=>byLabel('搜索 MCP 服务'))
+  input(byLabel('搜索 MCP 服务'),'No fixture match')
+  button('MCP 官方 Registry').click()
+  await until(()=>doc.querySelector('.market-list [role=status]')?.textContent.includes('没有匹配'))
+  input(byLabel('搜索 MCP 服务'),'Registry')
+  await until(()=>marketEntry('Registry Fixture'))
+  marketEntry('Registry Fixture').click()
+  await until(()=>button('测试连接'))
+  pressBack()
+  await until(()=>byLabel('搜索 MCP 服务'))
+  button('魔搭 MCP 广场').click()
+  input(byLabel('搜索 MCP 服务'),'ModelScope')
+  await until(()=>marketEntry('ModelScope Fixture'))
+  marketEntry('ModelScope Fixture').click()
+  await until(()=>button('测试连接') && doc.querySelector('.market-address')?.textContent.includes('modelscope.fixture.test'))
+  pressBack()
+  await until(()=>byLabel('搜索 MCP 服务'))
+  pressBack()
+  await until(()=>byLabel('添加远程 MCP'))
   for(const name of ['docs','manual']){
     byLabel('添加远程 MCP').click()
     await until(()=>doc.querySelector('input[type=url]'))
@@ -592,10 +759,39 @@ try {
   turnId = 'failed-turn'
   emit('turn/started',{turnId})
   deliver({kind:'toolCall', id:'script', toolName:'exec'})
+  await until(()=>[...doc.querySelectorAll('.tool-activity')].at(-1)?.open)
+  const thread = doc.querySelector('.thread')
+  Object.defineProperties(thread, {
+    clientHeight: {value:400, configurable:true},
+    scrollHeight: {get:()=>thread.textContent.includes('scroll fixture') ? 2600 : 1000, configurable:true},
+  })
+  thread.scrollTop = 600
+  emit('item/completed',{turnId,item:{kind:'toolCall', id:'script', toolName:'exec', toolResult:'scroll fixture\n'.repeat(100)}})
+  await until(()=>thread.scrollTop === 2600)
+  thread.scrollTop = 120
   deliver({kind:'toolCall', id:'lookup', parentId:'script', toolName:'web_search', toolFailed:true, toolResult:'offline'})
   await until(()=>[...doc.querySelectorAll('.tool-activity summary')].some(node=>node.textContent.includes('搜索网页') && node.textContent.includes('未完成')))
   const failedStep = [...doc.querySelectorAll('.tool-activity')].at(-1)
   assert.ok(failedStep.open)
+  assert.equal(thread.scrollTop,120,'tool output preserves the position when reading earlier messages')
+  interruptedFixture = {requestId:'previous-input',turnId:'previous-turn',state:'uncertain'}
+  emit('session/queueUpdated',{})
+  await until(()=>button('忽略'))
+  assert.equal(button('编写后续指令').disabled,true)
+  assert.equal(button('忽略').disabled,false)
+  button('忽略').click()
+  await until(()=>!doc.querySelector('.recovery-card'))
+  assert.ok(button('停止'), 'dismissing an earlier card leaves the current turn running')
+  await openTools()
+  finishListing = false
+  doc.querySelector('.file-actions button').click()
+  await until(()=>typeof finishListing === 'function')
+  pressBack()
+  await until(()=>!doc.querySelector('.file-actions'))
+  button('停止').click()
+  await until(()=>button('正在停止…')?.disabled)
+  assert.equal(stoppedTurn,turnId)
+  finishListing(['notes.md'])
   emit('turn/completed',{turnId,error:'fixture stopped'})
   await until(()=>!failedStep.open)
   console.log('Mobile UI passed conversation, model selection, voice, sidebar navigation and generated media checks')

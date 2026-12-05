@@ -15,7 +15,35 @@ for _ in {1..60}; do
   if adb shell "run-as com.aiclaw.mobile sh -c 'test -s private/sessions.db && test -s private/aiclaw.db'"; then
     # Exercise the scratch root created by the native host with the app's UID.
     adb shell "run-as com.aiclaw.mobile sh -c 'cd \"\$(find cache -type d -name sessions)\" && mkdir aiclaw-smoke && rmdir aiclaw-smoke'"
-    # Android dispatches both the edge gesture and KEYCODE_BACK to the back handler.
+    # Swipe inside the app's left touch region, beyond the system Back inset.
+    density=$(adb shell wm density | awk '/density:/ { value=$NF } END { print value+0 }')
+    height=$(adb shell wm size | tr -d '\r' | awk '/size:/ { split($NF, size, "x") } END { print size[2]+0 }')
+    test "$density" -gt 0 && test "$height" -gt 0
+    x=$((56 * density / 160))
+    y=$((height / 4))
+    dump_window() {
+      adb shell uiautomator dump /sdcard/aiclaw-smoke.xml >/dev/null &&
+        adb shell cat /sdcard/aiclaw-smoke.xml
+    }
+    sidebar_open() {
+      local xml
+      xml=$(dump_window) || return 1
+      [[ "$xml" =~ Close\ sidebar|关闭侧栏 ]] && [[ "$xml" =~ New\ chat|新对话 ]]
+    }
+    for _ in {1..3}; do
+      adb shell input swipe "$x" "$y" "$((x + 100 * density / 160))" "$((y + 16 * density / 160))" 250
+      if sidebar_open; then break; fi
+    done
+    sidebar_open
+    adb shell input keyevent KEYCODE_BACK
+    for _ in {1..10}; do
+      xml=$(dump_window) || continue
+      if [[ ! "$xml" =~ Close\ sidebar|关闭侧栏 ]]; then break; fi
+    done
+    [[ -n "$xml" && ! "$xml" =~ Close\ sidebar|关闭侧栏 ]]
+    echo "Android swipe opened the chat sidebar and Back dismissed it"
+
+    # At the root chat page, Back should background the app.
     home=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tail -1 | tr -d '\r')
     home_package=${home%%/*}
     test "$home" != "$home_package"

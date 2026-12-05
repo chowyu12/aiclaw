@@ -205,6 +205,42 @@ func TestConcurrentRecoveryClaimsQueuedInputExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestDismissRecoveryDuringAnotherTurn(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	model := &scriptedModel{root: func(int, wireRequest) string {
+		close(started)
+		<-finish
+		return sseText("finished")
+	}}
+	s, root := collabServer(t, model)
+	ctx := context.Background()
+	if err := s.db.AcceptSubmission(ctx, root.ID, store.Submission{RequestID: "old-input", TurnID: "old-turn", Payload: json.RawMessage(`{"text":"old input"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.SetSubmission(ctx, root.ID, "old-input", "old-turn", "uncertain"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		root.RunTurn(ctx, "new-turn", "new input", nil, nil, &emitter{server: s})
+	}()
+	defer func() { close(finish); <-done }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("new turn did not reach the model")
+	}
+	result := workCall(t, s, "session/recover", map[string]string{"sessionId": root.ID, "requestId": "old-input", "action": "dismiss"})
+	if result.Error != nil {
+		t.Fatalf("dismiss failed: %+v", result.Error)
+	}
+	var execution store.Execution
+	if err := s.db.State(ctx, root.ID, "execution", &execution); err != nil || execution.TurnID != "new-turn" || execution.State != "running" {
+		t.Fatalf("execution=%+v err=%v", execution, err)
+	}
+}
+
 func TestGoalResumeRequiresAllRecoveryNoticesToBeReviewed(t *testing.T) {
 	model := &scriptedModel{root: func(int, wireRequest) string { return sseText("unexpected") }, child: func(wireRequest) string { return sseText("child") }}
 	s, root := collabServer(t, model)
