@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +17,17 @@ import (
 )
 
 func TestMobileSecureMCPConnection(t *testing.T) {
+	const isolated = "AICLAW_TEST_SECURE_MCP_CHILD"
+	if os.Getenv(isolated) != "1" {
+		// A process-wide transport with the fixture CA must not race with the
+		// MCP pool or with background HTTP work from other tests.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestMobileSecureMCPConnection$")
+		cmd.Env = append(os.Environ(), isolated+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated MCP test: %v\n%s", err, output)
+		}
+		return
+	}
 	const token = "fixture-bearer-secret"
 	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+token || r.URL.Query().Get("private") != "fixture-endpoint-secret" {
@@ -40,9 +53,7 @@ func TestMobileSecureMCPConnection(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 	}))
 	defer endpoint.Close()
-	original := http.DefaultTransport
 	http.DefaultTransport = endpoint.Client().Transport
-	defer func() { http.DefaultTransport = original }()
 	ctx := context.Background()
 	dir := t.TempDir()
 	s, err := New(Options{DataHome: dir, AppDB: filepath.Join(dir, "app.db"), ModelsOnly: true, Mobile: true}, io.Discard)
