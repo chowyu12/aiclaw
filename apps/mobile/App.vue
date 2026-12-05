@@ -128,7 +128,9 @@ function toolConfig() {
     mcpServers: Object.fromEntries(
       remoteServers.value
         .filter((s) => s.enabled)
-        .map((s) => [s.name, { url: s.url }]),
+        .map(s => [s.name, s.connectionId
+          ? { mobileConnection:s.connectionId, mobileRevision:s.revision }
+          : { url:s.url }]),
     ),
     approvalPolicy: approval.value ? 'always' : 'on-write',
   }
@@ -367,43 +369,6 @@ async function openPreviewInBrowser() {
   try { await invoke('plugin:opener|open_url', { url: preview.value.url }) }
   catch { error.value = t('无法打开浏览器'); preview.value = null }
 }
-const canSwipeHistory = computed(() => page.value === 'chat' && !panel.value && !preview.value &&
-  !mediaActions.value && !shared.value && !approvals.value.length)
-let edgeStart
-function beginHistorySwipe(event) {
-  edgeStart = null
-  if (!canSwipeHistory.value || event.touches.length !== 1) return
-  const touch = event.touches[0]
-  const x = touch.clientX - event.currentTarget.getBoundingClientRect().left
-  if (x < 0 || x > 72 || event.target.closest('input, textarea, select, table, audio, video')) return
-  const code = event.target.closest('pre')
-  if (code && code.scrollWidth > code.clientWidth) return
-  edgeStart = { x: touch.clientX, y: touch.clientY, id: touch.identifier }
-}
-function updateHistorySwipe(event, touch) {
-  if (!edgeStart || !canSwipeHistory.value || !touch || touch.identifier !== edgeStart.id) return
-  const dx = touch.clientX - edgeStart.x
-  const dy = Math.abs(touch.clientY - edgeStart.y)
-  if (dx < -8 || (dy > 14 && dy > dx)) {
-    edgeStart = null
-  } else if (dx >= 12 && dx > dy * 1.35) {
-    // Claim a horizontal drag before WebView interprets it as a page pan.
-    if (event.cancelable) event.preventDefault()
-    if (dx >= 36) {
-      edgeStart = null
-      panel.value = 'history'
-    }
-  }
-}
-function moveHistorySwipe(event) {
-  if (event.touches.length !== 1) edgeStart = null
-  else updateHistorySwipe(event, event.touches[0])
-}
-function endHistorySwipe(event) {
-  if (!event.touches.length) updateHistorySwipe(event, event.changedTouches[0])
-  edgeStart = null
-}
-
 function closeOverlay() {
   if (mediaActions.value) { mediaActions.value = null; return true }
   if (preview.value) { preview.value = null; return true }
@@ -479,9 +444,6 @@ onMounted(() => {
   window.addEventListener('click', rememberClickedControl, true)
   window.addEventListener('keydown', overlayKeys)
   if (/Android/i.test(navigator.userAgent)) {
-    watch(canSwipeHistory, enabled => {
-      invoke('plugin:device-permissions|historyedge', { enabled }).catch(console.error)
-    }, { immediate: true })
     backListener = onBackButtonPress(androidBack)
     backListener.catch(e => { error.value = String(e.message || e) })
   }
@@ -574,6 +536,10 @@ function bottom() {
     if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
   })
 }
+// The chat viewport is recreated when returning from settings.
+watch(scroller, el => {
+  if (el) el.scrollTop = el.scrollHeight
+}, { flush: 'post' })
 // Check proximity before Vue renders a larger tool result or message.
 watch(visibleItems, () => {
   const el = scroller.value
@@ -721,9 +687,14 @@ async function select(id, keyword = '', matchItemId) {
       focusedItem.value = match.item.id
       await nextTick()
       const node = scroller.value?.querySelector('.search-hit')
-      if (node) { node.querySelector('details')?.setAttribute('open',''); node.scrollIntoView?.({block:'center'}) }
+      if (node) {
+        node.querySelector('details')?.setAttribute('open','')
+        node.scrollIntoView?.({block:'center'})
+        return
+      }
     }
   }
+  bottom()
 }
 onMounted(() =>
   action(async () => {
@@ -860,8 +831,7 @@ async function answer(f, approved) {
 }
 </script>
 <template>
-  <div class="shell" @touchstart.passive="beginHistorySwipe" @touchmove="moveHistorySwipe"
-    @touchend="endHistorySwipe" @touchcancel="edgeStart = null">
+  <div class="shell">
     <ToolSettings
       ref="settingsView"
       v-if="page === 'search' || page === 'mcp'"

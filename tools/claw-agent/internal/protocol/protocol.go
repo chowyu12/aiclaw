@@ -684,7 +684,9 @@ type WeChatLoginPollResult struct {
 // 两种传输二选一：填了 URL 走 Streamable HTTP（远程），否则把 Command
 // 当子进程拉起来走 stdio（本地）。
 type MCPServerConfig struct {
-	OAuth bool `json:"oauth,omitempty"`
+	MobileConnection string `json:"mobileConnection,omitempty"`
+	MobileRevision   int64  `json:"mobileRevision,omitempty"`
+	OAuth            bool   `json:"oauth,omitempty"`
 	/** stdio：可执行文件与参数。 */
 	Command string   `json:"command,omitempty"`
 	Args    []string `json:"args,omitempty"`

@@ -15,6 +15,23 @@ export function setPreference(value) {
 }
 
 const english = {
+  "手动连接": "Manual connection",
+  "连接 MCP": "Connect MCP",
+  "已保存连接配置": "Connection settings saved",
+  "修改连接": "Edit connection",
+  "保存连接": "Save connection",
+  "认证请求头": "Authentication headers",
+  "请求头名称": "Header name",
+  "请求头值": "Header value",
+  "添加请求头": "Add header",
+  "连接失败，请检查服务地址、传输方式和凭据。": "Connection failed. Check the endpoint, transport, and credentials.",
+  "请填写必需的请求头": "Enter the required headers",
+  "请求头名称不能重复": "Header names must be unique",
+  "前往魔搭配置": "Set up on ModelScope",
+  "查看服务商配置说明": "Provider setup instructions",
+  "从服务商获取 HTTPS Streamable HTTP 地址后填写。": "Enter the HTTPS Streamable HTTP endpoint from your provider.",
+  "在魔搭登录并启动托管服务，选择 Streamable HTTP，再粘贴生成的完整连接地址。": "Sign in on ModelScope and start the hosted service with Streamable HTTP, then paste the complete connection URL.",
+
   "测试连接": "Test connection",
   "启用": "Enable",
   "停用": "Disable",
@@ -25,6 +42,8 @@ const english = {
   "精选": "Featured",
   "MCP 官方 Registry": "Official MCP Registry",
   "魔搭 MCP 广场": "ModelScope MCP Hub",
+  "官方目录": "Registry",
+  "魔搭广场": "ModelScope",
   "目录来源": "Directory source",
   "搜索 MCP 服务": "Search MCP servers",
   "目录加载失败": "Could not load the directory",

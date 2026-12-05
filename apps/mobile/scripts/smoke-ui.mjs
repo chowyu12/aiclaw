@@ -144,7 +144,6 @@ window.__TAURI_INTERNALS__ = {
       pressBack=()=>args.handler.onmessage({canGoBack:false})
       return
     }
-    if(command==='plugin:device-permissions|historyedge') return
     if(command==='plugin:device-permissions|minimize'){ minimizeCalls++; return }
     if(command==='plugin:opener|open_url'){ openedLinks.push(args.url); return }
     if(command==='latest_release_tag'){ if(nativeTag)return nativeTag; throw Error('发布页连接失败') }
@@ -182,10 +181,19 @@ window.__TAURI_INTERNALS__ = {
       if (frame.method === 'mobile/mcp/catalog') {
         const {source,query,id} = frame.params
         const entries = source === 'registry'
-          ? [{id:'dev.fixture/docs',title:'Registry Fixture',url:'https://registry.fixture.test/mcp'}]
+          ? [{id:'dev.fixture/registry-docs',title:'Registry Fixture',url:'https://registry.fixture.test/mcp',headers:[{name:'Authorization',isRequired:true}]}]
           : [{id:'demo/public',title:'ModelScope Fixture'}]
-        const result = id ? { ...entries[0], url:'https://modelscope.fixture.test/mcp' }
+        const result = id ? { ...entries[0], restriction:'unsupported' }
           : {entries:query && !entries[0].title.toLowerCase().includes(query.toLowerCase()) ? [] : entries}
+        receive({payload:JSON.stringify({id:frame.id,result})})
+        return
+      }
+      if (['mobile/mcp/test','mobile/mcp/save','mobile/mcp/toggle'].includes(frame.method)) {
+        if (frame.params.url === 'https://registry.fixture.test/mcp')
+          assert.equal(frame.params.headers.Authorization,'Bearer fixture-secret')
+        if (frame.params.url?.startsWith('https://modelscope.fixture.test'))
+          assert.equal(frame.params.url,'https://modelscope.fixture.test/mcp?key=private-fixture')
+        const result = {revision:1,tools:[{name:'fixture_tool',description:'Fixture tool'}]}
         receive({payload:JSON.stringify({id:frame.id,result})})
         return
       }
@@ -490,15 +498,11 @@ try {
     return event.defaultPrevented
   }
   touch('touchstart', 12, 200)
-  assert.equal(touch('touchmove', 18, 270),false)
-  touch('touchend', 100, 271)
-  assert.equal(doc.querySelector('.mobile-sidebar'), null)
-  touch('touchstart', 140, 230)
-  touch('touchend', 225, 232)
-  assert.equal(doc.querySelector('.mobile-sidebar'), null)
-  touch('touchstart', 62, 200)
-  assert.equal(touch('touchmove', 78, 203),true)
+  assert.equal(touch('touchmove', 78, 203),false)
   touch('touchend', 102, 218)
+  await delay(0)
+  assert.equal(doc.querySelector('.mobile-sidebar'), null)
+  doc.querySelector('[aria-label="会话历史"]').click()
   await until(()=>button('＋ 新对话'))
   pressBack()
   await until(()=>!button('＋ 新对话'))
@@ -565,19 +569,40 @@ try {
   pressBack()
   await until(()=>byLabel('搜索 MCP 服务'))
   input(byLabel('搜索 MCP 服务'),'No fixture match')
-  button('MCP 官方 Registry').click()
+  byLabel('MCP 官方 Registry').click()
+  assert.equal(byLabel('MCP 官方 Registry').textContent.trim(),'官方目录')
   await until(()=>doc.querySelector('.market-list [role=status]')?.textContent.includes('没有匹配'))
+  assert.equal(byLabel('MCP 官方 Registry').getAttribute('aria-pressed'),'true')
   input(byLabel('搜索 MCP 服务'),'Registry')
   await until(()=>marketEntry('Registry Fixture'))
   marketEntry('Registry Fixture').click()
   await until(()=>button('测试连接'))
+  assert.equal(doc.querySelector('.market-address').value,'https://registry.fixture.test/mcp')
+  input(doc.querySelector('.market-connection input[type=password]'),'Bearer fixture-secret')
+  button('测试连接').click()
+  await until(()=>button('启用'))
+  button('启用').click()
+  await until(()=>button('停用'))
+  assert.ok(!JSON.stringify(installed()).includes('fixture-secret'))
+  button('停用').click()
+  await until(()=>installed().find(s=>s.title==='Registry Fixture')?.enabled===false)
   pressBack()
   await until(()=>byLabel('搜索 MCP 服务'))
-  button('魔搭 MCP 广场').click()
+  byLabel('魔搭 MCP 广场').click()
+  assert.equal(byLabel('魔搭 MCP 广场').textContent.trim(),'魔搭广场')
   input(byLabel('搜索 MCP 服务'),'ModelScope')
   await until(()=>marketEntry('ModelScope Fixture'))
   marketEntry('ModelScope Fixture').click()
-  await until(()=>button('测试连接') && doc.querySelector('.market-address')?.textContent.includes('modelscope.fixture.test'))
+  await until(()=>button('测试连接')?.disabled && doc.querySelector('.market-address'))
+  input(doc.querySelector('.market-address'),'https://modelscope.fixture.test/mcp?key=private-fixture')
+  await until(()=>!button('测试连接').disabled)
+  button('测试连接').click()
+  await until(()=>button('启用'))
+  button('启用').click()
+  await until(()=>button('停用'))
+  assert.ok(!JSON.stringify(installed()).includes('private-fixture'))
+  button('停用').click()
+  await until(()=>installed().find(s=>s.title==='ModelScope Fixture')?.enabled===false)
   pressBack()
   await until(()=>byLabel('搜索 MCP 服务'))
   pressBack()
@@ -604,8 +629,13 @@ try {
   await until(()=>byLabel('测试 docs'))
   pressBack()
   await until(()=>button('‹ 对话'))
+  Object.defineProperty(window.HTMLElement.prototype, 'scrollHeight', {
+    configurable:true,
+    get() { return this.matches('.thread') ? 2400 : 0 },
+  })
   pressBack()
-  await until(()=>doc.querySelector('textarea'))
+  await until(()=>doc.querySelector('.thread')?.scrollTop === 2400)
+  delete window.HTMLElement.prototype.scrollHeight
   const readSwitch = doc.querySelector('header [role="switch"]')
   assert.equal(readSwitch.getAttribute('aria-checked'),'false')
   readSwitch.click()
@@ -678,6 +708,18 @@ try {
   await until(()=>doc.querySelector('.message-markdown li strong'))
   assert.ok(button('fixture-model'))
   assert.equal((await kernelRPC('session/resume', {sessionId:oldId})).model, 'fixture-model')
+  let searchTarget
+  window.HTMLElement.prototype.scrollIntoView = function (options) {
+    if (options?.block === 'center') searchTarget = this
+  }
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>doc.querySelector('[aria-label="搜索历史对话"]'))
+  input(doc.querySelector('[aria-label="搜索历史对话"]'),'Verified mobile reply')
+  const hit = () => doc.querySelector('.mobile-sidebar nav button small')?.closest('button')
+  await until(hit)
+  hit().click()
+  await until(()=>searchTarget?.classList.contains('search-hit'))
+  delete window.HTMLElement.prototype.scrollIntoView
   await checkMarkdown()
   const generated = 'generated/dog.png'
   const emit = (method, params) => receive({payload:JSON.stringify({method,params:{sessionId,...params}})})

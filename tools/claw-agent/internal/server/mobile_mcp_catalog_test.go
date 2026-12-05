@@ -40,6 +40,11 @@ func TestMobileMCPMarketLive(t *testing.T) {
 	if err != nil || len(official.Entries) == 0 || official.Next == "" {
 		t.Fatalf("official catalog: %d entries: %v", len(official.Entries), err)
 	}
+	propick, err := registryMarket(ctx, "ae.propick/propick", "")
+	if err != nil || len(propick.Entries) != 1 || propick.Entries[0].URL != "https://propick.ae/mcp" ||
+		len(propick.Entries[0].Headers) == 0 || propick.Entries[0].Headers[0].Name != "Authorization" {
+		t.Fatalf("Propick configuration: %+v: %v", propick, err)
+	}
 	scoped, err := modelScopeMarket(ctx, "fetch", "", "zh")
 	if err != nil || len(scoped.Entries) == 0 {
 		t.Fatalf("ModelScope search: %d entries: %v", len(scoped.Entries), err)

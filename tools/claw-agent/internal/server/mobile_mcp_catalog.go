@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,13 +21,20 @@ const marketPageSize = 20
 
 var modelScopeID = regexp.MustCompile(`^@?[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 
+type marketHeader struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"isRequired"`
+}
+
 type marketEntry struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	URL         string `json:"url,omitempty"`
-	PageURL     string `json:"pageUrl,omitempty"`
-	Restriction string `json:"restriction,omitempty"`
+	Headers     []marketHeader `json:"headers,omitempty"`
+	ID          string         `json:"id"`
+	Title       string         `json:"title"`
+	Description string         `json:"description"`
+	URL         string         `json:"url,omitempty"`
+	PageURL     string         `json:"pageUrl,omitempty"`
+	Restriction string         `json:"restriction,omitempty"`
 }
 
 type marketPage struct {
@@ -102,6 +110,32 @@ func (row modelScopeEntry) connection() (string, string) {
 	return "", restriction
 }
 
+func (row modelScopeEntry) setupFields() (string, []marketHeader) {
+	for _, config := range row.Configs {
+		if strings.ReplaceAll(config.Transport, "_", "-") != "streamable-http" || len(config.Servers) != 1 {
+			continue
+		}
+		names := map[string]bool{}
+		for field := range config.Parameters {
+			if name, ok := strings.CutPrefix(field, "header_"); ok {
+				names[http.CanonicalHeaderKey(name)] = true
+			}
+		}
+		for _, endpoint := range config.Servers {
+			for name := range endpoint.Headers {
+				names[http.CanonicalHeaderKey(name)] = true
+			}
+			var headers []marketHeader
+			for name := range names {
+				headers = append(headers, marketHeader{Name: name, Required: true})
+			}
+			sort.Slice(headers, func(i, j int) bool { return headers[i].Name < headers[j].Name })
+			return marketHTTPS(endpoint.URL), headers
+		}
+	}
+	return "", nil
+}
+
 var marketHTTP = &http.Client{
 	Timeout: 12 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -166,6 +200,9 @@ func (s *Server) mobileMCPCatalog(ctx context.Context, f frame) (any, error) {
 			}
 			entry := response.Data.entry(p.Language)
 			entry.URL, entry.Restriction = response.Data.connection()
+			if entry.Restriction == "setup" {
+				entry.URL, entry.Headers = response.Data.setupFields()
+			}
 			return entry, nil
 		}
 		return modelScopeMarket(ctx, p.Query, p.Cursor, p.Language)
@@ -178,10 +215,10 @@ func registryMarket(ctx context.Context, query, cursor string) (marketPage, erro
 	var response struct {
 		Servers []struct {
 			Server struct {
-				Name, Title, Description string
-				Remotes                  []struct {
+				Name, Title, Description, WebsiteURL string
+				Remotes                              []struct {
 					Type, URL string
-					Headers   []struct{ IsRequired bool }
+					Headers   []marketHeader
 				}
 			}
 			Meta map[string]struct{ Status string } `json:"_meta"`
@@ -209,17 +246,25 @@ func registryMarket(ctx context.Context, query, cursor string) (marketPage, erro
 		if entry.Title == "" {
 			entry.Title = entry.ID
 		}
+		entry.PageURL = marketHTTPS(server.WebsiteURL)
+		if entry.ID == "ae.propick/propick" {
+			entry.PageURL = "https://developers.propick.ae/en/mcp.html"
+		}
 		for _, remote := range server.Remotes {
 			if remote.Type != "streamable-http" {
 				continue
 			}
+			address := marketHTTPS(remote.URL)
 			entry.Restriction = "setup"
+			if entry.URL == "" && address != "" {
+				entry.URL, entry.Headers = address, remote.Headers
+			}
 			requiresHeader := false
 			for _, header := range remote.Headers {
-				requiresHeader = requiresHeader || header.IsRequired
+				requiresHeader = requiresHeader || header.Required
 			}
-			if address := marketHTTPS(remote.URL); address != "" && !requiresHeader {
-				entry.URL, entry.Restriction = address, ""
+			if address != "" && !requiresHeader {
+				entry.URL, entry.Restriction, entry.Headers = address, "", remote.Headers
 				break
 			}
 		}

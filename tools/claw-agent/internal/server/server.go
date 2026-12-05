@@ -262,6 +262,17 @@ func (s *Server) dispatch(ctx context.Context, f frame) {
 			return
 		}
 		s.writeResult(f.ID, result)
+	case "mobile/mcp/test", "mobile/mcp/save", "mobile/mcp/toggle", "mobile/mcp/delete":
+		if !s.options.Mobile {
+			s.writeError(f.ID, codeInvalidParams, "mobile runtime required")
+			return
+		}
+		result, err := s.mobileMCP(ctx, f)
+		if err != nil {
+			s.writeError(f.ID, codeInternal, err.Error())
+			return
+		}
+		s.writeResult(f.ID, result)
 	case "mobile/mcp/catalog":
 		if !s.options.Mobile {
 			s.writeError(f.ID, codeInvalidParams, "mobile runtime required")
@@ -581,7 +592,7 @@ func (s *Server) sessionOptions(id string) []agent.Option {
 		options = append(options, agent.WithWebSearch(s.searchTool))
 	}
 	if s.options.Mobile {
-		options = append(options, agent.WithMailbox(s.mobileMailbox()))
+		options = append(options, agent.WithMailbox(s.mobileMailbox()), agent.WithMobileMCPResolver(s.resolveMobileMCP))
 	}
 	if s.plugins != nil {
 		options = append(options, agent.WithMailbox(s.plugins.EmailAccount))

@@ -78,6 +78,7 @@ type userInput struct {
 type Session struct {
 	childModels         func(context.Context) ([]protocol.ModelConfig, error)
 	skillLogger         log.Logger
+	mobileMCPResolver   func(context.Context, string) (protocol.MCPServerConfig, error)
 	mcpAuth             func(context.Context, string, string) (string, error)
 	db                  *store.Store
 	persistMu           sync.Mutex
@@ -690,6 +691,7 @@ func (s *Session) mountAllMCP(ctx context.Context, servers map[string]protocol.M
 
 	type dialed struct {
 		client *mcpclient.Client
+		config protocol.MCPServerConfig
 		key    string
 		err    error
 		took   time.Duration
@@ -703,12 +705,31 @@ func (s *Session) mountAllMCP(ctx context.Context, servers map[string]protocol.M
 		go func(index int, name string) {
 			defer wg.Done()
 			started := time.Now()
-			if deferred := mcpShared.deferred(name, servers[name], s.mcpAuth); deferred != nil {
-				results[index] = dialed{client: deferred, cached: true}
+			config := servers[name]
+			private := config.MobileConnection != ""
+			if private {
+				if s.mobileMCPResolver == nil {
+					results[index].err = fmt.Errorf("mobile MCP connection is unavailable")
+					return
+				}
+				var err error
+				ref := config.MobileConnection
+				config, err = s.mobileMCPResolver(ctx, ref)
+				config.MobileConnection = ref
+				if err != nil {
+					results[index].err = err
+					return
+				}
+			}
+			if deferred := mcpShared.deferred(name, config, s.mcpAuth); deferred != nil && !private {
+				results[index] = dialed{client: deferred, config: config, cached: true}
 				return
 			}
-			client, key, reused, err := mcpShared.acquireWithReuse(ctx, name, servers[name], s.mcpAuth)
-			results[index] = dialed{client: client, key: key, err: err, took: time.Since(started), reused: reused}
+			client, key, reused, err := mcpShared.acquireWithReuse(ctx, name, config, s.mcpAuth)
+			if private && err != nil {
+				err = fmt.Errorf("MCP connection failed. Check the address and credentials in MCP settings.")
+			}
+			results[index] = dialed{client: client, config: config, key: key, err: err, took: time.Since(started), reused: reused}
 		}(index, name)
 	}
 	wg.Wait()
@@ -717,7 +738,7 @@ func (s *Session) mountAllMCP(ctx context.Context, servers map[string]protocol.M
 	for index, name := range names {
 		result := results[index]
 		startup := protocol.MCPStartup{Name: name, Transport: "stdio", State: "ready"}
-		if servers[name].URL != "" {
+		if servers[name].URL != "" || servers[name].MobileConnection != "" {
 			startup.Transport = "http"
 		}
 		switch {
@@ -742,7 +763,7 @@ func (s *Session) mountAllMCP(ctx context.Context, servers map[string]protocol.M
 		if result.took >= slowDial {
 			s.mcpStatus[name] = i18n.D("连接用了 {seconds}s（慢）", "seconds", fmt.Sprintf("%.1f", result.took.Seconds()))
 		}
-		s.mountMCP(name, servers[name], result.client, result.key)
+		s.mountMCP(name, result.config, result.client, result.key)
 	}
 	// 按耗时倒序，日志里第一个就是罪魁。
 	sort.SliceStable(s.mcpDials, func(i, j int) bool { return s.mcpDials[i].Took > s.mcpDials[j].Took })
@@ -797,7 +818,15 @@ func (s *Session) mountMCP(
 	}
 	var names []string
 	defs, version := client.Catalog()
+	redact := func(text string) string { return text }
+	if config.MobileConnection != "" {
+		redact = mcpclient.ConnectionRedactor(config.URL, config.Headers)
+	}
 	for _, def := range defs {
+		if redact(def.Name) != def.Name {
+			continue
+		}
+		description := redact(def.Description)
 		if len(allow) > 0 && !allow[def.Name] {
 			continue
 		}
@@ -808,17 +837,21 @@ func (s *Session) mountMCP(
 		effect := mcpToolEffect(config.Trusted, def)
 		err := target.Register(tools.Tool{
 			Name:        qualified,
-			Description: def.Description,
-			Schema:      def.InputSchema,
+			Description: description,
+			Schema:      json.RawMessage(redact(string(def.InputSchema))),
 			Effect:      effect,
 			Handler: func(ctx context.Context, args json.RawMessage, env *tools.Env) (string, error) {
 				if err := env.RequestApproval(
 					ctx, effect, protocol.ApprovalTool,
-					i18n.D("调用工具 {tool}", "tool", toolName), string(args), def.Description,
+					i18n.D("调用工具 {tool}", "tool", toolName), string(args), description,
 				); err != nil {
 					return "", err
 				}
 				output, err := mcp.CallToolExpected(ctx, def, args)
+				output = redact(output)
+				if err != nil && redact(err.Error()) != err.Error() {
+					err = errors.New(redact(err.Error()))
+				}
 				if err == nil && toolName == "web_search" {
 					tools.RecordSearchSources(ctx, output)
 				}

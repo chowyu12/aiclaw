@@ -29,6 +29,11 @@ function rowKey(kind, item) {
 }
 function edit(kind, item) {
   problem.value = ''
+  if (kind === 'mcp' && item?.connectionId) {
+    marketSelection.value = {id:item.marketEntryId,title:item.title || item.name,source:item.marketSource,
+      url:item.publicEndpoint,headers:item.headerHints,pageUrl:item.pageUrl}
+    return
+  }
   confirming.value = false
   form.value = {
     kind,
@@ -57,19 +62,31 @@ async function probeTools(url) {
 async function probe(url) {
   return (await probeTools(url)).map(tool => tool.name)
 }
-function toggleMarket(entry, tools) {
-  const existing = props.servers.find(s => s.url === entry.url)
-  if (!existing?.enabled && !tools?.length) return
-  if (existing) {
-    emit('servers', props.servers.map(s => s === existing
-      ? { ...s, enabled: !s.enabled, tools: tools?.length ? tools.map(tool => tool.name) : s.tools }
-      : s))
-    return
-  }
+function saveMarket({entry,key,source,connectionId,revision,tools}) {
+  const previous = props.servers.find(s => s.marketKey === key || (entry.url && s.url === entry.url))
   const base = entry.id.split('/').at(-1).replace(/[^A-Za-z0-9_-]/g, '-').slice(0,32) || 'mcp'
-  let name = base
-  for (let suffix = 2; props.servers.some(s => s.name === name); suffix++) name = base + '-' + suffix
-  emit('servers', [...props.servers, { name, title: entry.title, url: entry.url, enabled: true, tools: tools.map(tool => tool.name) }])
+  let name = previous?.name || base
+  for (let suffix = 2; !previous && props.servers.some(s => s.name === name); suffix++) name = base + '-' + suffix
+  const saved = {name,title:entry.title,connectionId,revision,marketKey:key,marketEntryId:entry.id,
+    marketSource:source,publicEndpoint:entry.url,headerHints:entry.headers,pageUrl:entry.pageUrl,
+    enabled:true,tools:tools.map(tool=>tool.name)}
+  emit('servers',previous ? props.servers.map(s => s === previous ? saved : s) : [...props.servers,saved])
+}
+async function changeConnection(item, remove = false) {
+  if (saving.value) return
+  saving.value = true
+  problem.value = ''
+  try {
+    if (item.connectionId) await rpc(remove ? 'mobile/mcp/delete' : 'mobile/mcp/toggle',
+      {id:item.connectionId,enabled:!item.enabled})
+    emit('servers',remove ? props.servers.filter(s=>s.name!==item.name) :
+      props.servers.map(s=>s.name===item.name ? {...s,enabled:!item.enabled} : s))
+    if (remove) marketSelection.value = null
+  } catch (e) {
+    problem.value = t(String(e.message || e))
+  } finally {
+    saving.value = false
+  }
 }
 async function test(kind, item) {
   const id = rowKey(kind, item)
@@ -81,7 +98,9 @@ async function test(kind, item) {
       const result = await rpc('search/test', { id: item.id, query: 'AIClaw' })
       text = t('试搜成功 · {count} 条结果', {count:result.results?.length || 0})
     } else {
-      const tools = await probe(item.url)
+      const tools = item.connectionId
+        ? (await rpc('mobile/mcp/test',{id:item.connectionId,keepSaved:true})).tools.map(tool=>tool.name)
+        : await probe(item.url)
       emit(
         'servers',
         props.servers.map((s) => (s.name === item.name ? { ...s, tools } : s)),
@@ -176,15 +195,17 @@ async function persist(remove = false) {
 <template>
   <header class="tool-header">
     <button :disabled="saving" @click="back">
-      ‹ {{ marketSelection ? t('MCP 市场') : form || market ? t('列表') : t('设置') }}</button
+      ‹ {{ marketSelection && market ? t('MCP 市场') : form || market || marketSelection ? t('列表') : t('设置') }}</button
     ><b>{{
       form
         ? (form.kind === 'search' ? (form.item ? t('编辑搜索引擎') : t('添加搜索引擎')) : (form.item ? t('编辑 MCP 服务') : t('添加 MCP 服务')))
-        : market ? t('MCP 市场') : t(title)
+        : marketSelection ? t('连接 MCP') : market ? t('MCP 市场') : t(title)
     }}</b>
   </header>
-  <MCPMarket v-if="market" :servers="servers" :probe="probeTools" :selected="marketSelection"
-    @select="marketSelection = $event" @toggle="toggleMarket" />
+  <p v-if="problem && !form" class="failure" role="alert">{{ problem }}</p>
+  <MCPMarket v-if="market || marketSelection" :servers="servers" :selected="marketSelection" :changing="saving"
+    @select="marketSelection = $event" @saved="saveMarket" @saving="saving = $event"
+    @toggle="changeConnection" @remove="item=>changeConnection(item,true)" />
   <div v-else-if="!form" class="page tool-list">
     <section>
       <div class="row">
@@ -210,7 +231,7 @@ async function persist(remove = false) {
           >
             <b>{{ item.title || item.name }}</b
             ><small>{{
-              kind === 'search' ? t(labels[item.provider]) : item.url
+              kind === 'search' ? t(labels[item.provider]) : item.url || t('已保存连接配置')
             }}</small
             ><small>{{
               kind === 'search' && current?.id === item.id
@@ -229,7 +250,7 @@ async function persist(remove = false) {
             {{ tests[rowKey(kind, item)]?.pending ? t('测试中…') : t('测试') }}
           </button>
           <button v-if="kind === 'mcp'" :disabled="tests[rowKey(kind, item)]?.pending"
-            @click="emit('servers', servers.map(server => server === item ? { ...server, enabled: !server.enabled } : server))">
+            @click="changeConnection(item)">
             {{ item.enabled ? t('停用') : t('启用') }}
           </button>
         </div>
