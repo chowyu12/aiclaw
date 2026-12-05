@@ -67,15 +67,18 @@ def update_index(path, manifest):
     if path is None:
         return
     html = path.read_text(encoding="utf-8")
-    old = re.search(r"/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)", html)
-    if not old:
-        return
     tag = manifest["tag_name"]
-    updated = html.replace(old.group(1), tag)
+    release_tag = r"v[0-9]+\.[0-9]+\.[0-9]+"
+    notes = "https://github.com/chowyu12/aiclaw/releases/tag/"
+    updated = re.sub(re.escape(notes) + release_tag + r'(?=")', notes + tag, html)
+    updated = re.sub(r">" + release_tag + r"(?= 发布说明</a>)", ">" + tag, updated)
+    origins = (SITE, ORIGIN, "https://github.com/chowyu12/aiclaw/releases/download")
+    base = "(?:" + "|".join(map(re.escape, origins)) + ")"
     for asset in manifest["assets"]:
-        upstream = "https://github.com/chowyu12/aiclaw/releases/download/" + tag + "/" + asset["name"]
-        for url in (upstream, asset["browser_download_url"]):
-            updated = updated.replace(url, asset.get("oss_download_url", asset["browser_download_url"]))
+        name = re.escape(asset["name"]).replace(re.escape(tag), release_tag)
+        href = r'href="' + base + "/" + release_tag + "/" + name + '"'
+        target = asset.get("oss_download_url", asset["browser_download_url"])
+        updated = re.sub(href, 'href="' + target + '"', updated)
     if updated != html:
         atomic_write(path, updated)
 
@@ -85,8 +88,12 @@ def read_json(url):
                                                "=https", "--retry", "2", "--max-time", "25", url]))
 
 
-def sync(root, index=None):
-    release = manifest(read_json(API + "/latest"))
+def sync(root, index=None, requested_tag=None):
+    if requested_tag:
+        version(requested_tag)
+    release = manifest(read_json(API + ("/tags/" + requested_tag if requested_tag else "/latest")))
+    if requested_tag and release["tag_name"] != requested_tag:
+        raise ValueError("GitHub returned a different release")
     tag = release["tag_name"]
     # This file is published only after every OSS object passes its public check.
     if read_json(ORIGIN + "/" + tag + "/manifest.json") != release:

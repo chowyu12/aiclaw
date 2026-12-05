@@ -235,7 +235,7 @@ GitHub Actions：测试 → 打包 → Windows runner 生成 NSIS 安装包并�
 
 上传使用仓库 Secrets `AICLAW_OSS_ACCESS_KEY_ID`、`AICLAW_OSS_ACCESS_KEY_SECRET`，为发布前缀授予 GetObject、PutObject；若对象默认私有，还需要 PutObjectAcl 以公开已校验的发布文件。网站使用 `scripts/sync-release-mirror.py 下载目录 首页路径` 定时同步公开清单。
 
-要在 OSS 上传后立即刷新官网，为 `aiclaw-release@zhouyimo.cn` 配置专用 SSH 密钥，并在服务器的 `authorized_keys` 中将该公钥限制为运行现有的官网同步命令，例如 `restrict,command="/usr/bin/python3 /path/to/sync-release-mirror.py /path/to/downloads /path/to/index.html" ssh-ed25519 ...`。该账号需能写入清单和首页所在目录。将私钥存入仓库 Secret `AICLAW_MIRROR_REFRESH_KEY`，把从服务器核实的 `zhouyimo.cn` 主机公钥记录存入仓库 Variable `AICLAW_MIRROR_SSH_HOST_KEY`（完整的 `known_hosts` 行）。工作流在触发后回读官网清单。未配置即时刷新或触发失败时，由现有定时任务同步。
+OSS 清单发布成功后，流水线通过 HTTPS POST 调用 `https://zhouyimo.cn/api/releases/refresh`。请求体为版本标签（例如 `v3.15.10`），请求头为 `Authorization: Bearer <token>`。将官网服务使用的令牌配置在 GitHub Actions 仓库 Secret `AICLAW_RELEASE_API_TOKEN` 中。官网核对 GitHub 和 OSS 清单后更新首页及版本信息，重复请求可安全重试。
 本地可在 `make package-win` 后运行 `npm run package:win-installer`；推荐在 Windows 上构建和验收安装器。
 
 macOS 包未签名：用上面的安装脚本装不用管；手动解压的话第一次打开要右键「打开」，

@@ -1,3 +1,4 @@
+from io import BytesIO
 import copy
 import hashlib
 import json
@@ -46,7 +47,7 @@ class MirrorTest(unittest.TestCase):
                 self.assertFalse(req.full_url.endswith((".apk", ".ipa")))
                 key = req.full_url.split(".com/")[1]
             if key not in readable:
-                raise HTTPError(req.full_url, 403, "private", {}, None)
+                raise HTTPError(req.full_url, 403, "private", {}, BytesIO())
             data = stored[key]
             response = MagicMock()
             response.__enter__.return_value.headers = {"ETag": hashlib.md5(data).hexdigest(), "Content-Length": str(len(data))}
@@ -83,13 +84,16 @@ class MirrorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "downloads"
             index = Path(tmp) / "index.html"
-            index.write_text('/releases/tag/v3.15.1 https://zhouyimo.cn/downloads/v3.15.1/SHA256SUMS.txt')
+            index.write_text('<a href="https://github.com/chowyu12/aiclaw/releases/tag/v3.15.1">v3.15.1 发布说明</a>'
+                             '<img src="/assets/ui-v3.15.1/logo.png">'
+                             '<a href="https://zhouyimo.cn/downloads/v3.15.1/SHA256SUMS.txt">Checksum</a>')
             raw = release("v3.15.3")
             ready = m["manifest"](raw)
             with patch.dict(m["sync"].__globals__, read_json=lambda u: raw if u.endswith("/latest") else ready):
                 m["sync"](root, index)
                 self.assertEqual(json.loads((root / "latest.json").read_text()), ready)
                 self.assertEqual([f.name for f in root.iterdir()], ["latest.json"])
+                self.assertIn("/assets/ui-v3.15.1/logo.png", index.read_text())
                 self.assertIn(m["ORIGIN"] + "/v3.15.3/SHA256SUMS.txt", index.read_text())
                 ready = copy.deepcopy(ready)
                 ready["assets"][0]["digest"] = "wrong"
