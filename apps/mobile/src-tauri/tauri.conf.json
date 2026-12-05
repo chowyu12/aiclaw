@@ -1,6 +1,6 @@
 {
   "productName": "AIClaw",
-  "version": "3.15.10",
+  "version": "3.15.11",
   "identifier": "com.aiclaw.mobile",
   "build": {"frontendDist": "../dist", "beforeBuildCommand": "npm run build"},
   "app": {

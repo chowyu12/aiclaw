@@ -135,6 +135,7 @@ window.__TAURI_INTERNALS__ = {
       pressBack=()=>args.handler.onmessage({canGoBack:false})
       return
     }
+    if(command==='plugin:device-permissions|historyedge') return
     if(command==='plugin:device-permissions|minimize'){ minimizeCalls++; return }
     if(command==='plugin:opener|open_url'){ openedLinks.push(args.url); return }
     if(command==='latest_release_tag'){ if(nativeTag)return nativeTag; throw Error('发布页连接失败') }
@@ -362,10 +363,20 @@ try {
   pressBack()
   await until(()=>minimizeCalls===1)
   assert.equal(doc.querySelector('textarea').value,'未发送的草稿')
-  doc.querySelector('[aria-label="会话历史"]').click()
+  function touch(type, x, y) {
+    const event = new window.Event(type, {bubbles:true, cancelable:true})
+    Object.defineProperty(event, 'touches', {value:[{clientX:x, clientY:y}]})
+    doc.querySelector('.thread').dispatchEvent(event)
+  }
+  touch('touchstart', 12, 200)
+  touch('touchmove', 18, 270)
+  assert.equal(doc.querySelector('.mobile-sidebar'), null)
+  touch('touchstart', 12, 200)
+  touch('touchmove', 90, 205)
   await until(()=>button('＋ 新对话'))
   pressBack()
-  await until(()=>minimizeCalls===2 && !button('＋ 新对话'))
+  await until(()=>!button('＋ 新对话'))
+  assert.equal(minimizeCalls,1)
   assert.equal(doc.querySelector('textarea').value,'未发送的草稿')
   assert.equal(doc.querySelector('header [aria-label="设置"]'),null)
   doc.querySelector('[aria-label="会话历史"]').click()

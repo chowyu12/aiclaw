@@ -26,6 +26,9 @@ class SpeechArgs { lateinit var text: String; var locale: String = "" }
 class DictationArgs { var locale: String = "" }
 
 @InvokeArg
+class HistoryEdgeArgs { var enabled: Boolean = false }
+
+@InvokeArg
 class InboxArgs { lateinit var id: String; var index: Int = -1 }
 
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")])
@@ -109,6 +112,22 @@ class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity)
                     }
                 }
             }
+        }
+    }
+
+    @Command
+    fun historyedge(invoke: Invoke) {
+        val enabled = invoke.parseArgs(HistoryEdgeArgs::class.java).enabled
+        activity.runOnUiThread {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val view = activity.window.decorView
+                val density = view.resources.displayMetrics.density
+                val top = view.rootWindowInsets?.stableInsetTop ?: 0
+                view.systemGestureExclusionRects = if (enabled) listOf(
+                    android.graphics.Rect(0, top, (48 * density).toInt(), top + (200 * density).toInt())
+                ) else emptyList()
+            }
+            invoke.resolve()
         }
     }
 

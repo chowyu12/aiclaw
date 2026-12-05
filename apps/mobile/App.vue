@@ -337,6 +337,30 @@ async function openPreviewInBrowser() {
   try { await invoke('plugin:opener|open_url', { url: preview.value.url }) }
   catch { error.value = t('无法打开浏览器'); preview.value = null }
 }
+const canSwipeHistory = computed(() => page.value === 'chat' && !panel.value && !preview.value &&
+  !mediaActions.value && !error.value && !approvals.value.length)
+let edgeStart
+function beginHistorySwipe(event) {
+  edgeStart = null
+  const touch = event.touches[0]
+  if (canSwipeHistory.value && event.touches.length === 1 && touch.clientX <= 48 &&
+      !event.target.closest('input, textarea, select, pre, table, audio, video')) {
+    edgeStart = { x: touch.clientX, y: touch.clientY }
+  }
+}
+function moveHistorySwipe(event) {
+  if (!edgeStart) return
+  const dx = event.touches[0].clientX - edgeStart.x
+  const dy = Math.abs(event.touches[0].clientY - edgeStart.y)
+  if (!canSwipeHistory.value || event.touches.length !== 1 || dx < -8 || (dy > 10 && dy > dx)) {
+    edgeStart = null
+  } else if (dx >= 52 && dx > dy * 2) {
+    if (event.cancelable) event.preventDefault()
+    edgeStart = null
+    panel.value = 'history'
+  }
+}
+
 function androidBack() {
   if (mediaActions.value) { mediaActions.value = null; return }
   if (preview.value) { preview.value = null; return }
@@ -345,7 +369,7 @@ function androidBack() {
     return
   }
   if (approvals.value.length) return
-  if (panel.value && panel.value !== 'history') {
+  if (panel.value) {
     panel.value = panel.value === 'files' ? 'tools' : ''
     return
   }
@@ -360,6 +384,9 @@ function androidBack() {
 let backListener
 onMounted(() => {
   if (/Android/i.test(navigator.userAgent)) {
+    watch(canSwipeHistory, enabled => {
+      invoke('plugin:device-permissions|historyedge', { enabled }).catch(console.error)
+    }, { immediate: true })
     backListener = onBackButtonPress(androidBack)
     backListener.catch(e => { error.value = String(e.message || e) })
   }
@@ -714,7 +741,8 @@ async function answer(f, approved) {
 }
 </script>
 <template>
-  <div class="shell">
+  <div class="shell" @touchstart.passive="beginHistorySwipe" @touchmove="moveHistorySwipe"
+    @touchend="edgeStart = null" @touchcancel="edgeStart = null">
     <ToolSettings
       ref="settingsView"
       v-if="page === 'network'"
@@ -880,7 +908,7 @@ async function answer(f, approved) {
               <i aria-hidden="true"></i>
             </button>
             <button class="voice-input" :aria-label="t('语音输入')" :disabled="busy || active" @click="action(dictate)">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3"/></svg>
+              <span aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg></span>
             </button>
             <button
               v-if="active"
@@ -899,7 +927,7 @@ async function answer(f, approved) {
               "
               @click="action(submit)"
             >
-              <span aria-hidden="true">↑</span>
+              <span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></span>
             </button>
           </div>
         </div>
