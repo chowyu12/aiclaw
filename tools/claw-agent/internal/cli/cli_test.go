@@ -270,7 +270,7 @@ func TestCLIApprovalRequiresTerminalConfirmation(t *testing.T) {
 	flags := workspaceFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "text/event-stream")
-		if bytes.Contains(body, []byte(`"content":"Try again"`)) {
+		if bytes.Contains(body, []byte(`\n\nTry again"`)) {
 			_, _ = io.WriteString(w, strings.Replace(writeReply, "fixture_write", "fixture_resume_write", 1))
 			return
 		}

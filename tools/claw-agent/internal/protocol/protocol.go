@@ -954,6 +954,8 @@ type SessionStartResult struct {
 }
 
 type TurnStartParams struct {
+	// IANA zone of the sending device, with the offset as a fallback.
+	TimeZone string `json:"timeZone,omitempty"`
 	// Minutes east of UTC on the sending device. Nil uses the kernel time zone.
 	UTCOffsetMinutes *int `json:"utcOffsetMinutes,omitempty"`
 	// queue waits for a new turn; steer interrupts the current sampling/tool batch.

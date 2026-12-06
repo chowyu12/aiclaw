@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/protocol"
@@ -55,7 +56,12 @@ func terminalText(text string) string {
 }
 
 func runTurn(ctx context.Context, c *connection, session, prompt string, output *renderer, input *terminalInput, interrupts <-chan os.Signal) error {
-	id, err := c.send(protocol.MethodTurnStart, protocol.TurnStartParams{SessionID: session, Text: prompt, Mode: "queue"})
+	now := time.Now()
+	_, offsetSeconds := now.Zone()
+	offset := offsetSeconds / 60
+	id, err := c.send(protocol.MethodTurnStart, protocol.TurnStartParams{
+		SessionID: session, Text: prompt, Mode: "queue", TimeZone: now.Location().String(), UTCOffsetMinutes: &offset,
+	})
 	if err != nil {
 		return err
 	}

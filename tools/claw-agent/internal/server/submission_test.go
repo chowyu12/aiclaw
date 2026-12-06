@@ -43,6 +43,10 @@ func TestSubmissionRetryIsIdempotentAndPayloadConflictsFail(t *testing.T) {
 	}
 	wg.Wait()
 	eventually(t, "completion", func() bool { return strings.Contains(root.LastAnswer(), "answer") && !root.Busy() })
+	offset := 480
+	input.TimeZone, input.UTCOffsetMinutes = "Asia/Shanghai", &offset
+	params, _ = json.Marshal(input)
+	server.handleTurnStart(context.Background(), frame{ID: json.RawMessage(`1`), Params: params})
 	input.Text = "different payload"
 	params, _ = json.Marshal(input)
 	server.handleTurnStart(context.Background(), frame{ID: json.RawMessage(`2`), Params: params})
@@ -73,7 +77,7 @@ func TestSubmissionRetryIsIdempotentAndPayloadConflictsFail(t *testing.T) {
 			conflict = f.Error != nil
 		}
 	}
-	if receipts != 12 || turnID == "" || !conflict {
+	if receipts != 13 || turnID == "" || !conflict {
 		t.Fatalf("receipts=%d turn=%q conflict=%v", receipts, turnID, conflict)
 	}
 }

@@ -61,10 +61,12 @@ type Emitter interface {
 
 // userInput 是一次用户输入：文字，可能还带着图片。
 type userInput struct {
-	requestID  string
-	text       string
-	images     [][]byte
-	audioPaths []string
+	timeZone         string
+	utcOffsetMinutes *int
+	requestID        string
+	text             string
+	images           [][]byte
+	audioPaths       []string
 	// mail 表示这是别的 agent 投来的消息（见 collab.go），不是用户说的话：进历史时
 	// 不显示成用户气泡，时间线上只留 notice 那一行提示。
 	mail     bool

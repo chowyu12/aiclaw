@@ -36,7 +36,7 @@ func (s *Session) RunReservedTurn(ctx context.Context, turnID, text string, emit
 
 // RunRequest associates the user event with a stable client submission identity.
 func (s *Session) RunRequest(ctx context.Context, turnID string, input protocol.TurnStartParams, emitter Emitter) {
-	ctx = tools.WithDeviceUTCOffset(ctx, input.UTCOffsetMinutes)
+	ctx = tools.WithDeviceTimeZone(ctx, input.TimeZone, input.UTCOffsetMinutes)
 	s.RunTurn(context.WithValue(ctx, inputRequestKey{}, input.RequestID), turnID, input.Text, input.Images, input.AudioPaths, emitter, input.References...)
 }
 
@@ -126,11 +126,13 @@ func (s *Session) RunTurn(
 	transcript, audio := s.prepareAttachedAudio(ctx, audioPaths)
 	// 上一轮被中断时排着队的输入还在 pending 里：先放它们，再放这一条——历史里的
 	// 先后要和用户发送的先后一致（早先它们会被插到这一条后面）。
-	s.drainPending(ctx, turnID, emitter)
+	pendingCtx := s.drainPending(ctx, turnID, emitter)
 	// 没有新输入的一轮：由邮箱里的消息开起来的（子 agent 完成、followup_task），
 	// 排着的那几条上面已经插进去了，不再补一条空的用户消息。
 	if text != "" || transcript != "" || len(images) > 0 || len(audioPaths) > 0 {
 		s.acceptUserInput(ctx, turnID, text, transcript, images, audio, emitter, refs, requestID)
+	} else {
+		ctx = pendingCtx
 	}
 
 	s.addGoalContext()
@@ -289,7 +291,7 @@ func (s *Session) EnqueueDurable(input protocol.TurnStartParams, before func(str
 			return "", false, err
 		}
 	}
-	s.pending = append(s.pending, userInput{text: input.Text, images: input.Images, audioPaths: input.AudioPaths, refs: input.References, requestID: input.RequestID})
+	s.pending = append(s.pending, userInput{text: input.Text, images: input.Images, audioPaths: input.AudioPaths, refs: input.References, requestID: input.RequestID, timeZone: input.TimeZone, utcOffsetMinutes: input.UTCOffsetMinutes})
 	if s.cancelSample != nil {
 		s.cancelSample()
 	}
@@ -351,7 +353,7 @@ func userHome() string {
 }
 
 // drainPending 把排队的输入插进历史，在下一次打模型之前调用。
-func (s *Session) drainPending(ctx context.Context, turnID string, emitter Emitter) {
+func (s *Session) drainPending(ctx context.Context, turnID string, emitter Emitter) context.Context {
 	s.mu.Lock()
 	queued := s.pending
 	s.pending = nil
@@ -361,9 +363,11 @@ func (s *Session) drainPending(ctx context.Context, turnID string, emitter Emitt
 			s.acceptAgentMail(turnID, input, emitter)
 			continue
 		}
+		ctx = tools.WithDeviceTimeZone(ctx, input.timeZone, input.utcOffsetMinutes)
 		transcript, audio := s.prepareAttachedAudio(ctx, input.audioPaths)
 		s.acceptUserInput(ctx, turnID, input.text, transcript, input.images, audio, emitter, input.refs, input.requestID)
 	}
+	return ctx
 }
 
 // Capture the permission floor before turn/started, including turns that spend
@@ -469,7 +473,7 @@ func (s *Session) loop(ctx context.Context, turnID string, emitter Emitter, poli
 
 		// 转向输入必须在采样之前插进去，不然模型这一次看到的还是旧要求，
 		// 用户会觉得「我都说了别改那个文件了它还在改」。
-		s.drainPending(ctx, turnID, emitter)
+		ctx = s.drainPending(ctx, turnID, emitter)
 
 		// Register cancellation under the same lock as enqueueing so input arriving
 		// between draining the queue and starting the HTTP request cannot be missed.
@@ -754,6 +758,27 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// Attach a fresh clock to the model request without modifying the stored chat.
+func addCurrentTime(messages []llm.Message, now time.Time) {
+	if len(messages) == 0 {
+		return
+	}
+	clock := tools.DescribeNow(now)
+	if messages[0].Role == llm.RoleSystem {
+		messages[0].Content += "\nCurrent local time for this request: " + clock +
+			". Use this date as the reference for today, relative dates, and whether an event is still upcoming. " +
+			"Earlier chat messages and source publication dates are historical. When searching for current schedules or forecasts, " +
+			"anchor the query to this date, check the event or forecast dates, and distinguish past events from upcoming ones.\n"
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := &messages[i]
+		if msg.Role == llm.RoleUser && (msg.Shown == nil || !msg.Shown.Hidden) {
+			msg.Content = "[Current local time for this request: " + clock + "]\n\n" + msg.Content
+			break
+		}
+	}
+}
+
 // callModel 打一次模型并把正文增量流给宿主。
 func (s *Session) callModel(
 	ctx context.Context,
@@ -812,9 +837,7 @@ func (s *Session) callModel(
 
 	selection, _ := ctx.Value(turnSkillPromptsKey{}).(*turnSkillPrompts)
 	messages := selection.include(s.audioMessages(model))
-	if len(messages) > 0 && messages[0].Role == llm.RoleSystem {
-		messages[0].Content += "\nCurrent time on the device: " + tools.DescribeNow(tools.DeviceNow(ctx)) + ". Use this clock for today and relative dates, including weather searches. Before mentioning the current date or time, use this value or call current_time. Dates in earlier messages or search results may be stale.\n"
-	}
+	addCurrentTime(messages, tools.DeviceNow(ctx))
 	response, err := client.Stream(ctx, llm.Request{
 		Model:               model.Model,
 		Messages:            messages,

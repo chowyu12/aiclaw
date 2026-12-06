@@ -46,7 +46,11 @@ const fixture = createServer(async (req, res) => {
     res.end(JSON.stringify({jsonrpc:'2.0',id:body.id,result:results[body.method]}));return
   }
   const deviceDate = new Date(Date.now() + 345 * 60000).toISOString().slice(0,10)
-  assert.ok(body.messages.some(m=>m.role==='system' && m.content.includes('Current time on the device: '+deviceDate) && m.content.includes('UTC+05:45')))
+  const clockText = 'Current local time for this request: '+deviceDate
+  assert.ok(body.messages.some(m=>m.role==='system' && m.content.includes(clockText) && m.content.includes('UTC+05:45')))
+  const latestUser = body.messages.findLast(m=>m.role==='user')
+  const latestText = Array.isArray(latestUser.content) ? latestUser.content.find(part=>part.type==='text').text : latestUser.content
+  assert.ok(latestText.includes(clockText) && latestText.includes('UTC+05:45'))
   if(raw.includes('Exercise network tools')){
     const clock = body.messages.find(m=>m.role==='tool' && m.content.includes('UTC+05:45'))
     if (!clock) {
@@ -86,6 +90,7 @@ const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:
 const { window } = dom
 window.indexedDB = (await import('fake-indexeddb')).indexedDB
 window.Date.prototype.getTimezoneOffset = () => -345
+window.Intl.DateTimeFormat.prototype.resolvedOptions = () => ({timeZone:'Asia/Kathmandu'})
 Object.defineProperty(window.navigator, 'language', {value:'zh-CN', configurable:true})
 Object.defineProperty(window.navigator, 'userAgent', {value:'Android WebView'})
 window.URL.createObjectURL=()=> 'blob:fixture'

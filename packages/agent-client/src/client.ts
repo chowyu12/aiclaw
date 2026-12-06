@@ -544,6 +544,8 @@ export class ClawAgentClient extends EventEmitter {
     this.assertReady();
     return this.transport.request<{ turnId: string }>("turn/start", {
       sessionId, text, images, audioPaths, references, requestId, idleOnly, mode,
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      utcOffsetMinutes: -new Date().getTimezoneOffset(),
     });
   }
 

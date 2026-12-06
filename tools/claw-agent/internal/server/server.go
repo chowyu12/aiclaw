@@ -798,7 +798,17 @@ func (s *Server) handleTurnStart(ctx context.Context, f frame) {
 	fingerprint := fmt.Sprintf("%x", sha256.Sum256(encoded))
 	prior, err := s.db.Submission(ctx, params.SessionID, params.RequestID)
 	if err == nil {
-		if prior.Fingerprint != fingerprint {
+		// Retries can cross a time-zone change or come from an upgraded client.
+		// Compare the submitted content using the original request's clock fields.
+		retryHash := fingerprint
+		var original protocol.TurnStartParams
+		if prior.Fingerprint != retryHash && json.Unmarshal(prior.Payload, &original) == nil {
+			retry := params
+			retry.TimeZone, retry.UTCOffsetMinutes = original.TimeZone, original.UTCOffsetMinutes
+			retryBody, _ := json.Marshal(retry)
+			retryHash = fmt.Sprintf("%x", sha256.Sum256(retryBody))
+		}
+		if prior.Fingerprint != retryHash {
 			s.writeError(f.ID, codeInvalidParams, "requestId already used for different input")
 		} else {
 			s.writeResult(f.ID, protocol.TurnStartResult{TurnID: prior.TurnID, Queued: prior.State == "queued"})

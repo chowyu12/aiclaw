@@ -777,6 +777,7 @@ async function startTurn(text, images, documents=[], requestId=newId()) {
       images,
       audioPaths:documents.filter(a=>/^(audio\/)/.test(a.file.type)).map(a=>paths.workspace+'/'+a.name),
       utcOffsetMinutes: -new Date().getTimezoneOffset(),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       requestId,
     })
     bottom()

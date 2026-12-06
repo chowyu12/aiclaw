@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+	_ "time/tzdata"
 )
 
 type deviceZoneKey struct{}
@@ -15,6 +16,15 @@ func WithDeviceUTCOffset(ctx context.Context, minutes *int) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, deviceZoneKey{}, time.FixedZone("", *minutes*60))
+}
+
+func WithDeviceTimeZone(ctx context.Context, name string, minutes *int) context.Context {
+	if name != "" && name != "Local" && len(name) <= 128 {
+		if zone, err := time.LoadLocation(name); err == nil {
+			return context.WithValue(ctx, deviceZoneKey{}, zone)
+		}
+	}
+	return WithDeviceUTCOffset(ctx, minutes)
 }
 
 func DeviceNow(ctx context.Context) time.Time {
