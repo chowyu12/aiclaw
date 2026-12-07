@@ -82,6 +82,11 @@ type Server struct {
 	writeMu        sync.Mutex
 	sessions       map[string]*agent.Session
 	sessMu         sync.Mutex
+
+	timelines           map[string]*liveTimeline // guarded by writeMu
+	timelineGeneration  uint64
+	liveTimelineEnabled atomic.Bool
+
 	// db 是会话库。整个进程共用一个连接池。
 	db *store.Store
 	// appDB 是应用库；Options.AppDB 为空时下面三个都是 nil。
@@ -97,9 +102,10 @@ type Server struct {
 	channelRoles protocol.RoleModels
 
 	// 向宿主发出的请求，等它回。
-	outboundID      atomic.Int64
-	outboundPending map[int64]chan frame
-	outboundMu      sync.Mutex
+	outboundID        atomic.Int64
+	outboundPending   map[int64]chan frame
+	outboundMu        sync.Mutex
+	outboundApprovals map[int64]frame
 
 	searchMu          sync.Mutex
 	searches          map[string]*sessionSearch
@@ -289,6 +295,10 @@ func (s *Server) dispatch(ctx context.Context, f frame) {
 	case "session/work", "session/context", "session/fork", "session/recover", "session/queueEdit", "goal/set", "goal/update", "changes/list", "changes/undo":
 		s.handleWork(ctx, f)
 	case protocol.MethodInitialize:
+		var params protocol.InitializeParams
+		if json.Unmarshal(f.Params, &params) == nil && params.LiveTimeline {
+			s.liveTimelineEnabled.Store(true)
+		}
 		s.writeResult(f.ID, protocol.InitializeResult{
 			Version:  s.options.Version,
 			DataHome: s.options.DataHome,
@@ -497,6 +507,13 @@ func (s *Server) dispatch(ctx context.Context, f frame) {
 			s.options.Logf("保存会话失败：%v", err)
 		}
 		s.writeResult(f.ID, map[string]any{"model": session.Model()})
+	case protocol.MethodSessionSnapshot:
+		var params protocol.SessionIDParams
+		if err := json.Unmarshal(f.Params, &params); err != nil || params.SessionID == "" || !s.tracksLiveTimeline() {
+			s.writeError(f.ID, codeInvalidParams, "invalid timeline snapshot request")
+			return
+		}
+		s.writeTimelineSnapshot(ctx, f.ID, params.SessionID)
 	case protocol.MethodSessionHistory:
 		var params protocol.SessionIDParams
 		if err := json.Unmarshal(f.Params, &params); err != nil {
@@ -1355,12 +1372,19 @@ func (s *Server) requestHost(ctx context.Context, method string, params any) (js
 		return nil, err
 	}
 	ch := make(chan frame, 1)
+	idRaw, _ := json.Marshal(id)
+	request := frame{JSONRPC: "2.0", ID: idRaw, Method: method, Params: paramsRaw}
 	s.outboundMu.Lock()
 	s.outboundPending[id] = ch
+	if s.tracksLiveTimeline() && method == protocol.RequestApproval {
+		if s.outboundApprovals == nil {
+			s.outboundApprovals = make(map[int64]frame)
+		}
+		s.outboundApprovals[id] = request
+	}
 	s.outboundMu.Unlock()
 
-	idRaw, _ := json.Marshal(id)
-	s.write(frame{JSONRPC: "2.0", ID: idRaw, Method: method, Params: paramsRaw})
+	s.write(request)
 
 	select {
 	case result := <-ch:
@@ -1372,6 +1396,7 @@ func (s *Server) requestHost(ctx context.Context, method string, params any) (js
 		s.outboundMu.Lock()
 		_, pending := s.outboundPending[id]
 		delete(s.outboundPending, id)
+		delete(s.outboundApprovals, id)
 		s.outboundMu.Unlock()
 		if pending {
 			params, _ := json.Marshal(map[string]any{"id": id, "method": method})
@@ -1390,6 +1415,7 @@ func (s *Server) resolveOutbound(f frame) {
 	ch, ok := s.outboundPending[id]
 	if ok {
 		delete(s.outboundPending, id)
+		delete(s.outboundApprovals, id)
 	}
 	s.outboundMu.Unlock()
 	if !ok {
@@ -1579,13 +1605,20 @@ func (s *Server) writeError(id json.RawMessage, code int, message string) {
 }
 
 func (s *Server) write(f frame) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.tracksLiveTimeline() {
+		s.captureTimeline(f)
+	}
+	s.writeLocked(f)
+}
+
+func (s *Server) writeLocked(f frame) {
 	encoded, err := json.Marshal(f)
 	if err != nil {
 		s.options.Logf("编码帧失败：%v", err)
 		return
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	if _, err := s.out.Write(append(encoded, '\n')); err != nil {
 		s.options.Logf("写出失败：%v", err)
 	}

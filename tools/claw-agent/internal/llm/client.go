@@ -126,6 +126,12 @@ func (c *Client) Stream(ctx context.Context, req Request, onDelta func(Delta)) (
 		return Response{}, err
 	}
 	httpReq.Header.Set("Accept", "text/event-stream")
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	if req.OnRequest != nil {
+		req.OnRequest()
+	}
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		return Response{}, &Error{Message: i18n.D("调用模型失败：{error}", "error", err), Err: err}
@@ -134,7 +140,11 @@ func (c *Client) Stream(ctx context.Context, req Request, onDelta func(Delta)) (
 	if resp.StatusCode != http.StatusOK {
 		return Response{}, readErrorBody(resp)
 	}
-	result, err := c.adapter.decode(resp.Body, onDelta)
+	var body io.Reader = resp.Body
+	if req.OnFirstByte != nil {
+		body = &firstByteReader{Reader: body, onFirstByte: req.OnFirstByte}
+	}
+	result, err := c.adapter.decode(body, onDelta)
 	if err == nil {
 		seen := map[string]bool{}
 		for _, call := range result.ToolCalls {
@@ -153,6 +163,20 @@ func (c *Client) Stream(ctx context.Context, req Request, onDelta func(Delta)) (
 		result.ProviderState.Model = req.Model
 	}
 	return result, err
+}
+
+type firstByteReader struct {
+	io.Reader
+	onFirstByte func()
+}
+
+func (r *firstByteReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 && r.onFirstByte != nil {
+		r.onFirstByte()
+		r.onFirstByte = nil
+	}
+	return n, err
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {

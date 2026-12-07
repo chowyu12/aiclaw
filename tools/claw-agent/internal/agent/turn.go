@@ -55,6 +55,7 @@ func (s *Session) RunTurn(
 ) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
+	turnStart := time.Now()
 	requestID, _ := parent.Value(inputRequestKey{}).(string)
 	ctx, cancel := context.WithCancel(parent)
 	ctx = context.WithValue(ctx, skillUsageKey{}, s.newSkillUsage(turnID))
@@ -126,17 +127,25 @@ func (s *Session) RunTurn(
 	transcript, audio := s.prepareAttachedAudio(ctx, audioPaths)
 	// 上一轮被中断时排着队的输入还在 pending 里：先放它们，再放这一条——历史里的
 	// 先后要和用户发送的先后一致（早先它们会被插到这一条后面）。
-	pendingCtx := s.drainPending(ctx, turnID, emitter)
+	pendingCtx := ctx
+	if ctx.Err() == nil {
+		pendingCtx = s.drainPending(ctx, turnID, emitter)
+	}
 	// 没有新输入的一轮：由邮箱里的消息开起来的（子 agent 完成、followup_task），
 	// 排着的那几条上面已经插进去了，不再补一条空的用户消息。
 	if text != "" || transcript != "" || len(images) > 0 || len(audioPaths) > 0 {
-		s.acceptUserInput(ctx, turnID, text, transcript, images, audio, emitter, refs, requestID)
+		s.acceptUserInput(ctx, turnID, text, transcript, images, audioPaths, audio, emitter, refs, requestID)
 	} else {
 		ctx = pendingCtx
 	}
 
-	s.addGoalContext()
-	usage, err := s.loop(ctx, turnID, emitter, policy)
+	var usage protocol.Usage
+	err := ctx.Err()
+	stoppedBeforeExecution := err != nil
+	if !stoppedBeforeExecution {
+		s.addGoalContext()
+		usage, err = s.loop(ctx, turnID, emitter, policy, turnStart)
+	}
 	if s.codeCells != nil {
 		if running := s.codeCells.FinishTurn(); running > 0 && err == nil {
 			err = errors.New("The turn ended with uncollected running code-mode cells. They were canceled; inspect current state before repeating side effects.")
@@ -173,7 +182,7 @@ func (s *Session) RunTurn(
 		completed.Error = saveErr.Error()
 	} else if s.db != nil {
 		state := "completed"
-		if completed.Error != "" {
+		if completed.Error != "" && !stoppedBeforeExecution {
 			state = "uncertain"
 		}
 		execution.State = state
@@ -208,7 +217,7 @@ func (s *Session) RunTurn(
 // text 是用户原话，transcript 是附带音频的转写（没有就是空串）。两者分开传：
 // 界面上显示原话，进模型历史的是原话加转写与转述；存档里两份都留（Message.Shown），
 // 切回会话时还原的才是用户发的那一版。
-func (s *Session) acceptUserInput(ctx context.Context, turnID, text, transcript string, images [][]byte, audio []llm.Audio, emitter Emitter, refs []protocol.ThreadRef, requestID string) {
+func (s *Session) acceptUserInput(ctx context.Context, turnID, text, transcript string, images [][]byte, audioPaths []string, audio []llm.Audio, emitter Emitter, refs []protocol.ThreadRef, requestID string) {
 	if s.db != nil && requestID != "" {
 		if err := s.db.SetSubmission(context.Background(), s.ID, requestID, turnID, "running"); err != nil {
 			s.mu.Lock()
@@ -217,9 +226,13 @@ func (s *Session) acceptUserInput(ctx context.Context, turnID, text, transcript 
 			return
 		}
 	}
-	if len(audio) > 0 {
-		for _, a := range audio {
-			text += "\n[Audio: " + filepath.Base(a.Path) + "]"
+	if ctx.Err() != nil {
+		for _, path := range audioPaths {
+			text += "\n[Audio: " + filepath.Base(path) + "]"
+		}
+	} else {
+		for _, clip := range audio {
+			text += "\n[Audio: " + filepath.Base(clip.Path) + "]"
 		}
 	}
 	userID := newID("user")
@@ -242,7 +255,7 @@ func (s *Session) acceptUserInput(ctx context.Context, turnID, text, transcript 
 		content = fmt.Sprintf("(The user sent %d image(s) with no text.)", len(images))
 	}
 	message := llm.Message{ID: userID, RequestID: requestID, Role: llm.RoleUser, Content: content, Images: images, Audio: audio}
-	if len(images) > 0 && !s.config.ModelSeesImages {
+	if ctx.Err() == nil && len(images) > 0 && !s.config.ModelSeesImages {
 		if described := s.describeImages(ctx, images); described != "" {
 			message.Content += described
 			message.Images = nil
@@ -252,7 +265,9 @@ func (s *Session) acceptUserInput(ctx context.Context, turnID, text, transcript 
 		message.Shown = &llm.Shown{Text: text, Images: images, References: toLLMRefs(refs)}
 	}
 	s.appendMessage(message)
-	s.selectTurnSkills(ctx, userID, text)
+	if ctx.Err() == nil {
+		s.selectTurnSkills(ctx, userID, text)
+	}
 	s.mu.Lock()
 	if s.Title == "" {
 		s.Title = firstLine(text, 40)
@@ -365,7 +380,7 @@ func (s *Session) drainPending(ctx context.Context, turnID string, emitter Emitt
 		}
 		ctx = tools.WithDeviceTimeZone(ctx, input.timeZone, input.utcOffsetMinutes)
 		transcript, audio := s.prepareAttachedAudio(ctx, input.audioPaths)
-		s.acceptUserInput(ctx, turnID, input.text, transcript, input.images, audio, emitter, input.refs, input.requestID)
+		s.acceptUserInput(ctx, turnID, input.text, transcript, input.images, input.audioPaths, audio, emitter, input.refs, input.requestID)
 	}
 	return ctx
 }
@@ -431,10 +446,10 @@ func (s *Session) toolEnv(turnID string, emitter Emitter, policy *protocol.Appro
 	return env
 }
 
-func (s *Session) loop(ctx context.Context, turnID string, emitter Emitter, policy *protocol.ApprovalPolicy) (protocol.Usage, error) {
+func (s *Session) loop(ctx context.Context, turnID string, emitter Emitter, policy *protocol.ApprovalPolicy, turnStart time.Time) (protocol.Usage, error) {
 	var total protocol.Usage
 	// 步骤序号按轮次重置：用户看的是「这一轮做了几步」，不是自会话开始以来的累计。
-	steps := &stepCounter{}
+	steps := &stepCounter{turnStart: turnStart}
 	s.mu.Lock()
 	if err := s.prepareScratchLocked(); err != nil {
 		s.mu.Unlock()
@@ -616,8 +631,10 @@ func (s *Session) loop(ctx context.Context, turnID string, emitter Emitter, poli
 // 都是同一个错，而网络抖动压缩历史也救不了。
 // stepCounter 发轮次内的步骤序号。并发安全：一批工具是并行执行的。
 type stepCounter struct {
-	mu sync.Mutex
-	n  int
+	mu          sync.Mutex
+	n           int
+	turnStart   time.Time
+	requestSent bool
 }
 
 func (c *stepCounter) next() int {
@@ -798,6 +815,7 @@ func (s *Session) callModel(
 	llmItemID := newID("llm")
 	llmStart := time.Now()
 	llmSeq := steps.next()
+	var preparation, firstByte *int64
 	var ttft, thinkStart time.Duration
 	var thinking time.Duration
 	var reasoning strings.Builder
@@ -846,6 +864,18 @@ func (s *Session) callModel(
 		MaxTokens:           model.MaxTokens,
 		ReasoningEffort:     model.ReasoningEffort,
 		ReasoningPreference: !model.ReasoningExplicit,
+		OnRequest: func() {
+			llmStart = time.Now()
+			if !steps.requestSent && !steps.turnStart.IsZero() {
+				ms := llmStart.Sub(steps.turnStart).Milliseconds()
+				preparation = &ms
+				steps.requestSent = true
+			}
+		},
+		OnFirstByte: func() {
+			ms := time.Since(llmStart).Milliseconds()
+			firstByte = &ms
+		},
 	}, func(delta llm.Delta) {
 		// 首字节：正文与推理哪个先来都算。慢在等模型还是慢在生成，
 		// 是两种完全不同的问题。
@@ -889,14 +919,16 @@ func (s *Session) callModel(
 	response.Sampling = &protocol.Item{
 		ID: llmItemID, Kind: protocol.ItemLLM,
 		Summary: model.Model, Model: model.Model,
-		Text:       strings.TrimSpace(reasoning.String()),
-		Seq:        llmSeq,
-		Round:      round,
-		StartedAt:  llmStart.UnixMilli(),
-		DurationMS: time.Since(llmStart).Milliseconds(),
-		TTFTMS:     ttft.Milliseconds(),
-		ThinkMS:    thinking.Milliseconds(),
-		ToolCalls:  len(response.ToolCalls),
+		Text:          strings.TrimSpace(reasoning.String()),
+		Seq:           llmSeq,
+		Round:         round,
+		StartedAt:     llmStart.UnixMilli(),
+		DurationMS:    time.Since(llmStart).Milliseconds(),
+		PreparationMS: preparation,
+		FirstByteMS:   firstByte,
+		TTFTMS:        ttft.Milliseconds(),
+		ThinkMS:       thinking.Milliseconds(),
+		ToolCalls:     len(response.ToolCalls),
 		Usage: &protocol.Usage{
 			InputTokens:  usage.InputTokens,
 			OutputTokens: usage.OutputTokens,

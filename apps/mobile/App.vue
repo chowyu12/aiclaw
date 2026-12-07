@@ -37,6 +37,7 @@ const current = ref(''),
   ready = ref(false)
 const activeTurnId = ref('')
 const isActiveStep = item => Boolean(activeTurnId.value && item.turnId === activeTurnId.value)
+const timingDuration = ms => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`
 const draft = ref(''),
   error = ref(''),
   page = ref('chat'),
@@ -238,25 +239,38 @@ async function handleShare(fn) {
     shareBusy.value = false
   }
 }
-let timelineRevision = 0
-async function refreshTimeline() {
-  const id = current.value, revision = timelineRevision
-  if (!id || busy.value) return
-  const session = await rpc('session/resume', {sessionId:id})
-  const history = await rpc('session/history', {sessionId:id})
-  // A streaming event or chat switch since the snapshot wins over the readback.
-  if (current.value === id && timelineRevision === revision && !busy.value) {
-    activeTurnId.value = session.turnId || ''
-    active.value = !!session.turnId
-    if (!active.value) items.value = history.items || []
-  }
+async function refreshTimeline(id = current.value, selecting = false) {
+  if (!id || (!selecting && busy.value)) return
+  await rpc('session/snapshot', {sessionId:id}, snapshot => {
+    if (current.value !== id) return
+    if (!selecting && busy.value) {
+      refreshWhenIdle = true
+      return
+    }
+    items.value = (snapshot.items || []).concat((snapshot.liveItems || []).map(item => ({...item, turnId:snapshot.turnId})))
+    activeTurnId.value = snapshot.turnId || ''
+    active.value = !!snapshot.turnId
+    if (!active.value) latestReply = null
+    approvals.value = snapshot.approvals || []
+    if (stopping.value) void sendStop()
+  })
 }
-function foreground(e) {
-  if (document.visibilityState === 'hidden' || !ready.value) return
+let refreshingTimeline = false
+let refreshWhenIdle = false
+watch(busy, value => {
+  if (!value && refreshWhenIdle) void foreground()
+})
+async function foreground() {
+  if (document.visibilityState === 'hidden' || !ready.value || refreshingTimeline) return
+  refreshWhenIdle = busy.value
+  refreshingTimeline = true
   const report = e => { error.value = String(e.message || e) }
-  checkInbox().catch(report)
-  updateWork(current.value).catch(report)
-  if (e.type === 'visibilitychange') refreshTimeline().catch(report)
+  try {
+    await Promise.all([checkInbox().catch(report), updateWork(current.value).catch(report), refreshTimeline().catch(report)])
+  } finally {
+    refreshingTimeline = false
+    if (!busy.value && refreshWhenIdle) void foreground()
+  }
 }
 onMounted(() => { document.addEventListener('visibilitychange', foreground); window.addEventListener('focus', foreground) })
 onUnmounted(() => { document.removeEventListener('visibilitychange', foreground); window.removeEventListener('focus', foreground) })
@@ -559,14 +573,30 @@ async function action(fn) {
   }
 }
 const stopping = ref(null)
+const preparingSubmission = ref(null)
+let sentStop = null
 watch(active, value => { if (!value) stopping.value = null }, { flush: 'sync' })
-async function stopTurn() {
+function stopTurn() {
+  if (preparingSubmission.value) {
+    preparingSubmission.value.abort()
+    preparingSubmission.value = null
+    return
+  }
   if (!active.value || stopping.value) return
-  const request = Symbol()
-  stopping.value = request
+  stopping.value = Symbol()
+  void sendStop()
+}
+async function sendStop() {
+  const request = stopping.value
+  const turnId = activeTurnId.value
+  if (!request || !turnId || sentStop === request) return
+  sentStop = request
   try {
-    const result = await rpc('turn/interrupt', { sessionId: current.value, turnId: activeTurnId.value })
-    if (!result.interrupted && stopping.value === request) stopping.value = null
+    const result = await rpc('turn/interrupt', { sessionId: current.value, turnId })
+    if (!result.interrupted && stopping.value === request) {
+      stopping.value = null
+      await refreshTimeline()
+    }
   } catch (e) {
     if (stopping.value !== request) return
     stopping.value = null
@@ -585,7 +615,10 @@ function event(f) {
   if (f.id != null) {
     if (f.method === 'attachment/request') {
       readAttachment(p).then(result => send({id:f.id,result}), e => send({id:f.id,error:{code:-32602,message:String(e.message||e)}})).catch(e=>{error.value=String(e)})
-    } else if (f.method === 'approval/request') approvals.value.push(f)
+    } else if (f.method === 'approval/request') {
+      if (p.sessionId === current.value && !approvals.value.some(request => request.id === f.id))
+        approvals.value.push(f)
+    }
     else
       send({
         id: f.id,
@@ -594,15 +627,16 @@ function event(f) {
     return
   }
   if (p.sessionId !== current.value) return
-  timelineRevision++
   if (f.method === 'session/queueUpdated' || f.method === 'turn/completed') updateWork(p.sessionId).catch(e => { error.value = String(e) })
   if (f.method === 'turn/started') {
     activeTurnId.value = p.turnId || ''
     active.value = true
+    void sendStop()
   }
   if (f.method === 'turn/completed') {
     activeTurnId.value = ''
     active.value = false
+    approvals.value = approvals.value.filter(request => request.params.turnId !== p.turnId)
     if (p.error) error.value = p.error
     else if (autoRead.value && latestReply && latestReply.turnId === p.turnId)
       speakReply(latestReply.id)
@@ -635,7 +669,6 @@ function configureRestoredModel(session, model) {
   })
 }
 async function select(id, keyword = '', matchItemId) {
-  timelineRevision++
   latestReply = null
   silence()
   panel.value = ''
@@ -648,6 +681,7 @@ async function select(id, keyword = '', matchItemId) {
     activeTurnId.value = ''
     active.value = false
     current.value = ''
+    approvals.value = []
     items.value = []
     selected.value = defaultChoice.value?.key || ''
     return
@@ -676,7 +710,7 @@ async function select(id, keyword = '', matchItemId) {
       sessionId: id,
       approvalPolicy: approval.value ? 'always' : 'on-write',
     })
-  items.value = (await rpc('session/history', { sessionId: id })).items || []
+  await refreshTimeline(id, true)
   await updateWork(id)
   if (keyword) {
     const needle = keyword.toLocaleLowerCase()
@@ -712,6 +746,17 @@ onMounted(() =>
   }),
 )
 async function submit() {
+  const controller = new AbortController()
+  preparingSubmission.value = controller
+  try {
+    await submitDraft(controller.signal)
+  } catch (error) {
+    if (!controller.signal.aborted) throw error
+  } finally {
+    preparingSubmission.value = null
+  }
+}
+async function submitDraft(signal) {
   const input = snapshot(), requestId = newId()
   const images = [...input.photos], docs = [...input.attachments], labels = []
   const parts = [input.text.trim(), ...docs.map(a => t('附件：') + a.name)]
@@ -722,10 +767,12 @@ async function submit() {
       const pages = pageNumbers(doc.pages,pdf.numPages)
       if (images.length + pages.length > 4) throw Error(t('请选择有效页码，每次最多 4 页'))
       for (const n of pages) {
+        if (signal.aborted) return
         images.push(await renderPage(pdf,n))
         labels.push(doc.name + ' · ' + t('第 {n} 页',{n}) + ' ' + sourceLink(doc.id,n))
       }
     })
+    if (signal.aborted) return
   }
   if (labels.length) {
     parts.push(scanPrompt(labels))
@@ -733,11 +780,12 @@ async function submit() {
   checkImages(images)
   const text = parts.filter(Boolean).join('\n')
   if (!text && !images.length) return
-  await startTurn(text, images, docs, requestId)
+  if (!await startTurn(text, images, docs, requestId, signal)) return
   showDraft(current.value,null)
   await replaceDraft(current.value,null)
 }
-async function startTurn(text, images, documents=[], requestId=newId()) {
+async function startTurn(text, images, documents=[], requestId=newId(), signal) {
+  if (signal?.aborted) return false
   silence()
   if (images?.length && !toolConfig().roles.vision) {
     if (chosen.value?.inferredVision)
@@ -768,19 +816,29 @@ async function startTurn(text, images, documents=[], requestId=newId()) {
     if (restored && restored.name !== session.model)
       await configureRestoredModel(session, restored)
   }
+  if (signal?.aborted) return false
   await bindDocuments(current.value,documents)
+  if (signal?.aborted) return false
+  preparingSubmission.value = null
   active.value = true
   try {
+    const id = current.value
     await rpc('turn/start', {
-      sessionId: current.value,
+      sessionId: id,
       text,
       images,
       audioPaths:documents.filter(a=>/^(audio\/)/.test(a.file.type)).map(a=>paths.workspace+'/'+a.name),
       utcOffsetMinutes: -new Date().getTimezoneOffset(),
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       requestId,
+    }, result => {
+      if (current.value === id && active.value && !activeTurnId.value && !result.queued) {
+        activeTurnId.value = result.turnId || ''
+        void sendStop()
+      }
     })
     bottom()
+    return true
   } catch (e) {
     activeTurnId.value = ''
     active.value = false
@@ -973,7 +1031,12 @@ async function answer(f, approved) {
                 {{ i.thinkMs < 1000 ? t('少于 1 秒') : t('{count} 秒', {count:Math.round(i.thinkMs / 1000)}) }}
               </small>
             </summary>
-            <div class="reasoning-text">{{ i.text }}</div>
+            <div v-if="i.preparationMs != null || i.firstByteMs != null || i.ttftMs > 0" class="reasoning-text reasoning-timing">
+              <div v-if="i.preparationMs != null">{{ t('请求前准备 {time}', {time:timingDuration(i.preparationMs)}) }}</div>
+              <div v-if="i.firstByteMs != null">{{ t('模型首包 {time}', {time:timingDuration(i.firstByteMs)}) }}</div>
+              <div v-else-if="i.ttftMs > 0">{{ t('首段输出 {time}', {time:timingDuration(i.ttftMs)}) }}</div>
+            </div>
+            <div v-if="i.text" class="reasoning-text">{{ i.text }}</div>
           </details>
           <ToolActivity v-else-if="i.toolName" :steps="steps" :expanded="isActiveStep(i)" />
           <MessageMarkdown v-else-if="i.kind === 'agentMessage'" :html="html" @source="link => action(() => openSource(link))" :data-item-id="i.id" @preview="preview = $event" @file="name => action(() => invoke('export_file', { name }))" />
@@ -1009,7 +1072,7 @@ async function answer(f, approved) {
               <span aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg></span>
             </button>
             <button
-              v-if="active"
+              v-if="active || preparingSubmission"
               class="composer-stop"
               :disabled="!!stopping"
               @click="stopTurn"

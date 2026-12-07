@@ -65,7 +65,8 @@ export function mobileOutput(workspace, language) {
         seen.add(name)
         media.push(name)
       }
-      if (!item.text && !item.toolName && !item.images?.length && !media.length) continue
+      if (!item.text && !item.toolName && !item.images?.length && !media.length &&
+          !(item.kind === 'llm' && (item.preparationMs != null || item.firstByteMs != null || item.ttftMs > 0))) continue
       if (item.toolName) {
         const previous = rows.at(-1)
         // Older histories may lack a parent ID. Only join adjacent calls with a shared output.

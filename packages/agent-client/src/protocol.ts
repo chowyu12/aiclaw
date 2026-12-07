@@ -640,6 +640,8 @@ export interface Item {
   round?: number;
   /** 首字节时间，毫秒。 */
   ttftMs?: number;
+  preparationMs?: number;
+  firstByteMs?: number;
   /** 推理耗时，毫秒。 */
   thinkMs?: number;
   /** 这次采样发起了几个工具调用。 */

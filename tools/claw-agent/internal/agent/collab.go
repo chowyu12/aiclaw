@@ -104,30 +104,58 @@ func (s *Session) registerCollabTools() error {
 		return nil
 	}
 	register := func(tool tools.Tool) error { return s.registry.Register(tool) }
-	choices := ""
-	if s.childModels != nil {
-		if models, err := s.childModels(context.Background()); err == nil {
-			if len(models) > 16 {
-				models = models[:16]
+	if err := register(tools.Tool{
+		Name:        "list_agent_models",
+		Description: "List currently configured model routes for sub-agents. Call before giving spawn_agent an explicit model or reasoning effort. If nextOffset is present, pass it as offset to see more models.",
+		Schema: schemaOf(map[string]any{
+			"offset": map[string]any{"type": "integer", "minimum": 0},
+		}),
+		Effect: tools.EffectRead,
+		Handler: func(ctx context.Context, raw json.RawMessage, _ *tools.Env) (string, error) {
+			var args struct {
+				Offset int `json:"offset"`
+			}
+			if err := decodeEmailArgs(raw, &args); err != nil {
+				return "", err
+			}
+			if args.Offset < 0 {
+				return "", errors.New("offset must be non-negative")
+			}
+			var models []protocol.ModelConfig
+			if s.childModels != nil {
+				var err error
+				models, err = s.childModels(ctx)
+				if err != nil {
+					return "", err
+				}
 			}
 			type choice struct {
 				ProviderID       int64  `json:"providerId"`
 				Model            string `json:"model"`
 				ReasoningEfforts string `json:"reasoningEfforts,omitempty"`
 			}
-			options := []choice{}
-			for _, m := range models {
-				options = append(options, choice{m.ProviderID, m.Model, m.Capabilities.ReasoningEfforts})
+			result := struct {
+				Models     []choice `json:"models"`
+				NextOffset int      `json:"nextOffset,omitempty"`
+			}{Models: []choice{}}
+			start := min(args.Offset, len(models))
+			end := start + min(50, len(models)-start)
+			for _, m := range models[start:end] {
+				result.Models = append(result.Models, choice{m.ProviderID, m.Model, m.Capabilities.ReasoningEfforts})
 			}
-			raw, _ := json.Marshal(options)
-			choices = " Available configured model choices: " + string(raw)
-		}
+			if end < len(models) {
+				result.NextOffset = end
+			}
+			return jsonText(result), nil
+		},
+	}); err != nil {
+		return err
 	}
 
 	if err := register(tools.Tool{
 		Name: "spawn_agent",
 		Description: "Spawn a sub-agent to handle a well-scoped task. Returns immediately; the agent runs in the background. " +
-			"Optional model selects a configured providerId/model pair; reasoning_effort must be supported by that route. " + choices + " " +
+			"Omit model to inherit the parent route, or call list_agent_models before selecting an explicit providerId/model pair or reasoning_effort. " +
 			"Its canonical name is your path plus task_name (if you are /root, a sub-agent with task_name research is /root/research); " +
 			"within your subtree you can refer to it simply as research. It has the same tools as you, can message you and other agents, and its final answer is delivered to your mailbox when it finishes. " +
 			"fork_turns defaults to all (carry the full context); none carries nothing, in which case the task message must spell out all the background.\n" +

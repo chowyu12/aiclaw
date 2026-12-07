@@ -211,6 +211,9 @@ func (s *Session) speakTool(role protocol.RoleModel) tools.Tool {
 // 直接打字）。静默丢掉的话，用户发了一段录音、模型回了一句不相干的话，
 // 而两边都不知道发生了什么。
 func (s *Session) transcribeAttached(ctx context.Context, paths []string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
 	role := s.config.Roles.STT
 	if len(paths) == 0 {
 		return ""
@@ -224,6 +227,9 @@ func (s *Session) transcribeAttached(ctx context.Context, paths []string) string
 	}
 	var out strings.Builder
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			break
+		}
 		name := filepath.Base(path)
 		audio, err := os.ReadFile(path)
 		if err != nil {

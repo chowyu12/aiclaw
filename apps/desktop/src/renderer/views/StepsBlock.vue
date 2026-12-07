@@ -22,7 +22,7 @@ const props = defineProps<{
 
 defineEmits<{ toggle: [] }>();
 const timing = computed(() => turnTiming(props.turn.steps));
-const phases = [ ['waiting','等待模型首字节'], ['model','模型生成'], ['tool','工具执行（含编排）'], ['approval','等待人工确认'], ['save','保存会话'], ['other','其他间隔'] ] as const;
+const phases = [ ['preparation','请求前准备'], ['waiting','等待模型首字节'], ['model','模型生成'], ['tool','工具执行（含编排）'], ['approval','等待人工确认'], ['save','保存会话'], ['other','其他间隔'] ] as const;
 
 function stepLabel(kind: "llm" | "tool" | "notice"): string {
   // 与旁边的 "llm" 一样用小写短标签；词典里的「工具」是页面标题用的 "Tools"。
@@ -79,7 +79,9 @@ function formatTime(ms: number | undefined): string {
 function llmSubline(step: Turn["steps"][number]): string {
   const parts: string[] = [];
   if (step.round) parts.push(`R${step.round}`);
-  if (step.ttftMs) parts.push(`TTFT ${formatDuration(step.ttftMs)}`);
+  if (step.preparationMs !== undefined) parts.push(t("请求前准备 {time}", { time: formatDuration(step.preparationMs) }));
+  if (step.firstByteMs !== undefined) parts.push(t("模型首包 {time}", { time: formatDuration(step.firstByteMs) }));
+  else if (step.ttftMs) parts.push(`TTFT ${formatDuration(step.ttftMs)}`);
   if (step.thinkMs) parts.push(t("思考 {time}", { time: formatDuration(step.thinkMs) }));
   if (step.toolCalls) parts.push(t("{n} 工具调用", { n: step.toolCalls }));
   return parts.join(" · ");

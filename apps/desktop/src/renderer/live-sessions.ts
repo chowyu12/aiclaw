@@ -75,6 +75,8 @@ export type TimelineEntry =
       /** 仅 llm：模型名、第几次采样、首字节、推理耗时、发起了几个工具调用、用量。 */
       round?: number;
       ttftMs?: number;
+      preparationMs?: number;
+      firstByteMs?: number;
       thinkMs?: number;
       toolCalls?: number;
       tokens?: number;
@@ -137,6 +139,8 @@ type StepStats = Pick<
   | "durationMs"
   | "round"
   | "ttftMs"
+  | "preparationMs"
+  | "firstByteMs"
   | "thinkMs"
   | "toolCalls"
   | "tokens"
@@ -215,6 +219,8 @@ export function stepStats(item: Record<string, unknown>): StepStats {
     durationMs: numberOr(item.durationMs),
     round: numberOr(item.round),
     ttftMs: numberOr(item.ttftMs),
+    preparationMs: numberOr(item.preparationMs),
+    firstByteMs: numberOr(item.firstByteMs),
     thinkMs: numberOr(item.thinkMs),
     toolCalls: numberOr(item.toolCalls),
     tokens: numberOr(usage?.totalTokens),

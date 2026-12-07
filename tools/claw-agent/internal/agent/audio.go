@@ -78,6 +78,9 @@ func readAudio(path string) ([]byte, error) {
 	return data, err
 }
 func (s *Session) prepareAttachedAudio(ctx context.Context, paths []string) (string, []llm.Audio) {
+	if ctx.Err() != nil {
+		return "", nil
+	}
 	if !nativeAudio(s.config.Model) {
 		return s.transcribeAttached(ctx, paths), nil
 	}
@@ -86,6 +89,9 @@ func (s *Session) prepareAttachedAudio(ctx context.Context, paths []string) (str
 	var note strings.Builder
 	var used int64
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			break
+		}
 		format := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
 		if format != "wav" && format != "mp3" {
 			fallback = append(fallback, path)

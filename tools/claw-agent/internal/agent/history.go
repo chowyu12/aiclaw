@@ -31,7 +31,7 @@ import (
 //
 // New archives retain visible sampling evidence; legacy archives have no inferred timings.
 func (s *Session) History() []protocol.Item {
-	return s.withPhases(s.withCodeTraces(renderHistory(s.historyMessages(), s.config.Model.Model)))
+	return s.withPhases(s.withCodeTraces(renderHistory(s.historyMessages(), s.Model().Model)))
 }
 
 // StoredHistory reads a transcript without starting a model client or mounting tools.

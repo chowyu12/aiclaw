@@ -30,6 +30,7 @@ const (
 	MethodSessionArchived  = "session/listArchived"
 	MethodSessionConfigure = "session/configure"
 	MethodSessionHistory   = "session/history"
+	MethodSessionSnapshot  = "session/snapshot"
 	MethodTurnStart        = "turn/start"
 	MethodTurnInterrupt    = "turn/interrupt"
 	MethodApprovalRespond  = "approval/respond"
@@ -270,6 +271,7 @@ type ComputerResult struct {
 type InitializeParams struct {
 	ClientName    string `json:"clientName"`
 	ClientVersion string `json:"clientVersion"`
+	LiveTimeline  bool   `json:"liveTimeline,omitempty"`
 }
 
 type InitializeResult struct {
@@ -1126,6 +1128,9 @@ type Item struct {
 	Round int `json:"round,omitempty"`
 	/** 首字节时间，毫秒。它和总耗时分开看：慢在等模型还是慢在生成，处理方式不同。 */
 	TTFTMS int64 `json:"ttftMs,omitempty"`
+	// PreparationMS is set only on the first dispatched model request.
+	PreparationMS *int64 `json:"preparationMs,omitempty"`
+	FirstByteMS   *int64 `json:"firstByteMs,omitempty"`
 	/** 推理耗时，毫秒。只有会给推理增量的模型才有。 */
 	ThinkMS int64 `json:"thinkMs,omitempty"`
 	/** 这次采样发起了几个工具调用。 */

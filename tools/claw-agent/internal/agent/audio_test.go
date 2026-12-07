@@ -15,6 +15,7 @@ import (
 	"github.com/chowyu12/aiclaw/internal/model"
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/llm"
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/protocol"
+	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/store"
 )
 
 func wavFixture(seconds int) []byte {
@@ -253,5 +254,68 @@ func TestLegacyAudioRejectionIsImportedBeforeTranscriptFork(t *testing.T) {
 	var saved []string
 	if err := db.State(ctx, s.ID, "audio-rejection:"+audioRejectionKey(audio[0]), &saved); err != nil || len(saved) != 1 {
 		t.Fatalf("legacy rejection not migrated %v %v", saved, err)
+	}
+}
+
+type turnStartHook struct {
+	*recordingEmitter
+	onStart func()
+}
+
+func (e turnStartHook) Notify(method string, params any) {
+	e.recordingEmitter.Notify(method, params)
+	if method == protocol.NotifyTurnStarted {
+		e.onStart()
+	}
+}
+
+func TestStopAcceptedTurnBeforeAttachmentPreparation(t *testing.T) {
+	ctx := context.Background()
+	model := &fakeModel{script: []string{sseText("next reply")}}
+	s := newTestSession(t, model, protocol.ApprovalBypass)
+	db := newTestStore(t)
+	if err := s.Save(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	s.db = db
+	s.config.Roles.STT = protocol.RoleModel{ProviderID: 1, Model: "transcriber"}
+	var preprocess int
+	s.keyFor = func(config *protocol.ModelConfig) (string, error) {
+		preprocess++
+		return "fixture", nil
+	}
+	if err := db.AcceptSubmission(ctx, s.ID, store.Submission{RequestID: "early", TurnID: "stop", Payload: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	events := &recordingEmitter{}
+	s.RunRequest(ctx, "stop", protocol.TurnStartParams{
+		RequestID: "early", Text: "keep my prompt", AudioPaths: []string{filepath.Join(t.TempDir(), "clip.wav")},
+		Images: [][]byte{{1, 2, 3}},
+	}, turnStartHook{events, func() {
+		if !s.InterruptTurn("stop") {
+			t.Fatal("turn was not interruptible")
+		}
+	}})
+	if preprocess != 0 || model.calls != 0 || !events.find(protocol.NotifyTurnCompleted, "已中断") {
+		t.Fatalf("cancelled before preparation: role lookups %d, model calls %d, events %v", preprocess, model.calls, events.events)
+	}
+	items, err := StoredHistory(ctx, db, s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := 0
+	for _, item := range items {
+		if item.RequestID == "early" && item.Text == "keep my prompt\n[Audio: clip.wav]" && len(item.Images) == 1 {
+			inputs++
+		}
+	}
+	work, err := db.PendingSubmissions(ctx, s.ID)
+	if inputs != 1 || err != nil || len(work) != 0 {
+		t.Fatalf("accepted input or receipt was not finalized: %v, pending %v (%v)", items, work, err)
+	}
+	events = &recordingEmitter{}
+	s.RunTurn(ctx, "next", "new message", nil, nil, events)
+	if model.calls != 1 || !events.find(protocol.NotifyItemCompleted, "next reply") {
+		t.Fatalf("next turn failed: %v", events.events)
 	}
 }

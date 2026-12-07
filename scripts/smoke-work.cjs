@@ -154,7 +154,12 @@ app.whenReady().then(async()=>{
  handle('changesList',(_e,id)=>{changeReads.push(id);return id==='s'?changes:[];});
  handle('goalSet',(_e,id,input)=>{goal={...input,status:'active',tokensUsed:0,elapsedMs:0,evidence:'',revision:1};return goal;});
  handle('goalUpdate',(_e,id,update)=>{Object.assign(goal,update);return goal;});
- handle('sessionSend',async(_e,input)=>{if(input.attachmentClaims?.length)await attachments.bind(input.sessionId,input.attachmentClaims);sends.push(input);if(queueMode){queuedInputs.push({requestId:input.requestId,turnId:'next-'+input.requestId,state:'queued',payload:input,createdAt:Date.now()});pushQueue();return {turnId:'next'};}setTimeout(()=>{win.webContents.send(IPC.onAgentEvent,{method:'turn/started',params:{sessionId:input.sessionId,turnId:'t'}});setTimeout(()=>win.webContents.send(IPC.onAgentEvent,{method:'turn/completed',params:{sessionId:input.sessionId,turnId:'t'}}),30);},0);return {turnId:'t'};});
+ let finishEarlySend; const stopCalls=[];
+ handle('sessionInterrupt',(_e,sessionId,turnId)=>{
+  stopCalls.push({sessionId,turnId});
+  win.webContents.send(IPC.onAgentEvent,{method:'turn/completed',params:{sessionId,turnId,error:'已中断'}});
+ });
+ handle('sessionSend',async(_e,input)=>{if(input.attachmentClaims?.length)await attachments.bind(input.sessionId,input.attachmentClaims);sends.push(input);if(input.text==='Stop before turn ID')return new Promise(resolve=>{finishEarlySend=()=>resolve('early-stop-turn');});if(queueMode){queuedInputs.push({requestId:input.requestId,turnId:'next-'+input.requestId,state:'queued',payload:input,createdAt:Date.now()});pushQueue();return {turnId:'next'};}setTimeout(()=>{win.webContents.send(IPC.onAgentEvent,{method:'turn/started',params:{sessionId:input.sessionId,turnId:'t'}});setTimeout(()=>win.webContents.send(IPC.onAgentEvent,{method:'turn/completed',params:{sessionId:input.sessionId,turnId:'t'}}),30);},0);return {turnId:'t'};});
  handle('sessionQueueEdit',(_e,id,requestId,text,expectedText)=>{
   queueEdits.push({id,requestId,text,expectedText});
   if(queueEditFails)throw Error('fixture queue edit failed');
@@ -1102,6 +1107,13 @@ app.whenReady().then(async()=>{
  check('workspace archive includes children and leaves other workspaces untouched',await wait("!document.querySelector('[data-bucket-id=\"workspace:/other/smoke\"]')")&&archiveCalls.length===2&&archivedIds.has('other-child')&&!archivedIds.has('s')&&!archivedIds.has('child')&&await js("window.archiveConfirmation.includes('3 个会话')"));
  win.webContents.send(IPC.onOpenSession,'s');
  await wait("document.querySelector('.work-panel') && !document.body.textContent.includes('正在载入这个会话')");
+ await draft('Stop before turn ID');await draftKey('Enter');
+ await wait("!!document.querySelector('.composer .stop')");
+ await js("document.querySelector('.composer .stop').click()");
+ check('stop while sending waits for the submitted turn ID',stopCalls.length===0 && typeof finishEarlySend==='function');
+ win.webContents.send(IPC.onAgentEvent,{method:'turn/started',params:{sessionId:'s',turnId:'early-stop-turn'}});
+ finishEarlySend();
+ check('only the acknowledged turn is interrupted',await wait("!document.querySelector('.composer .stop')") && JSON.stringify(stopCalls)==='[{"sessionId":"s","turnId":"early-stop-turn"}]');
  queueMode=true;
  win.webContents.send(IPC.onAgentEvent,{method:'turn/started',params:{sessionId:'s',turnId:'busy-queue'}});
  check('busy composer explains queue default and keeps send and stop available',await wait("document.querySelector('.composer textarea').placeholder.includes('排队') && document.querySelector('.composer .stop') && document.querySelector('.composer .send').getAttribute('aria-label')==='排队发送'"));

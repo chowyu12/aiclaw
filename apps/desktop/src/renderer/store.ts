@@ -66,6 +66,7 @@ let sideRestoreRequest = 0;
 const sideReady = new Set<string>();
 let computerRevision = 0;
 const queueRevisions = new Map<string, number>();
+const pendingInitialSends = new Map<string, { stop: boolean }>();
 
 const state = reactive({
   /** 主区显示什么。放在 store 里是因为侧边栏底部的设置要切它，点会话又要切回来。 */
@@ -1497,6 +1498,8 @@ export const actions = {
     const record = ensureLive(state.live, sessionId);
     const optimisticId = `user-${crypto.randomUUID()}`;
     const wasBusy = record.busy;
+    const initialSend = { stop: false };
+    if (!wasBusy) pendingInitialSends.set(sessionId, initialSend);
     record.timeline.push({
       kind: "user",
       id: optimisticId,
@@ -1515,9 +1518,20 @@ export const actions = {
       // 音频先落盘：行协议单帧 16MB 装不下一段录音，所以交给内核的是路径。
       const audioPaths: string[] = [];
       for (const item of audio) {
+        if (initialSend.stop) break;
         audioPaths.push((await window.aiclaw.audio.stage(plain(item))) as string);
       }
-      await window.aiclaw.session.send({ sessionId, requestId: optimisticId, text, images, audioPaths, references: plain(references), attachmentClaims: plain(attachmentClaims), mode: "queue" });
+      if (initialSend.stop) {
+        record.timeline = record.timeline.filter(entry => entry.id !== optimisticId);
+        if (!wasBusy) record.busy = false;
+        return false;
+      }
+      const sentTurnId = await window.aiclaw.session.send({ sessionId, requestId: optimisticId, text, images, audioPaths, references: plain(references), attachmentClaims: plain(attachmentClaims), mode: "queue" });
+      if (initialSend.stop && typeof sentTurnId === "string" && sentTurnId) {
+        void window.aiclaw.session.interrupt(sessionId, sentTurnId).catch(error => {
+          state.error = describeError(error);
+        });
+      }
       void actions.refreshQueue(sessionId);
       return true;
     } catch (error) {
@@ -1529,6 +1543,8 @@ export const actions = {
       if (!wasBusy) record.busy = false;
       state.error = describeError(error);
       return false;
+    } finally {
+      if (pendingInitialSends.get(sessionId) === initialSend) pendingInitialSends.delete(sessionId);
     }
   },
 
@@ -1541,9 +1557,13 @@ export const actions = {
   },
 
   async interrupt(sessionId = state.sessionId): Promise<void> {
-    const turnId = state.live[sessionId]?.turnId;
-    // Wait for turn/started rather than sending an unscoped delayed UI stop.
-    if (sessionId && turnId) await window.aiclaw.session.interrupt(sessionId, turnId);
+    const record = state.live[sessionId];
+    if (record?.turnId) {
+      await window.aiclaw.session.interrupt(sessionId, record.turnId);
+    } else if (record?.busy) {
+      const initialSend = pendingInitialSends.get(sessionId);
+      if (initialSend) initialSend.stop = true;
+    }
   },
 
   async refreshQueue(sessionId = state.sessionId): Promise<void> {

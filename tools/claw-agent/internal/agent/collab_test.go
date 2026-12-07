@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,5 +154,46 @@ func TestTextChildCanSampleForkedHistoryWithImages(t *testing.T) {
 	original := parent.snapshotMessages()
 	if len(original[len(original)-1].Images) != 1 {
 		t.Fatal("fork changed the parent history")
+	}
+}
+
+// The promoted methods are intentionally unused by the read-only catalogue.
+type modelCatalogCollaboration struct{ Collaboration }
+
+func TestChildModelCatalogIsLoadedOnDemandAndPaginated(t *testing.T) {
+	s := bareSession(t)
+	s.collab = modelCatalogCollaboration{}
+	var loads int
+	s.childModels = func(context.Context) ([]protocol.ModelConfig, error) {
+		loads++
+		options := make([]protocol.ModelConfig, 51)
+		for i := range options {
+			options[i] = protocol.ModelConfig{ProviderID: 1, Model: fmt.Sprintf("route-%d", i)}
+			options[i].Capabilities.ReasoningEfforts = "low,high"
+		}
+		if loads > 1 {
+			options[50].Model = "updated"
+		}
+		return options, nil
+	}
+	if err := s.registerCollabTools(); err != nil {
+		t.Fatal(err)
+	}
+	spawn, _ := s.registry.Get("spawn_agent")
+	if loads != 0 || !strings.Contains(spawn.Description, "list_agent_models") {
+		t.Fatalf("spawn should refer to the live catalogue: %s", spawn.Description)
+	}
+	catalog, ok := s.registry.Get("list_agent_models")
+	if !ok {
+		t.Fatal("catalogue tool missing")
+	}
+	first, err := catalog.Handler(context.Background(), []byte("{}"), nil)
+	if err != nil || !strings.Contains(first, `"nextOffset":50`) || !strings.Contains(first, `"route-49"`) || strings.Contains(first, `"route-50"`) {
+		t.Fatalf("first page: %s (%v)", first, err)
+	}
+	next, err := catalog.Handler(context.Background(), []byte(`{"offset":50}`), nil)
+	if err != nil || loads != 2 || !strings.Contains(next, `"model":"updated"`) ||
+		!strings.Contains(next, `"reasoningEfforts":"low,high"`) || strings.Contains(next, "nextOffset") {
+		t.Fatalf("fresh last page: %s (%v)", next, err)
 	}
 }

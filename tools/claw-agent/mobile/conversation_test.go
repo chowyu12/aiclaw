@@ -124,6 +124,30 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(work, "mobile.txt")); !os.IsNotExist(err) {
 				t.Fatal("file written before approval")
 			}
+			var snapshot struct {
+				TurnID           string
+				Items, LiveItems []struct{ Kind, RequestID, CallID string }
+				Approvals        []rpcFrame
+			}
+			raw := call(t, k, frames, "session/snapshot", map[string]string{"sessionId": session.SessionID})
+			if err := json.Unmarshal(raw, &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if snapshot.TurnID == "" || len(snapshot.Approvals) != 1 || snapshot.Approvals[0].ID != f.ID {
+				t.Fatalf("pending approval not recovered: %s", raw)
+			}
+			prompts, tools := 0, 0
+			for _, item := range append(snapshot.Items, snapshot.LiveItems...) {
+				if item.RequestID == "phone-1" {
+					prompts++
+				}
+				if item.CallID == "call1" {
+					tools++
+				}
+			}
+			if prompts != 1 || tools != 1 {
+				t.Fatalf("snapshot duplicated or lost the prompt or tool: %s", raw)
+			}
 			response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": f.ID, "result": map[string]any{"approved": true, "scope": "once"}})
 			if err := k.Send(string(response)); err != nil {
 				t.Fatal(err)
@@ -173,6 +197,9 @@ func TestLocalTurnAndSavedHistory(t *testing.T) {
 	defer k.Close()
 	call(t, k, frames, "session/resume", map[string]string{"sessionId": session.SessionID})
 	history := call(t, k, frames, "session/history", map[string]string{"sessionId": session.SessionID})
+	if !strings.Contains(string(history), "preparationMs") || strings.Count(string(history), "firstByteMs") != 2 {
+		t.Fatal("model preparation or first-byte timing was not saved, including the tool-only response", string(history))
+	}
 	if !strings.Contains(string(history), "local response") {
 		t.Fatal("missing persisted answer", string(history))
 	}

@@ -14,6 +14,7 @@ const workspace = join(temp, 'workspace')
 await mkdir(workspace)
 let autoMarkCalls=0, failCatalog=false
 const catalogAuth=[]
+let resumeStream, dropTimeline = false, droppedDelta = false, resumeCalls = 0
 let searches=0, calls=0, dictations=0, locations=0, sawImage=false
 const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHfgAAAAASUVORK5CYII='
 const fixture = createServer(async (req, res) => {
@@ -51,6 +52,14 @@ const fixture = createServer(async (req, res) => {
   const latestUser = body.messages.findLast(m=>m.role==='user')
   const latestText = Array.isArray(latestUser.content) ? latestUser.content.find(part=>part.type==='text').text : latestUser.content
   assert.ok(latestText.includes(clockText) && latestText.includes('UTC+05:45'))
+  if (latestText.includes('Foreground stream fixture')) {
+    resumeCalls++
+    res.writeHead(200, {'Content-Type':'text/event-stream'})
+    const chunk = content => 'data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n'
+    res.write(chunk('Recovered partial'))
+    resumeStream = () => res.end(chunk(' with exactly one suffix.')+'data: [DONE]\n\n')
+    return
+  }
   if(raw.includes('Exercise network tools')){
     const clock = body.messages.find(m=>m.role==='tool' && m.content.includes('UTC+05:45'))
     if (!clock) {
@@ -88,6 +97,7 @@ const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-ag
 ], {stdio:['pipe','pipe','inherit']})
 const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:'https://tauri.localhost'})
 const { window } = dom
+Object.defineProperty(window.document, 'visibilityState', {value:'visible', configurable:true})
 window.indexedDB = (await import('fake-indexeddb')).indexedDB
 window.Date.prototype.getTimezoneOffset = () => -345
 window.Intl.DateTimeFormat.prototype.resolvedOptions = () => ({timeZone:'Asia/Kathmandu'})
@@ -128,6 +138,10 @@ function kernelRPC(method, params) {
 }
 createInterface({input:kernel.stdout}).on('line', payload => {
   const frame = JSON.parse(payload)
+  if (dropTimeline && (frame.method?.startsWith('item/') || frame.method === 'turn/started')) {
+    if (frame.method === 'item/delta' && frame.params.delta === 'Recovered partial') droppedDelta = true
+    return
+  }
   const consume = testRPCs.get(frame.id)
   if (!consume) {
     // The editor requires HTTPS. Only the isolated kernel fixture uses loopback HTTP.
@@ -206,7 +220,7 @@ window.__TAURI_INTERNALS__ = {
         approvalResponses.push(frame.result)
         return
       }
-      if(frame.method==='session/history') sessionId = frame.params.sessionId
+      if(frame.method==='session/snapshot') sessionId = frame.params.sessionId
       if (interruptedFixture && frame.method === 'session/work') {
         receive({payload:JSON.stringify({id:frame.id,result:{pending:[interruptedFixture]}})})
         return
@@ -374,7 +388,7 @@ try {
   finishListing = false
   doc.querySelector('.file-actions button').click()
   await until(()=>typeof finishListing === 'function')
-  receive({payload:JSON.stringify({id:'approval-fixture-busy',method:'approval/request',params:{title:'Fixture approval'}})})
+  receive({payload:JSON.stringify({id:'approval-fixture-busy',method:'approval/request',params:{sessionId:sessionId || '',title:'Fixture approval'}})})
   await until(()=>button('拒绝'))
   button('拒绝').click()
   await until(()=>!button('拒绝'))
@@ -384,7 +398,7 @@ try {
   finishListing(['notes.md'])
   await delay(0)
   assert.equal(doc.querySelector('.workspace-file'),null,'closed files panel stays closed after the request finishes')
-  receive({payload:JSON.stringify({id:'approval-fixture-back',method:'approval/request',params:{title:'Fixture approval'}})})
+  receive({payload:JSON.stringify({id:'approval-fixture-back',method:'approval/request',params:{sessionId:sessionId || '',title:'Fixture approval'}})})
   await until(()=>button('拒绝'))
   pressBack()
   await until(()=>!button('拒绝'))
@@ -672,7 +686,8 @@ try {
     assert.ok(step.querySelector('summary').textContent.includes('思考过程'))
     step.querySelector('summary').click()
     assert.ok(step.open)
-    assert.equal(step.querySelector('.reasoning-text').textContent,'Fixture reasoning detail')
+    assert.equal(step.querySelector('.reasoning-text:not(.reasoning-timing)').textContent,'Fixture reasoning detail')
+    assert.match(step.querySelector('.reasoning-timing').textContent,/请求前准备 \d+(?:\.\d+)? (?:ms|s)/)
     const reply=doc.querySelector('.message-markdown')
     assert.ok(!reply.textContent.includes('Fixture reasoning detail'))
     assert.equal(reply.querySelector('h2').textContent,'信息获取')
@@ -726,6 +741,22 @@ try {
   await until(()=>searchTarget?.classList.contains('search-hit'))
   delete window.HTMLElement.prototype.scrollIntoView
   await checkMarkdown()
+  dropTimeline = true
+  input(doc.querySelector('textarea'),'Foreground stream fixture')
+  await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
+  doc.querySelector('[aria-label="发送"]').click()
+  await until(()=>droppedDelta && resumeStream)
+  assert.ok(!doc.querySelector('section').textContent.includes('Recovered partial'))
+  dropTimeline = false
+  doc.dispatchEvent(new window.Event('visibilitychange'))
+  await until(()=>doc.querySelector('section').textContent.includes('Recovered partial'))
+  assert.ok(button('停止'), 'a recovered turn must still be stoppable')
+  resumeStream()
+  await until(()=>!button('停止'))
+  const timeline = doc.querySelector('section').textContent
+  assert.equal(timeline.match(/Foreground stream fixture/g)?.length,1)
+  assert.equal(timeline.match(/Recovered partial with exactly one suffix\./g)?.length,1)
+  assert.equal(resumeCalls,1,'resync must not resubmit the prompt')
   const generated = 'generated/dog.png'
   const emit = (method, params) => receive({payload:JSON.stringify({method,params:{sessionId,...params}})})
   let turnId = 'photo-turn'

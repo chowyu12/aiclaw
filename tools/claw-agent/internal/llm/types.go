@@ -105,6 +105,10 @@ type Request struct {
 	ReasoningPreference bool
 	// DisableThinking requests a quick response on endpoints with known non-thinking controls.
 	DisableThinking bool
+	// OnRequest runs immediately before dispatch, after request preparation.
+	OnRequest func() `json:"-"`
+	// OnFirstByte runs when the successful streaming response yields its first body bytes.
+	OnFirstByte func() `json:"-"`
 }
 
 type Usage struct {

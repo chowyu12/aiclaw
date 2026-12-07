@@ -38,9 +38,13 @@ function installHost() {
           sessions.unshift({id:'new',title:'Photo note'}); messages.new=[]; result={sessionId:'new'}; break
         case 'session/list': result = {sessions}; break
         case 'session/search': result = {sessions:[{...sessions[1],snippet:'The invoice total is 81.'}]}; break
-        case 'session/resume': result = {sessionId:p.sessionId,workspace:'/fixture',providerId:1,model:'fixture'}; break
+        case 'session/resume':
+          if (fixture.holdResume)
+            await new Promise(resolve => { fixture.finishResume = resolve })
+          result = {sessionId:p.sessionId,workspace:'/fixture',providerId:1,model:'fixture'}
+          break
         case 'session/work': result = {pending:records}; break
-        case 'session/history': result = {items:messages[p.sessionId] || []}; break
+        case 'session/snapshot': result = {items:messages[p.sessionId] || []}; break
         case 'session/recover': fixture.recovered.push(p); records.splice(0); break
         case 'turn/start':
           fixture.submitted.push(p)
@@ -127,6 +131,15 @@ async function run() {
     await waitFor(()=>document.body.textContent.includes('valid page numbers'))
     if (fixture.submitted.length) throw Error('Invalid PDF selection reached the model')
     input(pages,'2')
+    fixture.holdResume=true
+    document.querySelector('.composer-send').click()
+    await waitFor(()=>fixture.finishResume && document.querySelector('.composer-stop'))
+    document.querySelector('.composer-stop').click()
+    fixture.holdResume=false
+    fixture.finishResume()
+    await ready()
+    if (fixture.submitted.length || !composer().value || !document.querySelector('.scan-picker'))
+      throw Error('Stopping during preparation must keep the draft and skip model dispatch')
     fixture.accept=false
     document.querySelector('.composer-send').click()
     await waitFor(()=>document.body.textContent.includes('Dispatch rejected'))
