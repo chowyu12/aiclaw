@@ -65,6 +65,8 @@ async function copyReport(): Promise<void> {
 
 const bridge = ref<BrowserBridgeView | null>(null);
 const tokenCopied = ref(false);
+const extensionPathCopied = ref(false);
+let extensionPathCopyTimer: ReturnType<typeof setTimeout> | undefined;
 let stopBridge: (() => void) | null = null;
 
 onMounted(async () => {
@@ -73,7 +75,10 @@ onMounted(async () => {
   });
   bridge.value = ((await window.aiclaw.browserBridge.status().catch(() => null)) as BrowserBridgeView | null);
 });
-onUnmounted(() => stopBridge?.());
+onUnmounted(() => {
+  stopBridge?.();
+  clearTimeout(extensionPathCopyTimer);
+});
 
 /** Prefer the system default until the user explicitly chooses another supported browser. */
 const selectedBrowserId = ref("");
@@ -137,6 +142,19 @@ async function revealExtension(): Promise<void> {
     await window.aiclaw.browserBridge.reveal();
   } catch (error) {
     actions.showError(describeError(error));
+  }
+}
+
+async function copyExtensionPath(): Promise<void> {
+  const path = bridge.value?.extensionDir;
+  if (!path) return;
+  try {
+    extensionPathCopied.value = (await window.aiclaw.clipboard.write(path)) === true;
+    clearTimeout(extensionPathCopyTimer);
+    extensionPathCopyTimer = setTimeout(() => (extensionPathCopied.value = false), 1500);
+  } catch (error) {
+    extensionPathCopied.value = false;
+    actions.showError(t("复制失败：{error}", { error: describeError(error) }));
   }
 }
 
@@ -590,16 +608,26 @@ async function purge(): Promise<void> {
               {{ t("在打开的商店页点「获取」，装好后浏览器会自动弹出配对页。") }}
             </p>
             <p v-else-if="selectedBrowser" class="guide-lead">
-              {{ t("{name} 的扩展页已经打开，扩展目录的路径也复制好了：打开「开发者模式」→ 点「加载已解压的扩展程序」→ 按", { name: selectedBrowser.name }) }}
-              <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> {{ t("粘贴、回车、点「选择」。") }}
+              {{ t("在 {name} 的扩展页打开「开发者模式」，点「加载已解压的扩展程序」。", { name: selectedBrowser.name }) }}
+              {{ t("在目录选择窗口按") }} <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd>
+              {{ t("粘贴下方路径，按回车，再点「选择」。") }}
               {{ t("装好后浏览器会自动弹出配对页。") }}
             </p>
             <p v-else class="guide-lead">
               {{ t("没找到 Chrome / Edge。在浏览器的扩展页里打开「开发者模式」，「加载已解压的扩展程序」选这个目录：") }}
-              <code class="path">{{ bridge?.extensionDir }}</code>
             </p>
-            <div class="row links">
-              <button v-if="selectedBrowser" class="link" @click="openInBrowser(selectedBrowser.id)">{{ t("重新打开扩展页") }}</button>
+            <div v-if="!selectedBrowser?.fromStore && bridge?.extensionDir" class="extension-folder">
+              <strong>{{ t("扩展目录") }}</strong>
+              <code class="path">{{ bridge.extensionDir }}</code>
+              <div class="row links">
+                <button class="link" aria-live="polite" @click="copyExtensionPath">
+                  {{ extensionPathCopied ? t("已复制") : t("复制目录路径") }}
+                </button>
+                <button class="link" @click="revealExtension">{{ t("在访达中显示扩展目录") }}</button>
+              </div>
+            </div>
+            <div v-if="selectedBrowser" class="row links">
+              <button class="link" @click="openInBrowser(selectedBrowser.id)">{{ t("重新打开扩展页") }}</button>
               <button
                 v-for="item in otherBrowsers"
                 :key="item.id"
@@ -608,7 +636,6 @@ async function purge(): Promise<void> {
               >
                 {{ t("改用 {name}", { name: item.name }) }}
               </button>
-              <button class="link" @click="revealExtension">{{ t("在访达中显示扩展目录") }}</button>
             </div>
           </template>
           <p v-if="bridge?.error" class="bridge-status bad"><span class="dot" />{{ bridge.error }}</p>
@@ -1027,11 +1054,20 @@ kbd {
   color: var(--ink-2);
 }
 
-.path {
-  display: block;
-  word-break: break-all;
-  font-size: 11px;
-  color: var(--muted);
+.extension-folder {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-md);
+  color: var(--ink-2);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.extension-folder .path {
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .token {

@@ -247,14 +247,18 @@ export const settings: Record<string, string> = {
   "点「允许」。": ", click “Allow”.",
   "在打开的商店页点「获取」，装好后浏览器会自动弹出配对页。":
     "Click “Get” on the store page that opened. Once installed, the browser opens the pairing page automatically.",
-  "{name} 的扩展页已经打开，扩展目录的路径也复制好了：打开「开发者模式」→ 点「加载已解压的扩展程序」→ 按":
-    "{name}'s extensions page is open and the extension folder path is copied: turn on “Developer mode” → click “Load unpacked” → press",
-  "粘贴、回车、点「选择」。": "to paste it, press Return, then click “Select”.",
+  "在 {name} 的扩展页打开「开发者模式」，点「加载已解压的扩展程序」。":
+    "On the {name} extensions page, turn on “Developer mode” and click “Load unpacked”.",
+  "在目录选择窗口按": "In the folder picker, press",
+  "粘贴下方路径，按回车，再点「选择」。": "to open Go to Folder. Paste the path below, press Return, then click “Select”.",
   "装好后浏览器会自动弹出配对页。": "Once installed, the browser opens the pairing page automatically.",
   "没找到 Chrome / Edge。在浏览器的扩展页里打开「开发者模式」，「加载已解压的扩展程序」选这个目录：":
     "Chrome / Edge not found. On your browser's extensions page, turn on “Developer mode”, then use “Load unpacked” and choose this folder:",
   "重新打开扩展页": "Reopen extensions page",
   "改用 {name}": "Use {name} instead",
+  "扩展目录": "Extension folder",
+  "复制目录路径": "Copy folder path",
+  "复制失败：{error}": "Could not copy: {error}",
   "在访达中显示扩展目录": "Show extension folder in Finder",
   "取消，改回自带窗口": "Cancel and switch back to the built-in window",
   "它能做什么、怎么让它停下来": "What it can do, and how to stop it",

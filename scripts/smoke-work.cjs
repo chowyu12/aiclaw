@@ -1214,7 +1214,8 @@ app.whenReady().then(async()=>{
  finishUpdate({started:false,detail:''});
  win.webContents.send(IPC.onUpdateCheck,{current:'3.7.8',latest:'3.7.8',hasUpdate:false,canInstall:true,error:''});
  check('up-to-date menu result clears upgrade entry',await wait("!document.querySelector('.activity-rail .rail-update')"));
- browserFixture={listening:true,port:17891,browser:'',defaultBrowserName:'Google Chrome.app',browsers:[{id:'edge',name:'Microsoft Edge',isDefault:false,fromStore:false},{id:'chrome',name:'Chrome',isDefault:true,fromStore:false}]};
+ const extensionDir='/Applications/AIClaw.app/Contents/Resources/browser-extension';
+ browserFixture={listening:true,port:17891,browser:'',extensionDir,defaultBrowserName:'Google Chrome.app',browsers:[{id:'edge',name:'Microsoft Edge',isDefault:false,fromStore:false},{id:'chrome',name:'Chrome',isDefault:true,fromStore:false}]};
  await js("document.querySelector('.activity-rail [data-view=settings]').click()");
  await wait("document.querySelector('.settings') || [...document.querySelectorAll('label.switch')].some(e=>e.textContent.includes('浏览器：'))");
  await js("[...document.querySelectorAll('label.switch')].find(e=>e.textContent.includes('浏览器：')).querySelector('input').click()");
@@ -1223,6 +1224,9 @@ app.whenReady().then(async()=>{
  check('connect opens the detected default browser extension page',await wait("!!document.querySelector('.backend .progress')")&&await wait("[...document.querySelectorAll('.backend .guide-lead')].some(e=>e.textContent.includes('Chrome 的扩展页'))")&&await (async()=>{for(let i=0;i<60&&browserOpens.length<1;i++)await new Promise(r=>setTimeout(r,50));return browserOpens[0]==='chrome';})());
  await click('改用 Microsoft Edge');
  check('manual browser switch updates installation instructions and reopen target',await wait("[...document.querySelectorAll('.backend .guide-lead')].some(e=>e.textContent.includes('Microsoft Edge 的扩展页'))")&&await (async()=>{await click('重新打开扩展页');return browserOpens.at(-1)==='edge';})());
+ check('manual extension setup displays the full folder path',await wait(`document.querySelector('.extension-folder code')?.textContent===${JSON.stringify(extensionDir)}`));
+ await click('复制目录路径');
+ check('copy folder path sends the displayed directory to the clipboard',await wait("document.querySelector('.extension-folder button')?.textContent.trim()==='已复制'")&&codeCopies.at(-1)===extensionDir);
  browserFixture={...browserFixture,defaultBrowserName:'ego lite.app',browsers:browserFixture.browsers.map(b=>({...b,isDefault:false}))};
  win.webContents.send(IPC.onBrowserBridge,browserFixture);
  check('unsupported system default is explained while preserving the chosen compatible browser',await wait("document.querySelector('.browser-default-note')?.textContent.includes('ego lite.app 暂不支持') && [...document.querySelectorAll('.backend .guide-lead')].some(e=>e.textContent.includes('Microsoft Edge 的扩展页'))"));

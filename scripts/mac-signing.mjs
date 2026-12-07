@@ -139,7 +139,11 @@ export async function signMacApplication(app, signing=loadMacSigning()) {
       try {readSync(fd,magic,0,4,0);} finally {closeSync(fd);}
       return !["feedface","feedfacf","cefaedfe","cffaedfe","cafebabe","bebafeca","cafebabf","bfbafeca"].includes(magic.toString("hex"));
     },
-    optionsForFile:()=>({hardenedRuntime:!signing.selfSigned,entitlements:join(repo,"tools/computer-use/electron-entitlements.plist")})});
+    optionsForFile:()=>({
+      // Ad-hoc bundles have no Team ID for hardened runtime library validation.
+      hardenedRuntime:signing.identity!=="-"&&!signing.selfSigned,
+      entitlements:join(repo,"tools/computer-use/electron-entitlements.plist")
+    })});
   verifyMacBundle(app,"com.github.chowyu12.aiclaw",signing);
 }
 if (process.argv[1] && realpathSync(process.argv[1])===fileURLToPath(import.meta.url)) {
