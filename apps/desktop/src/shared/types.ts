@@ -7,7 +7,7 @@
  * 运行时常量在 ipc.cts 里，那个只给主进程和 preload 用。
  */
 
-import type { MCPStartup } from "@aiclaw/agent-client";
+import type { MCPStartup, ReasoningSummary } from "@aiclaw/agent-client";
 
 export interface WorkspaceFileEntry { name: string; path: string; absolutePath: string; directory: boolean; }
 export interface WorkspaceFilesView { root: string; entries: WorkspaceFileEntry[]; truncated: boolean; }
@@ -359,6 +359,7 @@ export interface AppConfigView {
   /** 角色模型。没配的角色对应的工具不会注册。 */
   roles: RoleConfigView;
   reasoningEffort: string;
+  reasoningSummary: ReasoningSummary;
   /** 模型上下文窗口（token）；0 表示未知，内核退回被动压缩。 */
   contextWindow: number;
   /** 审批策略。没有沙箱之后这是唯一的安全档位。 */

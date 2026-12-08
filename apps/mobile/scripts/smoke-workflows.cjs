@@ -14,7 +14,7 @@ function installHost() {
   const sessions = [{id:'a',title:'Field notes'}, {id:'b',title:'Receipts'}]
   const messages = {a:[], b:[{kind:'agentMessage',id:'needle',text:'The invoice total is 81.'}]}
   const records = []
-  window.fixture = {records, messages, sessions, submitted:[], recovered:[], accept:true, share:null, ack:true}
+  window.fixture = {records, messages, sessions, started:[], submitted:[], recovered:[], accept:true, share:null, ack:true}
   window.__TAURI_INTERNALS__ = {
     transformCallback(fn) { callback = fn; return 1 },
     async invoke(command,args) {
@@ -35,6 +35,7 @@ function installHost() {
         case 'initialize': result = {dataHome:'/private'}; break
         case 'provider/list': result = {providers:[{id:1,name:'Test',enabled:true,models:['fixture#vision']}]}; break
         case 'session/start':
+          fixture.started.push(p)
           sessions.unshift({id:'new',title:'Photo note'}); messages.new=[]; result={sessionId:'new'}; break
         case 'session/list': result = {sessions}; break
         case 'session/search': result = {sessions:[{...sessions[1],snippet:'The invoice total is 81.'}]}; break
@@ -190,6 +191,16 @@ async function run() {
     await waitFor(()=>fixture.recovered.at(-1).action==='resume')
     await ready()
     drawer()
+    await click('Settings')
+    ;(await waitFor(()=>[...document.querySelectorAll('button')].find(el=>el.textContent.includes('Multimodal models, email and skills')))).click()
+    const summary = await waitFor(()=>[...document.querySelectorAll('label')].find(el=>el.textContent.includes('Reasoning summary'))?.querySelector('select'))
+    if (summary.value !== 'none') throw Error('Unexpected default reasoning summary')
+    summary.value = 'concise'
+    summary.dispatchEvent(new Event('change',{bubbles:true}))
+    await click('‹ Settings')
+    await click('‹ Chat')
+    await ready()
+    drawer()
     ;(await waitFor(()=>document.querySelector('.sidebar-new'))).click()
     await waitFor(()=>localStorage.getItem('mobile-last-chat')==='' && !composer().readOnly)
     input(composer(),'Compare these two photos')
@@ -212,6 +223,7 @@ async function run() {
     document.querySelector('.composer-send').click()
     const citation = await waitFor(()=>document.querySelector('.message-markdown a[data-source]'))
     await ready()
+    if (fixture.started[0]?.reasoningSummary !== 'concise') throw Error('Saved reasoning summary did not reach the new Agent session')
     citation.click()
     const image = await waitFor(()=>document.querySelector('.chat-preview > img'))
     await image.decode()
@@ -219,7 +231,7 @@ async function run() {
   })
   win.destroy()
 }
-run().then(()=>console.log('Mobile workflows passed draft switching/restart, failed and successful sends, scanned PDF and multiphoto page citations, history search, share redelivery, and recovery.'))
+run().then(()=>console.log('Mobile workflows passed draft switching/restart, failed and successful sends, scanned PDF and multiphoto page citations, history search, share redelivery, recovery, and reasoning summary preferences.'))
   .catch(error=>{console.error(error);process.exitCode=1})
   .finally(()=>{server.close();app.quit()})
 app.on('quit',()=>rmSync(dir,{force:true,recursive:true}))

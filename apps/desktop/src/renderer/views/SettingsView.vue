@@ -390,6 +390,19 @@ async function purge(): Promise<void> {
         </div>
       </div>
 
+      <label class="field">
+        <span>{{ t("推理摘要") }}</span>
+        <select
+          :value="store.config.reasoningSummary ?? 'none'"
+          @change="saveField({ reasoningSummary: ($event.target as HTMLSelectElement).value })"
+        >
+          <option value="none">{{ t("不请求摘要") }}</option>
+          <option value="auto">{{ t("自动摘要") }}</option>
+          <option value="concise">{{ t("简短摘要") }}</option>
+          <option value="detailed">{{ t("详细摘要") }}</option>
+        </select>
+        <small class="note">{{ t("适用于支持推理摘要的 Responses 模型，改动在新会话生效。") }}</small>
+      </label>
       <div class="pair">
         <label>
           <span>{{ t("推理档位") }}</span>

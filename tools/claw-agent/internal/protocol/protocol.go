@@ -740,6 +740,8 @@ type SessionStartParams struct {
 	ForkSourceID string      `json:"forkSourceId,omitempty"`
 	ForkItemID   string      `json:"forkItemId,omitempty"`
 	Model        ModelConfig `json:"model"`
+	// ReasoningSummary is a session preference for compatible Responses models.
+	ReasoningSummary string `json:"reasoningSummary,omitempty"`
 	/**
 	 * 会话工作区：相对路径的基准，也是「写这里不用问」的范围。
 	 *

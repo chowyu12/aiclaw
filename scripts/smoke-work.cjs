@@ -1218,6 +1218,10 @@ app.whenReady().then(async()=>{
  browserFixture={listening:true,port:17891,browser:'',extensionDir,defaultBrowserName:'Google Chrome.app',browsers:[{id:'edge',name:'Microsoft Edge',isDefault:false,fromStore:false},{id:'chrome',name:'Chrome',isDefault:true,fromStore:false}]};
  await js("document.querySelector('.activity-rail [data-view=settings]').click()");
  await wait("document.querySelector('.settings') || [...document.querySelectorAll('label.switch')].some(e=>e.textContent.includes('浏览器：'))");
+ const reasoningSummarySelect="[...document.querySelectorAll('label')].find(e=>e.firstElementChild?.textContent==='推理摘要')?.querySelector('select')";
+ check('existing desktop settings do not request a summary by default',await wait(`(${reasoningSummarySelect})?.value==='none'`));
+ await js(`(()=>{const select=${reasoningSummarySelect};select.value='detailed';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+ check('desktop saves the explicit reasoning summary preference',await wait("window.aiclaw.config.read().then(config=>config.reasoningSummary==='detailed')")&&await wait(`(${reasoningSummarySelect})?.value==='detailed'`));
  await js("[...document.querySelectorAll('label.switch')].find(e=>e.textContent.includes('浏览器：')).querySelector('input').click()");
  check('browser setup automatically selects the system default even when listed after Edge',await wait("document.querySelector('.browser-default-note')?.textContent.includes('系统默认浏览器：Chrome') && [...document.querySelectorAll('button')].some(e=>e.textContent.trim()==='连接我的浏览器（Chrome）')"));
  await click('连接我的浏览器（Chrome）');

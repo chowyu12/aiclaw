@@ -53,8 +53,18 @@ func (c *Client) responsesRequest(req Request) map[string]any {
 	if len(tools) > 0 {
 		wire["tools"] = tools
 	}
+	reasoning := make(map[string]string, 2)
 	if req.ReasoningEffort != "" {
-		wire["reasoning"] = map[string]string{"effort": req.ReasoningEffort}
+		reasoning["effort"] = req.ReasoningEffort
+	}
+	if !req.DisableThinking && req.ReasoningEffort != "none" && c.capabilities.Reasoning != "unsupported" {
+		switch req.ReasoningSummary {
+		case "auto", "concise", "detailed":
+			reasoning["summary"] = req.ReasoningSummary
+		}
+	}
+	if len(reasoning) > 0 {
+		wire["reasoning"] = reasoning
 	}
 	if req.MaxTokens > 0 {
 		wire["max_output_tokens"] = req.MaxTokens

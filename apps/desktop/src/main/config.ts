@@ -2,6 +2,7 @@ import { app } from "electron";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import type { ReasoningSummary } from "@aiclaw/agent-client";
 
 import { DEFAULT_CONFIG, normalizeConfig } from "./config-defaults.js";
 import { migrateSkillDir } from "./skill-migrate.js";
@@ -46,6 +47,7 @@ export interface AppConfig {
    */
   roles: RoleConfig;
   reasoningEffort: string;
+  reasoningSummary: ReasoningSummary;
   /**
    * 模型的上下文窗口（token）。内核据此在撑满之前主动压缩历史。
    * 0 表示不知道：那时只能等上游报「超出上下文」再被动压缩，白花一次请求。

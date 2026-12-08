@@ -167,6 +167,12 @@ export const settings: Record<string, string> = {
   "正在读取…": "Loading…",
   "没有能用的模型。": "No usable models.",
   "推理档位": "Reasoning effort",
+  "推理摘要": "Reasoning summary",
+  "不请求摘要": "No summary requested",
+  "自动摘要": "Automatic",
+  "简短摘要": "Concise",
+  "详细摘要": "Detailed",
+  "适用于支持推理摘要的 Responses 模型，改动在新会话生效。": "Applies to Responses models that support reasoning summaries. Changes apply to new chats.",
   "上下文窗口": "Context window",
   "选模型时自动填": "Filled in when you pick a model",
   "选择模型时会自动填入已知的窗口大小，用于提前压缩历史。":

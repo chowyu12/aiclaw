@@ -59,8 +59,11 @@ export interface MCPServerConfig {
   trusted?: boolean;
 }
 
+export type ReasoningSummary = "none" | "auto" | "concise" | "detailed";
+
 export interface SessionStartParams {
   model: ModelConfig;
+  reasoningSummary?: ReasoningSummary;
   /**
    * 会话工作区：相对路径的基准，也是「写这里不用问」的范围。
    *

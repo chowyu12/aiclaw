@@ -21,6 +21,30 @@ func responsesCompleted(output string) string {
 	return `data: {"type":"response.completed","response":{"status":"completed","output":` + output + `,"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}` + "\n\n"
 }
 
+func TestResponsesReasoningSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name, preference, effort, capability, want string
+	}{
+		{name: "legacy"},
+		{name: "off", preference: "none", effort: "high"},
+		{name: "auto", preference: "auto", want: "auto"},
+		{name: "concise", preference: "concise", effort: "low", want: "concise"},
+		{name: "detailed", preference: "detailed", effort: "high", want: "detailed"},
+		{name: "no reasoning effort", preference: "detailed", effort: "none"},
+		{name: "unsupported model", preference: "detailed", capability: "unsupported"},
+		{name: "invalid preference", preference: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := Client{capabilities: model.ModelCapabilities{Reasoning: tc.capability}}
+			wire := client.responsesRequest(Request{ReasoningEffort: tc.effort, ReasoningSummary: tc.preference})
+			reasoning, exists := wire["reasoning"].(map[string]string)
+			if reasoning["summary"] != tc.want || reasoning["effort"] != tc.effort || exists != (tc.want != "" || tc.effort != "") {
+				t.Fatalf("unexpected reasoning: %#v", reasoning)
+			}
+		})
+	}
+}
+
 func TestResponsesPreservesReasoningAndReplaysAfterRestore(t *testing.T) {
 	var paths []string
 	var bodies []map[string]any

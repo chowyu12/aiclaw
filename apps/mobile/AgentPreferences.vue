@@ -74,6 +74,18 @@ function testSummary({imap, smtp}) {
     <button @click="back">{{ t('‹ 设置') }}</button><b>{{ t('本机 Agent') }}</b><i />
   </header>
   <div class="page">
+    <div class="group">
+      <label>
+        {{ t('推理摘要') }}
+        <select :value="settings.reasoningSummary || 'none'" @change="set('reasoningSummary', $event.target.value)">
+          <option value="none">{{ t('不请求摘要') }}</option>
+          <option value="auto">{{ t('自动摘要') }}</option>
+          <option value="concise">{{ t('简短摘要') }}</option>
+          <option value="detailed">{{ t('详细摘要') }}</option>
+        </select>
+      </label>
+      <small>{{ t('适用于支持推理摘要的 Responses 模型，改动在新会话生效。') }}</small>
+    </div>
     <small>{{ t('多模态模型') }}</small>
     <div class="group">
       <label v-for="(label, key) in roles" :key="key"

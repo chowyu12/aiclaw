@@ -31,6 +31,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   model: "",
   roles: NO_ROLES,
   reasoningEffort: "medium",
+  reasoningSummary: "none",
   contextWindow: 0,
   profile: "auto",
   retentionDays: 30,
@@ -82,6 +83,7 @@ export function normalizeConfig(config: AppConfig): AppConfig {
     // 角色是后加的：旧 config.json 里根本没有这一项，缺了要补全四个角色，
     // 否则界面读 roles.vision.model 会在第一行就抛。
     roles: normalizeRoles(config.roles),
+    reasoningSummary: ["auto", "concise", "detailed"].includes(config.reasoningSummary) ? config.reasoningSummary : "none",
     // 没选模型服务就是 0；非数字（旧配置里根本没有这一项）同样当 0。
     providerId: Number.isFinite(providerId) && providerId > 0 ? Math.trunc(providerId) : 0,
     // **只有明确的 false 才算关**，其余一律当开着。安全开关的缺省必须是开。

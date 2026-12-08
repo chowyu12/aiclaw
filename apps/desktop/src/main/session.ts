@@ -716,6 +716,7 @@ export class SessionManager extends EventEmitter {
         reasoningEffort: config.reasoningEffort || undefined,
         contextWindow: config.contextWindow || undefined,
       },
+      reasoningSummary: config.reasoningSummary,
       workdir: resolveWorkspace(workspace),
       approvalPolicy: config.profile,
       // 应用自己存凭据的目录：模型读它没有任何正当用途，而读到之后

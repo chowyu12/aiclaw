@@ -798,6 +798,7 @@ async function startTurn(text, images, documents=[], requestId=newId(), signal) 
     if (!p) throw Error(t('请先配置模型'))
     const r = await rpc('session/start', {
       model: { providerId: p.provider, model: p.name },
+      reasoningSummary: prefs.value.reasoningSummary || 'none',
       workdir: paths.workspace,
       protectedPaths: [paths.dataHome],
       ...toolConfig(),

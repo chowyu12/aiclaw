@@ -28,6 +28,8 @@ test('only a single local raster path is eligible for clipboard attachment', () 
   }
   assert.equal(pastedImagePath('"/tmp/屏幕 截图.PNG"'), '/tmp/屏幕 截图.PNG');
   assert.equal(pastedImagePath('file:///tmp/a%20b.webp'), '/tmp/a b.webp');
+  assert.equal(pastedImagePath('file:///tmp/.\t./a%2509.webp'), '/tmp/.\t./a%09.webp');
+  assert.equal(pastedImagePath('file:///tmp/a%09b.webp'), '/tmp/a\tb.webp');
   for (const text of ['看看 /tmp/a.png', 'https://example.com/a.jpg', 'file://example.com/x.jpg',
     '//files/share/a.jpg', 'file:////files/share/a.jpg', '/tmp/a.svg', '/tmp/a.jpg\n/tmp/b.jpg', 'relative/a.jpg']) {
     assert.equal(pastedImagePath(text), null, text);

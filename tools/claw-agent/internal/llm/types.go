@@ -94,12 +94,13 @@ type Tool struct {
 }
 
 type Request struct {
-	Model           string
-	Messages        []Message
-	Tools           []Tool
-	Temperature     *float64
-	MaxTokens       int
-	ReasoningEffort string
+	Model            string
+	Messages         []Message
+	Tools            []Tool
+	Temperature      *float64
+	MaxTokens        int
+	ReasoningEffort  string
+	ReasoningSummary string
 	// A preference applies only when model metadata confirms support. Explicit
 	// requests keep their value and are validated rather than silently downgraded.
 	ReasoningPreference bool

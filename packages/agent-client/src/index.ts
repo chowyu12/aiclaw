@@ -38,6 +38,7 @@ export type {
   MCPToolInfo,
   ModelConfig,
   ModelRole,
+  ReasoningSummary,
   PluginConfigField,
   PluginContributions,
   PluginSkill,

@@ -863,6 +863,7 @@ func (s *Session) callModel(
 		Temperature:         temperature,
 		MaxTokens:           model.MaxTokens,
 		ReasoningEffort:     model.ReasoningEffort,
+		ReasoningSummary:    s.config.ReasoningSummary,
 		ReasoningPreference: !model.ReasoningExplicit,
 		OnRequest: func() {
 			llmStart = time.Now()

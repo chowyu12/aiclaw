@@ -231,7 +231,8 @@ export function pastedImagePath(text: string): string | null {
   let path = text.trim();
   if (/^file:\/\//i.test(path)) {
     try {
-      const url = new URL(path);
+      // WHATWG URL parsing silently removes literal tabs, changing the filename.
+      const url = new URL(path.replaceAll("\t", "%09"));
       if (url.hostname || url.search || url.hash) return null;
       path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i, "$1");
     } catch { return null; }
