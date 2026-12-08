@@ -52,6 +52,7 @@ jobs:
         env:
           OSS_ACCESS_KEY_ID: ${{ secrets.AICLAW_OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.AICLAW_OSS_ACCESS_KEY_SECRET }}
+          AICLAW_OSS_TRANSFER_ACCELERATION: ${{ vars.AICLAW_OSS_TRANSFER_ACCELERATION }}
         run: python3 scripts/sync-release-mirror.py --upload "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/packages"
       - name: Request an immediate website refresh
         env:

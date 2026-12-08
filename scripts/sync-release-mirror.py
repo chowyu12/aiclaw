@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -19,7 +20,9 @@ SITE = "https://zhouyimo.cn/downloads"
 BUCKET = "goaiclaw"
 REGION = "cn-shanghai"
 ENDPOINT = "https://oss-cn-shanghai.aliyuncs.com"
+ACCELERATED_ENDPOINT = "https://oss-accelerate.aliyuncs.com"
 ORIGIN = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases"
+UPLOAD_WORKERS = 8
 
 
 def version(tag):
@@ -119,9 +122,11 @@ def upload(release, directory):
     result = manifest(release)
     tag = result["tag_name"]
     auth = oss2.AuthV4(os.environ["OSS_ACCESS_KEY_ID"], os.environ["OSS_ACCESS_KEY_SECRET"])
-    bucket = oss2.Bucket(auth, ENDPOINT, BUCKET, region=REGION)
+    endpoint = ACCELERATED_ENDPOINT if os.environ.get("AICLAW_OSS_TRANSFER_ACCELERATION") == "true" else ENDPOINT
+    bucket = oss2.Bucket(auth, endpoint, BUCKET, region=REGION)
 
     def put(name, source, md5, size, content_type, download_url):
+        started = time.monotonic()
         key = "releases/" + tag + "/" + name
         headers = {"Content-MD5": base64.b64encode(md5.digest()).decode(),
                    "Content-Type": content_type, "x-oss-forbid-overwrite": "true"}
@@ -131,33 +136,51 @@ def upload(release, directory):
                 raise ValueError("OSS content differs from release: " + name)
 
         request = Request(download_url, method="HEAD")
-        if download_url.startswith(ORIGIN + "/"):
-            try:
-                with urlopen(request, timeout=30) as response:
-                    check(response.headers)
-                    return
-            except HTTPError as err:
-                if err.code not in (403, 404):
-                    raise
-                err.close()
+
+        def check_public():
+            with urlopen(request, timeout=30) as response:
+                check(response.headers)
+
         try:
-            bucket.put_object(key, source, headers=headers)
+            check_public()
+        except HTTPError as err:
+            if err.code not in (403, 404):
+                raise
+            err.close()
+        else:
+            print(f"Verified {name} (already published, {time.monotonic() - started:.1f}s)", flush=True)
+            return
+
+        print(f"Uploading {name} ({size / 2**20:.1f} MiB)", flush=True)
+        upload_started = time.monotonic()
+        next_progress = upload_started + 60
+
+        def progress(sent, _total):
+            nonlocal next_progress
+            now = time.monotonic()
+            if now >= next_progress:
+                print(f"Sending {name}: {sent / 2**20:.1f}/{size / 2**20:.1f} MiB "
+                      f"in {now - upload_started:.0f}s", flush=True)
+                next_progress = now + 60
+
+        try:
+            bucket.put_object(key, source, headers=headers, progress_callback=progress)
         except oss2.exceptions.ServerError as err:
             if err.status != 409 or err.code != "FileAlreadyExists":
                 raise
+        uploaded = time.monotonic()
         try:
-            with urlopen(request, timeout=30) as response:
-                check(response.headers)
-                return
+            check_public()
         except HTTPError as err:
             if err.code != 403:
                 raise
             err.close()
-        # Only expose this verified release object, including on an idempotent retry.
-        check(bucket.head_object(key).headers)
-        bucket.put_object_acl(key, oss2.OBJECT_ACL_PUBLIC_READ)
-        with urlopen(request, timeout=30) as response:
-            check(response.headers)
+            # Only expose this verified object, including on an idempotent retry.
+            check(bucket.head_object(key).headers)
+            bucket.put_object_acl(key, oss2.OBJECT_ACL_PUBLIC_READ)
+            check_public()
+        print(f"Verified {name} (upload {uploaded - upload_started:.1f}s, "
+              f"public check {time.monotonic() - uploaded:.1f}s)", flush=True)
 
     def upload_asset(asset):
         name = asset["name"]
@@ -172,9 +195,12 @@ def upload(release, directory):
             inp.seek(0)
             put(name, inp, md5, asset["size"], "application/octet-stream",
                 asset.get("oss_download_url", asset["browser_download_url"]))
-        print("Verified", name, flush=True)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(upload_asset, result["assets"]))
+
+    # Schedule large uploads first without changing the published manifest order.
+    assets = sorted(result["assets"], key=lambda asset: asset["size"], reverse=True)
+    print(f"Mirroring {len(assets)} files with {UPLOAD_WORKERS} workers via {endpoint}", flush=True)
+    with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+        list(pool.map(upload_asset, assets))
     data = json.dumps(result, sort_keys=True).encode()
     put("manifest.json", data, hashlib.md5(data), len(data), "application/json",
         ORIGIN + "/" + tag + "/manifest.json")

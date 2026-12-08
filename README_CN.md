@@ -235,6 +235,8 @@ GitHub Actions：测试 → 打包 → Windows runner 生成 NSIS 安装包并�
 
 上传使用仓库 Secrets `AICLAW_OSS_ACCESS_KEY_ID`、`AICLAW_OSS_ACCESS_KEY_SECRET`，为发布前缀授予 GetObject、PutObject；若对象默认私有，还需要 PutObjectAcl 以公开已校验的发布文件。网站使用 `scripts/sync-release-mirror.py 下载目录 首页路径` 定时同步公开清单。
 
+如果 OSS 桶已开通传输加速，可以将 GitHub Actions 仓库变量 `AICLAW_OSS_TRANSFER_ACCELERATION` 设为 `true`，让发布任务通过加速域名上传。传输加速单独计费，下载地址和校验流程保持原样。
+
 OSS 清单发布成功后，流水线通过 HTTPS POST 调用 `https://zhouyimo.cn/api/releases/refresh`。请求体为版本标签（例如 `v3.15.10`），请求头为 `Authorization: Bearer <token>`。将官网服务使用的令牌配置在 GitHub Actions 仓库 Secret `AICLAW_RELEASE_API_TOKEN` 中。官网核对 GitHub 和 OSS 清单后更新首页及版本信息，重复请求可安全重试。
 本地可在 `make package-win` 后运行 `npm run package:win-installer`；推荐在 Windows 上构建和验收安装器。
 

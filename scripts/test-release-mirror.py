@@ -1,4 +1,5 @@
 from io import BytesIO
+import base64
 import copy
 import hashlib
 import json
@@ -33,10 +34,18 @@ class MirrorTest(unittest.TestCase):
 
     def test_receipt_is_uploaded_last_and_corrupt_input_never_publishes_it(self):
         raw = release("v3.15.3")
+        payloads = {asset["name"]: b"x" * size for size, asset in enumerate(raw["assets"], 1)}
+        for asset in raw["assets"]:
+            data = payloads[asset["name"]]
+            asset.update(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
         stored = {}
 
-        def put(key, source, headers):
-            stored[key] = source.read() if hasattr(source, "read") else source
+        def put(key, source, headers, progress_callback):
+            data = source.read() if hasattr(source, "read") else source
+            self.assertEqual(headers["x-oss-forbid-overwrite"], "true")
+            self.assertEqual(headers["Content-MD5"], base64.b64encode(hashlib.md5(data).digest()).decode())
+            progress_callback(len(data), len(data))
+            stored[key] = data
 
         readable = set()
         def head(req, timeout):
@@ -60,22 +69,43 @@ class MirrorTest(unittest.TestCase):
             self.assertEqual(acl, "public-read")
             readable.add(key)
         bucket = SimpleNamespace(put_object=put, head_object=signed_head, put_object_acl=publish_acl)
-        sdk = SimpleNamespace(AuthV4=lambda *a: None, Bucket=lambda *a, **kw: bucket, OBJECT_ACL_PUBLIC_READ="public-read")
+        sdk = SimpleNamespace(AuthV4=lambda *a: None, Bucket=MagicMock(return_value=bucket), OBJECT_ACL_PUBLIC_READ="public-read")
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"oss2": sdk}), \
-                patch.dict("os.environ", OSS_ACCESS_KEY_ID="test", OSS_ACCESS_KEY_SECRET="test"), \
+                patch.dict("os.environ", OSS_ACCESS_KEY_ID="test", OSS_ACCESS_KEY_SECRET="test", AICLAW_OSS_TRANSFER_ACCELERATION=""), \
                 patch.dict(m["upload"].__globals__, urlopen=head):
-            for a in raw["assets"]:
-                (Path(tmp) / a["name"]).write_bytes(b"x")
-            m["upload"](raw, Path(tmp))
-            self.assertEqual(readable, set(stored))
-            self.assertEqual(list(stored)[-1], "releases/v3.15.3/manifest.json")
-            with patch.object(bucket, "put_object", wraps=put) as repeated:
+            for name, data in payloads.items():
+                (Path(tmp) / name).write_bytes(data)
+            executor = MagicMock()
+            executor.return_value.__enter__.return_value.map.side_effect = map
+            with patch.dict(m["upload"].__globals__, ThreadPoolExecutor=executor):
                 m["upload"](raw, Path(tmp))
-                self.assertEqual({c[0][0].split("/")[-1] for c in repeated.call_args_list},
-                                 {"AIClaw-android-arm64.apk", "AIClaw-ios-arm64-unsigned.ipa"})
+            executor.assert_called_once_with(max_workers=8)
+            sdk.Bucket.assert_called_once_with(None, m["ENDPOINT"], m["BUCKET"], region=m["REGION"])
+            self.assertEqual(readable, set(stored))
+            self.assertEqual(list(stored), ["releases/v3.15.3/" + name for name in reversed(payloads)]
+                             + ["releases/v3.15.3/manifest.json"])
+            self.assertEqual(json.loads(stored["releases/v3.15.3/manifest.json"]), m["manifest"](raw))
+            with patch.object(bucket, "put_object", wraps=put) as repeated, \
+                    patch.dict("os.environ", AICLAW_OSS_TRANSFER_ACCELERATION="true"):
+                m["upload"](raw, Path(tmp))
+                repeated.assert_not_called()
+                sdk.Bucket.assert_called_with(None, m["ACCELERATED_ENDPOINT"], m["BUCKET"], region=m["REGION"])
+
+            # A readable object of the correct size with the wrong ETag
+            # must neither be accepted on retry nor overwritten.
+            checksum_key = "releases/v3.15.3/SHA256SUMS.txt"
+            stored[checksum_key] = b"y" * len(payloads["SHA256SUMS.txt"])
+            del stored["releases/v3.15.3/manifest.json"]
+            readable.remove("releases/v3.15.3/manifest.json")
+            with patch.object(bucket, "put_object", wraps=put) as repeated:
+                with self.assertRaisesRegex(ValueError, "OSS content differs"):
+                    m["upload"](raw, Path(tmp))
+                repeated.assert_not_called()
+                self.assertNotIn("releases/v3.15.3/manifest.json", stored)
+
             stored.clear()
             readable.clear()
-            (Path(tmp) / "SHA256SUMS.txt").write_bytes(b"y")
+            (Path(tmp) / "SHA256SUMS.txt").write_bytes(b"y" * len(payloads["SHA256SUMS.txt"]))
             with self.assertRaises(ValueError):
                 m["upload"](raw, Path(tmp))
             self.assertNotIn("releases/v3.15.3/manifest.json", stored)
