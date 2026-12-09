@@ -45,7 +45,10 @@ func main() {
 		if errors.Is(err, cli.ErrInterrupted) {
 			os.Exit(130)
 		}
-		fmt.Fprintf(os.Stderr, "claw-agent: %v\n", err)
+		// stderr may be redirected to the same blocked pipe as stdout.
+		if !errors.Is(err, context.Canceled) {
+			fmt.Fprintf(os.Stderr, "claw-agent: %v\n", err)
+		}
 		os.Exit(1)
 	}
 }

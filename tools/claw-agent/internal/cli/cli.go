@@ -60,8 +60,16 @@ func Run(ctx context.Context, args []string, version string, in io.Reader, out, 
 		return err
 	}
 	output := &renderer{out: out, stderr: stderr}
+	if opts.mode == "exec" {
+		execOut := newExecOutput(ctx, interrupts)
+		defer execOut.close()
+		ctx = execOut.ctx
+		output.exec = execOut
+		output.out = execStream{execOut, out}
+		output.stderr = execStream{execOut, stderr}
+	}
 	if opts.json {
-		output.json = json.NewEncoder(out)
+		output.json = json.NewEncoder(output.out)
 		defer func() {
 			if runErr != nil {
 				failure := event{Type: "error", Error: runErr.Error()}
@@ -70,6 +78,9 @@ func Run(ctx context.Context, args []string, version string, in io.Reader, out, 
 					failure.ErrorCode = turnErr.code
 				}
 				_ = output.emit(failure)
+				if output.exec != nil && ctx.Err() != nil {
+					runErr = context.Cause(ctx)
+				}
 			}
 		}()
 	}
@@ -86,6 +97,9 @@ func Run(ctx context.Context, args []string, version string, in io.Reader, out, 
 		if prompt == "-" {
 			raw, err := readPrompt(ctx, in, interrupts)
 			if err != nil {
+				if errors.Is(err, ErrInterrupted) {
+					output.exec.startGrace()
+				}
 				return err
 			}
 			prompt = raw
@@ -150,7 +164,10 @@ func Run(ctx context.Context, args []string, version string, in io.Reader, out, 
 	}
 	for _, startup := range session.MCPStartup {
 		if startup.Transport == "http" && startup.State == "failed" {
-			fmt.Fprintf(stderr, "MCP %s: startup failed (%s)\n", terminalText(startup.Name), terminalText(startup.Reason))
+			fmt.Fprintf(output.stderr, "MCP %s: startup failed (%s)\n", terminalText(startup.Name), terminalText(startup.Reason))
+			if output.exec != nil && ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
 		}
 	}
 	if opts.mode == "exec" {

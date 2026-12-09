@@ -423,6 +423,84 @@ func TestInterruptCancelsActiveTurn(t *testing.T) {
 	}
 }
 
+func TestExecInterruptWithBlockedStdout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		json bool
+		want error
+	}{
+		{name: "text interrupt", want: ErrInterrupted},
+		{name: "json interrupt", json: true, want: ErrInterrupted},
+		{name: "json cancellation", json: true, want: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modelCanceled := make(chan struct{})
+			flags := workspaceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"blocked delta\"}}]}\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				close(modelCanceled)
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			blocked := make(chan struct{})
+			output := blockedDeltaWriter{writer, blocked}
+			interrupts := make(chan os.Signal, 1)
+			done := make(chan error, 1)
+			args := append([]string{"exec", "Stream to a blocked pipe"}, flags...)
+			if tc.json {
+				args = append(args, "--json")
+			}
+			go func() {
+				done <- Run(ctx, args, "test", strings.NewReader(""), output, io.Discard, interrupts)
+			}()
+			select {
+			case <-blocked:
+			case err := <-done:
+				t.Fatalf("CLI exited before reaching the blocked write: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("CLI did not reach the blocked write")
+			}
+			if tc.want == ErrInterrupted {
+				interrupts <- os.Interrupt
+			} else {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("CLI returned %v, want %v", err, tc.want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("CLI did not exit while stdout remained blocked")
+			}
+			select {
+			case <-modelCanceled:
+			case <-time.After(3 * time.Second):
+				t.Fatal("interrupt did not cancel the model request")
+			}
+		})
+	}
+}
+
+type blockedDeltaWriter struct {
+	pipe    *io.PipeWriter
+	blocked chan struct{}
+}
+
+func (w blockedDeltaWriter) Write(p []byte) (int, error) {
+	if !bytes.Contains(p, []byte("blocked delta")) {
+		return len(p), nil
+	}
+	close(w.blocked)
+	return w.pipe.Write(p)
+}
+
 func TestCLILockPreventsSecondKernelAndCanBeReacquired(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "cli space")
 	release, err := lockDataHome(t.Context(), dir)

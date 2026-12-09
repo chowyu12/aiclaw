@@ -36,6 +36,7 @@ func (e *turnFailure) Error() string { return e.message }
 type renderer struct {
 	out, stderr io.Writer
 	json        *json.Encoder
+	exec        *execOutput
 }
 
 func (r *renderer) emit(e event) error {
@@ -79,13 +80,23 @@ func runTurn(ctx context.Context, c *connection, session, prompt string, output 
 		_, err := c.send(protocol.MethodTurnInterrupt, protocol.TurnInterruptParams{SessionID: session, TurnID: turnID})
 		return err
 	}
+	if output.exec != nil {
+		output.exec.interruptTurn = func() error { return stop(ErrInterrupted) }
+		defer func() { output.exec.interruptTurn = nil }()
+	}
 	streamed := map[string]bool{}
 	agentItems := map[string]bool{}
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-interrupts:
+			if output.exec != nil {
+				if err := output.exec.interrupt(); err != nil {
+					return err
+				}
+				continue
+			}
 			if stopping != nil {
 				return stopping
 			}
