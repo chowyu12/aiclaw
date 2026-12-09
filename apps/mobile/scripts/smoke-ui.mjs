@@ -18,6 +18,11 @@ let resumeStream, dropTimeline = false, droppedDelta = false, resumeCalls = 0
 let searches=0, calls=0, dictations=0, locations=0, sawImage=false
 const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHfgAAAAASUVORK5CYII='
 const fixture = createServer(async (req, res) => {
+  if (req.method === 'GET' && req.url === '/v1/models') {
+    assert.equal(req.headers.authorization, undefined)
+    res.end(JSON.stringify({data:[{id:'local-fixture:8b'}]}))
+    return
+  }
   if (req.method === 'GET' && req.url === '/models') {
     catalogAuth.push(req.headers.authorization)
     const tools = req.headers.authorization === 'Bearer rotated-fixture'
@@ -29,6 +34,13 @@ const fixture = createServer(async (req, res) => {
   let raw=''
   for await(const chunk of req)raw+=chunk
   const body=JSON.parse(raw)
+  if (req.url === '/v1/chat/completions') {
+    assert.equal(req.headers.authorization, undefined)
+    assert.equal(body.model, 'local-fixture:8b')
+    res.writeHead(200, {'Content-Type':'text/event-stream'})
+    res.end('data: '+JSON.stringify({choices:[{delta:{content:'Verified keyless local reply'}}]})+'\n\ndata: [DONE]\n\n')
+    return
+  }
   if(req.url==='/search'){
     if (body.query === 'AIClaw') assert.equal(body.api_key, 'backup-secret')
     else {
@@ -144,7 +156,7 @@ createInterface({input:kernel.stdout}).on('line', payload => {
   }
   const consume = testRPCs.get(frame.id)
   if (!consume) {
-    // The editor requires HTTPS. Only the isolated kernel fixture uses loopback HTTP.
+    // The cloud editor requires HTTPS. Its isolated fixture uses loopback HTTP.
     const result = frame.result
     for (const p of [result, result?.provider, ...(result?.providers || [])]) {
       if (p?.baseUrl === 'http://127.0.0.1:'+fixture.address().port) p.baseUrl = 'https://example.test/v1'
@@ -235,7 +247,7 @@ window.__TAURI_INTERNALS__ = {
       if(frame.method==='provider/models' && delayCatalog){
         delayCatalog = false
         finishCatalog = () => receive({payload:JSON.stringify({id:frame.id,result:{models:[]}})})
-      } else if(frame.method==='provider/discover'){
+      } else if(frame.method==='provider/discover' && frame.params.type !== 'ollama'){
         assert.equal(frame.params.apiKey,'mobile-test')
         assert.equal(frame.params.baseUrl,'https://example.test/v1')
         const models = catalogPulls++ ? ['fixture-model'] : ['fixture-model','second-model@65536','legacy-vl#vision']
@@ -257,7 +269,7 @@ window.__TAURI_INTERNALS__ = {
       } else if(frame.method === 'mobile/mail/test') {
         receive({payload:JSON.stringify({id:frame.id,result:{imap:{ok:true},smtp:{ok:false,error:'535 fixture rejected'}}})})
       } else {
-        if(frame.method==='provider/create' || frame.method==='provider/update')frame.params.baseUrl='http://127.0.0.1:'+fixture.address().port
+        if((frame.method==='provider/create' || frame.method==='provider/update') && frame.params.type !== 'ollama')frame.params.baseUrl='http://127.0.0.1:'+fixture.address().port
         const local='http://127.0.0.1:'+fixture.address().port
         if(frame.method==='search/create')frame.params.baseUrl=local
         if(frame.method==='mcp/probe')frame.params.server.url=local+'/mcp'
@@ -872,6 +884,36 @@ try {
   finishListing(['notes.md'])
   emit('turn/completed',{turnId,error:'fixture stopped'})
   await until(()=>!failedStep.open)
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>doc.querySelector('.sidebar-settings'))
+  doc.querySelector('.sidebar-settings').click()
+  await until(()=>button('＋ 添加'))
+  button('＋ 添加').click()
+  await until(()=>doc.querySelector('form select'))
+  const source = doc.querySelector('form select')
+  source.value = 'ollama'
+  source.dispatchEvent(new window.Event('change',{bubbles:true}))
+  await until(()=>doc.querySelector('form input[placeholder*="11434"]'))
+  input(doc.querySelector('form input[type=url]'), 'http://127.0.0.1:'+fixture.address().port+'/v1')
+  const markCallsBeforeLocal = autoMarkCalls
+  button('连接并拉取模型').click()
+  await until(()=>modelRow('local-fixture:8b')?.querySelector('input').checked)
+  button('保存渠道').click()
+  await until(()=>doc.querySelector('[aria-label="新对话默认模型"]')?.querySelector('option[value*="local-fixture"]'))
+  const defaults = doc.querySelector('[aria-label="新对话默认模型"]')
+  defaults.value = defaults.querySelector('option[value*="local-fixture"]').value
+  defaults.dispatchEvent(new window.Event('change',{bubbles:true}))
+  assert.equal(autoMarkCalls, markCallsBeforeLocal, 'local setup should not fetch an internet catalog')
+  pressBack()
+  await until(()=>doc.querySelector('[aria-label="会话历史"]'))
+  doc.querySelector('[aria-label="会话历史"]').click()
+  await until(()=>button('＋ 新对话'))
+  button('＋ 新对话').click()
+  await until(()=>button('local-fixture:8b') && doc.querySelector('textarea'))
+  input(doc.querySelector('textarea'), 'Use the local model')
+  await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
+  doc.querySelector('[aria-label="发送"]').click()
+  await until(()=>doc.querySelector('.message-markdown')?.textContent.includes('Verified keyless local reply'))
   console.log('Mobile UI passed conversation, model selection, voice, sidebar navigation and generated media checks')
 } finally {
   kernel.stdin.end()

@@ -85,7 +85,7 @@ func runSettings(ctx context.Context, c *connection, o options, apiKey string, o
 			return errors.New("use aiclaw models use --provider ID --model MODEL")
 		}
 		for _, provider := range result.Providers {
-			if provider.ID != o.provider || !provider.Enabled || !provider.APIKeySet {
+			if provider.ID != o.provider || !provider.Available() {
 				continue
 			}
 			for _, entry := range provider.Models {

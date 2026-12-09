@@ -133,8 +133,11 @@ app.whenReady().then(async()=>{
  return new Promise(resolve=>{searches.push({keyword,requestId,resolve,item});win.webContents.send(IPC.onAgentEvent,{method:'session/searchPartial',params:{requestId,keyword,sessions:[item]}});});
  });handle('mcpRead',()=>mcpServers);handle('skillList',()=>{if(skillListFails)throw Error('skill list unavailable');return skillCatalog;});
  let providerFixture={id:1,name:'fixture',type:'openai-compatible',baseUrl:'https://fixture.invalid/v1',apiProtocol:'chat-completions',routingMode:'auto',serviceProfile:'openai-compatible',modelOverrides:{},modelRoutes:{test:{apiProtocol:'chat-completions',source:'service:openai-compatible',capabilities:{}}},enabled:true,apiKeySet:true,models:['test','test2']},providerSaveFails=false;const providerUpdates=[];
- handle('providerList',()=>[providerFixture]);
- handle('providerUpdate',(_event,input)=>{providerUpdates.push(input);if(providerSaveFails)throw Error('fixture protocol save failed');providerFixture={...providerFixture,...input};return providerFixture;});
+ let localProviderFixture=null,providerCreateFails=false;
+ handle('providerList',()=>localProviderFixture?[providerFixture,localProviderFixture]:[providerFixture]);
+ handle('providerCreate',(_event,input)=>{if(providerCreateFails)throw Error('fixture provider could not be created');localProviderFixture={...input,id:2,baseUrl:'',defaultBaseUrl:'http://127.0.0.1:1234/v1',enabled:true,apiKeySet:false,apiKeyOptional:true,models:[]};return localProviderFixture;});
+ handle('providerModels',(_event,id)=>id===2?['local-fixture:8b']:[]);
+ handle('providerUpdate',(_event,input)=>{if(input.id===2){localProviderFixture={...localProviderFixture,...input};return localProviderFixture;}providerUpdates.push(input);if(providerSaveFails)throw Error('fixture protocol save failed');providerFixture={...providerFixture,...input};return providerFixture;});
  handle('sessionRename',(_e,input)=>{renameCalls.push(input);if(renameFails)throw Error('rename failure');sessionTitle=input.title;return {sessionId:input.sessionId,title:sessionTitle};});
  handle('sessionWorkspace',(_e,input)=>{sessionWorkspace=input.workspace || '/fixture/home/aiclaw';return sessionWorkspace;});handle('pickDirectory',()=>documentDirectory());handle('workspaceReveal',(_e,path)=>{revealedWorkspaces.push(path);});handle('sessionStart',(_e,input)=>{startedWorkspaces.push(input.workspace);const session={id:'new-workspace-'+newSessions.length,title:'Workspace new chat',workdir:input.workspace,model:'test',turnCount:0,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()};newSessions.push(session);if(input.projectId)groups.assignments[session.id]=input.projectId;return {sessionId:session.id,workspace:input.workspace,tools:[],mcpStatus:{},model:'test',providerId:1};});handle('sessionArchive',(_e,input)=>{archiveCalls.push(input.sessionId);const ids=[input.sessionId,...list().filter(s=>s.parentId===input.sessionId).map(s=>s.id)];ids.forEach(id=>archivedIds.add(id));return ids;});handle('sessionList',list);handle('sessionArchived',()=>[]);
  handle('configurationPending',()=>configurationCards);handle('configurationRespond',(_e,reply)=>{configurationReplies.push(reply);configurationCards=configurationCards.filter(c=>c.id!==reply.id);win.webContents.send(IPC.onConfiguration,configurationCards);return {text:reply.cancel?'Cancelled.':'Configuration saved. Connection test passed.'};});handle('searchList',()=>[]);handle('pluginList',()=>pluginFixtures);handle('pluginConfig',()=>[]);handle('pluginContributions',()=>({mcpServers:{},skills:[],computerUse:false}));handle('channelStatus',()=>[]);handle('channelBindings',()=>bindingFixtures);handle('channelAuthorize',(_e,input)=>{channelAuthorizations.push(input);const binding=bindingFixtures.find(b=>b.externalKey===input.externalKey);Object.assign(binding,{approvalPolicy:input.approvalPolicy,allowed:true});});handle('approvalPending',()=>[]);handle('questionPending',()=>[]);handle('scheduleList',()=>{if(schedulesFail)throw Error('fixture task storage damaged; original preserved');return tasks;});
@@ -268,6 +271,27 @@ app.whenReady().then(async()=>{
    await js("(()=>{const s=document.querySelector('.model-capabilities select[aria-label=tools]');s.value='';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
    check('clearing the final capability override restores automatic selection',await wait("document.querySelector('.model-capabilities select[aria-label=tools]')?.value===''")&&!providerFixture.capabilityOverrides.test);
    await js("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='知道了')?.click()");
+   check('desktop model provider header groups adding and refreshing on one row',await js("(()=>{const buttons=[...document.querySelectorAll('.heading-actions button')];return buttons.length===2 && buttons[0].offsetTop===buttons[1].offsetTop && !document.querySelector('.heading-actions select');})()"));
+   const openProviderDialog=()=>js("document.querySelector('.heading-actions button[aria-haspopup=dialog]').click()");
+   const chooseLMStudio=()=>js("document.querySelector('.add-provider-dialog input[value=lm-studio]').click()");
+   await openProviderDialog();
+   await chooseLMStudio();
+   await js("document.querySelector('.add-provider-dialog button[type=button]').click()");
+   check('choosing and canceling a local preset does not create a provider',!localProviderFixture&&await js("!document.querySelector('.add-provider-dialog').open && document.activeElement.matches('.heading-actions button[aria-haspopup=dialog]')"));
+   await openProviderDialog();
+   check('opening the desktop provider form offers the cloud and all local options',await js("[...document.querySelectorAll('.add-provider-dialog input[type=radio]')].map(input=>input.value).join('|')==='openai-compatible|ollama|lm-studio|local' && document.querySelector('.add-provider-dialog input:checked').value==='openai-compatible'"));
+   await chooseLMStudio();
+   providerCreateFails=true;
+   await js("document.querySelector('.add-provider-dialog button[type=submit]').click()");
+   check('failed provider creation keeps the selected preset and shows the error in the dialog',await wait("document.querySelector('.add-provider-dialog[open] [role=alert]')?.textContent.includes('fixture provider could not be created') && document.querySelector('.add-provider-dialog input:checked')?.value==='lm-studio'")&&!localProviderFixture);
+   providerCreateFails=false;
+   await js("document.querySelector('.add-provider-dialog button[type=submit]').click()");
+   check('desktop confirms the LM Studio preset and focuses the newly opened provider',await wait("!document.querySelector('.add-provider-dialog').open && document.activeElement.id==='provider-name-2' && document.querySelector('input[placeholder=\"http://127.0.0.1:1234/v1\"]') && document.querySelector('.key-row')?.parentElement.textContent.includes('Key（可选）')")&&localProviderFixture?.type==='lm-studio');
+   await click('从端点拉取模型名');
+   check('desktop imports local models without saving an API key',await wait("document.querySelector('.fetch')?.textContent.includes('已并进清单')")&&localProviderFixture.models[0]==='local-fixture:8b'&&!localProviderFixture.apiKeySet);
+   localProviderFixture=null;
+   await click('刷新');
+   await wait("!document.querySelector('input[placeholder=\"http://127.0.0.1:1234/v1\"]')");
   }
 
  }

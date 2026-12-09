@@ -2,3 +2,4 @@
 "NSMicrophoneUsageDescription" = "Use the microphone for voice input.";
 "NSSpeechRecognitionUsageDescription" = "Turn your speech into an editable chat draft.";
 "NSLocationWhenInUseUsageDescription" = "Share your location when you choose Send location.";
+"NSLocalNetworkUsageDescription" = "Connect to the model server you configure on your local network.";

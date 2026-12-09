@@ -65,7 +65,7 @@ func (s *Session) approvalReviewer(turnID string, emitter Emitter, client *llm.C
 		if err != nil {
 			return false, err
 		}
-		client, err = llm.NewConfigured(llm.Config{ProviderID: resolved.ProviderID, BaseURL: resolved.BaseURL, APIKey: key, Protocol: resolved.APIProtocol, Capabilities: resolved.Capabilities})
+		client, err = llm.ForModel(resolved, key)
 		if err != nil {
 			return false, err
 		}

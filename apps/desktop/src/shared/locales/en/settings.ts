@@ -344,6 +344,14 @@ export const settings: Record<string, string> = {
   "Claude 与 Gemini 走的是它们的 OpenAI 兼容入口——原生接口不支持。":
     "Claude and Gemini use their OpenAI-compatible endpoints — native APIs aren't supported.",
   "添加模型服务": "Add model provider",
+  "服务类型": "Service type",
+  "云端模型服务": "Cloud model provider",
+  "添加本地模型": "Add local model",
+  "本地模型": "Local model",
+  "自定义本地服务": "Custom local server",
+  "Key（可选）": "Key (optional)",
+  "清除 Key": "Clear key",
+  "启动本地模型服务后拉取模型。填写 OpenAI 兼容基础地址，例如 http://127.0.0.1:11434/v1。": "Start the local server, then fetch its models. Use an OpenAI-compatible base URL such as http://127.0.0.1:11434/v1.",
   "还没有模型服务。添加一个，填上端点与 Key，再写上模型名。":
     "No model providers yet. Add one, enter its endpoint and key, then list model names.",
   "给这个服务起个名字": "Name this provider",

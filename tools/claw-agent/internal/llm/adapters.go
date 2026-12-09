@@ -22,12 +22,22 @@ type adapter struct {
 	media         *mediaOperations
 }
 
-func bearer(req *http.Request, key string) { req.Header.Set("Authorization", "Bearer "+key) }
+func bearer(req *http.Request, key string) {
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+}
 func anthropicAuth(req *http.Request, key string) {
-	req.Header.Set("x-api-key", key)
+	if key != "" {
+		req.Header.Set("x-api-key", key)
+	}
 	req.Header.Set("anthropic-version", "2023-06-01")
 }
-func geminiAuth(req *http.Request, key string) { req.Header.Set("x-goog-api-key", key) }
+func geminiAuth(req *http.Request, key string) {
+	if key != "" {
+		req.Header.Set("x-goog-api-key", key)
+	}
+}
 
 var adapters = map[model.APIProtocol]adapter{
 	model.APIChatCompletions: {

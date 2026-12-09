@@ -169,7 +169,7 @@ func (h *collabHub) Spawn(ctx context.Context, parent *agent.Session, request ag
 		if err != nil {
 			return agent.SpawnResult{}, err
 		}
-		client, err := llm.NewConfigured(llm.Config{BaseURL: resolved.BaseURL, APIKey: key, Protocol: resolved.APIProtocol, Capabilities: resolved.Capabilities})
+		client, err := llm.ForModel(resolved, key)
 		if err != nil {
 			return agent.SpawnResult{}, err
 		}
@@ -545,7 +545,7 @@ func (s *Server) childModelChoices(ctx context.Context) ([]protocol.ModelConfig,
 	}
 	result := []protocol.ModelConfig{}
 	for _, provider := range providers {
-		if !provider.Enabled || !provider.APIKeySet {
+		if !provider.Available() {
 			continue
 		}
 		for _, entry := range provider.Models {

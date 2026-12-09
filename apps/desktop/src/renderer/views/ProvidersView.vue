@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import SettingsIcon from "./SettingsIcon.vue";
 import SettingsHeading from "./SettingsHeading.vue";
-import { onMounted, reactive, ref } from "vue";
+import { nextTick, onMounted, reactive, ref } from "vue";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
 import { t } from "../i18n";
+import { LOCAL_MODEL_PROVIDERS } from "../../shared/local-model-providers";
 import {
   MODEL_ROLES,
   ROLE_LABELS,
@@ -149,6 +150,10 @@ const marking = reactive<
   >
 >({});
 const saving = ref(false);
+const addDialog = ref<HTMLDialogElement>();
+const providerType = ref("openai-compatible");
+const creating = ref(false);
+const createError = ref("");
 /** 每个服务的 Key 输入框。存完立刻清空，不让凭据留在 DOM 里。 */
 const keyDrafts = reactive<Record<number, string>>({});
 /** 「从端点拉取」的状态与结果，按服务 id 存。 */
@@ -176,12 +181,39 @@ async function run(task: () => Promise<unknown>): Promise<void> {
   }
 }
 
+function openAddDialog(event: MouseEvent): void {
+  providerType.value = "openai-compatible";
+  createError.value = "";
+  // The dialog restores focus to the trigger, including on platforms where
+  // clicking a button does not focus it.
+  (event.currentTarget as HTMLButtonElement).focus();
+  addDialog.value?.showModal();
+}
+
+function closeAddDialog(): void {
+  if (!creating.value) addDialog.value?.close();
+}
+
 async function add(): Promise<void> {
-  await run(async () => {
-    const created = await actions.createProvider({ name: t("新模型服务"), type: "openai-compatible" });
-    // 新加的直接展开：它是空的，收起来等于加了个看不见的东西。
+  if (creating.value) return;
+  creating.value = true;
+  createError.value = "";
+  const type = providerType.value;
+  const preset = LOCAL_MODEL_PROVIDERS.find((item) => item.id === type);
+  try {
+    const created = await actions.createProvider({
+      name: preset ? preset.name || t("本地模型") : t("新模型服务"),
+      type,
+    });
     expanded.value = created.id;
-  });
+    addDialog.value?.close();
+    await nextTick();
+    document.getElementById(`provider-name-${created.id}`)?.focus();
+  } catch (error) {
+    createError.value = describeError(error);
+  } finally {
+    creating.value = false;
+  }
 }
 
 async function patch(
@@ -296,7 +328,7 @@ async function fetchModels(provider: ProviderRow): Promise<void> {
 
 /** 收起时那一行右边的状态字。 */
 function summary(provider: ProviderRow): string {
-  if (!provider.apiKeySet) return t("没配 Key");
+  if (!provider.apiKeySet && !provider.apiKeyOptional) return t("没配 Key");
   if (provider.models.length === 0) return t("清单为空");
   return t("{n} 个模型", { n: provider.models.length });
 }
@@ -307,14 +339,40 @@ function summary(provider: ProviderRow): string {
     <section>
       <SettingsHeading icon="providers" :title="t('模型服务')">
         <template #actions>
-          <button class="ghost" @click="add()">+ {{ t("添加模型服务") }}</button>
-          <button class="ghost" @click="actions.loadProviders()">{{ t("刷新") }}</button>
+          <button class="primary" type="button" aria-haspopup="dialog"
+            :disabled="saving || store.providersLoading" @click="openAddDialog">
+            <span aria-hidden="true">+</span> {{ t("添加模型服务") }}
+          </button>
+          <button class="ghost" type="button" :disabled="saving || store.providersLoading"
+            @click="actions.loadProviders()">{{ t("刷新") }}</button>
         </template>
         <p class="sub">
           {{ t("模型服务由厂商、API 协议、基础地址、Key 和模型清单组成。") }}
           {{ t("清单里的模型就是对话页顶部能选的那些；改动立刻生效，新会话与切模型都用得上。") }}
         </p>
       </SettingsHeading>
+      <dialog ref="addDialog" class="add-provider-dialog" aria-labelledby="add-provider-title" @cancel.prevent="closeAddDialog">
+        <form @submit.prevent="add">
+          <h3 id="add-provider-title">{{ t("添加模型服务") }}</h3>
+          <fieldset :disabled="creating">
+            <legend>{{ t("服务类型") }}</legend>
+            <label class="provider-option">
+              <input v-model="providerType" type="radio" name="provider-type" value="openai-compatible" autofocus />
+              <span>{{ t("云端模型服务") }}</span>
+            </label>
+            <label v-for="preset in LOCAL_MODEL_PROVIDERS" :key="preset.id" class="provider-option">
+              <input v-model="providerType" type="radio" name="provider-type" :value="preset.id" />
+              <span>{{ preset.name || t("自定义本地服务") }}</span>
+              <code v-if="preset.baseUrl">{{ preset.baseUrl }}</code>
+            </label>
+          </fieldset>
+          <p v-if="createError" class="hint bad" role="alert">{{ createError }}</p>
+          <footer>
+            <button type="button" class="ghost" :disabled="creating" @click="closeAddDialog">{{ t("取消") }}</button>
+            <button type="submit" class="primary" :disabled="creating">{{ creating ? t("保存中…") : t("添加") }}</button>
+          </footer>
+        </form>
+      </dialog>
       <p class="note">
         {{ t("Key 只存进本机的配置库，不写进日志、不进诊断包、不经界面回显。") }}
         {{ t("Claude 与 Gemini 走的是它们的 OpenAI 兼容入口——原生接口不支持。") }}
@@ -340,8 +398,8 @@ function summary(provider: ProviderRow): string {
             <SettingsIcon class="disclosure-icon" name="chevron" />
             <span class="name">{{ provider.name || t("未命名") }}</span>
             <span class="badge">{{ provider.routingMode === "manual" ? protocolLabel(provider.apiProtocol) : t("自动路由") }}</span>
-            <span class="badge">{{ TYPES.find((item) => item.id === provider.type)?.label ?? provider.type }}</span>
-            <span class="state" :class="{ bad: !provider.apiKeySet }">{{ summary(provider) }}</span>
+            <span class="badge">{{ provider.apiKeyOptional ? t("本地模型") : (TYPES.find((item) => item.id === provider.type)?.label ?? provider.type) }}</span>
+            <span class="state" :class="{ bad: !provider.apiKeySet && !provider.apiKeyOptional }">{{ summary(provider) }}</span>
           </button>
           <label class="toggle">
             <input
@@ -358,6 +416,7 @@ function summary(provider: ProviderRow): string {
           <label>
             <span>{{ t("名字") }}</span>
             <input
+              :id="`provider-name-${provider.id}`"
               :value="provider.name"
               :placeholder="t(`给这个服务起个名字`)"
               @change="patch(provider.id, { name: ($event.target as HTMLInputElement).value })"
@@ -389,11 +448,13 @@ function summary(provider: ProviderRow): string {
             <label>
               <span>{{ t("类型") }}</span>
               <select
+                v-if="!provider.apiKeyOptional"
                 :value="provider.type"
                 @change="patch(provider.id, { type: ($event.target as HTMLSelectElement).value })"
               >
                 <option v-for="kind in TYPES" :key="kind.id" :value="kind.id">{{ kind.label }}</option>
               </select>
+              <input v-else readonly :value="LOCAL_MODEL_PROVIDERS.find((preset) => preset.id === provider.type)?.name || t('自定义本地服务')" />
             </label>
             <label>
               <span>{{ t("端点") }}</span>
@@ -404,10 +465,11 @@ function summary(provider: ProviderRow): string {
               />
             </label>
           </div>
-          <p class="hint">{{ t("填到") }} <code>/v1</code>{{ t("。留空用该类型的默认端点（OpenAI 兼容类型必须填）。") }}</p>
+          <p v-if="provider.apiKeyOptional" class="hint">{{ t("启动本地模型服务后拉取模型。填写 OpenAI 兼容基础地址，例如 http://127.0.0.1:11434/v1。") }}</p>
+          <p v-else class="hint">{{ t("填到") }} <code>/v1</code>{{ t("。留空用该类型的默认端点（OpenAI 兼容类型必须填）。") }}</p>
 
           <label>
-            <span>Key<em v-if="provider.apiKeySet">{{ t("已配置") }}</em></span>
+            <span>{{ provider.apiKeyOptional ? t("Key（可选）") : "Key" }}<em v-if="provider.apiKeySet">{{ t("已配置") }}</em></span>
             <div class="key-row">
               <input
                 v-model="keyDrafts[provider.id]"
@@ -418,6 +480,8 @@ function summary(provider: ProviderRow): string {
               <button class="ghost" :disabled="!keyDrafts[provider.id]" @click="saveKey(provider.id)">
                 {{ t("保存 Key") }}
               </button>
+              <button v-if="provider.apiKeyOptional && provider.apiKeySet" class="ghost" :disabled="saving"
+                @click="run(() => actions.updateProvider({ id: provider.id, apiKey: '' }))">{{ t("清除 Key") }}</button>
             </div>
           </label>
 
@@ -498,12 +562,13 @@ function summary(provider: ProviderRow): string {
           <div class="fetch">
             <button
               class="ghost small"
-              :disabled="!provider.apiKeySet || fetches[provider.id]?.loading"
+              :disabled="(!provider.apiKeySet && !provider.apiKeyOptional) || fetches[provider.id]?.loading"
               @click="fetchModels(provider)"
             >
               {{ fetches[provider.id]?.loading ? t("拉取中…") : t("从端点拉取模型名") }}
             </button>
             <button
+              v-if="!provider.apiKeyOptional"
               class="ghost small"
               :disabled="provider.models.length === 0 || marking[provider.id]?.loading"
               @click="autoMark(provider)"
@@ -520,7 +585,7 @@ function summary(provider: ProviderRow): string {
             <span v-else-if="fetches[provider.id]?.count !== undefined" class="hint">
               {{ t("端点返回 {n} 个，已并进清单。", { n: fetches[provider.id]?.count ?? 0 }) }}
             </span>
-            <span v-else-if="!provider.apiKeySet" class="hint">{{ t("先保存 Key 才能拉取。") }}</span>
+            <span v-else-if="!provider.apiKeySet && !provider.apiKeyOptional" class="hint">{{ t("先保存 Key 才能拉取。") }}</span>
           </div>
         </template>
       </article>
@@ -545,6 +610,75 @@ section {
   line-height: 1.7;
 }
 
+.add-provider-dialog {
+  box-sizing: border-box;
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 20px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
+
+.add-provider-dialog::backdrop {
+  background: #0005;
+}
+
+.add-provider-dialog h3 {
+  margin: 0 0 14px;
+  font-size: 16px;
+}
+
+.add-provider-dialog fieldset {
+  display: grid;
+  gap: 6px;
+  min-inline-size: 0;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+
+.add-provider-dialog legend {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.provider-option {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-md);
+  cursor: pointer;
+}
+
+.provider-option:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.provider-option input {
+  width: auto;
+}
+
+.provider-option code {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.add-provider-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
 
 .card {
   display: flex;

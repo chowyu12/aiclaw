@@ -260,7 +260,7 @@ func chooseModel(ctx context.Context, c *connection, o options, apiKey string) (
 	}
 	match := func(id int64, model string) (protocol.ModelConfig, bool) {
 		for _, provider := range catalog.Providers {
-			if !provider.Enabled || !provider.APIKeySet || id != 0 && provider.ID != id {
+			if !provider.Available() || id != 0 && provider.ID != id {
 				continue
 			}
 			if model != "" && id != 0 {

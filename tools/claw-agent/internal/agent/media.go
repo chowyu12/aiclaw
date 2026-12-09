@@ -59,7 +59,7 @@ func (s *Session) roleClient(role protocol.RoleModel) (*llm.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return llm.NewConfigured(llm.Config{ProviderID: config.ProviderID, BaseURL: config.BaseURL, APIKey: apiKey, Protocol: config.APIProtocol, Capabilities: config.Capabilities})
+	return llm.ForModel(config, apiKey)
 }
 
 func (s *Session) generateImageTool(role protocol.RoleModel) tools.Tool {

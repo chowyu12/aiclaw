@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/chowyu12/aiclaw/internal/i18n"
 	"github.com/chowyu12/aiclaw/internal/model"
+	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/protocol"
 	"io"
 	"net/http"
 	"net/url"
@@ -40,6 +41,18 @@ type Config struct {
 	APIKey       string
 	Protocol     model.APIProtocol
 	Timeout      time.Duration
+	AllowNoKey   bool
+}
+
+func ForModel(m protocol.ModelConfig, key string) (*Client, error) {
+	local := model.ProviderType(m.ServiceProfile).IsLocal()
+	if local && !model.ValidLocalModelEndpoint(m.BaseURL) {
+		return nil, i18n.E("本地模型服务需要 HTTPS 地址，或使用 localhost、私有 IP 的 HTTP 地址")
+	}
+	return NewConfigured(Config{
+		ProviderID: m.ProviderID, BaseURL: m.BaseURL, APIKey: key, Protocol: m.APIProtocol,
+		Capabilities: m.Capabilities, AllowNoKey: local,
+	})
 }
 
 func NewConfigured(config Config) (*Client, error) {
@@ -60,7 +73,7 @@ func NewConfigured(config Config) (*Client, error) {
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, fmt.Errorf("invalid model API base URL: use an HTTP(S) base without credentials, query or fragment")
 	}
-	if strings.TrimSpace(apiKey) == "" {
+	if strings.TrimSpace(apiKey) == "" && !config.AllowNoKey {
 		return nil, i18n.E("模型 Key 未配置")
 	}
 	if timeout <= 0 {

@@ -8,6 +8,7 @@
  */
 
 import { tr } from "../shared/i18n.js";
+import { usable } from "./model-choices.js";
 
 export type ModelRole = "vision" | "stt" | "tts" | "image";
 
@@ -116,19 +117,19 @@ type ProviderLike = {
   readonly name: string;
   readonly enabled: boolean;
   readonly apiKeySet: boolean;
+  readonly apiKeyOptional?: boolean;
   readonly models: readonly string[];
 };
 
 /**
  * 列出能担任某个角色的模型。
  *
- * 只看启用且配了 Key 的服务——与对话模型同一条标准：一个连不上的服务里的
- * 模型出现在下拉里，选了也只会在用的时候失败。
+ * 与对话模型使用同一套服务可用性判断。
  */
 export function roleCandidates(providers: readonly ProviderLike[], role: ModelRole): RoleCandidate[] {
   const found: RoleCandidate[] = [];
   for (const provider of providers) {
-    if (!provider.enabled || !provider.apiKeySet) continue;
+    if (!usable(provider)) continue;
     for (const entry of provider.models) {
       const parsed = parseModelMark(entry);
       if (!parsed.roles.includes(role)) continue;

@@ -524,6 +524,10 @@ async function markProvider(id) {
     } catch (e) {
       endpointError = String(e.message || e)
     }
+    if (providers.value.find(p => p.id === id)?.apiKeyOptional) {
+      markStatus.value = endpointError ? {failed:true, note:endpointError} : null
+      return
+    }
     const { provider, matched, guessed, unmatched, note } = await rpc('provider/autoMark', { id })
     providers.value = providers.value.map(p => p.id === id ? provider : p)
     markStatus.value = {name:provider.name, matched, guessed:guessed || 0, unmatched, note:[endpointError, note].filter(Boolean).join(' · ')}
@@ -931,7 +935,7 @@ async function answer(f, approved) {
             <p v-if="!providers.length">{{ t('添加渠道后即可选择对话模型。') }}</p>
             <div v-for="p in providers" :key="p.id" class="row">
               <button :disabled="marking.has(p.id)" @click="edit(p)">{{ p.name }} <small>{{ t('{count} 个模型', {count:p.models.length}) }} ›</small></button>
-              <button :disabled="marking.has(p.id)" @click="markProvider(p.id)">{{ marking.has(p.id) ? t('正在识别…') : t('自动识别能力') }}</button>
+              <button v-if="!p.apiKeyOptional" :disabled="marking.has(p.id)" @click="markProvider(p.id)">{{ marking.has(p.id) ? t('正在识别…') : t('自动识别能力') }}</button>
             </div>
             <small v-if="markStatus" role="status">{{ markStatus.failed ? t('自动识别失败，可重试') : t('{name}：匹配 {matched} 个，按名称推测 {guessed} 个，未匹配 {unmatched} 个', markStatus) }}{{ markStatus.note ? ' · ' + markStatus.note : '' }}</small>
           </div>

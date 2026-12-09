@@ -33,6 +33,8 @@ var defaultBaseURLs = map[string]string{
 	string(model.ProviderOpenRouter): "https://openrouter.ai/api/v1",
 	string(model.ProviderClaude):     "https://api.anthropic.com/v1",
 	string(model.ProviderGemini):     "https://generativelanguage.googleapis.com/v1beta/openai",
+	string(model.ProviderOllama):     "http://127.0.0.1:11434/v1",
+	string(model.ProviderLMStudio):   "http://127.0.0.1:1234/v1",
 }
 
 // DefaultBaseURL 返回某类型的默认端点；没有就是空串（openai-compatible 必须自己填）。
@@ -41,6 +43,9 @@ func DefaultBaseURL(providerType string) string {
 }
 
 func defaultAPIBaseURL(providerType string, api model.APIProtocol) string {
+	if model.ProviderType(providerType).IsLocal() {
+		return DefaultBaseURL(providerType)
+	}
 	switch api.Normalized() {
 	case model.APIAnthropic:
 		return "https://api.anthropic.com/v1"
@@ -117,6 +122,9 @@ func (s *Store) Create(ctx context.Context, params protocol.ProviderCreateParams
 		Models:      encodeModels(params.Models),
 		Enabled:     enabled,
 	}
+	if item.Type.IsLocal() && item.BaseURL != "" && !model.ValidLocalModelEndpoint(item.BaseURL) {
+		return protocol.ProviderView{}, invalidLocalEndpoint()
+	}
 	if err := s.db.CreateProvider(ctx, item); err != nil {
 		return protocol.ProviderView{}, err
 	}
@@ -179,6 +187,26 @@ func (s *Store) Update(ctx context.Context, params protocol.ProviderUpdateParams
 	if params.Models != nil {
 		req.Models = encodeModels(params.Models)
 	}
+	if req.Type != nil || req.BaseURL != nil {
+		current, err := s.db.GetProvider(ctx, params.ID)
+		if err != nil {
+			return protocol.ProviderView{}, err
+		}
+		nextType, nextURL := current.Type, current.BaseURL
+		if req.Type != nil {
+			nextType = *req.Type
+		}
+		if req.BaseURL != nil {
+			nextURL = *req.BaseURL
+		}
+		if nextType.IsLocal() && nextURL != "" && !model.ValidLocalModelEndpoint(nextURL) {
+			return protocol.ProviderView{}, invalidLocalEndpoint()
+		}
+		if (current.Type.IsLocal() || nextType.IsLocal()) && (current.Type != nextType || current.BaseURL != nextURL) &&
+			current.APIKey != "" && req.APIKey == nil {
+			return protocol.ProviderView{}, i18n.E("更换本地模型服务或地址前，请清除旧 Key 或一并填写新 Key")
+		}
+	}
 	if err := s.db.UpdateProvider(ctx, params.ID, req); err != nil {
 		return protocol.ProviderView{}, err
 	}
@@ -216,6 +244,9 @@ func resolveProvider(item *model.Provider, m *protocol.ModelConfig) (string, err
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultAPIBaseURL(serviceProfile(item), route.APIProtocol)
 	}
+	if item.Type.IsLocal() && !model.ValidLocalModelEndpoint(baseURL) {
+		return "", invalidLocalEndpoint()
+	}
 	if strings.TrimSpace(baseURL) == "" {
 		return "", i18n.E("模型服务「{name}」没有填端点", "name", item.Name)
 	}
@@ -236,10 +267,14 @@ func resolveProvider(item *model.Provider, m *protocol.ModelConfig) (string, err
 	if m.ContextWindow == 0 || route.Evidence["contextWindow"].Source == "user" {
 		m.ContextWindow = route.Capabilities.ContextWindow
 	}
-	if strings.TrimSpace(item.APIKey) == "" {
+	if strings.TrimSpace(item.APIKey) == "" && !item.Type.IsLocal() {
 		return "", i18n.E("模型服务「{name}」没有配置 Key", "name", item.Name)
 	}
 	return item.APIKey, nil
+}
+
+func invalidLocalEndpoint() error {
+	return i18n.E("本地模型服务需要 HTTPS 地址，或使用 localhost、私有 IP 的 HTTP 地址")
 }
 
 // FetchModels 到端点的 /models 拉一遍模型名。给「从端点拉取」按钮用，
@@ -257,7 +292,7 @@ func (s *Store) FetchModels(ctx context.Context, id int64) (*protocol.ProviderMo
 	// 拉列表不该无限等：端点不通时用户面前是一个一直转的按钮。
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	client, err := llm.NewConfigured(llm.Config{ProviderID: m.ProviderID, BaseURL: m.BaseURL, APIKey: key, Protocol: m.APIProtocol})
+	client, err := llm.ForModel(m, key)
 	if err != nil {
 		return nil, err
 	}
@@ -291,14 +326,15 @@ func (s *Store) FetchModels(ctx context.Context, id int64) (*protocol.ProviderMo
 func view(item *model.Provider) protocol.ProviderView {
 	return protocol.ProviderView{
 		DefaultBaseURL: defaultAPIBaseURL(serviceProfile(item), resolveRoute(item, "").APIProtocol), RoutingMode: pRoutingMode(item), ServiceProfile: serviceProfile(item), ModelOverrides: modelOverrides(item), CapabilityOverrides: capabilityOverrides(item), ModelRoutes: modelRoutes(item),
-		ID:          item.ID,
-		Name:        item.Name,
-		Type:        string(item.Type),
-		APIProtocol: item.APIProtocol.Normalized(),
-		BaseURL:     item.BaseURL,
-		APIKeySet:   strings.TrimSpace(item.APIKey) != "",
-		Models:      decodeModels(item.Models),
-		Enabled:     item.Enabled,
+		ID:             item.ID,
+		Name:           item.Name,
+		Type:           string(item.Type),
+		APIProtocol:    item.APIProtocol.Normalized(),
+		BaseURL:        item.BaseURL,
+		APIKeySet:      strings.TrimSpace(item.APIKey) != "",
+		APIKeyOptional: item.Type.IsLocal(),
+		Models:         decodeModels(item.Models),
+		Enabled:        item.Enabled,
 	}
 }
 

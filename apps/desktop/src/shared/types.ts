@@ -127,11 +127,11 @@ export interface ProviderView {
   apiProtocol?: APIProtocol;
   id: number;
   name: string;
-  /** openai / qwen / kimi / openrouter / openai-compatible / claude / gemini */
   type: string;
   /** 空表示用该类型的默认端点。 */
   baseUrl: string;
   apiKeySet: boolean;
+  apiKeyOptional?: boolean;
   models: string[];
   enabled: boolean;
 }

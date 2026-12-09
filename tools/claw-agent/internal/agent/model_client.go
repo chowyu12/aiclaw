@@ -16,7 +16,7 @@ func (s *Session) samplingClient() (protocol.ModelConfig, *llm.Client, error) {
 	if err != nil {
 		return resolved, nil, &llm.Error{Status: 400, Code: "invalid_configuration", Message: err.Error()}
 	}
-	client, err := llm.NewConfigured(llm.Config{ProviderID: resolved.ProviderID, BaseURL: resolved.BaseURL, APIKey: key, Protocol: resolved.APIProtocol, Capabilities: resolved.Capabilities})
+	client, err := llm.ForModel(resolved, key)
 	if err != nil {
 		return resolved, nil, &llm.Error{Status: 400, Code: "invalid_configuration", Message: err.Error()}
 	}

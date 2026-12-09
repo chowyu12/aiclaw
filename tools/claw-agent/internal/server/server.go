@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/chowyu12/aiclaw/internal/i18n"
+	"github.com/chowyu12/aiclaw/internal/model"
 	"github.com/chowyu12/aiclaw/internal/store/gormstore"
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/agent"
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/appdb"
@@ -577,7 +578,7 @@ func (s *Server) handleAudioTranscribe(ctx context.Context, f frame) {
 			s.writeError(f.ID, codeInternal, err.Error())
 			return
 		}
-		client, err := llm.NewConfigured(llm.Config{ProviderID: config.ProviderID, BaseURL: config.BaseURL, APIKey: apiKey, Protocol: config.APIProtocol, Capabilities: config.Capabilities})
+		client, err := llm.ForModel(config, apiKey)
 		if err != nil {
 			s.writeError(f.ID, codeInternal, err.Error())
 			return
@@ -1330,12 +1331,13 @@ func (s *Server) handleProvider(ctx context.Context, f frame) {
 			s.writeError(f.ID, codeInvalidParams, "invalid provider")
 			return
 		}
+		local := model.ProviderType(draft.Type).IsLocal()
 		endpoint, err := url.Parse(draft.BaseURL)
-		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil {
+		if !local && (err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil) {
 			s.writeError(f.ID, codeInvalidParams, "HTTPS endpoint required")
 			return
 		}
-		client, err := llm.NewConfigured(llm.Config{BaseURL: draft.BaseURL, APIKey: draft.APIKey, Protocol: draft.APIProtocol})
+		client, err := llm.ForModel(protocol.ModelConfig{BaseURL: draft.BaseURL, APIProtocol: draft.APIProtocol, ServiceProfile: draft.Type}, strings.TrimSpace(draft.APIKey))
 		if err != nil {
 			s.writeError(f.ID, codeInvalidParams, err.Error())
 			return

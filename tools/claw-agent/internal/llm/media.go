@@ -108,7 +108,7 @@ func (c *Client) openAITranscribe(ctx context.Context, model, name string, audio
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	bearer(request, c.apiKey)
 	request.Header.Set("Content-Type", form.FormDataContentType())
 	raw, err := c.do(request)
 	if err != nil {
@@ -144,7 +144,7 @@ func (c *Client) openAISpeak(ctx context.Context, model, text, voice string) ([]
 	if err != nil {
 		return nil, "", err
 	}
-	request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	bearer(request, c.apiKey)
 	request.Header.Set("Content-Type", "application/json")
 	audio, err := c.do(request)
 	if err != nil {
@@ -164,7 +164,7 @@ func (c *Client) postJSONTo(ctx context.Context, target string, payload []byte) 
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	bearer(request, c.apiKey)
 	request.Header.Set("Content-Type", "application/json")
 	return c.do(request)
 }

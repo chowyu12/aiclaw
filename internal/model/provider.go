@@ -1,6 +1,8 @@
 package model
 
 import (
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -39,9 +41,40 @@ const (
 	ProviderKimi         ProviderType = "kimi"
 	ProviderOpenRouter   ProviderType = "openrouter"
 	ProviderOpenAICompat ProviderType = "openai-compatible"
+	ProviderOllama       ProviderType = "ollama"
+	ProviderLMStudio     ProviderType = "lm-studio"
+	ProviderLocal        ProviderType = "local"
 	ProviderClaude       ProviderType = "claude"
 	ProviderGemini       ProviderType = "gemini"
 )
+
+func (p ProviderType) IsLocal() bool {
+	return p == ProviderOllama || p == ProviderLMStudio || p == ProviderLocal
+}
+
+// Local providers may use HTTP only on loopback or a literal private IP.
+// Named hosts can use HTTPS, including a reverse proxy for the model server.
+func ValidLocalModelEndpoint(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate()
+}
 
 // ModelCapabilities uses explicit tri-state values. Empty means unknown, not unsupported.
 type ModelCapabilities struct {

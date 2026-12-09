@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chowyu12/aiclaw/internal/model"
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/llm"
 	"github.com/chowyu12/aiclaw/tools/claw-agent/internal/protocol"
 )
@@ -36,14 +37,14 @@ func (s *Server) handleNetworkDiagnostics(ctx context.Context, f frame) {
 	s.writeResult(f.ID, map[string]string{"report": probeNetwork(ctx, m, key, http.DefaultClient)})
 }
 
-func probeNetwork(ctx context.Context, model protocol.ModelConfig, key string, client *http.Client) string {
-	u, err := url.Parse(strings.TrimSpace(model.BaseURL))
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.TrimSpace(key) == "" || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/chat/completions") || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/models") {
+func probeNetwork(ctx context.Context, config protocol.ModelConfig, key string, client *http.Client) string {
+	u, err := url.Parse(strings.TrimSpace(config.BaseURL))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (strings.TrimSpace(key) == "" && !model.ProviderType(config.ServiceProfile).IsLocal()) || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/chat/completions") || strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/models") {
 		return "FAIL configuration: Invalid API base URL or missing key; no requests sent. Use an HTTP(S) API base without URL credentials, query, fragment or method suffix."
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	rows := []string{"PASS configuration: Configured API base and key resolved.", "Scope: GET /models only; no generation request. Redirects are not followed."}
+	rows := []string{"PASS configuration: Configured API base resolved.", "Scope: GET /models only; no generation request. Redirects are not followed."}
 	var mu sync.Mutex
 	phases := map[string]string{}
 	set := func(name string, err error) {
@@ -60,7 +61,7 @@ func probeNetwork(ctx context.Context, model protocol.ModelConfig, key string, c
 		ConnectDone:      func(_, _ string, err error) { set("TCP / proxy connection", err) },
 		TLSHandshakeDone: func(_ tls.ConnectionState, err error) { set("TLS", err) },
 	}
-	modelClient, err := llm.NewConfigured(llm.Config{ProviderID: model.ProviderID, BaseURL: model.BaseURL, APIKey: key, Protocol: model.APIProtocol})
+	modelClient, err := llm.ForModel(config, key)
 	if err != nil {
 		return "FAIL configuration: Invalid API protocol or endpoint; no requests sent."
 	}
@@ -110,10 +111,10 @@ func probeNetwork(ctx context.Context, model protocol.ModelConfig, key string, c
 			break
 		}
 		rows = append(rows, "PASS HTTP: Model catalog received.")
-		if model.Model != "" {
+		if config.Model != "" {
 			found := false
 			for _, item := range catalog {
-				found = found || item == model.Model
+				found = found || item == config.Model
 			}
 			if found {
 				rows = append(rows, "PASS model: Configured model appears in this catalog.")

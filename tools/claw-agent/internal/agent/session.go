@@ -275,7 +275,7 @@ func New(ctx context.Context, id string, config protocol.SessionStartParams, key
 	if err != nil {
 		return nil, err
 	}
-	client, err := llm.NewConfigured(llm.Config{ProviderID: config.Model.ProviderID, BaseURL: config.Model.BaseURL, APIKey: apiKey, Protocol: config.Model.APIProtocol, Capabilities: config.Model.Capabilities})
+	client, err := llm.ForModel(config.Model, apiKey)
 	if err != nil {
 		return nil, err
 	}
@@ -1238,7 +1238,7 @@ func (s *Session) Configure(model protocol.ModelConfig) error {
 	if err != nil {
 		return err
 	}
-	client, err := llm.NewConfigured(llm.Config{ProviderID: model.ProviderID, BaseURL: model.BaseURL, APIKey: apiKey, Protocol: model.APIProtocol, Capabilities: model.Capabilities})
+	client, err := llm.ForModel(model, apiKey)
 	if err != nil {
 		return err
 	}

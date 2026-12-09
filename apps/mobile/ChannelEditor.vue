@@ -3,10 +3,13 @@ import { t } from './locale.js'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { describeModel } from './model-labels.js'
 import { parseModelMark } from '../desktop/src/renderer/model-roles.ts'
+import { LOCAL_MODEL_PROVIDERS } from '../desktop/src/shared/local-model-providers.ts'
 import { rpc } from './kernel.js'
 const props = defineProps({ channel: Object })
 const emit = defineEmits(['saved', 'back'])
 const c = props.channel
+const providerType = ref(c?.type || 'openai-compatible')
+const local = computed(() => c?.apiKeyOptional === true || LOCAL_MODEL_PROVIDERS.some(preset => preset.id === providerType.value))
 const name = ref(c?.name || ''),
   url = ref(c?.baseUrl || ''),
   key = ref('')
@@ -33,12 +36,26 @@ watch([url, key], ([address]) => {
 function endpoint() {
   const raw = url.value.trim(),
     u = new URL(raw)
-  if (u.protocol !== 'https:' || u.username || u.password)
+  if ((u.protocol !== 'https:' && !(local.value && u.protocol === 'http:')) || u.username || u.password)
     throw Error(t('请输入 HTTPS 服务地址'))
-  if (c && raw !== c.baseUrl && !key.value.trim())
+  if (c && raw !== c.baseUrl && !key.value.trim() && (!local.value || c.apiKeySet))
     throw Error(t('更换地址后，请重新填写 API Key'))
   return raw
 }
+function selectProvider(type) {
+  const preset = LOCAL_MODEL_PROVIDERS.find(item => item.id === type)
+  providerType.value = type
+  name.value = preset ? preset.name || t('本地模型') : ''
+  // The desktop defaults point to the desktop itself. Ask phone users for
+  // their server address while showing the selected preset's port.
+  url.value = ''
+  key.value = ''
+}
+const addressHint = computed(() => {
+  const preset = LOCAL_MODEL_PROVIDERS.find(item => item.id === providerType.value)
+  if (!preset) return 'https://api.deepseek.com/v1'
+  return preset.baseUrl.replace('127.0.0.1', '192.168.1.10') || 'http://192.168.1.10:8080/v1'
+})
 async function run(fn) {
   if (busy.value) return
   busy.value = true
@@ -55,12 +72,13 @@ async function run(fn) {
 }
 async function discover() {
   const address = endpoint()
-  if (!c && !key.value.trim()) throw Error(t('请填写 API Key'))
+  if (!c && !local.value && !key.value.trim()) throw Error(t('请填写 API Key'))
   const stored = c && !key.value && address === c.baseUrl
   const data = stored
     ? await rpc('provider/models', { id: c.id })
     : await rpc('provider/discover', {
         baseUrl: address,
+        type: providerType.value,
         apiKey: key.value.trim(),
         apiProtocol: c?.apiProtocol || 'chat-completions',
       })
@@ -100,13 +118,13 @@ async function save() {
   }
   if (!fields.name || !fields.models.length)
     throw Error(t('请填写渠道名称并启用至少一个模型'))
-  if (!c && !key.value.trim()) throw Error(t('请填写 API Key'))
+  if (!c && !local.value && !key.value.trim()) throw Error(t('请填写 API Key'))
   if (key.value.trim()) fields.apiKey = key.value.trim()
   const saved = c
     ? await rpc('provider/update', { id: c.id, ...fields })
     : await rpc('provider/create', {
         ...fields,
-        type: 'openai-compatible',
+        type: providerType.value,
         apiProtocol: 'chat-completions',
         enabled: true,
       })
@@ -126,6 +144,15 @@ defineExpose({ back })
   <form class="page" @submit.prevent="run(save)">
     <h1>{{ channel ? t('编辑模型渠道') : t('添加模型渠道') }}</h1>
     <fieldset :disabled="busy">
+      <label v-if="!channel">
+        {{ t('服务类型') }}
+        <select :value="providerType" @change="selectProvider($event.target.value)">
+          <option value="openai-compatible">{{ t('OpenAI 兼容服务') }}</option>
+          <option v-for="preset in LOCAL_MODEL_PROVIDERS" :key="preset.id" :value="preset.id">
+            {{ preset.name || t('自定义本地服务') }}
+          </option>
+        </select>
+      </label>
       <label
         >{{ t('渠道名称') }}<input v-model="name" required :placeholder="t('例如：DeepSeek')"
       /></label>
@@ -134,14 +161,15 @@ defineExpose({ back })
           v-model="url"
           type="url"
           required
-          placeholder="https://api.deepseek.com/v1"
+          :placeholder="addressHint"
       /></label>
+      <small v-if="local">{{ t('填写运行模型服务的电脑在局域网中的地址。电脑和手机需要在同一网络。') }}</small>
       <label
-        >API Key<input
+        >{{ local ? t('API Key（可选）') : 'API Key' }}<input
           v-model="key"
           type="password"
           autocomplete="off"
-          :placeholder="channel ? t('留空保留已保存的密钥') : t('输入渠道密钥')"
+          :placeholder="channel?.apiKeySet ? t('留空保留已保存的密钥') : (local ? '' : t('输入渠道密钥'))"
       /></label>
       <button type="button" class="solid" @click="run(discover)">
         {{ busy ? t('处理中…') : t('连接并拉取模型') }}
