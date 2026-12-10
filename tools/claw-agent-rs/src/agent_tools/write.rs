@@ -11,6 +11,7 @@ use cap_std::fs::{OpenOptionsExt, PermissionsExt};
 use super::{
     Dir, DirExt, FollowSymlinks, OpenOptions, OpenOptionsFollowExt, OpenOptionsSyncExt, Workspace,
 };
+use crate::attachments;
 use serde::Deserialize;
 
 const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
@@ -34,17 +35,18 @@ struct EditArgs {
 pub(crate) struct WritePlan {
     pub path: String,
     pub cwd: String,
-    pub before: Option<String>,
-    pub content: String,
+    pub before: Option<Vec<u8>>,
+    pub content: Vec<u8>,
     pub mode: u32,
+    pub binary: bool,
 }
 
 impl Workspace {
     pub(super) fn prepare_write(&self, args: &str) -> Result<WritePlan, String> {
         let args: WriteArgs = serde_json::from_str(args).map_err(|_| "无效的文件写入参数")?;
         validate_text(&args.content)?;
-        let mut plan = self.plan(&args.path)?;
-        plan.content = args.content;
+        let mut plan = self.plan(&args.path, false)?;
+        plan.content = args.content.into_bytes();
         Ok(plan)
     }
 
@@ -53,37 +55,64 @@ impl Workspace {
         if args.old_text.is_empty() {
             return Err("old_text 不能为空".into());
         }
-        let mut plan = self.plan(&args.path)?;
+        let mut plan = self.plan(&args.path, false)?;
         let before = plan.before.as_deref().ok_or("要修改的文件不存在")?;
+        let before = std::str::from_utf8(before).map_err(|_| "原文件不是 UTF-8 文本")?;
         let mut matches = before.match_indices(&args.old_text);
         let (start, _) = matches.next().ok_or("文件中找不到 old_text")?;
         if matches.next().is_some() {
             return Err("old_text 在文件中出现多次，请补充上下文".into());
         }
-        plan.content = before.to_owned();
-        plan.content
-            .replace_range(start..start + args.old_text.len(), &args.new_text);
-        validate_text(&plan.content)?;
+        let mut content = before.to_owned();
+        content.replace_range(start..start + args.old_text.len(), &args.new_text);
+        validate_text(&content)?;
+        plan.content = content.into_bytes();
         Ok(plan)
     }
 
-    fn plan(&self, path: &str) -> Result<WritePlan, String> {
+    pub(super) fn prepare_office_write(&self, tool: &str, args: &str) -> Result<WritePlan, String> {
+        let request = attachments::OfficeWrite::parse(tool, args)?;
+        let mut plan = self.plan(request.path(), true)?;
+        plan.content = request.render(plan.before.as_deref())?;
+        if plan.content.len() > MAX_SNAPSHOT_BYTES {
+            return Err("生成的 Office 文件超过 4 MiB 的撤销快照上限".into());
+        }
+        Ok(plan)
+    }
+
+    fn plan(&self, path: &str, binary: bool) -> Result<WritePlan, String> {
         let relative = self.relative(path)?;
         path_parts(relative)?;
         let absolute = self.root.join(relative.components().collect::<PathBuf>());
         let path = absolute.to_str().ok_or("文件路径不是 UTF-8")?.to_owned();
-        let existing = self.snapshot(&path)?;
-        let (before, mode) = existing.map_or((None, 0o644), |(text, mode)| (Some(text), mode));
+        let existing = if binary {
+            self.snapshot_bytes(&path)?
+        } else {
+            self.snapshot(&path)?
+                .map(|(text, mode)| (text.into_bytes(), mode))
+        };
+        let (before, mode) = existing.map_or((None, 0o644), |(bytes, mode)| (Some(bytes), mode));
         Ok(WritePlan {
             path,
             cwd: self.root.to_string_lossy().into(),
             before,
-            content: String::new(),
+            content: Vec::new(),
             mode,
+            binary,
         })
     }
 
     pub(crate) fn snapshot(&self, path: &str) -> Result<Option<(String, u32)>, String> {
+        self.snapshot_bytes(path)?
+            .map(|(bytes, mode)| {
+                let text = String::from_utf8(bytes).map_err(|_| "原文件不是 UTF-8 文本")?;
+                validate_text(&text)?;
+                Ok((text, mode))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn snapshot_bytes(&self, path: &str) -> Result<Option<(Vec<u8>, u32)>, String> {
         let (parent, name) = path_parts(self.relative(path)?)?;
         let Some(directory) = self.write_parent(parent, false, || false)? else {
             return Ok(None);
@@ -99,23 +128,45 @@ impl Workspace {
         mode: u32,
         stopped: impl Fn() -> bool,
     ) -> Result<(), String> {
+        if let Some(text) = text {
+            validate_text(text)?;
+        }
+        self.replace_bytes(
+            path,
+            expected.map(str::as_bytes),
+            text.map(str::as_bytes),
+            mode,
+            stopped,
+        )
+    }
+
+    pub(crate) fn replace_bytes(
+        &self,
+        path: &str,
+        expected: Option<&[u8]>,
+        bytes: Option<&[u8]>,
+        mode: u32,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(), String> {
         if stopped() {
             return Err("已中断".into());
         }
         let (parent, name) = path_parts(self.relative(path)?)?;
-        let create = expected.is_none() && text.is_some();
+        let create = expected.is_none() && bytes.is_some();
         let directory = self
             .write_parent(parent, create, &stopped)?
             .ok_or(CHANGED)?;
         let current = snapshot_at(&directory, name)?;
-        if current.as_ref().map(|(text, _)| text.as_str()) != expected {
+        if current.as_ref().map(|(bytes, _)| bytes.as_slice()) != expected {
             return Err(CHANGED.into());
         }
         if current.as_ref().is_some_and(|(_, mode)| mode & 0o222 == 0) {
             return Err("原文件为只读".into());
         }
-        if let Some(text) = text {
-            validate_text(text)?;
+        if let Some(bytes) = bytes {
+            if bytes.len() > MAX_SNAPSHOT_BYTES {
+                return Err("文件超过 4 MiB 的撤销快照上限".into());
+            }
             let temporary = format!(".aiclaw-write-{}.tmp", uuid::Uuid::new_v4().simple());
             let mut options = OpenOptions::new();
             options
@@ -132,9 +183,7 @@ impl Workspace {
                 .open_with(&temporary, &options)
                 .map_err(|_| "无法创建写入暂存文件")?;
             let result = (|| {
-                stage
-                    .write_all(text.as_bytes())
-                    .map_err(|_| "无法写入暂存文件")?;
+                stage.write_all(bytes).map_err(|_| "无法写入暂存文件")?;
                 set_mode(&stage, mode, current.is_some())?;
                 stage.sync_all().map_err(|_| "无法同步暂存文件")?;
                 drop(stage);
@@ -268,7 +317,7 @@ fn path_parts(path: &Path) -> Result<(&Path, &OsStr), String> {
         .ok_or_else(|| "请指定工作区内的文件路径".into())
 }
 
-fn snapshot_at(dir: &Dir, name: &OsStr) -> Result<Option<(String, u32)>, String> {
+fn snapshot_at(dir: &Dir, name: &OsStr) -> Result<Option<(Vec<u8>, u32)>, String> {
     match dir.symlink_metadata(name) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err("只支持普通文件，符号链接不可访问".into()),
@@ -282,15 +331,16 @@ fn snapshot_at(dir: &Dir, name: &OsStr) -> Result<Option<(String, u32)>, String>
         .map_err(|_| "无法读取原文件")?;
     let metadata = file.metadata().map_err(|_| "无法读取原文件信息")?;
     if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_BYTES as u64 {
-        return Err("原文件不是可保存快照的普通文本文件，或文件超过 4 MiB".into());
+        return Err("原文件不是可保存快照的普通文件，或文件超过 4 MiB".into());
     }
     let mut bytes = Vec::new();
     file.take((MAX_SNAPSHOT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| "无法读取原文件")?;
-    let text = String::from_utf8(bytes).map_err(|_| "原文件不是 UTF-8 文本")?;
-    validate_text(&text)?;
-    Ok(Some((text, mode_of(metadata.permissions()))))
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err("原文件超过 4 MiB 的撤销快照上限".into());
+    }
+    Ok(Some((bytes, mode_of(metadata.permissions()))))
 }
 
 fn validate_text(text: &str) -> Result<(), String> {

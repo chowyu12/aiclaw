@@ -1756,7 +1756,10 @@ async fn run_tool(
             Err(ToolError::Failed(error)) => Err(error),
             Err(ToolError::Declined) => unreachable!("a question does not need approval"),
         }
-    } else if matches!(call.name.as_str(), "write_file" | "edit_file") {
+    } else if matches!(
+        call.name.as_str(),
+        "write_file" | "edit_file" | "write_docx" | "edit_docx"
+    ) {
         match context.write(call, stop).await {
             Ok((text, path)) => {
                 artifact = Some(path);
@@ -2600,10 +2603,11 @@ impl ToolContext<'_> {
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<(String, String), ToolError> {
         let tools = self.tools.clone();
-        let title = if call.name == "edit_file" {
-            "修改文件"
-        } else {
-            "写入文件"
+        let title = match call.name.as_str() {
+            "edit_file" => "修改文件",
+            "write_docx" => "写入 Word 文档",
+            "edit_docx" => "修改 Word 文档",
+            _ => "写入文件",
         };
         let (name, args) = (call.name.clone(), call.arguments.clone());
         let prepare = tokio::task::spawn_blocking(move || tools.prepare_write(&name, &args));

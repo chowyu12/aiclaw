@@ -869,6 +869,165 @@ async fn tracked_writes_obey_approval_stop_and_undo() {
     fixture.join().unwrap();
 }
 
+#[tokio::test]
+async fn word_writes_preserve_package_parts_and_support_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    let home = temp.path().join("agent");
+    std::fs::create_dir(&workspace).unwrap();
+    let target = workspace.join("brief.docx");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let cases = [
+            (
+                "write_docx",
+                json!({"path":"brief.docx","title":"Brief & notes","content":"# 标题\n甲 **乙** 丙\n\n| X | Y |\n| --- | --- |\n| 1 | 2 |"}),
+            ),
+            (
+                "edit_docx",
+                json!({"path":"brief.docx","old_text":"乙 丙","new_text":"雪\n风"}),
+            ),
+        ];
+        for (name, args) in cases {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == name)
+            );
+            start_sse(&mut stream);
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"type":"function","id":name,"function":{"name":name,"arguments":args.to_string()}}
+            ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let result = body["messages"].as_array().unwrap().last().unwrap();
+            assert!(
+                result["content"].as_str().unwrap().starts_with("已写入"),
+                "{result}"
+            );
+            start_sse(&mut stream);
+            send_answer(&mut stream, Protocol::Chat);
+        }
+    });
+
+    let runtime = Runtime::new(home.clone(), None);
+    let session = dispatch(&runtime, "session/start", json!({
+        "workdir":workspace,"approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+    })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |value| {
+        let _ = sender.send(value);
+    });
+    let mut original = None;
+    for instruction in ["create a Word brief", "edit the brief"] {
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":instruction}),
+        );
+        let worker = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+        let approval = wait_event(&mut events, "approval/request").await;
+        assert_eq!(approval["params"]["kind"], "write");
+        assert_eq!(std::fs::read(&target).ok(), original);
+        assert_eq!(
+            dispatch(
+                &runtime,
+                "approval/respond",
+                json!({"id":approval["id"],"approved":true})
+            )
+            .response
+            .unwrap()["result"]["accepted"],
+            true
+        );
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        if original.is_none() {
+            original = Some(std::fs::read(&target).unwrap());
+        }
+    }
+    fixture.join().unwrap();
+
+    let part = |bytes: &[u8], name: &str| {
+        use std::io::Read;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut xml).unwrap();
+        xml
+    };
+    let original = original.unwrap();
+    let edited = std::fs::read(&target).unwrap();
+    let xml = part(&edited, "word/document.xml");
+    assert!(xml.contains("标题") && xml.contains("<w:tbl>"));
+    assert!(
+        xml.contains("<w:b/><w:bCs/>") && xml.contains(">雪</aic:t>") && xml.contains("<aic:br")
+    );
+    assert!(xml.contains(">风</aic:t>") && !xml.contains(">乙</w:t>"));
+    assert_eq!(
+        part(&original, "word/styles.xml"),
+        part(&edited, "word/styles.xml")
+    );
+    assert!(part(&edited, "docProps/core.xml").contains("Brief &amp; notes"));
+    #[cfg(target_os = "macos")]
+    {
+        let rendered = std::process::Command::new("/usr/bin/textutil")
+            .args(["-convert", "txt", "-stdout"])
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(rendered.status.success(), "{:?}", rendered.stderr);
+        let visible = String::from_utf8(rendered.stdout).unwrap();
+        assert!(
+            visible.contains("标题") && visible.contains("雪") && visible.contains("风"),
+            "{visible}"
+        );
+    }
+
+    let reopened = Runtime::new(home, None);
+    let changes = dispatch(&reopened, "changes/list", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let changes = changes["result"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|change| change["binary"] == true));
+    let edit = changes
+        .iter()
+        .find(|change| change["existed"] == true)
+        .unwrap();
+    let create = changes
+        .iter()
+        .find(|change| change["existed"] == false)
+        .unwrap();
+    let undo = |change: &Value| {
+        dispatch(
+            &reopened,
+            "changes/undo",
+            json!({"sessionId":session, "changeId":change["id"]}),
+        )
+        .response
+        .unwrap()
+    };
+    std::fs::write(&target, b"changed externally").unwrap();
+    assert!(undo(edit)["error"].is_object());
+    std::fs::write(&target, edited).unwrap();
+    assert_eq!(undo(edit)["result"]["undone"], true);
+    assert_eq!(std::fs::read(&target).unwrap(), original);
+    assert_eq!(undo(create)["result"]["undone"], true);
+    assert!(!target.exists());
+}
+
 fn start_sse(stream: &mut TcpStream) {
     write!(
         stream,

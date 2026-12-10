@@ -1,9 +1,11 @@
-use std::{path::Path, sync::Mutex};
+use std::{borrow::Cow, path::Path, sync::Mutex};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -28,6 +30,14 @@ struct FileChange {
     created_at: i64,
     #[serde(default)]
     conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binary: Option<BinarySnapshot>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct BinarySnapshot {
+    before: Option<String>,
+    after: String,
 }
 
 pub(crate) fn write(
@@ -41,23 +51,43 @@ pub(crate) fn write(
         return Err("已中断".into());
     }
     let db = submission_db(home).map_err(|error| error.message)?;
+    let summary = |bytes: &[u8]| -> Result<String, String> {
+        if plan.binary {
+            let hash: String = Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            Ok(format!("Office · {} bytes · SHA-256 {hash}", bytes.len()))
+        } else {
+            String::from_utf8(bytes.to_vec()).map_err(|_| "文件不是 UTF-8 文本".into())
+        }
+    };
     let mut change = FileChange {
         id: format!("change_{}", Uuid::new_v4().simple()),
         path: plan.path,
         turn_id: approval.turn.clone(),
         existed: plan.before.is_some(),
-        before: plan.before.unwrap_or_default(),
-        after: plan.content,
+        before: plan
+            .before
+            .as_deref()
+            .map(summary)
+            .transpose()?
+            .unwrap_or_default(),
+        after: summary(&plan.content)?,
         mode: plan.mode,
         state: "pending".into(),
         created_at: Utc::now().timestamp_millis(),
         conflict: false,
+        binary: plan.binary.then(|| BinarySnapshot {
+            before: plan.before.as_ref().map(|bytes| STANDARD.encode(bytes)),
+            after: STANDARD.encode(&plan.content),
+        }),
     };
     save(&db, &approval.session, &change).map_err(|error| error.message)?;
-    workspace.replace(
+    workspace.replace_bytes(
         &change.path,
-        change.existed.then_some(&change.before),
-        Some(&change.after),
+        plan.before.as_deref(),
+        Some(&plan.content),
         change.mode,
         || approval.stopped(),
     )?;
@@ -67,7 +97,7 @@ pub(crate) fn write(
     Ok(format!(
         "已写入 {}（{} 字节）",
         change.path,
-        change.after.len()
+        plan.content.len()
     ))
 }
 
@@ -88,15 +118,21 @@ pub(crate) fn list(home: &Path, app_db: Option<&Path>, session: &str) -> Result<
         let mut change: FileChange = serde_json::from_str(&row.map_err(TurnError::internal)?)
             .map_err(TurnError::internal)?;
         if change.state != "undone" {
+            let (before, after) = change.bytes()?;
             change.conflict = workspace
                 .as_ref()
-                .and_then(|workspace| workspace.snapshot(&change.path).ok())
+                .and_then(|workspace| workspace.snapshot_bytes(&change.path).ok())
                 .is_none_or(|snapshot| {
-                    let current = snapshot.as_ref().map(|(text, _)| text.as_str());
-                    !change.can_undo(current)
+                    let current = snapshot.as_ref().map(|(bytes, _)| bytes.as_slice());
+                    !change.can_undo(current, before.as_deref(), &after)
                 });
         }
-        changes.push(change);
+        let binary = change.binary.take().is_some();
+        let mut row = serde_json::to_value(change).map_err(TurnError::internal)?;
+        if binary {
+            row["binary"] = json!(true);
+        }
+        changes.push(row);
     }
     Ok(json!(changes))
 }
@@ -125,20 +161,22 @@ pub(crate) fn undo(
         return Ok(json!({"undone":true}));
     }
     let snapshot = workspace
-        .snapshot(&change.path)
+        .snapshot_bytes(&change.path)
         .map_err(TurnError::invalid)?;
-    let current = snapshot.as_ref().map(|(text, _)| text.as_str());
-    if !change.can_undo(current) {
+    let current = snapshot.as_ref().map(|(bytes, _)| bytes.as_slice());
+    let (before, after) = change.bytes()?;
+    if !change.can_undo(current, before.as_deref(), &after) {
         return Err(TurnError::invalid("文件已有其他改动，无法撤销"));
     }
-    if current == Some(change.after.as_str()) {
+    if current == Some(after.as_ref()) {
+        let before = before.map(Cow::into_owned);
         change.state = "undoing".into();
         save(&db, session, &change)?;
         workspace
-            .replace(
+            .replace_bytes(
                 &change.path,
                 current,
-                change.existed.then_some(&change.before),
+                before.as_deref(),
                 change.mode,
                 || false,
             )
@@ -151,10 +189,29 @@ pub(crate) fn undo(
 }
 
 impl FileChange {
-    fn can_undo(&self, current: Option<&str>) -> bool {
-        current == Some(self.after.as_str())
-            || (matches!(self.state.as_str(), "pending" | "undoing")
-                && current == self.existed.then_some(self.before.as_str()))
+    fn bytes(&self) -> Result<(Option<Cow<'_, [u8]>>, Cow<'_, [u8]>), TurnError> {
+        if let Some(binary) = &self.binary {
+            let decode = |text: &str| {
+                STANDARD
+                    .decode(text)
+                    .map(Cow::Owned)
+                    .map_err(TurnError::internal)
+            };
+            return Ok((
+                binary.before.as_deref().map(decode).transpose()?,
+                decode(&binary.after)?,
+            ));
+        }
+        Ok((
+            self.existed
+                .then_some(Cow::Borrowed(self.before.as_bytes())),
+            Cow::Borrowed(self.after.as_bytes()),
+        ))
+    }
+
+    fn can_undo(&self, current: Option<&[u8]>, before: Option<&[u8]>, after: &[u8]) -> bool {
+        current == Some(after)
+            || (matches!(self.state.as_str(), "pending" | "undoing") && current == before)
     }
 }
 

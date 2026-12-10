@@ -57,6 +57,7 @@ const recordedChanges = computed(() => {
   return new Map([...files].filter(([, change]) => change.before !== change.after));
 });
 const changeRows = computed(() => [...recordedChanges.value.values()].sort((a, b) => b.createdAt - a.createdAt).map(change => {
+  if (change.binary) return { change, added: 0, removed: 0, truncated: false };
   const lines = fileDiff(change.before.replace(/\n$/, ""), change.after.replace(/\n$/, ""), 3001);
   const added = lines.filter(line => line.kind === "add").length;
   const removed = lines.filter(line => line.kind === "remove").length;
@@ -181,7 +182,7 @@ function openSource(source: typeof sources.value[number]): void {
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h6l4 4v10H5z M11 3v4h4 M8 10h4 M8 13h4"/></svg>
             <span>{{ t("变更") }} <small>· {{ changeRows.length }}</small></span>
             <small v-if="changeTotals.truncated" class="detail-meta">{{ t("改动较多") }}</small>
-            <span v-else class="line-count"><span class="added">+{{ changeTotals.added }}</span> <span class="removed">−{{ changeTotals.removed }}</span></span>
+            <span v-else-if="changeRows.some(row => !row.change.binary)" class="line-count"><span class="added">+{{ changeTotals.added }}</span> <span class="removed">−{{ changeTotals.removed }}</span></span>
           </summary>
           <button v-for="row in changeRows" :key="row.change.id" type="button" class="detail-row changed-file" :title="row.change.path" @click="actions.previewChange(row.change)">
             <span class="changed-file-label">
@@ -189,7 +190,7 @@ function openSource(source: typeof sources.value[number]): void {
               <small class="change-kind" :class="{ 'change-kind-new': row.change.existed === false }">{{ t(row.change.existed === false ? "Agent 新建" : "修改已有文件") }}</small>
             </span>
             <span v-if="row.truncated" class="detail-meta">{{ t("改动较多") }}</span>
-            <span v-else class="line-count"><span class="added">+{{ row.added }}</span> <span class="removed">−{{ row.removed }}</span></span>
+            <span v-else-if="!row.change.binary" class="line-count"><span class="added">+{{ row.added }}</span> <span class="removed">−{{ row.removed }}</span></span>
           </button>
         </details>
       </section>

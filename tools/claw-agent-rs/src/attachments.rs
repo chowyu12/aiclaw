@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod document;
-pub(crate) use document::{OfficeRead, read_workspace_office};
+pub(crate) use document::{OfficeRead, OfficeWrite, read_workspace_office};
 pub(crate) mod mobile;
 
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;

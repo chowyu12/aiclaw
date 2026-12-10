@@ -820,7 +820,7 @@ export interface PendingSubmission {
   payload: { text: string; images?: string[]; audioPaths?: string[]; mode?: "queue" | "steer" };
 }
 export interface SessionWork { goal: Goal | null; pending: PendingSubmission[]; forkSourceId: string; forkItemId: string; queuedRequestIds?: string[] }
-export interface FileChange { id: string; path: string; turnId: string; before: string; after: string; existed: boolean; state: "pending" | "applied" | "undoing" | "undone"; createdAt: number; conflict: boolean }
+export interface FileChange { id: string; path: string; turnId: string; before: string; after: string; existed: boolean; state: "pending" | "applied" | "undoing" | "undone"; createdAt: number; conflict: boolean; binary?: boolean }
 
 export interface MCPOAuthInput { url: string; clientId?: string; clientSecret?: string; scope?: string; redirectPort?: number }
 export interface MCPOAuthStatus { state: "connected" | "expired" | "needs_login" | "authorizing"; expiresAt?: number; error?: string; authorizationUrl?: string }

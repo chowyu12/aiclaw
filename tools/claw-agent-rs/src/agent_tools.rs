@@ -165,6 +165,10 @@ impl Tools {
                 json!({"path":{"type":"string"},"sheet":{"type":"string"},"range":{"type":"string"},"slides":{"type":"string"},"offset":{"type":"integer","minimum":0}}), &["path"]));
             tools.push(definition("write_file", "Write the complete UTF-8 contents of a file in the selected workspace. Create missing parent directories. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"content":{"type":"string"}}), &["path", "content"]));
+            tools.push(definition("write_docx", "Create or replace a Word document in the selected workspace. Use Markdown-style headings, paragraphs, lists, tables, quotes, inline formatting, fenced code and horizontal rules for page breaks. An optional title sets the document property. Approval follows the session policy.",
+                json!({"path":{"type":"string"},"content":{"type":"string"},"title":{"type":"string"}}), &["path", "content"]));
+            tools.push(definition("edit_docx", "Replace exactly one occurrence of plain text in a Word document in the selected workspace. The match can cross formatting runs within one paragraph. The replacement keeps the formatting of the first run. Read the document with read_office before editing. Approval follows the session policy.",
+                json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
             tools.push(definition("edit_file", "Replace one exact occurrence of old_text in a UTF-8 workspace file. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
             if self.stt.is_some() {
@@ -266,10 +270,11 @@ impl Tools {
 
     pub(crate) fn prepare_write(&self, name: &str, args: &str) -> Result<WritePlan, String> {
         let workspace = self.workspace.as_ref().ok_or("此会话没有可写入的工作区")?;
-        if name == "edit_file" {
-            workspace.prepare_edit(args)
-        } else {
-            workspace.prepare_write(args)
+        match name {
+            "edit_file" => workspace.prepare_edit(args),
+            "write_file" => workspace.prepare_write(args),
+            "write_docx" | "edit_docx" => workspace.prepare_office_write(name, args),
+            _ => Err("未知的文件写入工具".into()),
         }
     }
 

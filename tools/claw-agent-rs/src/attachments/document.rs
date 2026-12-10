@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 
 mod archives;
 mod legacy;
+mod office_write;
 mod workspace;
+pub(crate) use office_write::OfficeWrite;
 pub(crate) use workspace::{OfficeRead, read_workspace_office};
 
 const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
