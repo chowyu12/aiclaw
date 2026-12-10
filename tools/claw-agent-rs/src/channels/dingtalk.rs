@@ -260,10 +260,7 @@ impl Store {
         gateway: &str,
         fixture: Option<&str>,
     ) {
-        let Ok(client) = workers::http_client()
-            .timeout(Duration::from_secs(15))
-            .build()
-        else {
+        let Ok(client) = socket::client().timeout(Duration::from_secs(15)).build() else {
             return;
         };
         self.run_channel_workers(move |bot: Bot, stop| {
@@ -363,7 +360,7 @@ impl Transport {
         tokio::select! {
             biased;
             _ = self.stop.cancelled() => Err("钉钉连接已停止".into()),
-            result = socket::connect(target.as_str()) => result.map_err(str::to_owned),
+            result = socket::connect(&self.client, target) => result.map_err(str::to_owned),
         }
     }
 
