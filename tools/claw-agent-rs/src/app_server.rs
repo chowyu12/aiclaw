@@ -57,6 +57,17 @@ fn dispatch(id: Value, method: &str, params: Value, data_home: &Path) -> (Value,
                 Err(err) => return (error(id, -32603, &err.to_string()), false),
             }
         }
+        "session/history" => {
+            let Some(session_id) = params["sessionId"].as_str() else {
+                return (error(id, -32602, "invalid params"), false);
+            };
+            match crate::history::stored_history(data_home, session_id) {
+                Ok(Some(items)) if !items.is_empty() => json!({"items": items}),
+                Ok(Some(_)) => json!({"items": null}),
+                Ok(None) => return (error(id, -32603, "会话不存在"), false),
+                Err(err) => return (error(id, -32603, &err.to_string()), false),
+            }
+        }
         "session/rename" => {
             let Ok(params) = serde_json::from_value::<RenameParams>(params) else {
                 return (error(id, -32602, "invalid params"), false);

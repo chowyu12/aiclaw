@@ -22,9 +22,11 @@ name = "aiclaw-app-server"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -32,6 +34,7 @@ name = "aiclaw-desktop"
 version = "0.1.0"
 dependencies = [
  "aiclaw-app-server",
+ "serde_json",
  "tauri",
  "tauri-build",
 ]

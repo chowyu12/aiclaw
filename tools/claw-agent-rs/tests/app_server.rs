@@ -203,3 +203,118 @@ fn session_mutations_preserve_legacy_data_and_commit_archive_as_one_operation() 
         json!([])
     );
 }
+
+#[test]
+fn session_history_uses_transcript_and_restores_nested_evidence() {
+    let data_home = tempfile::tempdir().unwrap();
+    let db = Connection::open(data_home.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (id TEXT, config TEXT, messages TEXT);
+         CREATE TABLE transcript (session_id TEXT, sequence INTEGER, body TEXT);
+         CREATE TABLE work_state (session_id TEXT, kind TEXT, body TEXT);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?)",
+        [
+            "s",
+            r#"{"model":{"model":"configured"}}"#,
+            r#"[{"Role":"user","Content":"compacted checkpoint"}]"#,
+        ],
+    )
+    .unwrap();
+    let transcript = [
+        json!({"Role":"system","Content":"internal"}),
+        json!({"Role":"user","ID":"u","RequestID":"r1","At":25,"Content":"augmented","Shown":{
+            "Text":"原文","Images":["YQ=="],"References":[{"ID":"older","Title":"旧会话"}]
+        }}),
+        json!({"Role":"user","Content":"hidden","Shown":{"Hidden":true}}),
+        json!({"Role":"assistant","ID":"a","Content":"结果","sampling":{
+            "id":"sample","kind":"llm","model":"actual","firstByteMs":0
+        },"ToolCalls":[
+            {"id":"exec-id","name":"exec","arguments":"{\"title\":\"Run check\"}"},
+            {"id":"missing","name":"read_file","arguments":"{\"path\":\"note.txt\"}"}
+        ]}),
+        json!({"Role":"tool","ToolCallID":"exec-id","Content":"Generated and saved to generated/image-20261210-122030.png (8 KB)",
+            "sampling":{"id":"step","kind":"toolCall","durationMs":42}}),
+        json!({"Role":"assistant","ToolCalls":[{"id":"search","name":"web_search","arguments":"{\"query\":\"weather\"}"}]}),
+        json!({"Role":"tool","ToolCallID":"search","Content":json!({
+            "provider":"fixture","query":"weather","results":[
+                {"url":"https://example.com/weather#one","title":" Weather "},
+                {"url":"https://example.com/weather#two","title":"Duplicate"},
+                {"url":"https://@example.com/weather","title":"Credentials"},
+                {"url":"file:///weather","title":"Local file"}
+            ]
+        }).to_string()}),
+    ];
+    for (sequence, message) in transcript.iter().enumerate().rev() {
+        db.execute(
+            "INSERT INTO transcript VALUES (?, ?, ?)",
+            rusqlite::params!["s", sequence, message.to_string()],
+        )
+        .unwrap();
+    }
+    for (kind, evidence) in [
+        (
+            "code-trace:exec-id",
+            json!([{"id":"child","kind":"toolCall","toolName":"list_dir"}]),
+        ),
+        (
+            "ui-phase:step",
+            json!([{"id":"phase","kind":"phase","durationMs":10},{"id":"sample","kind":"llm"}]),
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO work_state VALUES (?, ?, ?)",
+            ["s", kind, &evidence.to_string()],
+        )
+        .unwrap();
+    }
+
+    let req = "{\"id\":1,\"method\":\"session/history\",\"params\":{\"sessionId\":\"s\"}}\n";
+    let response = exchange(data_home.path(), req);
+    let items = response[0]["result"]["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "u",
+            "sample",
+            "a",
+            "step",
+            "child",
+            "phase",
+            "tool_h3001",
+            "llm_h5",
+            "tool_h5000"
+        ]
+    );
+    assert_eq!(
+        items[0],
+        json!({"id":"u","kind":"userMessage","requestId":"r1","text":"原文","at":25,"images":["YQ=="],"references":[{"id":"older","title":"旧会话"}]})
+    );
+    assert_eq!(items[1]["firstByteMs"], 0);
+    assert_eq!(items[1]["model"], "actual");
+    assert_eq!(items[3]["durationMs"], 42);
+    assert_eq!(
+        items[3]["artifacts"],
+        json!(["generated/image-20261210-122030.png"])
+    );
+    assert_eq!(items[4]["parentId"], "step");
+    assert_eq!(items[6]["toolFailed"], true);
+    assert_eq!(items[6]["seq"], 4);
+    assert_eq!(
+        items[8]["sources"],
+        json!([{"title":"Weather","url":"https://example.com/weather","snippet":""}])
+    );
+
+    db.execute_batch("DROP TABLE transcript; DROP TABLE work_state;")
+        .unwrap();
+    let response = exchange(data_home.path(), req);
+    assert_eq!(
+        response[0]["result"]["items"][0]["text"],
+        "compacted checkpoint"
+    );
+}
