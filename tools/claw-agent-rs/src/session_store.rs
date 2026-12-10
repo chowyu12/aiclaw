@@ -32,7 +32,7 @@ pub struct SessionSummary {
 }
 
 // Match the existing wire representation: local RFC 3339 with no trailing fractional zeros.
-fn format_timestamp(column: usize, millis: i64) -> rusqlite::Result<String> {
+pub(crate) fn format_timestamp(column: usize, millis: i64) -> rusqlite::Result<String> {
     let time = DateTime::<Utc>::from_timestamp_millis(millis)
         .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))?
         .with_timezone(&Local);
@@ -92,7 +92,7 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
     })
 }
 
-fn open_read(data_home: &Path) -> rusqlite::Result<Option<Connection>> {
+pub(crate) fn open_read(data_home: &Path) -> rusqlite::Result<Option<Connection>> {
     let database = data_home.join("sessions.db");
     match Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(connection) => {

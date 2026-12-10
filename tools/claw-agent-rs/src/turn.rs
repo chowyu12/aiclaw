@@ -18,6 +18,7 @@ use crate::{
     attachments::{Claim, Store},
     audio, changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
+    history::thread,
     image_generation,
     mcp::{self, Mounted, MountedTool},
     memory::{self, Scope},
@@ -49,7 +50,8 @@ struct Input {
     utc_offset_minutes: Option<i32>,
     images: Option<Vec<String>>,
     audio_paths: Option<Vec<String>>,
-    references: Option<Vec<Value>>,
+    #[serde(default, deserialize_with = "nullable_references")]
+    references: Vec<thread::Reference>,
     attachment_claims: Option<Vec<Claim>>,
     mode: Option<String>,
     #[serde(default)]
@@ -58,7 +60,7 @@ struct Input {
 
 impl Input {
     fn parse(params: Value) -> Result<Self, TurnError> {
-        let input: Self =
+        let mut input: Self =
             serde_json::from_value(params).map_err(|_| TurnError::invalid("invalid params"))?;
         if input.session_id.is_empty()
             || (input.text.trim().is_empty()
@@ -67,13 +69,7 @@ impl Input {
         {
             return Err(TurnError::invalid("需要会话 ID 和消息正文、图片或音频"));
         }
-        if input
-            .references
-            .as_ref()
-            .is_some_and(|items| !items.is_empty())
-        {
-            return Err(TurnError::invalid("此 Rust 内核尚未接入会话引用"));
-        }
+        thread::normalize(&input.session_id, &mut input.references);
         if input.audio().len() > 2 {
             return Err(TurnError::invalid("每条消息最多支持 2 个音频附件"));
         }
@@ -90,6 +86,12 @@ impl Input {
     fn audio(&self) -> &[String] {
         self.audio_paths.as_deref().unwrap_or_default()
     }
+}
+
+fn nullable_references<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<thread::Reference>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 pub struct TurnError {
@@ -129,6 +131,7 @@ pub struct Turn {
     policy: Policy,
     vision: Option<vision::Fallback>,
     audio: Vec<String>,
+    references: Vec<thread::Reference>,
 }
 
 pub fn admit(
@@ -167,7 +170,13 @@ pub(crate) fn admit_with_services(
     if request_id.len() > 256 {
         return Err(TurnError::invalid("requestId is too long"));
     }
-    let (fingerprint_type, digest) = if !input.audio().is_empty() {
+    let (fingerprint_type, digest) = if !input.references.is_empty() {
+        let ids = claims.iter().map(|claim| &claim.id).collect::<Vec<_>>();
+        let content =
+            serde_json::to_vec(&(&input.text, images, input.audio(), &input.references, ids))
+                .map_err(TurnError::internal)?;
+        ("rust-references", Sha256::digest(&content))
+    } else if !input.audio().is_empty() {
         let ids = claims.iter().map(|claim| &claim.id).collect::<Vec<_>>();
         let content = serde_json::to_vec(&(&input.text, images, input.audio(), ids))
             .map_err(TurnError::internal)?;
@@ -191,6 +200,9 @@ pub(crate) fn admit_with_services(
             .collect::<String>()
     );
     payload["requestId"] = json!(request_id);
+    if payload.get("references").is_some() {
+        payload["references"] = json!(input.references);
+    }
     payload
         .as_object_mut()
         .expect("validated turn object")
@@ -422,6 +434,7 @@ fn prepare_turn(
     } else {
         input.text.clone()
     };
+    let content = thread::mention_text(&content, &input.references);
     let mut user =
         json!({"ID": message_id,"Role":"user","Content":content,"RequestID":request_id,"At":now});
     if !images.is_empty() {
@@ -429,6 +442,9 @@ fn prepare_turn(
     }
     if content != input.text {
         user["Shown"] = json!({"Text":input.text,"Images":images});
+    }
+    if !input.references.is_empty() {
+        user["Shown"]["References"] = json!(thread::stored_references(&input.references));
     }
     let selected_skills = tools.skill_selection(&input.text);
     let current =
@@ -509,6 +525,7 @@ fn prepare_turn(
         policy,
         vision,
         audio: input.audio_paths.unwrap_or_default(),
+        references: input.references,
     }))
 }
 
@@ -656,6 +673,7 @@ fn history_images(images: &Value) -> Result<Vec<Image<'_>>, TurnError> {
 }
 
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
+pub(crate) type ActiveThread = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl Turn {
     pub(crate) fn abandon(self) {
@@ -674,6 +692,7 @@ impl Turn {
         notify: Notify,
         approval: Arc<TurnApproval>,
         mcp: Option<&mcp::Config>,
+        active_thread: ActiveThread,
     ) -> Value {
         let Self {
             session_id,
@@ -686,6 +705,7 @@ impl Turn {
             policy,
             vision,
             audio: audio_tokens,
+            references,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -700,6 +720,9 @@ impl Turn {
         let mut user_item = json!({"id":user["ID"],"kind":"userMessage","text":text,"requestId":user["RequestID"],"at":user["At"]});
         if let Some(images) = user.get("Images") {
             user_item["images"] = images.clone();
+        }
+        if !references.is_empty() {
+            user_item["references"] = json!(references);
         }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
@@ -833,6 +856,8 @@ impl Turn {
             mcp: mounted,
             policy,
             data_home: &data_home,
+            session_id: &session_id,
+            active_thread,
             approval,
             notify: notify.clone(),
         };
@@ -1067,6 +1092,24 @@ async fn run_tool(
             }
             result = context.tools.search_web(&call.arguments) => result,
         }
+    } else if matches!(call.name.as_str(), "list_threads" | "read_thread") {
+        let active = context.active_thread.clone();
+        let home = context.data_home.to_owned();
+        let session = context.session_id.to_owned();
+        let name = call.name.clone();
+        let arguments = call.arguments.clone();
+        let mut job = tokio::task::spawn_blocking(move || {
+            thread::execute(&home, &session, &name, &arguments, |id| active(id))
+        });
+        tokio::select! {
+            biased;
+            _ = &mut *stop => {
+                job.abort();
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            result = &mut job => result.unwrap_or_else(|_| Err("无法读取会话".into())),
+        }
     } else if let Some(tool) = context.mcp.get(&call.name) {
         match context.call_mcp(tool, &call.arguments, stop).await {
             Ok(text) => Ok(text),
@@ -1132,6 +1175,8 @@ struct ToolContext<'a> {
     tools: Arc<Tools>,
     mcp: Mounted,
     data_home: &'a Path,
+    session_id: &'a str,
+    active_thread: ActiveThread,
     approval: Arc<TurnApproval>,
     policy: Policy,
     notify: Notify,

@@ -2,14 +2,15 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::LazyLock,
-    time::Duration,
 };
 
 use regex::Regex;
-use rusqlite::{Connection, OpenFlags, params};
-use serde::{Deserialize, Serialize};
+use rusqlite::{Connection, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
+
+pub(crate) mod thread;
 
 type HistoryResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -44,15 +45,7 @@ struct Shown {
     hidden: bool,
     text: String,
     images: Option<Vec<Value>>,
-    references: Option<Vec<Reference>>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Reference {
-    #[serde(rename(deserialize = "ID"))]
-    id: String,
-    #[serde(rename(deserialize = "Title"))]
-    title: String,
+    references: Option<Vec<thread::Reference>>,
 }
 
 #[derive(Deserialize)]
@@ -63,14 +56,9 @@ struct ToolCall {
 }
 
 pub fn stored_history(data_home: &Path, session_id: &str) -> HistoryResult<Option<Vec<Value>>> {
-    let database = data_home.join("sessions.db");
-    let mut connection =
-        match Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(connection) => connection,
-            Err(_) if std::fs::exists(&database).is_ok_and(|exists| !exists) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-    connection.busy_timeout(Duration::from_secs(5))?;
+    let Some(mut connection) = crate::session_store::open_read(data_home)? else {
+        return Ok(None);
+    };
     let transaction = connection.transaction()?;
     let session = transaction.query_row(
         "SELECT config, messages FROM sessions WHERE id = ?",
@@ -83,17 +71,7 @@ pub fn stored_history(data_home: &Path, session_id: &str) -> HistoryResult<Optio
         Err(error) => return Err(error.into()),
     };
     let config: Value = serde_json::from_str(&config)?;
-    let mut messages = Vec::new();
-    if has_table(&transaction, "transcript")? {
-        let mut statement = transaction
-            .prepare("SELECT body FROM transcript WHERE session_id = ? ORDER BY sequence")?;
-        for row in statement.query_map([session_id], |row| row.get::<_, String>(0))? {
-            messages.push(serde_json::from_str(&row?)?);
-        }
-    }
-    if messages.is_empty() && !checkpoint.is_empty() {
-        messages = serde_json::from_str::<Option<Vec<Message>>>(&checkpoint)?.unwrap_or_default();
-    }
+    let messages = read_messages(&transaction, session_id, &checkpoint)?;
     let model = config["model"]["model"].as_str().unwrap_or("");
     let items = render_history(&messages, model);
     let items = if has_table(&transaction, "work_state")? {
@@ -102,6 +80,25 @@ pub fn stored_history(data_home: &Path, session_id: &str) -> HistoryResult<Optio
         items
     };
     Ok(Some(items))
+}
+
+fn read_messages(
+    connection: &Connection,
+    session_id: &str,
+    checkpoint: &str,
+) -> HistoryResult<Vec<Message>> {
+    let mut messages = Vec::new();
+    if has_table(connection, "transcript")? {
+        let mut statement = connection
+            .prepare("SELECT body FROM transcript WHERE session_id = ? ORDER BY sequence")?;
+        for row in statement.query_map([session_id], |row| row.get::<_, String>(0))? {
+            messages.push(serde_json::from_str(&row?)?);
+        }
+    }
+    if messages.is_empty() && !checkpoint.is_empty() {
+        messages = serde_json::from_str::<Option<Vec<Message>>>(checkpoint)?.unwrap_or_default();
+    }
+    Ok(messages)
 }
 
 pub(crate) fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {

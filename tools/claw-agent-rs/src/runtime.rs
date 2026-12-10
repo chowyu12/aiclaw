@@ -822,8 +822,15 @@ impl PendingTurn {
                 self.session_id.clone(),
                 turn.turn_id.clone(),
             ));
+            let active = self.runtime.active.clone();
             let completed = turn
-                .run(stop, notify.clone(), approval, self.runtime.mcp.as_ref())
+                .run(
+                    stop,
+                    notify.clone(),
+                    approval,
+                    self.runtime.mcp.as_ref(),
+                    Arc::new(move |id| active.lock().unwrap().contains_key(id)),
+                )
                 .await;
             let runtime = self.runtime.clone();
             let session = self.session_id.clone();

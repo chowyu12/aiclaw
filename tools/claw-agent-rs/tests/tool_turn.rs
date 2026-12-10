@@ -2809,3 +2809,175 @@ async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_
         .unwrap();
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_thread_mentions_read_legacy_and_new_history_without_expanding_the_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("agent");
+    let runtime = Runtime::new(home.clone(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let rpc = |method, params| {
+        let response = dispatch(&runtime, method, params).response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let new_session = || {
+        rpc(
+            "session/start",
+            json!({"model":{"model":"fixture","baseUrl":url,"apiProtocol":"chat-completions"}}),
+        )["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let source = new_session();
+    let target = new_session();
+    let recent = new_session();
+    let connection = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+    let content = json!([
+        {"ID":"older","Role":"user","Content":"This is injected context","Shown":{"Text":"Older question"}},
+        {"Role":"assistant","Content":"Older answer","ToolCalls":[{"id":"file","name":"read_file","arguments":"{\"path\":\"notes.txt\"}"}]},
+        {"Role":"tool","ToolCallID":"file","Content":"tool data marker"},
+        {"Role":"user","Content":"hidden context","Shown":{"Hidden":true}},
+        {"ID":"recent","Role":"user","Content":"Recent question"},
+        {"Role":"assistant","Content":"Recent answer","ToolCalls":[{"id":"file","name":"read_file","arguments":"{\"path\":\"recent.txt\"}"}]},
+        {"Role":"tool","ToolCallID":"file","Content":"recent tool data marker"}
+    ]);
+    connection
+        .execute(
+            "UPDATE sessions SET messages=? WHERE id=?",
+            (content.to_string(), &source),
+        )
+        .unwrap();
+    drop(connection);
+    rpc(
+        "session/rename",
+        json!({"sessionId":source,"title":"周报[草稿]"}),
+    );
+    rpc(
+        "session/archive",
+        json!({"sessionId":source,"archived":true}),
+    );
+
+    let text = "总结 @周报[草稿]";
+    let refs = json!([{"id":source,"title":"周报[草稿]"}]);
+    let fixture_source = source.clone();
+    let fixture_recent = recent.clone();
+    let fixture = thread::spawn(move || {
+        for round in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            let prompt = messages
+                .iter()
+                .find(|message| message["role"] == "user")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(prompt.contains("read_thread"));
+            assert!(prompt.contains(&format!("[@周报\\[草稿\\]](thread://{fixture_source})")));
+            assert!(!prompt.contains("Recent answer") && !prompt.contains("Older answer"));
+            if round > 0 {
+                let returns: Vec<Value> = messages
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .map(|message| {
+                        serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+                    })
+                    .collect();
+                assert_eq!(returns[0]["thread"]["archived"], true);
+                assert_eq!(returns[0]["thread"]["turnCount"], 2);
+                assert_eq!(returns[0]["turns"][0]["user"], "Recent question");
+                assert_eq!(returns[0]["turns"][0]["items"][0]["text"], "Recent answer");
+                assert_eq!(returns[0]["turns"][0]["items"][1]["summary"], "recent.txt");
+                assert!(returns[0]["turns"][0]["items"][1].get("output").is_none());
+                assert_eq!(returns[0]["nextCursor"], "1");
+                assert_eq!(returns[1]["threads"].as_array().unwrap().len(), 1);
+                assert_eq!(returns[1]["threads"][0]["id"], fixture_recent);
+                if round == 2 {
+                    assert_eq!(returns[2]["turns"][0]["user"], "Older question");
+                    assert_eq!(returns[2]["turns"][0]["items"][1]["summary"], "notes.txt");
+                    assert_eq!(
+                        returns[2]["turns"][0]["items"][1]["output"],
+                        "tool data marker"
+                    );
+                    assert!(returns[2].get("nextCursor").is_none());
+                    assert!(!returns[2].to_string().contains("hidden context"));
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            if round == 2 {
+                send_answer(&mut stream, Protocol::Chat);
+                continue;
+            }
+            let names = if round == 0 {
+                vec![
+                    (
+                        "recent",
+                        "read_thread",
+                        json!({"threadId":fixture_source,"turnLimit":1}),
+                    ),
+                    ("list", "list_threads", json!({"limit":20})),
+                ]
+            } else {
+                vec![(
+                    "older",
+                    "read_thread",
+                    json!({"threadId":fixture_source,"cursor":"1","includeOutputs":true}),
+                )]
+            };
+            for (index, (id, name, args)) in names.into_iter().enumerate() {
+                let event = json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}}]}}]});
+                writeln!(stream, "data: {event}\n").unwrap();
+            }
+            writeln!(
+                stream,
+                "data: {}\n",
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+            )
+            .unwrap();
+            writeln!(stream, "data: [DONE]\n").unwrap();
+        }
+    });
+    let request = json!({"sessionId":target,"requestId":"same-id","text":text,"references":[
+        {"id":target,"title":"本会话"}, refs[0], refs[0], {"id":"../invalid","title":"Invalid"}
+    ]});
+    let turn = dispatch(&runtime, "turn/start", request);
+    assert!(turn.response.unwrap()["error"].is_null());
+    let changed = dispatch(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":target,"requestId":"same-id","text":text,"references":[{"id":recent,"title":"周报[草稿]"}]
+        }),
+    );
+    assert!(
+        changed.response.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different input")
+    );
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |value| {
+        let _ = send.send(value);
+    });
+    let running = tokio::spawn(turn.pending.unwrap().run(notify));
+    let event = wait_event(&mut events, "item/completed").await;
+    let item = &event["params"]["item"];
+    assert_eq!(item["text"], text);
+    assert_eq!(item["references"], refs);
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.join().unwrap();
+    let history = rpc("session/history", json!({"sessionId":target}));
+    assert_eq!(history["items"][0]["text"], text);
+    assert_eq!(history["items"][0]["references"], refs);
+}
