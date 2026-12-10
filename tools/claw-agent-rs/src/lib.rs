@@ -6,6 +6,7 @@ mod audio;
 mod changes;
 mod chat_model;
 mod credentials;
+mod goal;
 pub mod history;
 mod host_request;
 mod image_generation;

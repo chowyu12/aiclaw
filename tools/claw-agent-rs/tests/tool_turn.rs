@@ -3622,3 +3622,377 @@ async fn deleting_an_active_session_cancels_its_pending_host_request() {
     assert_eq!(rpc("session/list", json!({}))["sessions"], json!([]));
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_goal_continues_and_completes_with_persisted_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    runtime.set_desktop_policy("bypass").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for sample in 0..12 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            start_sse(&mut stream);
+            match sample {
+                0 => {
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "create_goal")
+                    );
+                    send_goal_call(
+                        &mut stream,
+                        "create_goal",
+                        json!({
+                            "objective":"核对交付物","acceptance":"确认文件存在",
+                            "steps":[{"text":"检查文件","status":"pending"}]
+                        }),
+                    );
+                }
+                1 => {
+                    let messages = body["messages"].as_array().unwrap();
+                    assert_eq!(messages.last().unwrap()["role"], "tool");
+                    send_goal_text(&mut stream, "我先核对文件。", Some(8));
+                }
+                2 => {
+                    let messages = body["messages"].as_array().unwrap();
+                    assert!(
+                        messages.last().unwrap()["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("确认文件存在")
+                    );
+                    send_goal_call(&mut stream, "get_goal", json!({}));
+                }
+                3..=9 => send_goal_call(&mut stream, "get_goal", json!({})),
+                10 => send_goal_call(
+                    &mut stream,
+                    "update_goal",
+                    json!({
+                        "status":"complete","evidence":"文件已核对",
+                        "steps":[{"text":"检查文件","status":"completed"}]
+                    }),
+                ),
+                _ => send_goal_text(&mut stream, "已完成。", Some(8)),
+            }
+        }
+    });
+    let session = start_goal_session(&runtime, &base_url);
+    let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"设置目标并开始执行"}),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        turn.pending.unwrap().run(Arc::new(move |event| {
+            let _ = events.send(event);
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(wait_event(&mut incoming, "turn/completed").await["params"]["error"].is_null());
+    fixture.join().unwrap();
+    let work = dispatch(&runtime, "session/work", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let goal = &work["result"]["goal"];
+    assert_eq!(goal["status"], "complete");
+    assert_eq!(goal["tokensUsed"], 80);
+    assert_eq!(goal["evidence"], "文件已核对");
+    let rejected = dispatch(
+        &runtime,
+        "goal/update",
+        json!({"sessionId":session,"update":{"evidence":""}}),
+    )
+    .response
+    .unwrap();
+    assert_eq!(rejected["error"]["code"], -32602);
+    let reopened = Runtime::new(temp.path().to_owned(), None);
+    let work = dispatch(&reopened, "session/work", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert_eq!(&work["result"]["goal"], goal);
+}
+
+#[tokio::test]
+async fn desktop_goal_limits_cancel_sampling_and_preserve_recovery_controls() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for sample in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(
+                request_body(&stream)["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("核对测试数据")
+            );
+            start_sse(&mut stream);
+            match sample {
+                0 => {
+                    // Leave the response open until the runtime cancels its read.
+                    stream.flush().unwrap();
+                    assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+                }
+                1 => send_goal_text(&mut stream, "开始检查。", Some(12)),
+                _ => send_goal_text(&mut stream, "开始检查。", None),
+            }
+        }
+    });
+    for (limit, state, error) in [
+        (
+            json!({"timeBudgetMs":350}),
+            "budget_exhausted",
+            "目标预算已用尽",
+        ),
+        (
+            json!({"tokenBudget":5}),
+            "budget_exhausted",
+            "目标预算已用尽",
+        ),
+        (
+            json!({"tokenBudget":100}),
+            "paused",
+            "模型未报告完整 Token 用量，目标已暂停",
+        ),
+    ] {
+        let session = start_goal_session(&runtime, &base_url);
+        let mut goal =
+            json!({"objective":"核对测试数据","acceptance":"数据与记录一致","steps":null});
+        goal.as_object_mut()
+            .unwrap()
+            .extend(limit.as_object().unwrap().clone());
+        let reply = dispatch(
+            &runtime,
+            "goal/set",
+            json!({"sessionId":session,"goal":goal}),
+        )
+        .response
+        .unwrap();
+        assert_eq!(reply["result"]["steps"], json!([]));
+        let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let pending = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"开始核对"}),
+        )
+        .pending
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pending.run(Arc::new(move |event| {
+                let _ = events.send(event);
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait_event(&mut incoming, "turn/completed").await["params"]["error"],
+            error
+        );
+        let work = dispatch(&runtime, "session/work", json!({"sessionId":session}))
+            .response
+            .unwrap();
+        assert_eq!(work["result"]["goal"]["status"], state);
+        if limit.get("timeBudgetMs").is_some() {
+            assert!(work["result"]["goal"]["elapsedMs"].as_i64().unwrap() >= 350);
+            let resume = dispatch(
+                &runtime,
+                "goal/update",
+                json!({"sessionId":session,"update":{"status":"active","timeBudgetMs":10000}}),
+            )
+            .response
+            .unwrap();
+            assert_eq!(resume["error"]["code"], -32602);
+        } else if state == "budget_exhausted" {
+            assert_eq!(work["result"]["goal"]["tokensUsed"], 12);
+        } else {
+            assert_eq!(work["result"]["goal"]["usageIncomplete"], true);
+        }
+    }
+    fixture.join().unwrap();
+    let session = start_goal_session(&runtime, &base_url);
+    let response = dispatch(
+        &runtime,
+        "goal/set",
+        json!({
+            "sessionId":session,"goal":{"objective":"跨重启目标","acceptance":"人工检查"}
+        }),
+    )
+    .response
+    .unwrap();
+    assert_eq!(response["result"]["status"], "active");
+    let restarted = Runtime::new(temp.path().to_owned(), None);
+    let work = dispatch(&restarted, "session/work", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert_eq!(work["result"]["goal"]["status"], "paused");
+}
+
+fn start_goal_session(runtime: &Runtime, base_url: &str) -> String {
+    dispatch(
+        runtime,
+        "session/start",
+        json!({
+            "model":{"model":"fixture","baseUrl":base_url,"apiProtocol":"chat-completions"}
+        }),
+    )
+    .response
+    .unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn send_goal_call(stream: &mut TcpStream, name: &str, args: Value) {
+    send_event(
+        stream,
+        json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":name,"type":"function","function":{"name":name,"arguments":args.to_string()}
+        }]}}]}),
+    );
+    send_event(
+        stream,
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    );
+    send_goal_text(stream, "", Some(8));
+}
+
+fn send_goal_text(stream: &mut TcpStream, text: &str, tokens: Option<i64>) {
+    if !text.is_empty() {
+        send_event(
+            stream,
+            json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}),
+        );
+    }
+    if let Some(tokens) = tokens {
+        send_event(
+            stream,
+            json!({"choices":[],"usage":{"total_tokens":tokens}}),
+        );
+    }
+    write!(stream, "data: [DONE]\n\n").unwrap();
+    stream.flush().unwrap();
+}
+
+#[tokio::test]
+async fn desktop_goal_pause_and_legacy_recovery_do_not_replay_interrupted_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (request_seen, seen) = tokio::sync::oneshot::channel();
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = request_body(&stream);
+        start_sse(&mut stream);
+        stream.flush().unwrap();
+        request_seen.send(()).unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    });
+    let session = start_goal_session(&runtime, &base_url);
+    let set = dispatch(
+        &runtime,
+        "goal/set",
+        json!({
+            "sessionId":session,"goal":{"objective":"分批核对","acceptance":"完成核对"}
+        }),
+    )
+    .response
+    .unwrap();
+    assert_eq!(set["result"]["status"], "active");
+    let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    let pending = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"开始核对"}),
+    )
+    .pending
+    .unwrap();
+    let running = tokio::spawn(pending.run(Arc::new(move |event| {
+        let _ = events.send(event);
+    })));
+    tokio::time::timeout(Duration::from_secs(5), seen)
+        .await
+        .unwrap()
+        .unwrap();
+    let pause = dispatch(
+        &runtime,
+        "goal/update",
+        json!({"sessionId":session,"update":{"status":"paused"}}),
+    )
+    .response
+    .unwrap();
+    assert_eq!(pause["result"]["status"], "paused");
+    assert_eq!(
+        wait_event(&mut incoming, "turn/completed").await["params"]["error"],
+        "已中断"
+    );
+    running.await.unwrap();
+    fixture.join().unwrap();
+
+    // Match the standalone execution notice written by the Go session store.
+    let old = start_goal_session(&runtime, &base_url);
+    let db = rusqlite::Connection::open(temp.path().join("sessions.db")).unwrap();
+    db.execute(
+        "INSERT INTO work_state VALUES (?1,'goal',?2)",
+        rusqlite::params![
+            old,
+            json!({"objective":"旧版目标","acceptance":"确认","steps":null,"status":"active",
+            "tokensUsed":17,"elapsedMs":91,"tokenBudget":100,"evidence":"已验证一半","revision":2})
+            .to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO work_state VALUES (?1,'execution',?2)",
+        rusqlite::params![
+            old,
+            json!({"state":"uncertain","turnId":"t_legacy","startedAt":1}).to_string()
+        ],
+    )
+    .unwrap();
+    let restarted = Runtime::new(temp.path().to_owned(), None);
+    let work = dispatch(&restarted, "session/work", json!({"sessionId":old}))
+        .response
+        .unwrap();
+    assert_eq!(work["result"]["goal"]["status"], "paused");
+    assert_eq!(work["result"]["goal"]["steps"], json!([]));
+    assert_eq!(work["result"]["goal"]["tokensUsed"], 17);
+    assert_eq!(work["result"]["pending"][0]["turnId"], "t_legacy");
+    let resume = || {
+        dispatch(
+            &restarted,
+            "goal/update",
+            json!({"sessionId":old,"update":{"status":"active"}}),
+        )
+        .response
+        .unwrap()
+    };
+    assert_eq!(resume()["error"]["code"], -32602);
+    assert_eq!(
+        dispatch(
+            &restarted,
+            "session/recover",
+            json!({
+                "sessionId":old,"turnId":"t_legacy","requestId":"","action":"dismiss"
+            })
+        )
+        .response
+        .unwrap()["result"]["dismissed"],
+        true
+    );
+    assert_eq!(resume()["result"]["status"], "active");
+}

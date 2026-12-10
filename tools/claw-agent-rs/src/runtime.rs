@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, audio, changes, mcp, memory,
+    attachments, audio, changes, goal, mcp, memory,
     providers::RoleModel,
     question::{Answer, Questions},
     queue, schedule, search,
@@ -51,6 +51,7 @@ struct ActiveTurn {
     steering: Option<String>,
     stopped: Arc<AtomicBool>,
     retired: Arc<AtomicBool>,
+    goal_clock: Arc<goal::Clock>,
 }
 
 impl ActiveTurn {
@@ -83,6 +84,9 @@ pub struct Dispatch {
 
 impl Runtime {
     pub fn new(data_home: PathBuf, app_db: Option<PathBuf>) -> Self {
+        if let Err(error) = goal::pause_on_open(&data_home) {
+            eprintln!("Failed to pause goals on startup: {error}");
+        }
         Self {
             data_home,
             app_db,
@@ -97,6 +101,48 @@ impl Runtime {
             searches: Searches::default(),
             skills: None,
             desktop_roles: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn expire_goal(
+        &self,
+        session: &str,
+        turn_id: &str,
+        clock: &goal::Clock,
+        notify: &dyn Fn(Value),
+    ) -> bool {
+        let changed = {
+            let _admission = self.admission.lock().unwrap();
+            let mut active = self.active.lock().unwrap();
+            let Some(turn) = active
+                .get_mut(session)
+                .filter(|turn| turn.turn_id == turn_id)
+            else {
+                return false;
+            };
+            if !clock.due() {
+                return false;
+            }
+            match clock.account(&self.data_home, session, None, false, true) {
+                Ok(Some(goal)) if goal.status == "budget_exhausted" => {
+                    turn.stop();
+                    Some(goal)
+                }
+                Err(error) => {
+                    eprintln!("Failed to store goal timeout: {}", error.message);
+                    turn.stop();
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some(goal) = changed {
+            notify(
+                json!({"jsonrpc":"2.0","method":"session/workUpdated","params":{"sessionId":session,"goal":goal}}),
+            );
+            true
+        } else {
+            false
         }
     }
 
@@ -726,7 +772,55 @@ impl Runtime {
                 }
                 "session/work" => {
                     let _admission = self.admission.lock().unwrap();
-                    return queue_result(id, self.queue_snapshot(session), None);
+                    let clock = self
+                        .active
+                        .lock()
+                        .unwrap()
+                        .get(session)
+                        .map(|turn| turn.goal_clock.clone());
+                    let result = self.queue_snapshot(session).and_then(|mut snapshot| {
+                        if let Some(clock) = clock {
+                            snapshot["goal"] = json!(clock.read(&self.data_home, session)?);
+                        }
+                        Ok(snapshot)
+                    });
+                    return queue_result(id, result, None);
+                }
+                "goal/set" | "goal/update" => {
+                    let _admission = self.admission.lock().unwrap();
+                    let mut active = self.active.lock().unwrap();
+                    let turn = active.get_mut(session);
+                    let clock = turn
+                        .as_ref()
+                        .map(|turn| turn.goal_clock.clone())
+                        .unwrap_or_default();
+                    let running = clock.tracking();
+                    let result = if method == "goal/set" {
+                        clock.set(&self.data_home, session, params["goal"].clone(), running)
+                    } else {
+                        serde_json::from_value::<goal::Update>(params["update"].clone())
+                            .map_err(|_| TurnError::invalid("目标更新格式无效"))
+                            .and_then(|update| {
+                                let should_stop = !matches!(update.status.as_str(), "" | "active");
+                                let result = clock.update(
+                                    &self.data_home,
+                                    session,
+                                    update,
+                                    true,
+                                    running,
+                                )?;
+                                if let Some(turn) = turn
+                                    && (should_stop
+                                        || result
+                                            .as_ref()
+                                            .is_some_and(|goal| goal.limit_message().is_some()))
+                                {
+                                    turn.stop();
+                                }
+                                Ok(result)
+                            })
+                    };
+                    return queue_result(id, result.map(|goal| json!(goal)), None);
                 }
                 "session/queueEdit" => {
                     let _admission = self.admission.lock().unwrap();
@@ -905,6 +999,7 @@ impl Runtime {
                 steering: None,
                 stopped: Arc::new(AtomicBool::new(false)),
                 retired: Arc::new(AtomicBool::new(false)),
+                goal_clock: Arc::default(),
             },
         );
         stop
@@ -929,6 +1024,19 @@ impl Runtime {
 
     fn recover(&self, id: &Value, session: &str, params: &Value) -> Dispatch {
         let _admission = self.admission.lock().unwrap();
+        if params["action"] == "dismiss"
+            && params["requestId"].as_str().unwrap_or_default().is_empty()
+        {
+            if self.active.lock().unwrap().contains_key(session) {
+                return queue_result(id, Err(TurnError::invalid("请等待当前轮次结束")), None);
+            }
+            let turn = params["turnId"].as_str().unwrap_or_default();
+            return queue_result(
+                id,
+                queue::review_execution(&self.data_home, session, turn),
+                Some(session),
+            );
+        }
         let request = match queue::request_id(params) {
             Ok(request) => request,
             Err(error) => return queue_result(id, Err(error), None),
@@ -1037,10 +1145,14 @@ impl PendingTurn {
         let mut turn = self.turn.take().expect("unstarted turn");
         let mut stop = self.stop.take().expect("unstarted turn cancellation");
         loop {
-            let (stopped, retired) = {
+            let (stopped, retired, goal_clock) = {
                 let active = self.runtime.active.lock().unwrap();
                 let current = active.get(&self.session_id).expect("active turn");
-                (current.stopped.clone(), current.retired.clone())
+                (
+                    current.stopped.clone(),
+                    current.retired.clone(),
+                    current.goal_clock.clone(),
+                )
             };
             let approval = Arc::new(TurnApproval::new(
                 self.runtime.approvals.clone(),
@@ -1055,10 +1167,13 @@ impl PendingTurn {
                     relay(event);
                 }
             });
-            let completed = turn
-                .run(
+            let (mut completed, timed_out) = {
+                let _ = goal_clock.begin(&self.runtime.data_home, &self.session_id);
+                let mut timed_out = false;
+                let turn_id = turn.turn_id.clone();
+                let execution = turn.run(
                     stop,
-                    live_events,
+                    live_events.clone(),
                     approval,
                     self.runtime.mcp.as_ref(),
                     Arc::new(move |id| {
@@ -1069,8 +1184,19 @@ impl PendingTurn {
                             .is_some_and(|turn| !turn.retired.load(Ordering::Acquire))
                     }),
                     &self.runtime.questions,
-                )
-                .await;
+                    &goal_clock,
+                );
+                tokio::pin!(execution);
+                loop {
+                    tokio::select! {
+                        biased;
+                        completed = &mut execution => break (completed, timed_out),
+                        _ = goal_clock.wait_for_deadline(), if !timed_out => {
+                            timed_out = self.runtime.expire_goal(&self.session_id, &turn_id, &goal_clock, &*live_events);
+                        }
+                    }
+                }
+            };
             let runtime = self.runtime.clone();
             let session = self.session_id.clone();
             let notify = notify.clone();
@@ -1083,8 +1209,19 @@ impl PendingTurn {
                     .unwrap()
                     .remove(&session)
                     .expect("finishing active turn");
-                let successful = completed["params"]["error"].is_null();
                 let interrupted = completed["params"]["error"] == "已中断";
+                if interrupted && timed_out {
+                    completed["params"]["error"] = json!("目标预算已用尽");
+                }
+                let error = completed["params"]["error"].as_str();
+                let successful = error.is_none();
+                match active.goal_clock.end(&runtime.data_home, &session, error) {
+                    Ok(Some(goal)) if !active.retired.load(Ordering::Acquire) => {
+                        notify(json!({"jsonrpc":"2.0","method":"session/workUpdated","params":{"sessionId":session,"goal":goal}}));
+                    }
+                    Err(error) => eprintln!("Failed to store goal accounting: {}", error.message),
+                    _ => {}
+                }
                 if schedule_run
                     && let Some(store) = &runtime.schedules
                     && let Some(turn_id) = completed["params"]["turnId"].as_str()

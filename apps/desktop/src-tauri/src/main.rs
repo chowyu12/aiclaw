@@ -68,6 +68,8 @@ async fn desktop_rpc(
             | "session/fork"
             | "session/delete"
             | "session/work"
+            | "goal/set"
+            | "goal/update"
             | "session/queueEdit"
             | "session/recover"
             | "turn/start"

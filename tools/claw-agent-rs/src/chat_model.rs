@@ -281,6 +281,29 @@ impl ChatModel {
         );
     }
 
+    pub(crate) fn follow_goal(&mut self, answer: &str, round: &Round, goal: &str) {
+        if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
+            native::append_round(self.protocol, &mut self.body, round, &[]);
+            self.append_current_context(goal);
+            return;
+        }
+        let field = if self.protocol == Protocol::Responses {
+            "input"
+        } else {
+            "messages"
+        };
+        let turns = self.body[field].as_array_mut().expect("model input");
+        if !answer.is_empty() {
+            turns.push(Message::text(
+                "assistant",
+                answer,
+                Vec::new(),
+                self.protocol,
+            ));
+        }
+        turns.push(Message::text("user", goal, Vec::new(), self.protocol));
+    }
+
     pub(crate) fn append_current_context(&mut self, text: &str) {
         let field = match self.protocol {
             Protocol::Gemini => "contents",

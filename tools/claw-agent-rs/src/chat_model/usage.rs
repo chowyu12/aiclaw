@@ -31,13 +31,25 @@ impl TokenUsage {
         self.input.is_some() || self.output.is_some() || self.total.is_some()
     }
 
+    pub(crate) fn budget_tokens(self) -> Option<i64> {
+        if self.total.is_none() && (self.input.is_none() || self.output.is_none()) {
+            return None;
+        }
+        let tokens = self.tokens();
+        Some(
+            tokens
+                .total_tokens
+                .max(tokens.input_tokens.saturating_add(tokens.output_tokens)),
+        )
+    }
+
     pub(crate) fn tokens(self) -> Tokens {
         let input = self.input.unwrap_or(0);
         let output = self.output.unwrap_or(0);
         Tokens {
             input_tokens: input,
             output_tokens: output,
-            total_tokens: self.total.unwrap_or(input + output),
+            total_tokens: self.total.unwrap_or_else(|| input.saturating_add(output)),
         }
     }
 

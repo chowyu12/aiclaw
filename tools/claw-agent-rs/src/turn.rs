@@ -19,6 +19,7 @@ use crate::{
     attachments::{Claim, Store},
     audio, changes,
     chat_model::{ChatModel, Image, Message, TokenUsage, Tokens, ToolCall, read_images},
+    goal,
     history::thread,
     host_request::WaitError,
     image_generation,
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS transcript (session_id TEXT NOT NULL REFERENCES sessi
 ";
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SAMPLES: u64 = 8;
+const GOAL_CHECKPOINT_SAMPLES: u64 = 64;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -320,11 +322,11 @@ fn ensure_no_running(transaction: &Transaction<'_>, session: &str) -> Result<(),
     Ok(())
 }
 
-fn active_session(
-    transaction: &Transaction<'_>,
+pub(crate) fn active_session(
+    transaction: &Connection,
     session: &str,
 ) -> Result<(String, String), TurnError> {
-    let query = if has_column(&transaction, "archived_at").map_err(TurnError::internal)? {
+    let query = if has_column(transaction, "archived_at").map_err(TurnError::internal)? {
         "SELECT config,messages FROM sessions WHERE id = ? AND archived_at = 0"
     } else {
         "SELECT config,messages FROM sessions WHERE id = ?"
@@ -693,6 +695,7 @@ fn tool_definitions(
     policy: Policy,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
+    definitions.extend(goal::definitions(policy != Policy::Never));
     if schedules {
         definitions.extend(schedule::definitions(policy != Policy::Never));
     }
@@ -718,6 +721,7 @@ impl Turn {
         mcp: Option<&mcp::Config>,
         active_thread: ActiveThread,
         questions: &Questions,
+        goal_clock: &goal::Clock,
     ) -> Value {
         let Self {
             session_id,
@@ -742,6 +746,11 @@ impl Turn {
         };
         emit("turn/started", json!({}));
         let mut turn_tokens = Tokens::default();
+        if model.tools_enabled()
+            && let Ok(Some(goal)) = goal_clock.read(&data_home, &session_id)
+        {
+            model.append_current_context(&goal.prompt());
+        }
         let text = user["Shown"]["Text"]
             .as_str()
             .or_else(|| user["Content"].as_str());
@@ -798,6 +807,7 @@ impl Turn {
             let stage_id = format!("vision_{}", Uuid::new_v4().simple());
             let at = Utc::now().timestamp_millis();
             let started = Instant::now();
+            let goal_was_active = goal_clock.active();
             let mut tokens = TokenUsage::default();
             let mut item =
                 json!({"id":stage_id,"kind":"notice","text":"正在理解图片","startedAt":at});
@@ -832,6 +842,17 @@ impl Turn {
                 eprintln!("Failed to persist vision usage: {error}");
             }
             match result.and_then(|description| {
+                if goal_was_active {
+                    let goal = goal_clock
+                        .account(&data_home, &session_id, tokens.budget_tokens(), true, true)
+                        .map_err(|error| error.message)?;
+                    if let Some(goal) = goal {
+                        emit("session/workUpdated", json!({"goal":goal}));
+                        if let Some(reason) = goal.limit_message() {
+                            return Err(reason.into());
+                        }
+                    }
+                }
                 remember_media_context(
                     &data_home,
                     &session_id,
@@ -910,13 +931,16 @@ impl Turn {
             active_thread,
             questions: user_input.then_some(questions),
             schedules,
+            goal_clock,
             approval,
             notify: notify.clone(),
         };
         let mut sequence = 0;
         let mut reply_bytes = 0;
         let mut final_result = Ok(());
-        for round_number in 1..=MAX_SAMPLES {
+        let mut last_revision = None;
+        let mut stalls = 0;
+        for round_number in 1..=GOAL_CHECKPOINT_SAMPLES {
             if round_number > 1 {
                 let refreshed = tokio::select! {
                     biased;
@@ -937,6 +961,7 @@ impl Turn {
             let sampling_id = format!("llm_{}", Uuid::new_v4().simple());
             let at = Utc::now().timestamp_millis();
             let started = Instant::now();
+            let goal_was_active = goal_clock.active();
             let mut model_usage = TokenUsage::default();
             let mut sampling = json!({"id":sampling_id,"kind":"llm","model":model_name,"summary":model_name,"seq":sequence,"round":round_number,"startedAt":at});
             emit("item/started", json!({"item":sampling}));
@@ -961,8 +986,45 @@ impl Turn {
             } else {
                 result
             };
+            let goal = if goal_was_active {
+                goal_clock.account(
+                    &data_home,
+                    &session_id,
+                    model_usage.budget_tokens(),
+                    result.is_ok(),
+                    true,
+                )
+            } else if goal_clock.active() {
+                goal_clock.read(&data_home, &session_id)
+            } else {
+                Ok(None)
+            };
+            if let Ok(Some(goal)) = &goal {
+                emit("session/workUpdated", json!({"goal":goal}));
+            }
+            let limit = goal
+                .as_ref()
+                .ok()
+                .and_then(|current| current.as_ref())
+                .filter(|_| goal_was_active)
+                .and_then(goal::Goal::limit_message);
+            let limit_reached = result.is_ok() && limit.is_some();
             let result = result.and_then(|round| {
-                if !round.calls.is_empty() && round_number == MAX_SAMPLES {
+                goal.as_ref().map_err(|error| error.message.clone())?;
+                if let Some(reason) = limit {
+                    return Err(reason.into());
+                }
+                let active_goal = goal
+                    .as_ref()
+                    .ok()
+                    .and_then(|goal| goal.as_ref())
+                    .is_some_and(|goal| goal.status == "active" && model.tools_enabled());
+                let limit = if active_goal {
+                    GOAL_CHECKPOINT_SAMPLES
+                } else {
+                    MAX_SAMPLES
+                };
+                if !round.calls.is_empty() && round_number >= limit {
                     return Err("工具轮次超过限制".into());
                 }
                 Ok(round)
@@ -1058,7 +1120,40 @@ impl Turn {
                 continue;
             }
 
-            let state = if result.is_ok() {
+            if let Ok(round) = &result
+                && model.tools_enabled()
+                && let Ok(Some(goal)) = goal
+                && goal.status == "active"
+            {
+                stalls = if last_revision == Some(goal.revision) {
+                    stalls + 1
+                } else {
+                    0
+                };
+                last_revision = Some(goal.revision);
+                if stalls >= 2 || round_number == GOAL_CHECKPOINT_SAMPLES {
+                    match goal_clock.block(&data_home, &session_id, goal.revision) {
+                        Ok(goal) => emit("session/workUpdated", json!({"goal":goal})),
+                        Err(error) => final_result = Err(error.message),
+                    }
+                } else {
+                    final_result = finish_accounted(
+                        &data_home,
+                        &session_id,
+                        &turn_id,
+                        &records,
+                        None,
+                        &accounting,
+                    )
+                    .map_err(|error| format!("保存会话失败：{error}"));
+                    if final_result.is_err() {
+                        break;
+                    }
+                    model.follow_goal(&output, round, &goal.prompt());
+                    continue;
+                }
+            }
+            let state = if (result.is_ok() || limit_reached) && final_result.is_ok() {
                 "completed"
             } else {
                 "uncertain"
@@ -1072,6 +1167,7 @@ impl Turn {
                 &accounting,
             )
             .map_err(|error| format!("保存会话失败：{error}"))
+            .and(final_result)
             .and(result.map(|_| ()));
             break;
         }
@@ -1112,6 +1208,28 @@ async fn run_tool(
     let mut preview = None;
     let result = if *interrupted {
         Err("已中断".into())
+    } else if matches!(
+        call.name.as_str(),
+        "create_goal" | "get_goal" | "update_goal"
+    ) {
+        match context.goal_tool(call, stop).await {
+            Ok(goal) => {
+                if call.name != "get_goal" {
+                    emit("session/workUpdated", json!({"goal":goal}));
+                }
+                Ok(json!(goal).to_string())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if matches!(
         call.name.as_str(),
         "schedule_create" | "schedule_delete" | "schedule_list" | "schedule_report"
@@ -1330,6 +1448,7 @@ struct ToolContext<'a> {
     active_thread: ActiveThread,
     questions: Option<&'a Questions>,
     schedules: Option<schedule::Store>,
+    goal_clock: &'a goal::Clock,
     approval: Arc<TurnApproval>,
     policy: Policy,
     notify: Notify,
@@ -1342,6 +1461,61 @@ enum ToolError {
 }
 
 impl ToolContext<'_> {
+    async fn goal_tool(
+        &self,
+        call: &ToolCall,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<Option<goal::Goal>, ToolError> {
+        if call.name == "get_goal" {
+            return self
+                .goal_clock
+                .read(self.data_home, self.session_id)
+                .map_err(|error| ToolError::Failed(error.message));
+        }
+        let args: Value = serde_json::from_str(&call.arguments)
+            .map_err(|_| ToolError::Failed("目标格式无效".into()))?;
+        let policy = self.approval.with_policy(self.policy, |policy| policy);
+        if policy == Policy::Never {
+            return Err(ToolError::Failed("无人值守模式无法批准目标修改".into()));
+        }
+        let confirmed = policy != Policy::Bypass;
+        if confirmed {
+            let title = if call.name == "create_goal" {
+                "创建目标"
+            } else {
+                "更新目标"
+            };
+            if !self
+                .approval
+                .confirm_tool(title, &args.to_string(), stop, &*self.notify)
+                .await
+                .map_err(|()| ToolError::Canceled)?
+            {
+                return Err(ToolError::Declined);
+            }
+        }
+        self.approval.with_policy(self.policy, |policy| {
+            if self.approval.stopped() {
+                return Err(ToolError::Canceled);
+            }
+            if policy == Policy::Never || (policy != Policy::Bypass && !confirmed) {
+                return Err(ToolError::Failed(
+                    "审批策略已更新，请重新发起目标修改".into(),
+                ));
+            }
+            let result = if call.name == "create_goal" {
+                self.goal_clock
+                    .set(self.data_home, self.session_id, args, true)
+            } else {
+                let update = serde_json::from_value(args)
+                    .map_err(|_| ToolError::Failed("目标更新格式无效".into()))?;
+                self.goal_clock
+                    .update(self.data_home, self.session_id, update, false, true)
+            };
+            result.map_err(|error| ToolError::Failed(error.message))
+        })
+    }
+
     async fn schedule_tool(
         &self,
         call: &ToolCall,

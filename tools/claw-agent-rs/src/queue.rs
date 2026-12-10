@@ -3,7 +3,10 @@ use std::path::Path;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use crate::turn::{TurnError, submission_db};
+use crate::{
+    goal,
+    turn::{TurnError, submission_db},
+};
 
 pub(crate) fn snapshot(
     home: &Path,
@@ -18,7 +21,7 @@ pub(crate) fn snapshot(
          FROM submissions WHERE session_id=?1 AND (state IN ('queued','uncertain')
            OR (state='running' AND (?2 IS NULL OR turn_id<>?2))) ORDER BY created_at, rowid",
     ).map_err(TurnError::internal)?;
-    let pending = statement
+    let mut pending = statement
         .query_map(params![session, active], |row| {
             Ok(
                 json!({"requestId":row.get::<_, String>(0)?,"turnId":row.get::<_, String>(1)?,
@@ -36,29 +39,21 @@ pub(crate) fn snapshot(
         [session], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional().map_err(TurnError::internal)?
      .ok_or_else(|| TurnError::invalid("会话不存在"))?;
-    let has_work: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_state')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(TurnError::internal)?;
-    let goal: Option<String> = if has_work {
-        db.query_row(
-            "SELECT body FROM work_state WHERE session_id=? AND kind='goal'",
-            [session],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(TurnError::internal)?
-    } else {
-        None
-    };
-    let goal: Value = goal
-        .map(|body| serde_json::from_str(&body))
-        .transpose()
-        .map_err(TurnError::internal)?
-        .unwrap_or(Value::Null);
+    if pending.is_empty() {
+        let execution = db.query_row(
+            "SELECT COALESCE(json_extract(body,'$.turnId'),''),
+             COALESCE(json_extract(body,'$.startedAt'),0)
+             FROM work_state WHERE session_id=? AND kind='execution' AND json_extract(body,'$.state')='uncertain'",
+            [session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        ).optional().map_err(TurnError::internal)?;
+        if let Some((turn, at)) = execution {
+            pending.push(json!({
+                "requestId":"","turnId":turn,"state":"uncertain","createdAt":at,
+                "payload":{"text":"上次执行意外中断，请核对当前结果。"}
+            }));
+        }
+    }
+    let goal = goal::read_from(&db, session)?;
     Ok(
         json!({"sessionId":session,"goal":goal,"forkSourceId":source,"forkItemId":item,
         "pending":pending,"queuedRequestIds":scheduled}),
@@ -109,6 +104,21 @@ pub(crate) fn dismiss(
     ).map_err(TurnError::internal)?;
     if changed == 0 {
         return Err(TurnError::invalid("消息正在运行、已经处理或不存在"));
+    }
+    Ok(json!({"dismissed":true}))
+}
+
+pub(crate) fn review_execution(home: &Path, session: &str, turn: &str) -> Result<Value, TurnError> {
+    let changed = submission_db(home)?
+        .execute(
+            "UPDATE work_state SET body=json_set(body,'$.state','reviewed')
+         WHERE session_id=?1 AND kind='execution' AND json_extract(body,'$.state')='uncertain'
+         AND (?2='' OR json_extract(body,'$.turnId')=?2)",
+            params![session, turn],
+        )
+        .map_err(TurnError::internal)?;
+    if changed == 0 {
+        return Err(TurnError::invalid("这次执行已无需恢复处理"));
     }
     Ok(json!({"dismissed":true}))
 }
