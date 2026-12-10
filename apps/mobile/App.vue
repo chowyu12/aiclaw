@@ -1049,7 +1049,7 @@ async function answer(f, approved) {
           >
           <details v-if="i.kind === 'llm' || i.kind === 'reasoning'" class="reasoning-step" :open="isActiveStep(i)">
             <summary>
-              {{ t('思考过程') }}
+              {{ i.reasoningSummary ? t('推理摘要') : t('思考过程') }}
               <small v-if="i.thinkMs > 0">
                 {{ i.thinkMs < 1000 ? t('少于 1 秒') : t('{count} 秒', {count:Math.round(i.thinkMs / 1000)}) }}
               </small>

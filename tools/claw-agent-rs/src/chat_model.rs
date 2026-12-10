@@ -18,6 +18,11 @@ pub(crate) use image::{Image, image_mime, read_images};
 pub(crate) use tool_calls::{Round, ToolCall};
 pub(crate) use usage::{TokenUsage, Tokens};
 
+pub(crate) enum StreamDelta<'a> {
+    Text(&'a str),
+    ReasoningSummary(&'a str),
+}
+
 pub(crate) enum Message<'a> {
     Text {
         role: &'a str,
@@ -76,6 +81,16 @@ enum Protocol {
 }
 
 impl ChatModel {
+    pub(crate) fn request_reasoning_summary(&mut self, preference: &Value) {
+        if self.protocol == Protocol::Responses
+            && self.body["reasoning"]["effort"] != "none"
+            && self.model_config["capabilities"]["reasoning"] != "unsupported"
+            && matches!(preference.as_str(), Some("auto" | "concise" | "detailed"))
+        {
+            self.body["reasoning"]["summary"] = preference.clone();
+        }
+    }
+
     pub(crate) fn prepare(
         model: &Value,
         messages: Vec<Message<'_>>,
@@ -299,7 +314,17 @@ impl ChatModel {
             .remove("tool_choice");
         match self.protocol {
             Protocol::ChatCompletions => body["max_tokens"] = json!(max_tokens),
-            Protocol::Responses => body["max_output_tokens"] = json!(max_tokens),
+            Protocol::Responses => {
+                body["max_output_tokens"] = json!(max_tokens);
+                if let Some(reasoning) = body["reasoning"].as_object_mut() {
+                    reasoning.remove("summary");
+                    if reasoning.is_empty() {
+                        body.as_object_mut()
+                            .expect("model body")
+                            .remove("reasoning");
+                    }
+                }
+            }
             Protocol::Anthropic => {
                 body["max_tokens"] = json!(max_tokens);
                 body.as_object_mut().expect("model body").remove("thinking");
@@ -363,7 +388,10 @@ impl ChatModel {
         let mut text = String::new();
         let mut too_large = false;
         let round = self
-            .stream_body(&body, usage, |delta| {
+            .stream_body(&body, usage, |event| {
+                let StreamDelta::Text(delta) = event else {
+                    return;
+                };
                 too_large |= text.len().saturating_add(delta.len()) > 64 * 1024;
                 if !too_large {
                     text.push_str(delta);
@@ -607,7 +635,20 @@ impl ChatModel {
     pub(crate) async fn stream(
         &self,
         usage: &mut TokenUsage,
-        delta: impl FnMut(&str),
+        mut delta: impl FnMut(&str),
+    ) -> Result<Round, ModelError> {
+        self.stream_with_summary(usage, |event| {
+            if let StreamDelta::Text(text) = event {
+                delta(text);
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn stream_with_summary(
+        &self,
+        usage: &mut TokenUsage,
+        delta: impl FnMut(StreamDelta<'_>),
     ) -> Result<Round, ModelError> {
         self.stream_body(&self.body, usage, delta).await
     }
@@ -616,13 +657,16 @@ impl ChatModel {
         &self,
         body: &Value,
         usage: &mut TokenUsage,
-        mut delta: impl FnMut(&str),
+        mut delta: impl FnMut(StreamDelta<'_>),
     ) -> Result<Round, ModelError> {
         let mut response = self.open_stream(body).await?;
         let mut pending = Vec::new();
         let mut data = Vec::new();
         let mut finished = false;
         let mut streamed_text = false;
+        let mut summary = ResponseSummary::default();
+        let show_summary =
+            self.protocol == Protocol::Responses && body["reasoning"]["summary"].is_string();
         let mut native_stream = native::AnthropicStream::default();
         let mut gemini_stream = native::GeminiStream::default();
         let mut calls = tool_calls::ChatCalls::default();
@@ -664,13 +708,6 @@ impl ChatModel {
                                 Err(ModelError::transient("模型数据流提前结束"))
                             };
                         }
-                        let had_text = streamed_text;
-                        let emit = |text: &str| {
-                            if !text.is_empty() {
-                                streamed_text = true;
-                                delta(text);
-                            }
-                        };
                         let event = match serde_json::from_slice::<Value>(&data) {
                             Ok(event) => event,
                             Err(_) if gemini_usage_deadline.is_some() => return Ok(round),
@@ -689,6 +726,17 @@ impl ChatModel {
                             data.clear();
                             continue;
                         }
+                        if show_summary {
+                            summary
+                                .observe(&event, |text| delta(StreamDelta::ReasoningSummary(text)));
+                        }
+                        let had_text = streamed_text;
+                        let emit = |text: &str| {
+                            if !text.is_empty() {
+                                streamed_text = true;
+                                delta(StreamDelta::Text(text));
+                            }
+                        };
                         let complete = match self.protocol {
                             Protocol::ChatCompletions => {
                                 finished |= calls.apply(&event, emit)?;
@@ -753,6 +801,52 @@ impl ChatModel {
             return Err(TOOLS_UNAVAILABLE.into());
         }
         Ok(round)
+    }
+}
+
+#[derive(Default)]
+struct ResponseSummary {
+    last_part: Option<(Option<u64>, Option<u64>)>,
+}
+
+impl ResponseSummary {
+    fn observe(&mut self, event: &Value, mut emit: impl FnMut(&str)) {
+        match event["type"].as_str() {
+            Some("response.reasoning_summary_text.delta") => {
+                let Some(text) = event["delta"].as_str().filter(|text| !text.is_empty()) else {
+                    return;
+                };
+                let part = (
+                    event["output_index"].as_u64(),
+                    event["summary_index"].as_u64(),
+                );
+                if self.last_part.is_some_and(|prior| prior != part) {
+                    emit("\n\n");
+                }
+                self.last_part = Some(part);
+                emit(text);
+            }
+            Some("response.completed")
+                if self.last_part.is_none() && event["response"]["status"] == "completed" =>
+            {
+                let parts = event["response"]["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["type"] == "reasoning")
+                    .flat_map(|item| item["summary"].as_array().into_iter().flatten())
+                    .filter(|part| part["type"] == "summary_text")
+                    .filter_map(|part| part["text"].as_str())
+                    .filter(|text| !text.is_empty());
+                for (index, text) in parts.enumerate() {
+                    if index != 0 {
+                        emit("\n\n");
+                    }
+                    emit(text);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

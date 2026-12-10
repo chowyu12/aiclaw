@@ -91,17 +91,58 @@ async fn run_tool_turn(protocol: Protocol) {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
+            if matches!(protocol, Protocol::Responses) && index == 0 {
+                send_event(
+                    &mut stream,
+                    json!({
+                        "type":"response.reasoning_text.delta","delta":"hidden fixture thought"
+                    }),
+                );
+                for (summary_index, delta) in
+                    [(0, "Checking"), (0, " files."), (1, "Reading results.")]
+                {
+                    send_event(
+                        &mut stream,
+                        json!({
+                            "type":"response.reasoning_summary_text.delta","output_index":0,
+                            "summary_index":summary_index,"delta":delta
+                        }),
+                    );
+                }
+            }
             if index == 0 {
                 send_tool_calls(&mut stream, protocol);
+            } else if index == 1 && matches!(protocol, Protocol::Responses) {
+                send_event(
+                    &mut stream,
+                    json!({"type":"response.completed","response":{
+                        "status":"completed",
+                        "output":[
+                            {"type":"reasoning","summary":[{"type":"summary_text","text":"Review complete."}]},
+                            {"type":"message","status":"completed","content":[{"type":"output_text","text":"verified answer"}]}
+                        ],
+                        "usage":{"input_tokens":12,"output_tokens":7,"total_tokens":19}
+                    }}),
+                );
             } else {
                 send_answer(&mut stream, protocol);
             }
         }
     });
     let runtime = Runtime::new(home.clone(), None);
-    let session = dispatch(&runtime, "session/start", json!({
-        "workdir":workspace, "model":{"model":"fixture","baseUrl":base_url,"apiProtocol":protocol.configured_name()}
-    })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":workspace, "reasoningSummary":"concise",
+            "model":{"model":"fixture","baseUrl":base_url,"apiProtocol":protocol.configured_name()}
+        }),
+    )
+    .response
+    .unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));
     let record = events.clone();
     let record: Arc<dyn Fn(Value) + Send + Sync> =
@@ -120,6 +161,11 @@ async fn run_tool_turn(protocol: Protocol) {
     .unwrap();
 
     let initial = bodies_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    if matches!(protocol, Protocol::Responses) {
+        assert_eq!(initial["reasoning"]["summary"], "concise");
+    } else {
+        assert!(initial["reasoning"]["summary"].is_null());
+    }
     if matches!(protocol, Protocol::Chat) {
         assert_eq!(initial["stream_options"]["include_usage"], true);
     }
@@ -152,6 +198,19 @@ async fn run_tool_turn(protocol: Protocol) {
     assert_eq!(tool_items[2]["toolName"], "read_file");
     assert_eq!(tool_items[3]["toolFailed"], true);
     assert_eq!(items.last().unwrap()["text"], "verified answer");
+    if matches!(protocol, Protocol::Responses) {
+        let summaries: Vec<_> = items
+            .iter()
+            .filter(|item| item["kind"] == "llm" && item["reasoningSummary"] == true)
+            .map(|item| item["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            summaries,
+            ["Checking files.\n\nReading results.", "Review complete."]
+        );
+        assert!(!history.to_string().contains("hidden fixture thought"));
+        assert!(!history.to_string().contains("opaque"));
+    }
     let usage_bits = json!({"inputTokens":12,"outputTokens":7,"totalTokens":19});
     assert_eq!(
         items
@@ -173,6 +232,21 @@ async fn run_tool_turn(protocol: Protocol) {
         );
         assert!(events.last().unwrap()["params"]["error"].is_null());
         assert_eq!(events.last().unwrap()["params"]["usage"], usage_bits);
+        if matches!(protocol, Protocol::Responses) {
+            let summary = events
+                .iter()
+                .find(|event| event["params"]["item"]["reasoningSummary"] == true)
+                .unwrap();
+            let summary_id = &summary["params"]["item"]["id"];
+            let streamed: String = events
+                .iter()
+                .filter(|event| {
+                    event["method"] == "item/delta" && event["params"]["itemId"] == *summary_id
+                })
+                .filter_map(|event| event["params"]["delta"].as_str())
+                .collect();
+            assert_eq!(streamed, "Checking files.\n\nReading results.");
+        }
         let events = serde_json::to_string(&*events).unwrap();
         assert!(!events.contains("hidden fixture thought"));
         assert!(
@@ -183,6 +257,14 @@ async fn run_tool_turn(protocol: Protocol) {
     }
 
     let reopened = Runtime::new(home, None);
+    if matches!(protocol, Protocol::Responses) {
+        assert_eq!(
+            dispatch(&reopened, "session/history", json!({"sessionId":session}))
+                .response
+                .unwrap()["result"]["items"],
+            history["result"]["items"]
+        );
+    }
     let follow = dispatch(
         &reopened,
         "turn/start",
@@ -196,6 +278,11 @@ async fn run_tool_turn(protocol: Protocol) {
     .await
     .unwrap();
     let body = bodies_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    if matches!(protocol, Protocol::Responses) {
+        assert_eq!(body["reasoning"]["summary"], "concise");
+        assert!(!body.to_string().contains("Checking files."));
+        assert!(!body.to_string().contains("Review complete."));
+    }
     assert_tool_outputs(protocol.input(&body), protocol);
     if let Some(signature) = protocol.signature() {
         assert!(body.to_string().contains(signature));

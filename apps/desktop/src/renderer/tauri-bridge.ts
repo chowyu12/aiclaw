@@ -168,6 +168,7 @@ export async function installTauriBridge(): Promise<void> {
         const config = await readConfig();
         return view(await rpc("session/start", {
           workdir: input?.workspace,
+          reasoningSummary: config.reasoningSummary,
           model: { providerId: config.providerId, model: config.model, contextWindow: config.contextWindow, reasoningEffort: config.reasoningEffort },
         }));
       },

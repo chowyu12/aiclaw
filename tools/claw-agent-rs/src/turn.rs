@@ -19,7 +19,8 @@ use crate::{
     attachments::{Claim, Store, mobile::Mobile as MobileAttachments},
     audio, changes,
     chat_model::{
-        ChatModel, Image, Message, ModelError, TokenUsage, Tokens, ToolCall, read_images,
+        ChatModel, Image, Message, ModelError, StreamDelta, TokenUsage, Tokens, ToolCall,
+        read_images,
     },
     context, goal,
     history::thread,
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS transcript (session_id TEXT NOT NULL REFERENCES sessi
   UNIQUE(session_id,message_id));
 ";
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REASONING_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_SAMPLES: u64 = 8;
 const MAX_MODEL_RETRIES: u32 = 4;
 const GOAL_CHECKPOINT_SAMPLES: u64 = 64;
@@ -666,7 +668,7 @@ fn prepare_turn(
             .unwrap_or_default(),
         previous_input: context::last_input(&config, &resolved.config),
     };
-    let model = ChatModel::prepare(
+    let mut model = ChatModel::prepare(
         &resolved.config,
         wire,
         resolved.credential,
@@ -674,6 +676,7 @@ fn prepare_turn(
         tool_definitions(&tools, user_input, services.schedules.is_some(), policy),
     )
     .map_err(TurnError::invalid)?;
+    model.request_reasoning_summary(&config["reasoningSummary"]);
     // Older databases contain only a checkpoint. Seed the complete transcript
     // once before appending the first Rust turn so history does not lose it.
     let has_transcript: bool = transaction
@@ -1273,7 +1276,19 @@ impl Turn {
                 let result = tokio::select! {
                     biased;
                     _ = &mut stop => Err("已中断".into()),
-                    result = model.stream(&mut attempt.usage, |delta| {
+                    result = model.stream_with_summary(&mut attempt.usage, |event| {
+                        let delta = match event {
+                            StreamDelta::Text(text) => text,
+                            StreamDelta::ReasoningSummary(text) => {
+                                let remaining = MAX_REASONING_SUMMARY_BYTES - attempt.reasoning_summary.len();
+                                let text = &text[..text.floor_char_boundary(remaining)];
+                                if !text.is_empty() {
+                                    attempt.reasoning_summary.push_str(text);
+                                    emit("item/delta", json!({"itemId":attempt.item["id"],"delta":text}));
+                                }
+                                return;
+                            }
+                        };
                         if reply_bytes + delta.len() > MAX_REPLY_BYTES { attempt.oversized = true; }
                         if attempt.oversized { return; }
                         if attempt.output.is_empty() {
@@ -1447,7 +1462,10 @@ impl Turn {
             assistant["sampling"] = attempt.item.clone();
             let output = &attempt.output;
             let mut records = Vec::new();
-            if !output.is_empty() || assistant.get("ToolCalls").is_some() {
+            if !output.is_empty()
+                || !attempt.reasoning_summary.is_empty()
+                || assistant.get("ToolCalls").is_some()
+            {
                 records.push(assistant);
             }
 
@@ -1568,6 +1586,7 @@ struct SamplingAttempt {
     duration_ms: i64,
     usage: TokenUsage,
     output: String,
+    reasoning_summary: String,
     item: Value,
     oversized: bool,
     charged: bool,
@@ -1587,6 +1606,7 @@ impl SamplingAttempt {
             duration_ms: 0,
             usage: TokenUsage::default(),
             output: String::new(),
+            reasoning_summary: String::new(),
             item,
             oversized: false,
             charged: false,
@@ -1600,6 +1620,10 @@ impl SamplingAttempt {
         }
         self.closed = true;
         self.item["durationMs"] = json!(self.duration_ms);
+        if !self.reasoning_summary.is_empty() {
+            self.item["text"] = json!(self.reasoning_summary);
+            self.item["reasoningSummary"] = json!(true);
+        }
         if self.usage.reported() {
             self.item["usage"] = json!(self.usage.tokens());
         }
