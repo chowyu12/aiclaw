@@ -4,6 +4,7 @@ mod approval;
 mod attachments;
 mod audio;
 mod changes;
+mod channels;
 mod chat_model;
 mod code_mode;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

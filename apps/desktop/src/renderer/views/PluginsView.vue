@@ -497,6 +497,7 @@ async function pollWeChat(): Promise<void> {
               :role="connectionsOnly ? 'switch' : undefined"
               :aria-label="connectionsOnly ? t('启用 {name}', { name: manifestText(plugin, plugin.name) }) : undefined"
               :checked="plugin.enabled"
+              :disabled="plugin.transportAvailable === false && !plugin.enabled"
               @change="onToggle(plugin, $event)"
             />
             <span v-if="connectionsOnly" class="switch-track" aria-hidden="true"></span>
@@ -594,6 +595,7 @@ async function pollWeChat(): Promise<void> {
 
           <!-- 渠道插件：一个连接（一个微信号、一个企微机器人）一张卡片。 -->
           <div v-if="isChannel(plugin)" class="block">
+            <p v-if="plugin.transportAvailable === false" class="hint">{{ t("此渠道的消息收发正在迁移。") }}</p>
             <p v-if="connectionGuide(plugin)" class="hint">
               {{ t(connectionGuide(plugin)?.hint ?? "") }}
               <a :href="connectionGuide(plugin)?.url" target="_blank" rel="noopener noreferrer">{{ t("官方设置指南") }}</a>
@@ -602,7 +604,7 @@ async function pollWeChat(): Promise<void> {
               <span class="block-title">{{ t("连接") }}</span>
               <span class="actions">
                 <button class="ghost small" @click="actions.refreshChannels()">{{ t("刷新") }}</button>
-                <button class="primary small" @click="addConnection(plugin)">
+                <button v-if="!isWeChat(plugin) || plugin.transportAvailable !== false" class="primary small" @click="addConnection(plugin)">
                   {{ isWeChat(plugin) ? t("+ 添加微信号（扫码）") : t("+ 添加机器人") }}
                 </button>
               </span>
@@ -619,7 +621,7 @@ async function pollWeChat(): Promise<void> {
             </div>
             <p v-else-if="wechatStatus && isWeChat(plugin) && !wechatQR" class="hint">{{ wechatStatus }}</p>
 
-            <p v-if="plugin.connections.length === 0" class="hint">
+            <p v-if="plugin.connections.length === 0 && (!isWeChat(plugin) || plugin.transportAvailable !== false)" class="hint">
               {{ isWeChat(plugin) ? t("还没有连接。点「添加微信号」用微信扫码登录。") : t("还没有连接。点「添加机器人」填写凭据。") }}
             </p>
 
@@ -639,8 +641,8 @@ async function pollWeChat(): Promise<void> {
                 <span v-if="statusOf(connection)?.lastError" class="hint bad">{{ statusOf(connection)?.lastError }}</span>
                 <span class="actions">
                   <button class="ghost small" @click="startRename(connection)">{{ t("改名") }}</button>
-                  <button v-if="isWeChat(plugin)" class="ghost small" @click="startWeChatLogin(plugin, connection.uuid)">{{ t("重新扫码") }}</button>
-                  <button v-else class="ghost small" @click="editing[connection.uuid] = !editing[connection.uuid]">
+                  <button v-if="isWeChat(plugin) && plugin.transportAvailable !== false" class="ghost small" @click="startWeChatLogin(plugin, connection.uuid)">{{ t("重新扫码") }}</button>
+                  <button v-else-if="!isWeChat(plugin)" class="ghost small" @click="editing[connection.uuid] = !editing[connection.uuid]">
                     {{ editing[connection.uuid] ? t("收起凭据") : t("凭据") }}
                   </button>
                   <button class="icon" :title="t(`删除这个连接`)" @click="removeConnection(connection)"><SettingsIcon name="trash" /></button>

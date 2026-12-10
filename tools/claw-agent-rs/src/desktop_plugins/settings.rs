@@ -19,7 +19,7 @@ pub(crate) struct Field {
     #[serde(rename = "type")]
     kind: String,
     description: String,
-    required: bool,
+    pub(crate) required: bool,
     secret: bool,
 }
 
@@ -38,7 +38,7 @@ pub(crate) fn definitions(manifest: &Value) -> Result<Definitions, String> {
 }
 
 #[derive(Default)]
-pub(super) struct Values(BTreeMap<String, Stored>);
+pub(crate) struct Values(BTreeMap<String, Stored>);
 
 struct Stored {
     raw: String,
@@ -61,16 +61,25 @@ impl Values {
         uuid: &str,
         fields: &Definitions,
     ) -> rusqlite::Result<Self> {
+        Self::read_scope(db, uuid, "", fields)
+    }
+
+    pub(crate) fn read_scope(
+        db: &Connection,
+        uuid: &str,
+        connection: &str,
+        fields: &Definitions,
+    ) -> rusqlite::Result<Self> {
         if fields.is_empty() || !has_table(db, "plugin_configs")? {
             return Ok(Self::default());
         }
         let scope = plugin_configs::connection_column(db)?;
         let mut query = db.prepare(&format!(
             "SELECT key, COALESCE(value,''), secret FROM plugin_configs
-             WHERE plugin_uuid=?1 AND {scope}=''",
+             WHERE plugin_uuid=?1 AND {scope}=?2",
         ))?;
         let mut values = BTreeMap::new();
-        let mut rows = query.query([uuid])?;
+        let mut rows = query.query([uuid, connection])?;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
             if fields.contains_key(&key) {
@@ -82,7 +91,7 @@ impl Values {
         Ok(Self(values))
     }
 
-    pub(super) fn missing<'a>(&self, db: &Path, fields: &'a Definitions) -> Vec<&'a str> {
+    pub(crate) fn missing<'a>(&self, db: &Path, fields: &'a Definitions) -> Vec<&'a str> {
         fields
             .iter()
             .filter_map(|(key, field)| {
@@ -102,7 +111,7 @@ impl Values {
         field.secret || self.0.get(key).is_some_and(|stored| stored.secret)
     }
 
-    fn fields(&self, db: &Path, definitions: &Definitions) -> Value {
+    pub(crate) fn fields(&self, db: &Path, definitions: &Definitions) -> Value {
         let fields: Vec<_> = definitions
             .iter()
             .map(|(key, field)| {
@@ -163,30 +172,47 @@ pub(crate) fn set(
         .map_err(|_| ERROR)?;
     let plugin = plugin(&tx, uuid)?.ok_or("找不到本地插件")?;
     let fields = definitions(&plugin.manifest)?;
-    let key = key.trim();
+    write_scope(
+        db_path,
+        &tx,
+        Key(uuid, "", key.trim()),
+        value,
+        &fields,
+        plugin.enabled,
+    )?;
+    tx.commit().map_err(|_| ERROR.into())
+}
+
+pub(crate) fn write_scope(
+    db_path: &Path,
+    db: &Connection,
+    Key(uuid, connection, key): Key<'_>,
+    value: &str,
+    fields: &Definitions,
+    enabled: bool,
+) -> Result<(), String> {
     let value = value.trim();
     let field = fields.get(key).ok_or("插件未声明该配置项")?;
     if value.len() > 64 * 1024 || value.contains('\0') {
         return Err("插件配置值无效或过大".into());
     }
-    if value.is_empty() && field.required && plugin.enabled {
+    if value.is_empty() && field.required && enabled && connection.is_empty() {
         return Err("请先停用插件，再清除必填配置".into());
     }
-    let values = Values::read(&tx, uuid, &fields).map_err(|_| ERROR)?;
-    plugin_configs::ensure_schema(&tx)?;
-    let storage_key = Key(uuid, "", key);
+    let values = Values::read_scope(db, uuid, connection, fields).map_err(|_| ERROR)?;
+    plugin_configs::ensure_schema(db)?;
+    let storage_key = Key(uuid, connection, key);
     if value.is_empty() {
-        plugin_configs::delete(&tx, storage_key)?;
+        plugin_configs::delete(db, storage_key)
     } else {
         plugin_configs::write_field(
             db_path,
-            &tx,
+            db,
             storage_key,
             value,
             values.is_secret(key, field),
-        )?;
+        )
     }
-    tx.commit().map_err(|_| ERROR.into())
 }
 
 #[derive(Default)]

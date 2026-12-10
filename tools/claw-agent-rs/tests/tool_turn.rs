@@ -2122,6 +2122,191 @@ async fn check_executable_plugin_skill(interpreter: &str, entry: &str, script: &
     model.join().unwrap();
 }
 
+#[test]
+fn desktop_channels_migrate_legacy_bindings_and_keep_account_settings_isolated() {
+    const TELEGRAM: &str = "fa92674e-9103-55f4-892b-08e590d18975";
+    const LEGACY_CIPHERTEXT: &str =
+        "enc:v1:l/pUnXZ61BNy/aULFowx7hlya3bq6ZtNQbPO1WBHFv0CXoUSHtWOQ6TGcZW5Cmo=";
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("aiclaw.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE plugins (
+             id INTEGER PRIMARY KEY, uuid TEXT NOT NULL UNIQUE, plugin_id TEXT, source TEXT NOT NULL,
+             name TEXT NOT NULL, description TEXT, version TEXT, install_dir TEXT NOT NULL,
+             manifest TEXT, enabled NUMERIC NOT NULL, created_at DATETIME, updated_at DATETIME
+         );
+         CREATE TABLE plugin_configs (
+             id INTEGER PRIMARY KEY, plugin_uuid TEXT NOT NULL, key TEXT NOT NULL,
+             value TEXT, secret NUMERIC NOT NULL, updated_at DATETIME
+         );
+         CREATE UNIQUE INDEX idx_plugin_config_key ON plugin_configs(plugin_uuid,key);
+         CREATE TABLE channel_bindings (
+             id INTEGER PRIMARY KEY, plugin_uuid TEXT NOT NULL, channel_id TEXT NOT NULL,
+             external_key TEXT NOT NULL, display_name TEXT, thread_uuid TEXT, provider_id INTEGER,
+             model_name TEXT, allowed NUMERIC NOT NULL, last_message DATETIME,
+             created_at DATETIME, updated_at DATETIME
+         );
+         CREATE UNIQUE INDEX idx_channel_binding_key ON channel_bindings(plugin_uuid,channel_id,external_key);",
+    ).unwrap();
+    db.execute(
+        "INSERT INTO plugins(uuid,plugin_id,source,name,install_dir,manifest,enabled)
+         VALUES (?1,'aiclaw.telegram','builtin','Telegram','legacy-directory','{}',1)",
+        [TELEGRAM],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO plugin_configs(plugin_uuid,key,value,secret)
+         VALUES (?1,'bot_token',?2,1),('retained-local-plugin','token','retained',0)",
+        rusqlite::params![TELEGRAM, LEGACY_CIPHERTEXT],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO channel_bindings(plugin_uuid,channel_id,external_key,display_name,thread_uuid,allowed)
+         VALUES (?1,'telegram','123/9','Fixture topic','c_old',0)",
+        [TELEGRAM],
+    ).unwrap();
+    std::fs::write(temp.path().join("secret.key"), "00".repeat(32)).unwrap();
+
+    let host = || {
+        Runtime::new(temp.path().join("agent"), Some(path.clone()))
+            .with_desktop_mail()
+            .with_desktop_channels()
+            .unwrap()
+    };
+    let _migration = host();
+    let runtime = host();
+    let dispatch = |method, params| dispatch(&runtime, method, params).response.unwrap();
+    let rpc = |method, params| {
+        let response = dispatch(method, params);
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let plugins = rpc("plugin/list", json!({}));
+    let telegram = plugins["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["uuid"] == TELEGRAM)
+        .unwrap();
+    assert_eq!(telegram["enabled"], true);
+    assert_eq!(telegram["transportAvailable"], false);
+    let migrated = telegram["connections"].as_array().unwrap();
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(migrated[0]["missingConfig"], json!([]));
+    let first = migrated[0]["uuid"].as_str().unwrap();
+    let config = rpc(
+        "plugin/config",
+        json!({"uuid":TELEGRAM,"connectionId":first}),
+    );
+    assert_eq!(config["fields"][0]["isSet"], true);
+    assert!(config["fields"][0].get("value").is_none());
+    assert!(!config.to_string().contains(LEGACY_CIPHERTEXT));
+    let received = rpc("channel/bindings", json!({}));
+    assert_eq!(received["bindings"][0]["connectionId"], first);
+    assert_eq!(received["bindings"][0]["sessionId"], "c_old");
+    assert_eq!(received["bindings"][0]["approvalPolicy"], "never");
+
+    let newer = rpc(
+        "channel/connectionCreate",
+        json!({"pluginUuid":TELEGRAM,"name":"Second bot"}),
+    );
+    let second = newer["uuid"].as_str().unwrap();
+    assert_eq!(newer["missingConfig"], json!(["bot_token"]));
+    rpc(
+        "plugin/setConfig",
+        json!({"uuid":TELEGRAM,"connectionId":second,"key":"bot_token","value":"123:fixture-updated"}),
+    );
+    let saved: String = db.query_row(
+        "SELECT value FROM plugin_configs WHERE plugin_uuid=?1 AND connection_id=?2 AND key='bot_token'",
+        rusqlite::params![TELEGRAM,second], |row|row.get(0),
+    ).unwrap();
+    assert!(saved.starts_with("enc:v1:") && !saved.contains("fixture-updated"));
+    rpc(
+        "channel/connectionRename",
+        json!({"uuid":second,"name":"  Renamed  "}),
+    );
+    let second_ready = rpc("plugin/list", json!({}))["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|plugin| {
+            plugin["connections"]
+                .as_array()?
+                .iter()
+                .find(|row| row["uuid"] == second)
+                .cloned()
+        })
+        .unwrap();
+    assert_eq!(second_ready["name"], "Renamed");
+    assert_eq!(second_ready["missingConfig"], json!([]));
+
+    db.execute(
+        "INSERT INTO channel_bindings (plugin_uuid,channel_id,connection_id,external_key,thread_uuid,allowed)
+         VALUES (?1,'telegram',?2,'123/9','c_second',0)",
+        rusqlite::params![TELEGRAM,second],
+    ).unwrap();
+    let other = rpc(
+        "channel/connectionCreate",
+        json!({
+            "pluginUuid":"d1862d79-492c-515a-83e9-234cc83ee71a","name":"Feishu bot"
+        }),
+    );
+    let other_id = other["uuid"].as_str().unwrap();
+    let crossing = dispatch(
+        "plugin/setConfig",
+        json!({
+            "uuid":TELEGRAM,"connectionId":other_id,"key":"bot_token","value":"must not be stored"
+        }),
+    );
+    assert!(crossing["error"].is_object());
+    let mut key = json!({"pluginUuid":TELEGRAM,"channelId":"telegram","connectionId":first,
+        "externalKey":"123/9","providerId":2,"model":"fixture","approvalPolicy":"always"});
+    assert!(dispatch("channel/authorize", key.clone())["error"].is_object());
+    key["approvalPolicy"] = json!("bypass");
+    rpc("channel/authorize", key.clone());
+    let snapshot = rpc("channel/bindings", json!({}));
+    let binding = |id: &str| {
+        snapshot["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["connectionId"] == id)
+            .unwrap()
+    };
+    assert_eq!(binding(first)["allowed"], true);
+    assert_eq!(binding(first)["approvalPolicy"], "bypass");
+    assert_eq!(binding(first)["providerId"], 2);
+    assert_eq!(binding(second)["allowed"], false);
+    assert_eq!(binding(second)["sessionId"], "c_second");
+    rpc("channel/revoke", key);
+    rpc("channel/connectionDelete", json!({"uuid":second}));
+    let survivors = rpc("channel/bindings", json!({}));
+    assert_eq!(survivors["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(survivors["bindings"][0]["connectionId"], first);
+    assert_eq!(survivors["bindings"][0]["sessionId"], "c_old");
+    assert_eq!(survivors["bindings"][0]["allowed"], false);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM plugin_configs WHERE connection_id=?1",
+            [second],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT value FROM plugin_configs WHERE plugin_uuid='retained-local-plugin'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "retained"
+    );
+    assert_eq!(rpc("channel/status", json!({}))["channels"], json!([]));
+}
+
 async fn wait_for_mcp_delete(closed: &Mutex<Vec<String>>, expected: &str) {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {

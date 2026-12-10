@@ -257,7 +257,15 @@ export async function installTauriBridge(): Promise<void> {
       toggle: (input: unknown) => rpc("plugin/toggle", input),
       testEmail: (uuid: string) => rpc("plugin/emailTest", { uuid }),
     },
-    channels: { status: async () => [], bindings: async () => [] },
+    channels: {
+      status: async () => (await rpc<{ channels: unknown[] }>("channel/status")).channels,
+      bindings: async () => (await rpc<{ bindings: unknown[] }>("channel/bindings")).bindings,
+      authorize: (input: unknown) => rpc("channel/authorize", input),
+      revoke: (input: unknown) => rpc("channel/revoke", input),
+      createConnection: (pluginUuid: string, name = "") => rpc("channel/connectionCreate", { pluginUuid, name }),
+      renameConnection: (uuid: string, name: string) => rpc("channel/connectionRename", { uuid, name }),
+      deleteConnection: (uuid: string) => rpc("channel/connectionDelete", { uuid }),
+    },
     configuration: { pending: async () => [] },
     approval: {
       pending: async () => (await rpc<{ approvals: ApprovalPayload[] }>("approval/pending")).approvals.map(approvalView),

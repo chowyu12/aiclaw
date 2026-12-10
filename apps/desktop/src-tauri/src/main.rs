@@ -119,6 +119,13 @@ async fn desktop_rpc(
             | "plugin/delete"
             | "plugin/toggle"
             | "plugin/emailTest"
+            | "channel/status"
+            | "channel/bindings"
+            | "channel/authorize"
+            | "channel/revoke"
+            | "channel/connectionCreate"
+            | "channel/connectionRename"
+            | "channel/connectionDelete"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
@@ -676,6 +683,7 @@ fn main() {
                 .with_code_worker(std::env::current_exe()?)
                 .with_user_input()
                 .with_desktop_mail()
+                .with_desktop_channels()?
                 .with_schedules(legacy_dir.join("schedules.json"))
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))

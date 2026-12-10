@@ -90,7 +90,7 @@ fn open(path: &Path, flags: OpenFlags) -> Result<Option<Connection>, String> {
     Ok(Some(db))
 }
 
-fn has_table(db: &Connection, table: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_table(db: &Connection, table: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [table],

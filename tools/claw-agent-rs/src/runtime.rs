@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, audio, changes, context, desktop_plugins, goal, mail, mcp, memory,
+    attachments, audio, changes, channels, context, desktop_plugins, goal, mail, mcp, memory,
     providers::RoleModel,
     question::{Answer, Questions},
     queue, schedule, search,
@@ -36,6 +36,7 @@ pub struct Runtime {
     mobile_attachments: Option<attachments::mobile::Mobile>,
     mail: Option<mail::Settings>,
     desktop_mail: Option<mail::Desktop>,
+    channels: Option<channels::Store>,
     mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     code_worker: Option<PathBuf>,
@@ -102,6 +103,7 @@ impl Runtime {
             mobile_attachments: None,
             mail: None,
             desktop_mail: None,
+            channels: None,
             mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             code_worker: None,
@@ -185,6 +187,15 @@ impl Runtime {
     pub fn with_desktop_mail(mut self) -> Self {
         self.desktop_mail = self.app_db.clone().map(mail::Desktop::new);
         self
+    }
+
+    pub fn with_desktop_channels(mut self) -> Result<Self, String> {
+        if let Some(db) = &self.app_db {
+            let store = channels::Store::new(db.clone());
+            store.migrate_existing()?;
+            self.channels = Some(store);
+        }
+        Ok(self)
     }
 
     pub fn with_live_timeline(self) -> Self {
@@ -792,6 +803,20 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "channel/status"
+                | "channel/bindings"
+                | "channel/authorize"
+                | "channel/revoke"
+                | "channel/connectionCreate"
+                | "channel/connectionRename"
+                | "channel/connectionDelete"
+                    if let Some(store) = &self.channels =>
+                {
+                    return answer(match store.request(method, params) {
+                        Ok(value) => reply(id, value),
+                        Err(error) => failure(id, -32602, &error),
+                    });
+                }
                 "plugin/list"
                 | "plugin/contributions"
                 | "plugin/config"
@@ -808,6 +833,9 @@ impl Runtime {
                             "plugin/list" => {
                                 let mut result = mail.request(method, params.clone())?;
                                 if let Some(plugins) = result["plugins"].as_array_mut() {
+                                    if let Some(channels) = &self.channels {
+                                        plugins.extend(channels.views()?);
+                                    }
                                     plugins.extend(desktop_plugins::Installed::read(db)?.list());
                                 }
                                 Ok(result)
@@ -830,6 +858,11 @@ impl Runtime {
                                 let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
                                 let enabled =
                                     params["enabled"].as_bool().ok_or("缺少插件启停状态")?;
+                                if let Some(channels) = &self.channels
+                                    && channels.toggle(uuid, enabled)?
+                                {
+                                    return Ok(json!({"ok":true}));
+                                }
                                 let changed = match &self.mcp {
                                     Some(config) => config.toggle_plugin(db, uuid, enabled)?,
                                     None => desktop_plugins::toggle(db, uuid, enabled)?,
@@ -842,6 +875,11 @@ impl Runtime {
                             "plugin/config" => {
                                 let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
                                 let connection = params["connectionId"].as_str().unwrap_or("");
+                                if let Some(channels) = &self.channels
+                                    && let Some(fields) = channels.fields(uuid, connection)?
+                                {
+                                    return Ok(fields);
+                                }
                                 match desktop_plugins::settings::read(db, uuid, connection)? {
                                     Some(fields) => Ok(fields),
                                     None => mail.request(method, params.clone()),
@@ -852,6 +890,11 @@ impl Runtime {
                                 let connection = params["connectionId"].as_str().unwrap_or("");
                                 let key = params["key"].as_str().ok_or("缺少插件配置项")?;
                                 let value = params["value"].as_str().ok_or("缺少插件配置值")?;
+                                if let Some(channels) = &self.channels
+                                    && channels.set(uuid, connection, key, value)?
+                                {
+                                    return Ok(json!({}));
+                                }
                                 desktop_plugins::settings::set(db, uuid, connection, key, value)?;
                                 Ok(json!({}))
                             }
