@@ -1,10 +1,16 @@
-use std::io::{Cursor, Read};
+use std::{
+    collections::HashMap,
+    io::{Cursor, Read},
+};
 
 use calamine::{Reader as WorkbookReader, Xls, Xlsx, open_workbook_from_rs};
 use flate2::read::MultiGzDecoder;
 use quick_xml::{Reader, XmlVersion, events::Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod archives;
+mod legacy;
 
 const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
@@ -123,7 +129,8 @@ pub(super) fn parse(name: &str, bytes: &[u8], query: &Query) -> Result<Value, St
         "zip" => zip_contents(bytes, query),
         "tar" => tar_contents(Cursor::new(bytes), query),
         "gz" | "tgz" => gzip_contents(name, bytes, query),
-        "rar" | "7z" => Err("此附件已保存原件，Rust 内核暂不支持读取这种压缩格式".into()),
+        "rar" => archives::rar(bytes, query),
+        "7z" => archives::seven_zip(bytes, query),
         _ if query.member.is_some() => Err("只有压缩包支持指定成员".into()),
         _ => document(name, bytes, query),
     }
@@ -139,7 +146,8 @@ fn document(name: &str, bytes: &[u8], query: &Query) -> Result<Value, String> {
             checked_zip(bytes)?;
             spreadsheet::<Xlsx<_>>(bytes, query)
         }
-        "doc" | "ppt" => Err("此附件已保存原件，转换为 DOCX 或 PPTX 后可读取内容".into()),
+        "doc" => legacy::word(bytes, query),
+        "ppt" => legacy::powerpoint(bytes, query),
         _ if TEXT.contains(&ext.as_str()) => {
             let text = decode_text(bytes)?;
             sections(query, "text", vec![name.into()], |_| Ok(text))
@@ -251,20 +259,47 @@ fn office(bytes: &[u8], query: &Query, slides: bool) -> Result<Value, String> {
         if slides { "slide" } else { "part" },
         labels,
         |index| {
-            let item = zip.by_name(&parts[index]).map_err(display)?;
-            extract_xml(&read_expanded(item)?, slides)
+            let part = &parts[index];
+            let item = zip.by_name(part).map_err(display)?;
+            let kind = if slides {
+                OfficeContent::Slide
+            } else {
+                OfficeContent::Word
+            };
+            let mut text = extract_xml(&read_expanded(item)?, kind)?;
+            if slides {
+                let notes = speaker_notes(&mut zip, part)?;
+                if !notes.trim().is_empty() {
+                    if text.len() + notes.len() > MAX_TEXT {
+                        return Err("幻灯片正文超过读取上限".into());
+                    }
+                    text.push_str("\nSpeaker notes\n");
+                    text.push_str(&notes);
+                }
+            }
+            Ok(text)
         },
     )
 }
 
-fn slide_order(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>, String> {
-    let presentation = read_expanded(zip.by_name("ppt/presentation.xml").map_err(display)?)?;
-    let relationships = read_expanded(
-        zip.by_name("ppt/_rels/presentation.xml.rels")
-            .map_err(display)?,
-    )?;
-    let mut targets = std::collections::HashMap::new();
+type Zip<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
+
+fn office_links(
+    zip: &mut Zip<'_>,
+    part: &str,
+    target_prefix: &str,
+    kind: &str,
+) -> Result<HashMap<String, String>, String> {
+    let (directory, file) = part.rsplit_once('/').ok_or("文档关系路径无效")?;
+    let path = format!("{directory}/_rels/{file}.rels");
+    let item = match zip.by_name(&path) {
+        Ok(item) => item,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(HashMap::new()),
+        Err(error) => return Err(display(error)),
+    };
+    let relationships = read_expanded(item)?;
     let mut reader = Reader::from_reader(relationships.as_slice());
+    let mut links = HashMap::new();
     loop {
         match reader.read_event().map_err(display)? {
             Event::Start(tag) | Event::Empty(tag)
@@ -273,6 +308,7 @@ fn slide_order(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>, 
                 let mut id = None;
                 let mut target = None;
                 let mut external = false;
+                let mut relation_type = None;
                 for attr in tag.attributes() {
                     let attr = attr.map_err(display)?;
                     match attr.key.as_ref() {
@@ -291,24 +327,64 @@ fn slide_order(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>, 
                             )
                         }
                         "TargetMode" => external = attr.value.as_ref() == "External",
+                        "Type" => {
+                            relation_type =
+                                Some(attr.value.as_ref().rsplit('/').next() == Some(kind))
+                        }
                         _ => {}
                     }
                 }
-                if !external && let (Some(id), Some(path)) = (id, target) {
-                    let path = if path.starts_with('/') {
-                        path.trim_start_matches('/').into()
-                    } else {
-                        format!("ppt/{path}")
-                    };
-                    if numbered_part(&path, "ppt/slides/slide").is_some() {
-                        targets.insert(id, path);
+                if !external
+                    && relation_type != Some(false)
+                    && let (Some(id), Some(target)) = (id, target)
+                    && let Some(target) = resolve_office_target(directory, &target)
+                    && numbered_part(&target, target_prefix).is_some()
+                {
+                    if links.len() == MAX_ENTRIES || links.insert(id, target).is_some() {
+                        return Err("文档关系数量或标识无效".into());
                     }
                 }
             }
-            Event::Eof => break,
+            Event::DocType(_) => return Err("文档包含不支持的 XML 文档类型声明".into()),
+            Event::Eof => return Ok(links),
             _ => {}
         }
     }
+}
+
+fn resolve_office_target(directory: &str, target: &str) -> Option<String> {
+    let mut components = Vec::new();
+    if !target.starts_with('/') {
+        components.extend(directory.split('/'));
+    }
+    for item in target.trim_start_matches('/').split('/') {
+        match item {
+            "" | "." => {}
+            ".." => {
+                components.pop()?;
+            }
+            item if item.contains([':', '\\', '\0']) => return None,
+            item => components.push(item),
+        }
+    }
+    Some(components.join("/"))
+}
+
+fn speaker_notes(zip: &mut Zip<'_>, part: &str) -> Result<String, String> {
+    let links = office_links(zip, part, "ppt/notesSlides/notesSlide", "notesSlide")?;
+    if links.len() > 1 {
+        return Err("一个幻灯片包含多份备注".into());
+    }
+    let Some(path) = links.into_values().next() else {
+        return Ok(String::new());
+    };
+    let item = zip.by_name(&path).map_err(display)?;
+    extract_xml(&read_expanded(item)?, OfficeContent::Notes)
+}
+
+fn slide_order(zip: &mut Zip<'_>) -> Result<Vec<String>, String> {
+    let presentation = read_expanded(zip.by_name("ppt/presentation.xml").map_err(display)?)?;
+    let targets = office_links(zip, "ppt/presentation.xml", "ppt/slides/slide", "slide")?;
     let mut reader = Reader::from_reader(presentation.as_slice());
     let mut slides = Vec::new();
     loop {
@@ -342,12 +418,44 @@ fn numbered_part(name: &str, prefix: &str) -> Option<usize> {
         .ok()
 }
 
-fn extract_xml(bytes: &[u8], slides: bool) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfficeContent {
+    Word,
+    Slide,
+    Notes,
+}
+
+fn extract_xml(bytes: &[u8], kind: OfficeContent) -> Result<String, String> {
     let mut reader = Reader::from_reader(bytes);
     let mut output = String::new();
     let mut text = false;
+    let mut shape_start = None;
+    let mut skip_shape = false;
     loop {
         match reader.read_event().map_err(display)? {
+            Event::Start(tag)
+                if kind == OfficeContent::Notes && tag.local_name().as_ref() == "sp" =>
+            {
+                shape_start = Some(output.len());
+                skip_shape = false;
+            }
+            Event::Start(tag) | Event::Empty(tag)
+                if shape_start.is_some() && tag.local_name().as_ref() == "ph" =>
+            {
+                for attr in tag.attributes() {
+                    let attr = attr.map_err(display)?;
+                    if attr.key.as_ref() == "type" {
+                        skip_shape = matches!(attr.value.as_ref(), "sldNum" | "dt" | "hdr" | "ftr");
+                    }
+                }
+            }
+            Event::End(tag) if tag.local_name().as_ref() == "sp" => {
+                if let Some(start) = shape_start.take()
+                    && skip_shape
+                {
+                    output.truncate(start);
+                }
+            }
             Event::Start(tag) if tag.local_name().as_ref() == "t" => text = true,
             Event::End(tag) if tag.local_name().as_ref() == "t" => text = false,
             Event::Text(value) if text => {
@@ -368,7 +476,11 @@ fn extract_xml(bytes: &[u8], slides: bool) -> Result<String, String> {
                 }
             }
             Event::End(tag) if tag.local_name().as_ref() == "p" => output.push('\n'),
-            Event::Empty(tag) if !slides && tag.local_name().as_ref() == "tab" => output.push('\t'),
+            Event::Empty(tag)
+                if kind == OfficeContent::Word && tag.local_name().as_ref() == "tab" =>
+            {
+                output.push('\t')
+            }
             Event::Empty(tag) if tag.local_name().as_ref() == "br" => output.push('\n'),
             Event::DocType(_) => return Err("文档包含不支持的 XML 文档类型声明".into()),
             Event::Eof => return Ok(output),
@@ -542,7 +654,7 @@ fn member_index(members: Vec<Member>, query: &Query) -> Result<Value, String> {
 
 fn document_supported(name: &str) -> bool {
     let ext = extension(name);
-    TEXT.contains(&ext.as_str()) || matches!(ext.as_str(), "pdf" | "docx" | "pptx" | "xls" | "xlsx")
+    TEXT.contains(&ext.as_str()) || DOCUMENTS.contains(&ext.as_str())
 }
 
 fn read_expanded(input: impl Read) -> Result<Vec<u8>, String> {
@@ -685,10 +797,18 @@ mod tests {
             ),
             ("ppt/slides/slide1.xml", "<a:p><a:t>第二页</a:t></a:p>"),
             ("ppt/slides/slide2.xml", "<a:p><a:t>第一页</a:t></a:p>"),
+            (
+                "ppt/slides/_rels/slide2.xml.rels",
+                r#"<Relationships><Relationship Id="r3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/notesSlides/notesSlide1.xml",
+                r#"<p:notes><p:sp><p:ph type="sldNum"/><a:p><a:t>2</a:t></a:p></p:sp><p:sp><p:ph type="body"/><a:p><a:t>讲话备注</a:t></a:p></p:sp></p:notes>"#,
+            ),
         ]);
         assert_eq!(
             parse("file.pptx", &slides, &read()).unwrap()["text"],
-            "第一页\n"
+            "第一页\n\nSpeaker notes\n讲话备注\n"
         );
         let broken = pack(&[(
             "word/document.xml",
@@ -759,6 +879,70 @@ mod tests {
             parse("archive.tgz", &gzip, &query).unwrap()["text"],
             "归档正文"
         );
+    }
+
+    #[test]
+    fn reads_legacy_word_and_powerpoint_fixtures() {
+        let word = include_bytes!("../../../../scripts/fixtures/document-attachments/sample.doc");
+        let index = parse("file.doc", word, &Query::default()).unwrap();
+        assert_eq!(index["sections"][0]["label"], "Document");
+        let text = parse("file.doc", word, &read()).unwrap();
+        assert!(
+            text["text"]
+                .as_str()
+                .unwrap()
+                .contains("This is a simple file created with Word 97-SR2.")
+        );
+        let encrypted =
+            include_bytes!("../../../../scripts/fixtures/document-attachments/encrypted.doc");
+        assert!(
+            parse("secret.doc", encrypted, &read())
+                .unwrap_err()
+                .contains("加密")
+        );
+
+        let slides = include_bytes!("../../../../scripts/fixtures/document-attachments/sample.ppt");
+        let index = parse("file.ppt", slides, &Query::default()).unwrap();
+        assert_eq!(index["sections"][0]["label"], "Slide 1");
+        let page = parse("file.ppt", slides, &read()).unwrap();
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains("This is a test title"), "{text}");
+        assert!(text.contains("This is a test subtitle"), "{text}");
+        assert!(text.contains("These are the notes for page 1"), "{text}");
+    }
+
+    #[test]
+    fn lists_and_reads_rar_and_7z_members() {
+        let rar = include_bytes!("../../../../scripts/fixtures/document-attachments/sample.rar");
+        let index = parse("file.rar", rar, &Query::default()).unwrap();
+        assert_eq!(index["total"], 4);
+        let query = Query {
+            member: Some("README.md".into()),
+            ..read()
+        };
+        let text = parse("file.rar", rar, &query).unwrap();
+        assert_eq!(text["total"], 28);
+
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        for (name, content) in [
+            ("文档/说明.txt", "压缩包正文"),
+            ("../outside.txt", "should not be listed"),
+        ] {
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(content.as_bytes()))
+                .unwrap();
+        }
+        let seven_zip = writer.finish().unwrap().into_inner();
+        let index = parse("file.7z", &seven_zip, &Query::default()).unwrap();
+        assert_eq!(index["total"], 1);
+        assert_eq!(index["members"][0]["name"], "文档/说明.txt");
+        let query = Query {
+            member: Some("文档/说明.txt".into()),
+            ..read()
+        };
+        let text = parse("file.7z", &seven_zip, &query).unwrap();
+        assert_eq!(text["text"], "压缩包正文");
     }
 
     #[test]
