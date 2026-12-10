@@ -17,10 +17,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const SCRIPT_BYTES: usize = 1024 * 1024;
-const VALUE_BYTES: usize = 1024 * 1024;
+pub(crate) const VALUE_BYTES: usize = 1024 * 1024;
 const STORE_BYTES: usize = 8 * VALUE_BYTES;
 const STORE_KEYS: usize = 256;
-const OUTPUT_BYTES: usize = 32 * 1024;
+const OUTPUT_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_CALLS: usize = 200;
 const MAX_CELLS: usize = 8;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -101,7 +101,7 @@ impl Catalog {
             .collect::<Vec<_>>()
             .join(", ");
         let description = format!(
-            "Run JavaScript with top-level await and return. Call await tools.NAME({{...}}); inspect complete input schemas using tools.tool_describe({{name:'NAME'}}) or tools.tool_search({{query:'...'}}). Results are parsed JSON or text. Each call uses the session's usual approval policy. Helpers: text(value), store(key,value), load(key), notify(value), yield_control(), exit(), setTimeout(), clearTimeout(), ALL_TOOLS. On a running cell use wait with its cell_id. Tools include {names}."
+            "Run JavaScript with top-level await and return. Call await tools.NAME({{...}}); inspect complete input schemas using tools.tool_describe({{name:'NAME'}}) or tools.tool_search({{query:'...'}}). Results are parsed JSON or text. Each call uses the session's usual approval policy. Helpers: text(value), store(key,value), load(key), notify(value), yield_control(), exit(), setTimeout(), clearTimeout(), ALL_TOOLS. On a running cell use wait with its cell_id. Use read_tool_output for retained output references; do not repeat actions to recreate output. Tools include {names}."
         );
         vec![
             json!({"name":"exec","description":description,"parameters":{"type":"object","properties":{
@@ -112,6 +112,7 @@ impl Catalog {
                 "type":"object","properties":{"cell_id":{"type":"string"},"yield_time_ms":{"type":"integer","minimum":0,"maximum":60000},
                 "max_output_tokens":{"type":"integer","minimum":1,"maximum":6144},"terminate":{"type":"boolean"}},"required":["cell_id"],"additionalProperties":false
             }}),
+            crate::tool_output::definition(),
         ]
     }
 
@@ -313,13 +314,30 @@ fn limit_text(text: &str, limit: usize) -> &str {
     &text[..text.floor_char_boundary(text.len().min(limit))]
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum Request {
-    Invoke { name: String, arguments: String },
-    Output { text: String, request_yield: bool },
-    Store { key: String, value: String },
-    Load { key: String },
+    Invoke {
+        name: String,
+        arguments: String,
+    },
+    Output {
+        text: String,
+        request_yield: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
+    },
+    Store {
+        key: String,
+        value: String,
+    },
+    Load {
+        key: String,
+    },
 }
 
 struct Host {
@@ -328,8 +346,6 @@ struct Host {
     events: mpsc::Sender<Event>,
     calls: usize,
     messages: usize,
-    output: usize,
-    truncated: bool,
 }
 
 impl Host {
@@ -340,8 +356,6 @@ impl Host {
             events,
             calls: 0,
             messages: 0,
-            output: 0,
-            truncated: false,
         }
     }
 
@@ -370,17 +384,15 @@ impl Host {
             Request::Output {
                 text,
                 request_yield,
+                truncated,
             } => {
-                let prefix = limit_text(&text, OUTPUT_BYTES.saturating_sub(self.output));
-                let shortened = prefix.len() < text.len();
-                let notice = shortened && !self.truncated;
-                self.truncated |= shortened;
-                if !prefix.is_empty() || notice {
-                    self.output += prefix.len();
+                let prefix = limit_text(&text, OUTPUT_CHUNK_BYTES);
+                let truncated = truncated || prefix.len() < text.len();
+                if !prefix.is_empty() || truncated {
                     self.events
                         .send(Event::Output {
                             text: prefix.to_owned(),
-                            truncated: notice,
+                            truncated,
                         })
                         .await
                         .map_err(|_| "Code Mode 已停止")?;
@@ -436,6 +448,28 @@ impl Host {
     }
 }
 
+fn send_output(
+    bridge: &impl Fn(Request) -> Result<String, String>,
+    text: &str,
+    request_yield: bool,
+) -> Result<(), String> {
+    let retained = limit_text(text, crate::tool_output::RETAINED_BYTES);
+    let mut remaining = retained;
+    loop {
+        let chunk = limit_text(remaining, OUTPUT_CHUNK_BYTES);
+        remaining = &remaining[chunk.len()..];
+        let last = remaining.is_empty();
+        bridge(Request::Output {
+            text: chunk.to_owned(),
+            request_yield: last && request_yield,
+            truncated: last && retained.len() < text.len(),
+        })?;
+        if last {
+            return Ok(());
+        }
+    }
+}
+
 fn execute(
     source: &str,
     summary: Value,
@@ -477,12 +511,9 @@ fn execute(
         .map_err(display)?;
         let output_bridge = Rc::clone(&bridge);
         let output = Function::new(ctx.clone(), move |text: String, request_yield: bool| {
-            output_bridge(Request::Output {
-                text: limit_text(&text, OUTPUT_BYTES + 4).to_owned(),
-                request_yield,
-            })
-            .err()
-            .unwrap_or_default()
+            send_output(&*output_bridge, &text, request_yield)
+                .err()
+                .unwrap_or_default()
         })
         .map_err(display)?;
         let store_bridge = Rc::clone(&bridge);
@@ -547,10 +578,7 @@ fn execute(
                     Err(error) => return Err(error.to_string()),
                 };
                 if let Some(value) = render(&ctx, value)? {
-                    bridge(Request::Output {
-                        text: limit_text(&value, OUTPUT_BYTES + 4).to_owned(),
-                        request_yield: false,
-                    })?;
+                    send_output(&*bridge, &value, false)?;
                 }
                 return Ok(());
             }

@@ -38,7 +38,6 @@ const MAX_CONFIG_BYTES: usize = 512 * 1024;
 const MAX_SERVERS: usize = 64;
 const MAX_TOOLS_PER_SERVER: usize = 128;
 const MAX_TOOL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_OUTPUT: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -820,6 +819,12 @@ impl Connection {
     }
 }
 
+pub(crate) struct MountedOutput {
+    pub(crate) text: String,
+    pub(crate) complete: bool,
+    pub(crate) failed: bool,
+}
+
 impl MountedTool {
     pub(crate) fn usage_source(&self) -> String {
         format!("mcp:{}", self.redact(&self.label))
@@ -858,7 +863,7 @@ impl MountedTool {
     pub(crate) async fn call(
         &self,
         arguments: serde_json::Map<String, Value>,
-    ) -> Result<String, String> {
+    ) -> Result<MountedOutput, String> {
         self.check_available()?;
         let result = timeout(
             CALL_TIMEOUT,
@@ -904,11 +909,15 @@ impl MountedTool {
             blocks.join("\n")
         };
         text = self.redact(&text);
-        if text.len() > MAX_OUTPUT {
-            text.truncate(text.floor_char_boundary(MAX_OUTPUT));
-            text.push_str("\n[MCP 输出超过大小限制，已截断]");
+        let complete = text.len() <= crate::tool_output::RETAINED_BYTES;
+        if !complete {
+            text.truncate(text.floor_char_boundary(crate::tool_output::RETAINED_BYTES));
         }
-        if failed { Err(text) } else { Ok(text) }
+        Ok(MountedOutput {
+            text,
+            complete,
+            failed,
+        })
     }
 }
 

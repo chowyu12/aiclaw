@@ -32,7 +32,7 @@ use crate::{
     question::{Question, Questions},
     schedule,
     session_store::{has_column, open_existing_for_write},
-    skills, usage, vision,
+    skills, tool_output, usage, vision,
 };
 
 const WORK_SCHEMA: &str = "
@@ -969,6 +969,7 @@ fn tool_definitions(
     policy: Policy,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
+    definitions.push(tool_output::definition());
     if tools.mailbox.is_some() {
         definitions.extend(mail::definitions(
             tools.workspace().is_ok(),
@@ -1200,21 +1201,16 @@ impl Turn {
                 .into_iter()
                 .chain(mounted.definitions())
                 .collect::<Vec<_>>();
+            let (definitions, folded, catalog) = if code_enabled {
+                let catalog = code_mode::Catalog::new(definitions);
+                (catalog.definitions(), catalog.names(), Some(catalog))
+            } else {
+                (definitions, Vec::new(), None)
+            };
             let names = definitions
                 .iter()
-                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .filter_map(|tool| tool["name"].as_str())
                 .collect::<Vec<_>>();
-            let (definitions, names, folded, catalog) = if code_enabled && !definitions.is_empty() {
-                let catalog = code_mode::Catalog::new(definitions);
-                (
-                    catalog.definitions(),
-                    vec!["exec".into(), "wait".into()],
-                    catalog.names(),
-                    Some(catalog),
-                )
-            } else {
-                (definitions, names, Vec::new(), None)
-            };
             emit(
                 "session/toolsUpdated",
                 json!({"tools":names,"mcpStatus":mounted.status,"foldedTools":folded}),
@@ -1740,10 +1736,27 @@ async fn run_tool(
     let mut outcome = None;
     let mut artifact = None;
     let mut preview = None;
+    let mut complete_output = true;
     let mut children = Vec::new();
     let mut child_usage = Vec::new();
     let result = if *interrupted {
         Err("已中断".into())
+    } else if call.name == "read_tool_output" {
+        let data_home = context.data_home.to_owned();
+        let session = context.session_id.to_owned();
+        let arguments = call.arguments.clone();
+        let mut job = tokio::task::spawn_blocking(move || {
+            tool_output::read(&data_home, &session, &arguments)
+        });
+        tokio::select! {
+            biased;
+            _ = &mut *stop => {
+                job.abort();
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            result = &mut job => result.unwrap_or_else(|_| Err("无法读取已保留的输出".into())),
+        }
     } else if !nested && context.code.is_some() {
         if let Some(title) = code_title(call) {
             item["title"] = json!(title);
@@ -1955,7 +1968,14 @@ async fn run_tool(
         }
     } else if let Some(tool) = context.mcp.get(&call.name) {
         match context.call_mcp(tool, &call.arguments, stop).await {
-            Ok(text) => Ok(text),
+            Ok(output) => {
+                complete_output = output.complete;
+                if output.failed {
+                    Err(output.text)
+                } else {
+                    Ok(output.text)
+                }
+            }
             Err(ToolError::Declined) => {
                 outcome = Some("declined");
                 Err("用户拒绝了这次操作".into())
@@ -1996,6 +2016,36 @@ async fn run_tool(
         outcome = Some("canceled");
     }
     let output = result.unwrap_or_else(|error| format!("错误：{error}"));
+    let sources = if failed {
+        Vec::new()
+    } else {
+        crate::history::sources(&call.name, &output, None)
+    };
+    let preview_limit = if nested {
+        code_mode::VALUE_BYTES
+    } else {
+        tool_output::PREVIEW_BYTES
+    };
+    let output = if call.name != "read_tool_output"
+        && (nested || context.code.is_none())
+        && (!complete_output || output.len() > preview_limit)
+    {
+        let bytes = if nested {
+            4096
+        } else {
+            tool_output::PREVIEW_BYTES
+        };
+        tool_output::preview(
+            context.data_home,
+            context.session_id,
+            output,
+            bytes,
+            complete_output,
+        )
+        .await
+    } else {
+        output
+    };
     item["toolResult"] = json!(output);
     item["toolFailed"] = json!(failed);
     if let Some(outcome) = outcome {
@@ -2009,12 +2059,9 @@ async fn run_tool(
         item["artifacts"] = json!([path]);
         record["artifacts"] = item["artifacts"].clone();
     }
-    if !failed {
-        let sources = crate::history::sources(&call.name, &output, None);
-        if !sources.is_empty() {
-            item["sources"] = json!(sources);
-            record["sources"] = item["sources"].clone();
-        }
+    if !sources.is_empty() {
+        item["sources"] = json!(sources);
+        record["sources"] = item["sources"].clone();
     }
     emit("item/completed", json!({"item":item}));
     if !children.is_empty() {
@@ -2123,7 +2170,7 @@ async fn run_code(
     let deadline = tokio::time::Instant::now() + limits.wait;
     let mut output = String::new();
     let mut truncated = false;
-    loop {
+    let result = loop {
         let event = tokio::select! {
             biased;
             _ = &mut *stop => {
@@ -2138,32 +2185,20 @@ async fn run_code(
                 text,
                 truncated: worker_truncated,
             }) => {
-                let keep = text
-                    .floor_char_boundary(text.len().min(limits.bytes.saturating_sub(output.len())));
-                output.push_str(&text[..keep]);
-                truncated |= worker_truncated || keep < text.len();
+                if !truncated {
+                    let keep = text.floor_char_boundary(
+                        text.len()
+                            .min(tool_output::RETAINED_BYTES.saturating_sub(output.len())),
+                    );
+                    output.push_str(&text[..keep]);
+                    truncated = worker_truncated || keep < text.len();
+                }
             }
             Some(code_mode::Event::Yield) => {
                 code.cells.lock().unwrap().insert(id.clone(), cell);
-                if truncated {
-                    output.push_str("\n输出已截断。");
-                }
-                let _ = std::fmt::Write::write_fmt(
-                    &mut output,
-                    format_args!("\nScript running with cell ID {id}. Use wait to continue."),
-                );
-                return Ok(output.trim().to_owned());
+                break None;
             }
-            Some(code_mode::Event::Finished(result)) => {
-                if truncated {
-                    output.push_str("\n输出已截断。");
-                }
-                return match result {
-                    Ok(()) => Ok(output.trim().to_owned()),
-                    Err(error) if output.trim().is_empty() => Err(error),
-                    Err(error) => Err(format!("{}\n{error}", output.trim_end())),
-                };
-            }
+            Some(code_mode::Event::Finished(result)) => break Some(result),
             Some(code_mode::Event::Invoke {
                 name,
                 arguments,
@@ -2210,8 +2245,30 @@ async fn run_code(
                 };
                 let _ = reply.send(outcome);
             }
-            None => return Err("Code Mode 执行进程意外终止".into()),
+            None => break Some(Err("Code Mode 执行进程意外终止".into())),
         }
+    };
+    let mut output = tokio::select! {
+        biased;
+        _ = &mut *stop => {
+            *interrupted = true;
+            return Err("已中断".into());
+        }
+        preview = tool_output::preview(
+            context.data_home, context.session_id, output, limits.bytes, !truncated,
+        ) => preview,
+    };
+    match result {
+        None => {
+            let _ = std::fmt::Write::write_fmt(
+                &mut output,
+                format_args!("\nScript running with cell ID {id}. Use wait to continue."),
+            );
+            Ok(output.trim().to_owned())
+        }
+        Some(Ok(())) => Ok(output.trim().to_owned()),
+        Some(Err(error)) if output.trim().is_empty() => Err(error),
+        Some(Err(error)) => Err(format!("{}\n{error}", output.trim_end())),
     }
 }
 
@@ -2542,7 +2599,7 @@ impl ToolContext<'_> {
         tool: &MountedTool,
         input: &str,
         stop: &mut oneshot::Receiver<()>,
-    ) -> Result<String, ToolError> {
+    ) -> Result<mcp::MountedOutput, ToolError> {
         tool.check_available().map_err(ToolError::Failed)?;
         let arguments = serde_json::from_str(input)
             .map_err(|_| ToolError::Failed("MCP 工具参数应为 JSON 对象".into()))?;

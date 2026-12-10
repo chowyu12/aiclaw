@@ -572,7 +572,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(result.to_ascii_lowercase().contains("azure"));
+        assert!(!result.failed && result.complete);
+        assert!(result.text.to_ascii_lowercase().contains("azure"));
         let disabled = rpc(
             &runtime,
             "mobile/mcp/toggle",

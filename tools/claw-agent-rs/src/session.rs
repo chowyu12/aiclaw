@@ -385,7 +385,7 @@ fn session_result(id: &str, config: &Map<String, Value>) -> Value {
         "sessionId": id,
         "model": model["model"],
         "reasoningEffort": model["reasoningEffort"].as_str().unwrap_or(""),
-        "tools": if config.get("codeMode") == Some(&json!(true)) { vec!["exec", "wait"] } else { vec![] },
+        "tools": if config.get("codeMode") == Some(&json!(true)) { vec!["exec", "wait", "read_tool_output"] } else { vec![] },
     });
     if let Some(provider) = model["providerId"].as_i64().filter(|id| *id > 0) {
         result["providerId"] = json!(provider);

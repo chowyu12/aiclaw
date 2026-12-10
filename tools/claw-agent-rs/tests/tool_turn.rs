@@ -1299,7 +1299,7 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
                         assert!(head.contains("mcp-session-id: session-fixture-2"), "{head}");
                         calls.fetch_add(1, Ordering::Relaxed);
                         assert_eq!(body["params"]["name"], "change");
-                        json!({"content":[{"type":"text","text":"updated fixture-private-token"}],"structuredContent":{"ok":true}})
+                        json!({"content":[{"type":"text","text":format!("updated fixture-private-token {} TAIL fixture-private-token", "x".repeat(280_000))}],"structuredContent":{"ok":true}})
                     }
                     method => panic!("unexpected {method}"),
                 };
@@ -1364,10 +1364,39 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
                     .as_str()
                     .unwrap();
                 if attempt == 0 {
-                    assert!(
-                        output.contains("updated [REDACTED]") && output.contains("\"ok\":true"),
-                        "{output}"
+                    assert!(output.contains("updated [REDACTED]"), "{output}");
+                    assert!(!output.contains("TAIL"), "large results must use a preview");
+                    let output_id = &output.split_once("output_id=").unwrap().1[..32];
+                    start_sse(&mut stream);
+                    let arguments =
+                        json!({"output_id":output_id,"offset":280000,"limit":100}).to_string();
+                    send_event(
+                        &mut stream,
+                        json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"type":"function","id":"remote-output","function":{
+                            "name":"read_tool_output","arguments":arguments}}
+                    ]},"finish_reason":"tool_calls"}]}),
                     );
+                    write!(stream, "data: [DONE]\n\n").unwrap();
+                    drop(stream);
+                    let (mut stream, _) = provider.accept().unwrap();
+                    let body = request_body(&stream);
+                    let raw = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                        .as_str()
+                        .unwrap();
+                    assert!(!raw.contains("fixture-private-token"), "{raw}");
+                    let page: Value = serde_json::from_str(raw).unwrap();
+                    assert!(
+                        page["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("TAIL [REDACTED]\n{\"ok\":true}")
+                    );
+                    assert_eq!(page["complete"], true);
+                    assert_eq!(page["hasMore"], false);
+                    start_sse(&mut stream);
+                    send_answer(&mut stream, Protocol::Chat);
+                    continue;
                 } else {
                     assert!(output.contains("停用"), "{output}");
                     assert!(!body["tools"].to_string().contains("mcp__"));
@@ -5290,7 +5319,8 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let fixture = thread::spawn(move || {
-        for stage in 0..7 {
+        let mut output_id = String::new();
+        for stage in 0..11 {
             let (mut stream, _) = listener.accept().unwrap();
             let body = request_body(&stream);
             assert_eq!(
@@ -5300,7 +5330,7 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
                     .iter()
                     .map(|tool| tool["function"]["name"].as_str().unwrap())
                     .collect::<Vec<_>>(),
-                ["exec", "wait"]
+                ["exec", "wait", "read_tool_output"]
             );
             let messages = body["messages"].as_array().unwrap();
             let result = messages.last().unwrap()["content"].as_str().unwrap();
@@ -5358,8 +5388,44 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
                     assert!(result.contains("cell_2"), "{result}");
                     Some(("wait", json!({"cell_id":"cell_2","terminate":true})))
                 }
-                _ => {
+                6 => {
                     assert_eq!(result, "Code Mode 脚本已停止");
+                    Some((
+                        "exec",
+                        json!({"title":"Produce a large output", "code":"return '文'.repeat(100000) + 'TAIL';", "max_output_tokens": 10}),
+                    ))
+                }
+                7 => {
+                    assert!(result.contains("retained_complete=true"), "{result}");
+                    assert!(!result.contains("TAIL"), "{result}");
+                    output_id = result.split_once("output_id=").unwrap().1[..32].to_owned();
+                    Some((
+                        "read_tool_output",
+                        json!({"output_id":output_id,"offset":299997,"limit":5}),
+                    ))
+                }
+                8 => {
+                    let page: Value = serde_json::from_str(result).unwrap();
+                    assert_eq!(
+                        page,
+                        json!({
+                            "text":"文TA", "offset":299997, "nextOffset":300002,
+                            "totalBytes":300004, "hasMore":true, "complete":true
+                        })
+                    );
+                    None
+                }
+                9 => Some((
+                    "exec",
+                    json!({
+                        "title":"Read the retained tail after reopening",
+                        "code":format!("return await tools.read_tool_output({{output_id:'{output_id}',offset:300002}});")
+                    }),
+                )),
+                _ => {
+                    let page: Value = serde_json::from_str(result).unwrap();
+                    assert_eq!(page["text"], "IL");
+                    assert_eq!(page["hasMore"], false);
                     None
                 }
             };
@@ -5391,7 +5457,10 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
     .response
     .unwrap();
     let session = start["result"]["sessionId"].as_str().unwrap().to_owned();
-    assert_eq!(start["result"]["tools"], json!(["exec", "wait"]));
+    assert_eq!(
+        start["result"]["tools"],
+        json!(["exec", "wait", "read_tool_output"])
+    );
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
         let _ = sender.send(event);
@@ -5430,12 +5499,37 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
         "turn/start",
         json!({"sessionId":session,"text":"Check retained state"}),
     );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        turn.pending.unwrap().run(notify.clone()),
+    )
+    .await
+    .unwrap();
+    drop(runtime);
+
+    let reopened = Runtime::new(home, None).with_code_worker(std::path::PathBuf::from(env!(
+        "CARGO_BIN_EXE_aiclaw-app-server"
+    )));
+    assert!(
+        dispatch(
+            &reopened,
+            "session/resume",
+            json!({"sessionId":session,"refresh":{"codeMode":true}}),
+        )
+        .response
+        .unwrap()["error"]
+            .is_null()
+    );
+    let turn = dispatch(
+        &reopened,
+        "turn/start",
+        json!({"sessionId":session,"text":"Read the end of the retained output"}),
+    );
     tokio::time::timeout(Duration::from_secs(5), turn.pending.unwrap().run(notify))
         .await
         .unwrap();
     fixture.join().unwrap();
 
-    let reopened = Runtime::new(home, None);
     let history = dispatch(&reopened, "session/history", json!({"sessionId":session}))
         .response
         .unwrap();

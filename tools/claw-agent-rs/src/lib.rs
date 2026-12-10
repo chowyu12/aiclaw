@@ -32,6 +32,7 @@ mod session_search;
 pub mod session_store;
 mod skills;
 mod timeline;
+mod tool_output;
 pub mod turn;
 mod usage;
 mod vision;
