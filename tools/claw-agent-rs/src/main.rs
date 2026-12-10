@@ -4,17 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use aiclaw_app_server::session_store;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use aiclaw_app_server::app_server::handle_frame;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Deserialize)]
-struct Request {
-    id: Option<Value>,
-    method: String,
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -57,20 +49,7 @@ fn serve(reader: impl BufRead, mut writer: impl Write, data_home: &Path) -> io::
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let (response, shutdown) = match serde_json::from_slice::<Value>(&line) {
-            Ok(frame) => match serde_json::from_value::<Request>(frame) {
-                Ok(Request {
-                    id: Some(id),
-                    method,
-                }) if id.is_string() || id.is_i64() => {
-                    let (response, shutdown) = dispatch(id, &method, data_home);
-                    (Some(response), shutdown)
-                }
-                Ok(Request { id: None, .. }) => (None, false),
-                _ => (Some(error(Value::Null, -32600, "invalid request")), false),
-            },
-            Err(_) => (Some(error(Value::Null, -32700, "invalid JSON")), false),
-        };
+        let (response, shutdown) = handle_frame(&line, data_home);
         if let Some(response) = response {
             serde_json::to_writer(&mut writer, &response)?;
             writer.write_all(b"\n")?;
@@ -80,28 +59,4 @@ fn serve(reader: impl BufRead, mut writer: impl Write, data_home: &Path) -> io::
             return Ok(());
         }
     }
-}
-
-fn dispatch(id: Value, method: &str, data_home: &Path) -> (Value, bool) {
-    let result = match method {
-        "initialize" => {
-            json!({"version": env!("CARGO_PKG_VERSION"), "dataHome": data_home, "tools": []})
-        }
-        "session/list" | "session/listArchived" => {
-            match session_store::list_sessions(data_home, method == "session/listArchived") {
-                Ok(sessions) => json!({"sessions": sessions}),
-                Err(err) => return (error(id, -32603, &err.to_string()), false),
-            }
-        }
-        "shutdown" => json!({}),
-        _ => return (error(id, -32601, "method not found"), false),
-    };
-    (
-        json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        method == "shutdown",
-    )
-}
-
-fn error(id: Value, code: i32, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }

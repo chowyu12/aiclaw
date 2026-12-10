@@ -1,7 +1,11 @@
-use std::{path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 use chrono::{DateTime, Local, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -48,11 +52,7 @@ pub fn list_sessions(data_home: &Path, archived: bool) -> rusqlite::Result<Vec<S
         Err(error) => return Err(error),
     };
     connection.busy_timeout(Duration::from_secs(5))?;
-    let has_archive_column: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'archived_at')",
-        [],
-        |row| row.get(0),
-    )?;
+    let has_archive_column = has_column(&connection, "archived_at")?;
     let columns = "id, title, created_at, updated_at, workdir, model, turn_count,
                    COALESCE(json_extract(config, '$.parentId'), '')";
     let query = match (has_archive_column, archived) {
@@ -84,4 +84,118 @@ pub fn list_sessions(data_home: &Path, archived: bool) -> rusqlite::Result<Vec<S
             })
         })?
         .collect()
+}
+
+fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?)",
+        [column],
+        |row| row.get(0),
+    )
+}
+
+fn open_existing_for_write(data_home: &Path) -> rusqlite::Result<Option<Connection>> {
+    let database = data_home.join("sessions.db");
+    match Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        Ok(connection) => {
+            connection.busy_timeout(Duration::from_secs(5))?;
+            Ok(Some(connection))
+        }
+        Err(_) if std::fs::exists(&database).is_ok_and(|exists| !exists) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn normalize_title(title: &str) -> Result<&str, &'static str> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("会话名称不能为空");
+    }
+    if title.chars().count() > 200 {
+        return Err("会话名称最多 200 个字符");
+    }
+    if title.chars().any(char::is_control) {
+        return Err("会话名称不能包含换行或控制字符");
+    }
+    Ok(title)
+}
+
+pub fn rename(data_home: &Path, session_id: &str, title: &str) -> rusqlite::Result<bool> {
+    let Some(mut connection) = open_existing_for_write(data_home)? else {
+        return Ok(false);
+    };
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_column(&transaction, "manual_title")? {
+        transaction.execute(
+            "ALTER TABLE sessions ADD COLUMN manual_title TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    let changed = transaction.execute(
+        "UPDATE sessions SET title = ?1, manual_title = ?1 WHERE id = ?2",
+        params![title, session_id],
+    )?;
+    if changed > 0 {
+        transaction.commit()?;
+    }
+    Ok(changed > 0)
+}
+
+pub fn archive(data_home: &Path, root_id: &str, archived: bool) -> rusqlite::Result<Vec<String>> {
+    let Some(mut connection) = open_existing_for_write(data_home)? else {
+        return Ok(vec![root_id.to_owned()]);
+    };
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_column(&transaction, "archived_at")? {
+        transaction.execute(
+            "ALTER TABLE sessions ADD COLUMN archived_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let order = session_tree(&transaction, root_id)?;
+    let archived_at = if archived {
+        Utc::now().timestamp_millis()
+    } else {
+        0
+    };
+    {
+        let mut update = transaction.prepare("UPDATE sessions SET archived_at = ? WHERE id = ?")?;
+        for id in &order {
+            update.execute(params![archived_at, id])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(order)
+}
+
+fn session_tree(connection: &Connection, root_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut query = connection.prepare(
+        "SELECT id, json_extract(config, '$.parentId') FROM sessions ORDER BY updated_at DESC",
+    )?;
+    let mut children = HashMap::<String, Vec<String>>::new();
+    for row in query.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })? {
+        let (id, parent) = row?;
+        if let Some(parent) = parent.filter(|value| !value.is_empty()) {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+
+    // The existing API returns descendants before parents in depth-first order.
+    let mut pending = vec![(root_id.to_owned(), false)];
+    let mut seen = HashSet::new();
+    let mut order = Vec::new();
+    while let Some((id, visited_children)) = pending.pop() {
+        if visited_children {
+            order.push(id);
+        } else if seen.insert(id.clone()) {
+            let descendants = children.remove(&id);
+            pending.push((id, true));
+            if let Some(descendants) = descendants {
+                pending.extend(descendants.into_iter().rev().map(|child| (child, false)));
+            }
+        }
+    }
+    Ok(order)
 }

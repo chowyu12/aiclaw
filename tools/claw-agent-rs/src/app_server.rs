@@ -1,0 +1,105 @@
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::session_store;
+
+#[derive(Deserialize)]
+struct Request {
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameParams {
+    session_id: String,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveParams {
+    session_id: String,
+    archived: Option<bool>,
+}
+
+/// Dispatch one JSON-RPC frame for the stdio or in-process host.
+pub fn handle_frame(line: &[u8], data_home: &Path) -> (Option<Value>, bool) {
+    match serde_json::from_slice::<Value>(line) {
+        Ok(frame) => match serde_json::from_value::<Request>(frame) {
+            Ok(Request {
+                id: Some(id),
+                method,
+                params,
+            }) if id.is_string() || id.is_i64() => {
+                let (response, shutdown) = dispatch(id, &method, params, data_home);
+                (Some(response), shutdown)
+            }
+            Ok(Request { id: None, .. }) => (None, false),
+            _ => (Some(error(Value::Null, -32600, "invalid request")), false),
+        },
+        Err(_) => (Some(error(Value::Null, -32700, "invalid JSON")), false),
+    }
+}
+
+fn dispatch(id: Value, method: &str, params: Value, data_home: &Path) -> (Value, bool) {
+    let result = match method {
+        "initialize" => {
+            json!({"version": env!("CARGO_PKG_VERSION"), "dataHome": data_home, "tools": []})
+        }
+        "session/list" | "session/listArchived" => {
+            match session_store::list_sessions(data_home, method == "session/listArchived") {
+                Ok(sessions) => json!({"sessions": sessions}),
+                Err(err) => return (error(id, -32603, &err.to_string()), false),
+            }
+        }
+        "session/rename" => {
+            let Ok(params) = serde_json::from_value::<RenameParams>(params) else {
+                return (error(id, -32602, "invalid params"), false);
+            };
+            if params.session_id.is_empty() {
+                return (error(id, -32602, "invalid params"), false);
+            }
+            let title = match session_store::normalize_title(params.title.as_deref().unwrap_or(""))
+            {
+                Ok(title) => title,
+                Err(message) => return (error(id, -32602, message), false),
+            };
+            match session_store::rename(data_home, &params.session_id, title) {
+                Ok(true) => json!({"sessionId": params.session_id, "title": title}),
+                Ok(false) => return (error(id, -32602, "会话不存在"), false),
+                Err(err) => return (error(id, -32603, &err.to_string()), false),
+            }
+        }
+        "session/archive" => {
+            let Ok(params) = serde_json::from_value::<ArchiveParams>(params) else {
+                return (error(id, -32602, "invalid params"), false);
+            };
+            if params.session_id.is_empty() {
+                return (error(id, -32602, "invalid params"), false);
+            }
+            match session_store::archive(
+                data_home,
+                &params.session_id,
+                params.archived.unwrap_or(false),
+            ) {
+                Ok(sessions) => json!({"sessions": sessions}),
+                Err(err) => return (error(id, -32603, &err.to_string()), false),
+            }
+        }
+        "shutdown" => json!({}),
+        _ => return (error(id, -32601, "method not found"), false),
+    };
+    (
+        json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        method == "shutdown",
+    )
+}
+
+fn error(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}

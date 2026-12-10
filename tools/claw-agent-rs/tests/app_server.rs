@@ -110,3 +110,96 @@ fn line_protocol_reports_errors_and_stops_at_shutdown() {
     assert_eq!(responses[3]["error"]["code"], -32601);
     assert_eq!(responses[4]["result"], json!({}));
 }
+
+#[test]
+fn session_mutations_preserve_legacy_data_and_commit_archive_as_one_operation() {
+    let data_home = tempfile::tempdir().unwrap();
+    let db = Connection::open(data_home.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER,
+          workdir TEXT, model TEXT, turn_count INTEGER, config TEXT, messages TEXT
+        );
+        INSERT INTO sessions VALUES
+          ('root', 'Original', 100, 500, '/project', 'model', 1, '{}', '[1]'),
+          ('a', 'Child A', 200, 300, '/project', 'model', 2, '{"parentId":"root"}', '[]'),
+          ('b', 'Child B', 300, 450, '/project', 'model', 1, '{"parentId":"root"}', '[]'),
+          ('c', 'Grandchild', 400, 600, '/project', 'model', 0, '{"parentId":"b"}', '[]'),
+          ('other', 'Another session', 200, 400, '/other', 'model', 0, '{}', '[]');"#,
+    )
+    .unwrap();
+    let run = |method, params| {
+        let request = json!({"id": 1, "method": method, "params": params});
+        exchange(data_home.path(), &format!("{request}\n")).remove(0)
+    };
+
+    assert_eq!(
+        run(
+            "session/rename",
+            json!({"sessionId":"root","title":" \n 新名称  "})
+        )["result"],
+        json!({"sessionId": "root", "title": "新名称"})
+    );
+    assert_eq!(
+        run(
+            "session/rename",
+            json!({"sessionId":"root","title":"two\nlines"})
+        )["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        run(
+            "session/rename",
+            json!({"sessionId":"unknown","title":"Missing"})
+        )["error"]["code"],
+        -32602
+    );
+
+    let stored = db
+        .query_row(
+            "SELECT title, manual_title, updated_at, messages FROM sessions WHERE id = 'root'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        ("新名称".into(), "新名称".into(), 500, "[1]".into())
+    );
+
+    let archive = json!({"sessionId":"root","archived":true});
+    let order = json!(["c", "b", "a", "root"]);
+    assert_eq!(
+        run("session/archive", archive.clone())["result"]["sessions"],
+        order
+    );
+    let remaining = run("session/list", json!({}));
+    let remaining = remaining["result"]["sessions"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], "other");
+    assert_eq!(
+        run(
+            "session/archive",
+            json!({"sessionId":"root","archived":false})
+        )["result"]["sessions"],
+        order
+    );
+
+    db.execute_batch(
+        "CREATE TRIGGER reject_archive BEFORE UPDATE OF archived_at ON sessions
+         WHEN NEW.id = 'b' BEGIN SELECT RAISE(ABORT, 'fixture conflict'); END;",
+    )
+    .unwrap();
+    assert_eq!(run("session/archive", archive)["error"]["code"], -32603);
+    assert_eq!(
+        run("session/listArchived", json!({}))["result"]["sessions"],
+        json!([])
+    );
+}
