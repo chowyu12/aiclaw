@@ -318,3 +318,100 @@ fn session_history_uses_transcript_and_restores_nested_evidence() {
         "compacted checkpoint"
     );
 }
+
+#[test]
+fn session_start_and_resume_preserve_workspace_and_persist_refresh() {
+    let data_home = tempfile::tempdir().unwrap();
+    let workspace = data_home.path().join("project");
+    let run = |method, params| {
+        let request = json!({"id": 1, "method": method, "params": params});
+        exchange(data_home.path(), &format!("{request}\n")).remove(0)
+    };
+    let started = run(
+        "session/start",
+        json!({
+            "title": "  New session ",
+            "workdir": workspace,
+            "model": {"providerId": 7, "model":"original", "reasoningEffort":"high", "apiKey":"discard-me"},
+            "mcpServers":{"old":{}},
+            "skillDirs":["old-skill"],
+            "enabledBuiltins":["read_file"],
+            "approvalPolicy":"always",
+        }),
+    );
+    let id = started["result"]["sessionId"].as_str().unwrap();
+    assert!(workspace.is_dir());
+    assert_eq!(started["result"]["model"], "original");
+    assert_eq!(started["result"]["providerId"], 7);
+    assert_eq!(started["result"]["reasoningEffort"], "high");
+    assert_eq!(started["result"]["workspace"], json!(workspace));
+    let db = Connection::open(data_home.path().join("sessions.db")).unwrap();
+    let read = || {
+        db.query_row(
+            "SELECT config, messages, updated_at, title FROM sessions WHERE id = ?",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let (original, _, updated_at, title) = read();
+    assert_eq!(title, "New session");
+    assert!(!original.contains("discard-me"));
+    db.execute(
+        "UPDATE sessions SET messages = ? WHERE id = ?",
+        [r#"[{"Role":"user","Content":"old message"}]"#, id],
+    )
+    .unwrap();
+    let bad = run(
+        "session/resume",
+        json!({
+            "sessionId":id, "refresh":{"recoveryModel":{"model":"missing-provider"}}
+        }),
+    );
+    assert_eq!(bad["error"]["code"], -32602);
+    assert_eq!(read().0, original);
+    let first_resume = run("session/resume", json!({"sessionId":id}));
+    assert_eq!(first_resume["result"], started["result"]);
+    let refreshed = run(
+        "session/resume",
+        json!({
+            "sessionId":id, "refresh":{
+                "recoveryModel":{"providerId":8,"model":"replacement"},
+                "mcpServers":{}, "skillDirs":[], "codeMode":true
+            }
+        }),
+    );
+    assert_eq!(refreshed["result"]["model"], "replacement");
+    assert_eq!(refreshed["result"]["providerId"], 8);
+    assert_eq!(refreshed["result"]["workspace"], json!(workspace));
+    let (config, messages, last_update, _) = read();
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["mcpServers"], json!({}));
+    assert_eq!(config["skillDirs"], json!([]));
+    assert_eq!(config["enabledBuiltins"], json!(["read_file"]));
+    assert_eq!(config["codeMode"], true);
+    assert_eq!(config["approvalPolicy"], "always");
+    assert!(messages.contains("old message"));
+    assert_eq!(updated_at, last_update);
+    assert_eq!(
+        run("session/resume", json!({"sessionId":id}))["result"],
+        refreshed["result"]
+    );
+
+    run("session/archive", json!({"sessionId":id,"archived":true}));
+    assert_eq!(
+        run("session/resume", json!({"sessionId":id}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        run("session/history", json!({"sessionId":id}))["result"]["items"][0]["text"],
+        "old message"
+    );
+}

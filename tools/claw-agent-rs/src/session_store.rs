@@ -86,7 +86,7 @@ pub fn list_sessions(data_home: &Path, archived: bool) -> rusqlite::Result<Vec<S
         .collect()
 }
 
-fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?)",
         [column],
@@ -94,7 +94,7 @@ fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
     )
 }
 
-fn open_existing_for_write(data_home: &Path) -> rusqlite::Result<Option<Connection>> {
+pub(crate) fn open_existing_for_write(data_home: &Path) -> rusqlite::Result<Option<Connection>> {
     let database = data_home.join("sessions.db");
     match Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_WRITE) {
         Ok(connection) => {

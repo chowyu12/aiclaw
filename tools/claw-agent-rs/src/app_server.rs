@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session_store;
+use crate::{session, session_store};
 
 #[derive(Deserialize)]
 struct Request {
@@ -50,6 +50,22 @@ fn dispatch(id: Value, method: &str, params: Value, data_home: &Path) -> (Value,
     let result = match method {
         "initialize" => {
             json!({"version": env!("CARGO_PKG_VERSION"), "dataHome": data_home, "tools": []})
+        }
+        "session/start" | "session/resume" => {
+            let outcome = if method == "session/start" {
+                session::start(data_home, params)
+            } else {
+                session::resume(data_home, params)
+            };
+            match outcome {
+                Ok(result) => result,
+                Err(session::SessionError::Invalid(message)) => {
+                    return (error(id, -32602, message), false);
+                }
+                Err(session::SessionError::Internal(message)) => {
+                    return (error(id, -32603, &message), false);
+                }
+            }
         }
         "session/list" | "session/listArchived" => {
             match session_store::list_sessions(data_home, method == "session/listArchived") {
