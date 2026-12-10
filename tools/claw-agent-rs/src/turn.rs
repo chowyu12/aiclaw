@@ -1758,7 +1758,7 @@ async fn run_tool(
         }
     } else if matches!(
         call.name.as_str(),
-        "write_file" | "edit_file" | "write_docx" | "edit_docx"
+        "write_file" | "edit_file" | "write_docx" | "edit_docx" | "write_xlsx"
     ) {
         match context.write(call, stop).await {
             Ok((text, path)) => {
@@ -2607,6 +2607,7 @@ impl ToolContext<'_> {
             "edit_file" => "修改文件",
             "write_docx" => "写入 Word 文档",
             "edit_docx" => "修改 Word 文档",
+            "write_xlsx" => "写入 Excel 工作簿",
             _ => "写入文件",
         };
         let (name, args) = (call.name.clone(), call.arguments.clone());

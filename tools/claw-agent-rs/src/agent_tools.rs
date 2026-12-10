@@ -169,6 +169,8 @@ impl Tools {
                 json!({"path":{"type":"string"},"content":{"type":"string"},"title":{"type":"string"}}), &["path", "content"]));
             tools.push(definition("edit_docx", "Replace exactly one occurrence of plain text in a Word document in the selected workspace. The match can cross formatting runs within one paragraph. The replacement keeps the formatting of the first run. Read the document with read_office before editing. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
+            tools.push(definition("write_xlsx", "Create or update an Excel workbook in the selected workspace. Unlisted sheets are preserved. Replace clears the named sheet; update writes only the provided cells. A string starting with = is a formula. Prefix a literal = with a single quote. Approval follows the session policy.",
+                json!({"path":{"type":"string"},"sheets":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string"},"rows":{"type":"array","items":{"type":"array","items":{"type":["string","number","boolean","null"]}}},"start":{"type":"string"},"mode":{"type":"string","enum":["update","replace"]}},"required":["name","rows"],"additionalProperties":false}},"header_bold":{"type":"boolean"},"auto_width":{"type":"boolean"}}), &["path", "sheets"]));
             tools.push(definition("edit_file", "Replace one exact occurrence of old_text in a UTF-8 workspace file. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
             if self.stt.is_some() {
@@ -273,7 +275,7 @@ impl Tools {
         match name {
             "edit_file" => workspace.prepare_edit(args),
             "write_file" => workspace.prepare_write(args),
-            "write_docx" | "edit_docx" => workspace.prepare_office_write(name, args),
+            "write_docx" | "edit_docx" | "write_xlsx" => workspace.prepare_office_write(name, args),
             _ => Err("未知的文件写入工具".into()),
         }
     }

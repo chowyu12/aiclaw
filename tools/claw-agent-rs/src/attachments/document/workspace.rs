@@ -262,7 +262,7 @@ impl CellRange {
     }
 }
 
-fn column_name(mut column: u32) -> String {
+pub(super) fn column_name(mut column: u32) -> String {
     let mut name = Vec::with_capacity(3);
     loop {
         name.push(char::from(b'A' + (column % 26) as u8));

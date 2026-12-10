@@ -11,6 +11,7 @@ use super::display;
 
 mod word;
 mod word_edit;
+mod workbook;
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -20,6 +21,7 @@ const MAIN: &str = "word/document.xml";
 pub(crate) enum OfficeWrite {
     Word(Word),
     EditWord(EditWord),
+    Workbook(workbook::Workbook),
 }
 
 #[derive(Deserialize)]
@@ -58,6 +60,7 @@ impl OfficeWrite {
                 }
                 Self::EditWord(args)
             }
+            "write_xlsx" => return workbook::Workbook::parse(args).map(Self::Workbook),
             _ => return Err("未知的 Office 写入工具".into()),
         };
         let extension = Path::new(input.path())
@@ -76,6 +79,7 @@ impl OfficeWrite {
         match self {
             Self::Word(args) => &args.path,
             Self::EditWord(args) => &args.path,
+            Self::Workbook(args) => &args.path,
         }
     }
 
@@ -87,13 +91,14 @@ impl OfficeWrite {
                 &args.old_text,
                 &args.new_text,
             ),
+            Self::Workbook(args) => args.render(before),
         }
     }
 }
 
 fn validate_xml_text(text: &str, limit: usize) -> Result<(), String> {
     if text.len() > limit || text.chars().any(|ch| matches!(ch, '\0'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')) {
-        return Err("Word 内容过长或包含不支持的控制字符".into());
+        return Err("Office 内容过长或包含不支持的控制字符".into());
     }
     Ok(())
 }
