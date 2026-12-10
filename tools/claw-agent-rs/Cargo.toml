@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+aes = "0.9.4"
 aho-corasick = "1"
 httparse = "1"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }

@@ -217,6 +217,7 @@ impl Poller {
                                 &mut route,
                                 &message.text,
                                 &update.update_id.to_string(),
+                                Default::default(),
                                 &self.stop,
                                 self.notify.clone(),
                             )

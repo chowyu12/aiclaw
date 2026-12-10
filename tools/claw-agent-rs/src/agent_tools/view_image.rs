@@ -58,7 +58,7 @@ pub(super) fn read(workspace: &Workspace, arguments: &str) -> Result<ViewedImage
     })
 }
 
-fn preview(bytes: &[u8]) -> Result<(Vec<u8>, String), String> {
+pub(crate) fn preview(bytes: &[u8]) -> Result<(Vec<u8>, String), String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "无法识别图片格式")?;

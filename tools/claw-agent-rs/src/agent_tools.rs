@@ -23,7 +23,7 @@ use crate::{
 
 pub(crate) mod files;
 mod search_files;
-mod view_image;
+pub(crate) mod view_image;
 mod write;
 pub(crate) use view_image::ViewedImage;
 pub(crate) use write::WritePlan;

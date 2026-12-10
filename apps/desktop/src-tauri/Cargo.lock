@@ -32,6 +32,7 @@ dependencies = [
 name = "aiclaw-app-server"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aho-corasick",
  "async-imap",
  "base64 0.23.1",

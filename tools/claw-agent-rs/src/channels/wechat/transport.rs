@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{ERROR, RELAY, Store, Values, lookup, relay_url, settings};
+use super::{ERROR, RELAY, Store, Values, lookup, media, relay_url, settings};
 use crate::{
     channels::{
         Route, account, bindings,
@@ -182,6 +182,7 @@ impl Store {
             let endpoint = endpoint.map(str::to_owned);
             async move {
                 store.report_worker(&bot, "starting", 0, "");
+                let cdn = endpoint.clone().unwrap_or_else(|| media::CDN.into());
                 let relay = match endpoint {
                     Some(endpoint) => endpoint,
                     None => match relay_url(&bot.relay) {
@@ -204,6 +205,7 @@ impl Store {
                     notify,
                     stop,
                     relay,
+                    cdn,
                     uin,
                 }
                 .run(&bot)
@@ -221,6 +223,7 @@ struct Poller {
     notify: Notify,
     stop: CancellationToken,
     relay: String,
+    cdn: String,
     uin: String,
 }
 
@@ -266,6 +269,7 @@ struct Message {
     sender: String,
     context: String,
     text: String,
+    media: Vec<media::MediaItem>,
     event: String,
 }
 
@@ -285,11 +289,12 @@ impl Message {
             return None;
         }
         let mut parts = Vec::new();
+        let mut media = Vec::new();
         for item in raw["item_list"].as_array()? {
-            collect_text(&mut parts, item, 0);
+            collect_content(&mut parts, &mut media, item, 0);
         }
         let text: String = parts.join("\n").chars().take(20_000).collect();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && media.is_empty() {
             return None;
         }
         let stable_id = ["message_id", "client_id", "seq"]
@@ -316,6 +321,7 @@ impl Message {
             sender: sender.into(),
             context: context.into(),
             text,
+            media,
             event,
         })
     }
@@ -325,15 +331,28 @@ fn hash(input: &str) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(input.as_bytes()))
 }
 
-fn collect_text(parts: &mut Vec<String>, item: &Value, depth: usize) {
+fn collect_content(
+    parts: &mut Vec<String>,
+    files: &mut Vec<media::MediaItem>,
+    item: &Value,
+    depth: usize,
+) {
     let text = match item["type"].as_u64() {
         Some(1) => item["text_item"]["text"].as_str().unwrap_or_default(),
-        Some(2) => "[收到图片，此连接暂时只能处理文本]",
+        Some(kind @ (2 | 4)) => {
+            if files.len() >= media::MAX_ITEMS {
+                "[超出单条消息的微信附件数量上限]"
+            } else if let Some(file) = media::MediaItem::parse(item, kind) {
+                files.push(file);
+                ""
+            } else {
+                "[微信附件信息不完整]"
+            }
+        }
         Some(3) => item["voice_item"]["text"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
             .unwrap_or("[收到语音，微信未提供转写]"),
-        Some(4) => "[收到文件，此连接暂时只能处理文本]",
         Some(5) => "[收到视频，此连接暂时只能处理文本]",
         _ => "",
     }
@@ -348,7 +367,7 @@ fn collect_text(parts: &mut Vec<String>, item: &Value, depth: usize) {
     if depth < 8
         && let Some(reference) = item["ref_msg"].get("message_item")
     {
-        collect_text(parts, reference, depth + 1);
+        collect_content(parts, files, reference, depth + 1);
     }
 }
 
@@ -419,12 +438,28 @@ impl Poller {
         let Some(mut route) = bot.route(&self.store, &message.sender)? else {
             return Ok(());
         };
+        let mut text = message.text.clone();
+        let media = media::receive(
+            &self.client,
+            &self.cdn,
+            &message.media,
+            &self.stop,
+            &mut text,
+        )
+        .await;
+        // Authorization may have changed during the media download.
+        if self.stop.is_cancelled()
+            || bot.route(&self.store, &message.sender)?.as_ref() != Some(&route)
+        {
+            return Ok(());
+        }
         let reply = {
             let turn = self.runtime.channel_reply(
                 &self.store,
                 &mut route,
-                &message.text,
+                &text,
                 &message.event,
+                media,
                 &self.stop,
                 self.notify.clone(),
             );

@@ -18,13 +18,16 @@ struct Fixture {
     replies: Vec<Value>,
     typing: Vec<Value>,
     model: Vec<Value>,
+    downloads: Vec<String>,
 }
 
 #[tokio::test]
 async fn wechat_registers_then_replies_once_and_honors_revocation() {
     let temp = tempfile::tempdir().unwrap();
     let db_path = temp.path().join("aiclaw.db");
+    let attachment_root = temp.path().join("attachments").join("documents");
     let runtime = Runtime::new(temp.path().join("agent"), Some(db_path.clone()))
+        .with_attachment_root(attachment_root.clone())
         .with_desktop_mail()
         .with_desktop_channels()
         .unwrap();
@@ -84,11 +87,16 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
             "item_list":[{"type":1,"text_item":{"text":text}, "ref_msg":{"message_item":{"type":3,"voice_item":{"text":"quoted voice"}}}}]
         })
     };
+    let mut first = message(10, "register");
+    first["item_list"]
+        .as_array_mut()
+        .unwrap()
+        .push(image_item());
     fixture
         .lock()
         .unwrap()
         .batches
-        .push_back(batch("first", [message(10, "register")]));
+        .push_back(batch("first", [first]));
     let store = Store::new(db_path.clone());
     let worker_store = store.clone();
     let worker_runtime = runtime.clone();
@@ -103,6 +111,7 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
     assert_eq!(bindings()[0]["allowed"], false);
     assert!(fixture.lock().unwrap().model.is_empty());
     assert!(fixture.lock().unwrap().replies.is_empty());
+    assert!(fixture.lock().unwrap().downloads.is_empty());
     let route = json!({"pluginUuid":owner,"connectionId":connection,"channelId":"wechat","externalKey":"fixture-sender",
         "providerId":provider["id"],"model":"fixture","approvalPolicy":"bypass"});
     call("channel/authorize", route.clone());
@@ -154,7 +163,7 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
     .await
     .unwrap();
     eventually(|| !fixture.lock().unwrap().typing.is_empty()).await;
-    call("channel/revoke", route);
+    call("channel/revoke", route.clone());
     release_model.notify_one();
     eventually(|| {
         fixture
@@ -170,16 +179,60 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
     assert_eq!(status["channels"][0]["state"], "running");
     assert!(!status.to_string().contains("fixture-token"));
 
+    call("channel/authorize", route);
+    let mut with_media = message(14, "read the picture and file");
+    with_media["item_list"].as_array_mut().unwrap().extend([
+        image_item(),
+        json!({"type":4,"file_item":{"file_name":"fixture.txt","media":{
+            "encrypt_query_param":"file + &","aes_key":BASE64_STANDARD.encode([7;16])
+        }}}),
+    ]);
+    fixture
+        .lock()
+        .unwrap()
+        .batches
+        .push_back(batch("fourth", [with_media]));
+    eventually(|| fixture.lock().unwrap().replies.len() == 3).await;
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(
+            state.downloads,
+            [
+                "/download?encrypted_query_param=image+%2B+%26",
+                "/download?encrypted_query_param=file+%2B+%26"
+            ]
+        );
+        let model = &state.model[3];
+        assert!(model.to_string().contains("data:image/jpeg;base64,"));
+        let tools = model["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "read_attachment");
+        assert!(
+            state.model[4]
+                .to_string()
+                .contains("encrypted document fixture")
+        );
+    }
+    let documents = crate::attachments::Store::new(attachment_root);
+    let listed = documents.list(&session, 0, 10).unwrap();
+    assert_eq!(listed["total"], 1);
+    let file = listed["attachments"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        documents.original(&session, file).unwrap().1,
+        b"encrypted document fixture"
+    );
+    assert!(documents.original("unrelated", file).is_err());
+
     // Reopening the store uses the same durable cursor and does not persist context tokens.
     let db = Connection::open(&db_path).unwrap();
     let bot = Bot::load(&store, &db, connection).unwrap().unwrap();
-    assert_eq!(bot.cursor(&db, &bot.key()).unwrap(), "third");
+    assert_eq!(bot.cursor(&db, &bot.key()).unwrap(), "fourth");
     let receipts: i64 = db
         .query_row("SELECT COUNT(*) FROM rust_wechat_receipts", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(receipts, 4);
+    assert_eq!(receipts, 5);
     assert!(
         !std::fs::read(&db_path)
             .unwrap()
@@ -195,6 +248,42 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
         .unwrap()
         .unwrap();
     server.abort();
+}
+
+fn image_item() -> Value {
+    json!({"type":2,"image_item":{"media":{"encrypt_query_param":"image + &"}}})
+}
+
+async fn download(reader: &mut BufReader<TcpStream>, path: &str) {
+    let bytes = if path.contains("=image+") {
+        use image::ImageEncoder;
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&[24, 42, 84], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        bytes
+    } else {
+        use aes::{
+            Aes128,
+            cipher::{Array, BlockCipherEncrypt, KeyInit},
+        };
+        let mut bytes = b"encrypted document fixture".to_vec();
+        let padding = 16 - bytes.len() % 16;
+        bytes.extend(std::iter::repeat_n(padding as u8, padding));
+        let cipher = Aes128::new(&Array::from([7; 16]));
+        for block in bytes.chunks_exact_mut(16) {
+            let mut array = Array::try_from(&*block).unwrap();
+            cipher.encrypt_block(&mut array);
+            block.copy_from_slice(&array);
+        }
+        bytes
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    reader.get_mut().write_all(header.as_bytes()).await.unwrap();
+    reader.get_mut().write_all(&bytes).await.unwrap();
 }
 
 fn batch<const N: usize>(cursor: &str, messages: [Value; N]) -> Value {
@@ -241,12 +330,18 @@ async fn handle(
             uin = !value.trim().is_empty();
         }
     }
+    let path = first.split_whitespace().nth(1).unwrap();
+    if path.starts_with("/download?") {
+        assert!(!authorized && !auth_type && !uin);
+        fixture.lock().unwrap().downloads.push(path.into());
+        download(&mut reader, path).await;
+        return;
+    }
     let mut body = vec![0; length];
     if reader.read_exact(&mut body).await.is_err() {
         return;
     }
     let input: Value = serde_json::from_slice(&body).unwrap();
-    let path = first.split_whitespace().nth(1).unwrap();
     if path.starts_with("/ilink/") {
         assert!(authorized && auth_type && uin);
         assert_eq!(input["base_info"]["channel_version"], VERSION);
@@ -291,12 +386,25 @@ async fn handle(
             if count == 3 {
                 release.notified().await;
             }
+            let choice = if count == 4 {
+                let state = fixture.lock().unwrap();
+                let input = state.model[3].to_string();
+                let file = input
+                    .split("[attachment:")
+                    .nth(1)
+                    .unwrap()
+                    .split(']')
+                    .next()
+                    .unwrap();
+                let args = json!({"attachmentId":file,"mode":"read"}).to_string();
+                json!({"delta":{"tool_calls":[{"index":0,"id":"read-fixture","type":"function",
+                    "function":{"name":"read_attachment","arguments":args}}]},"finish_reason":"tool_calls"})
+            } else {
+                json!({"delta":{"content":"reply from Rust"},"finish_reason":"stop"})
+            };
             (
                 "text/event-stream",
-                format!(
-                    "data: {}\n\ndata: [DONE]\n\n",
-                    json!({"choices":[{"delta":{"content":"reply from Rust"},"finish_reason":"stop"}]})
-                ),
+                format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[choice]})),
             )
         }
         _ => panic!("unexpected fixture endpoint {path}"),

@@ -137,6 +137,15 @@ impl Store {
         )
     }
 
+    pub(crate) fn discard_channel_draft(&self, session: &str, id: &str) -> Result<(), String> {
+        let root = self.open(false)?.ok_or("附件不存在")?;
+        let (_, record) = read_record(&root, id)?;
+        if record.draft_session_id == session && record.owners.is_empty() {
+            root.remove_dir_all(id).map_err(display)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind(&self, session: &str, claims: &[Claim]) -> Result<(), String> {
         if session.is_empty() || claims.len() > MAX_CLAIMS {
             return Err("附件会话或附件数量无效".into());

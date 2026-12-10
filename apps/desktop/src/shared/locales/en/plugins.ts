@@ -171,6 +171,7 @@ export const plugins: Record<string, string> = {
     "Delete connection “{name}”? Its credentials and approvals will be deleted too; existing conversations are kept.",
 
   // ---------- 插件页：微信扫码 ----------
+  "首次来信会登记为待放行。选择模型并放行后，可接收文字、图片和文件。": "First-time senders await approval. Choose a model and approve the conversation to receive text, images, and files.",
   "正在向中继要二维码…": "Requesting a QR code from the relay…",
   "用微信扫一扫": "Scan with WeChat",
   "微信登录成功，已保存连接凭据。": "Signed in to WeChat. The connection credentials are saved.",

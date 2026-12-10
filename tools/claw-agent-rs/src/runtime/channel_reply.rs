@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Notify, Runtime};
 use crate::{
     approval::Approvals,
-    channels::{Route, Store},
+    channels::{InboundMedia, Route, Store},
     session,
 };
 
@@ -26,6 +26,7 @@ impl Runtime {
         route: &mut Route,
         text: &str,
         message: &str,
+        media: InboundMedia,
         stop: &CancellationToken,
         notify: Notify,
     ) -> Result<Option<String>, &'static str> {
@@ -35,7 +36,9 @@ impl Runtime {
         let mut scoped = self.clone();
         scoped.external_text = true;
         scoped.approvals = Approvals::default();
-        scoped.attachments = None;
+        if route.channel != "wechat" {
+            scoped.attachments = None;
+        }
         scoped.mobile_attachments = None;
         scoped.mail = None;
         scoped.desktop_mail = None;
@@ -43,13 +46,19 @@ impl Runtime {
         scoped.schedules = None;
         scoped.skills = None;
         scoped.desktop_roles = Default::default();
+        if route.channel == "wechat"
+            && let Some(roles) = self.desktop_roles.read().unwrap().as_ref()
+            && let Some(vision) = roles.get("vision")
+        {
+            *scoped.desktop_roles.write().unwrap() = Some(json!({"vision":vision}));
+        }
         let store = store.clone();
         let binding = route.clone();
         let input = text.to_owned();
         let message = message.to_owned();
         let cancel = stop.clone();
         let admission = tokio::task::spawn_blocking(move || {
-            scoped.admit_channel(&store, binding, input, &message, &cancel)
+            scoped.admit_channel(&store, binding, input, &message, media, &cancel)
         })
         .await
         .map_err(|_| "无法启动渠道对话")??;
@@ -101,11 +110,12 @@ impl Runtime {
     }
 
     fn admit_channel(
-        &self,
+        mut self,
         store: &Store,
         route: Route,
-        text: String,
+        mut text: String,
         update: &str,
+        media: InboundMedia,
         stop: &CancellationToken,
     ) -> Result<Option<(String, super::PendingTurn)>, &'static str> {
         let model = json!({"providerId":route.provider,"model":route.model});
@@ -154,14 +164,53 @@ impl Runtime {
         {
             return Ok(None);
         }
-        let mut dispatch = self.start_turn(
-            &Value::Null,
-            json!({
-                "sessionId":session,"text":text,"idleOnly":true,
-                "requestId":format!("{}-{}-{update}",route.channel,route.connection)
-            }),
-            &session,
-        );
+        let mut claims = Vec::new();
+        let mut staged = Vec::new();
+        for (name, bytes) in media.files {
+            if stop.is_cancelled() {
+                break;
+            }
+            if let Some(files) = &self.attachments
+                && let Ok(file) = files.stage(&session, &name, &bytes)
+                && let Some(id) = file["id"].as_str()
+            {
+                text.push_str(&format!(
+                    "\n[attachment:{id}] {}",
+                    file["name"].as_str().unwrap_or(&name)
+                ));
+                claims.push(json!({"id":id,"claimToken":file["claimToken"]}));
+                staged.push(id.to_owned());
+            } else {
+                text.push_str(&format!("\n[无法附加微信文件 {name}]"));
+            }
+        }
+        if claims.is_empty()
+            && self.attachments.as_ref().is_some_and(|files| {
+                !files
+                    .list(&session, 0, 1)
+                    .ok()
+                    .and_then(|result| result["total"].as_u64())
+                    .is_some_and(|total| total > 0)
+            })
+        {
+            self.attachments = None;
+        }
+        let mut dispatch = if stop.is_cancelled() {
+            self.discard_channel_drafts(&session, &staged);
+            return Ok(None);
+        } else {
+            self.start_turn(
+                &Value::Null,
+                json!({
+                    "sessionId":session,"text":text,"images":media.images,"attachmentClaims":claims,
+                    "idleOnly":true,"requestId":format!("{}-{}-{update}",route.channel,route.connection)
+                }),
+                &session,
+            )
+        };
+        if dispatch.pending.is_none() {
+            self.discard_channel_drafts(&session, &staged);
+        }
         if let Some(turn) = dispatch.pending.take() {
             Ok(Some((session, turn)))
         } else if dispatch
@@ -173,6 +222,14 @@ impl Runtime {
         } else {
             // Retried update, already admitted by the request ledger.
             Ok(None)
+        }
+    }
+
+    fn discard_channel_drafts(&self, session: &str, staged: &[String]) {
+        if let Some(files) = &self.attachments {
+            for id in staged {
+                let _ = files.discard_channel_draft(session, id);
+            }
         }
     }
 }

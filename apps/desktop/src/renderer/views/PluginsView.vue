@@ -739,7 +739,11 @@ async function pollWeChat(): Promise<void> {
                 </div>
               </div>
             </div>
-            <p v-if="plugin.textOnly" class="hint">{{ t("首次来信会登记为待放行。选择模型并放行后，机器人会回复后续文本消息。") }}</p>
+            <p v-if="plugin.textOnly" class="hint">
+              {{ isWeChat(plugin)
+                ? t("首次来信会登记为待放行。选择模型并放行后，可接收文字、图片和文件。")
+                : t("首次来信会登记为待放行。选择模型并放行后，机器人会回复后续文本消息。") }}
+            </p>
             <p v-else class="hint">
               {{ t("外部会话（群或单聊）第一次发消息只会被记下，") }}<strong>{{ t("不会") }}</strong>{{ t("触发回答；你放行之后它才能用。放行时选择模型与审批模式，默认无人值守；全部放行仅对当前外部会话生效。") }}
             </p>

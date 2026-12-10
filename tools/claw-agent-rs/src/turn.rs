@@ -155,6 +155,7 @@ pub struct Turn {
     schedules: Option<schedule::Store>,
     code_mode: bool,
     external_text: bool,
+    external_attachments: bool,
 }
 
 struct Checkpoint {
@@ -583,6 +584,7 @@ fn prepare_turn(
     let policy = Policy::parse(config["approvalPolicy"].as_str().unwrap_or_default())
         .map_err(TurnError::invalid)?;
     let text_only = services.external_text || input.session_id.starts_with("c_");
+    let external_attachments = services.external_text && services.attachments.is_some();
     let user_input = !text_only && services.user_input && policy != Policy::Never;
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
@@ -597,7 +599,7 @@ fn prepare_turn(
     let roles = services.desktop_roles.as_ref().unwrap_or(&config["roles"]);
     let mut resolved =
         crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
-    if text_only {
+    if text_only && !external_attachments {
         if !resolved.config["capabilities"].is_object() {
             resolved.config["capabilities"] = json!({});
         }
@@ -725,7 +727,13 @@ fn prepare_turn(
         wire,
         resolved.credential,
         resolved.allow_keyless,
-        if text_only {
+        if external_attachments {
+            tools
+                .definitions(false)
+                .into_iter()
+                .filter(|tool| tool["name"] == "read_attachment")
+                .collect()
+        } else if text_only {
             Vec::new()
         } else {
             tool_definitions(&tools, user_input, services.schedules.is_some(), policy)
@@ -804,6 +812,7 @@ fn prepare_turn(
         schedules: services.schedules.cloned(),
         code_mode: !text_only && config["codeMode"] == true,
         external_text: text_only,
+        external_attachments,
     }))
 }
 
@@ -1104,6 +1113,7 @@ impl Turn {
             schedules,
             code_mode: _,
             external_text,
+            external_attachments,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -1538,8 +1548,13 @@ impl Turn {
                 if let Some(reason) = limit {
                     return Err(reason.into());
                 }
-                if external_text && !round.calls.is_empty() {
-                    return Err("外部文本会话无法执行工具调用".into());
+                if external_text
+                    && round
+                        .calls
+                        .iter()
+                        .any(|call| !external_attachments || call.name != "read_attachment")
+                {
+                    return Err("外部会话无法执行此工具".into());
                 }
                 let active_goal = goal
                     .as_ref()

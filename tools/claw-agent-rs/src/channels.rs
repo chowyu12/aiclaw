@@ -22,6 +22,12 @@ mod wechat;
 mod workers;
 pub(crate) use bindings::Route;
 
+#[derive(Default)]
+pub(crate) struct InboundMedia {
+    pub(crate) images: Vec<String>,
+    pub(crate) files: Vec<(String, Vec<u8>)>,
+}
+
 const ERROR: &str = "无法读取或保存消息渠道";
 const NOT_FOUND: &str = "找不到渠道插件或连接";
 
