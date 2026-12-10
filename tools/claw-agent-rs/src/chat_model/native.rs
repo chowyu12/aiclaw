@@ -14,7 +14,10 @@ pub(super) fn encode(
     let mut system = Vec::new();
     let mut turns: Vec<Value> = Vec::new();
     let parts_key = if anthropic { "content" } else { "parts" };
-    for Message { role, text, images } in messages {
+    for message in messages {
+        let Message::Text { role, text, images } = message else {
+            unreachable!("native text history was validated")
+        };
         let mut blocks = Vec::new();
         if !text.is_empty() {
             blocks.push(if anthropic {

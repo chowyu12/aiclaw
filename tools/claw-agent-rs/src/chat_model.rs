@@ -5,18 +5,30 @@ use url::Url;
 
 mod image;
 mod native;
+mod tool_calls;
 
 pub(crate) use image::{Image, read_images};
+pub(crate) use tool_calls::{Round, ToolCall};
 
-pub(crate) struct Message<'a> {
-    pub role: &'a str,
-    pub text: &'a str,
-    pub images: Vec<Image<'a>>,
+pub(crate) enum Message<'a> {
+    Text {
+        role: &'a str,
+        text: &'a str,
+        images: Vec<Image<'a>>,
+    },
+    Calls {
+        text: &'a str,
+        calls: Vec<ToolCall>,
+        state: &'a Value,
+    },
+    Result {
+        call_id: &'a str,
+        text: &'a str,
+    },
 }
 
 impl Message<'_> {
-    fn openai(self, protocol: Protocol) -> Value {
-        let Self { role, text, images } = self;
+    fn text(role: &str, text: &str, images: Vec<Image<'_>>, protocol: Protocol) -> Value {
         if images.is_empty() {
             return json!({"role":role,"content":text});
         }
@@ -39,6 +51,7 @@ pub(crate) struct ChatModel {
     key: Option<String>,
     body: Value,
     protocol: Protocol,
+    provider_scope: Value,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +68,7 @@ impl ChatModel {
         messages: Vec<Message<'_>>,
         key: Option<String>,
         allow_keyless: bool,
+        tools: Vec<Value>,
     ) -> Result<Self, String> {
         let protocol = match model["apiProtocol"].as_str().unwrap_or("") {
             "" | "chat-completions" => Protocol::ChatCompletions,
@@ -63,12 +77,19 @@ impl ChatModel {
             "gemini" => Protocol::Gemini,
             protocol => return Err(format!("此 Rust 内核尚未接入模型协议 {protocol}")),
         };
-        if messages.iter().any(|message| !message.images.is_empty()) {
-            if model["capabilities"]["vision"] == "unsupported" {
-                return Err("当前模型不支持图片输入，请切换到支持图片的模型".into());
-            }
-            for image in messages.iter().flat_map(|message| &message.images) {
-                image.validate_for(protocol)?;
+        let native = matches!(protocol, Protocol::Anthropic | Protocol::Gemini);
+        for message in &messages {
+            match message {
+                Message::Text { images, .. } => {
+                    if !images.is_empty() && model["capabilities"]["vision"] == "unsupported" {
+                        return Err("当前模型不支持图片输入，请切换到支持图片的模型".into());
+                    }
+                    for image in images {
+                        image.validate_for(protocol)?;
+                    }
+                }
+                _ if native => return Err("该模型协议尚未接入工具历史续聊".into()),
+                _ => {}
             }
         }
         let base = model["baseUrl"]
@@ -136,18 +157,44 @@ impl ChatModel {
         let effort = model["reasoningEffort"].as_str().unwrap_or("");
         let explicit = model["reasoningExplicit"].as_bool().unwrap_or(false);
         let effort = crate::reasoning::wire_effort(model, effort, explicit)?;
-        let body = if matches!(protocol, Protocol::Anthropic | Protocol::Gemini) {
+        let provider_scope = json!({"providerId":model["providerId"].as_i64().unwrap_or_default(),"protocol":"responses","baseUrl":base,"model":model["model"]});
+        let body = if native {
             native::encode(protocol, model, messages, effort.as_deref())
         } else {
-            let messages: Vec<_> = messages
-                .into_iter()
-                .map(|message| message.openai(protocol))
-                .collect();
+            let mut input = Vec::new();
+            for message in messages {
+                match message {
+                    Message::Text { role, text, images } => {
+                        input.push(Message::text(role, text, images, protocol))
+                    }
+                    Message::Calls { text, calls, state } => tool_calls::append_calls(
+                        &mut input,
+                        protocol,
+                        text,
+                        &calls,
+                        tool_calls::replayable(state, &provider_scope),
+                    ),
+                    Message::Result { call_id, text } => {
+                        input.push(tool_calls::output(protocol, call_id, text))
+                    }
+                }
+            }
             let mut body = if protocol == Protocol::Responses {
-                json!({"model":model["model"],"input":messages,"stream":true,"store":false})
+                json!({"model":model["model"],"input":input,"stream":true,"store":false})
             } else {
-                json!({"model":model["model"],"messages":messages,"stream":true})
+                json!({"model":model["model"],"messages":input,"stream":true})
             };
+            if !tools.is_empty() && model["capabilities"]["tools"] != "unsupported" {
+                body["tools"] = json!(
+                    tools
+                        .into_iter()
+                        .map(|definition| tool_calls::definition(protocol, definition))
+                        .collect::<Vec<_>>()
+                );
+                if protocol == Protocol::Responses {
+                    body["include"] = json!(["reasoning.encrypted_content"]);
+                }
+            }
             if let Some(temperature) = model["temperature"].as_f64().filter(|value| *value != 0.0) {
                 body["temperature"] = json!(temperature);
             }
@@ -179,19 +226,54 @@ impl ChatModel {
             key,
             body,
             protocol,
+            provider_scope,
         })
     }
 
-    pub(crate) async fn stream(self, mut delta: impl FnMut(&str)) -> Result<(), String> {
+    pub(crate) fn state(&self, round: &Round) -> Option<Value> {
+        if self.protocol != Protocol::Responses || round.calls.is_empty() {
+            return None;
+        }
+        let mut result = self.provider_scope.clone();
+        result["output"] = json!(round.output);
+        Some(result)
+    }
+
+    pub(crate) fn follow_tools(&mut self, text: &str, round: &Round, results: &[String]) {
+        let field = if self.protocol == Protocol::Responses {
+            "input"
+        } else {
+            "messages"
+        };
+        let messages = self.body[field]
+            .as_array_mut()
+            .expect("tool-capable protocol input");
+        tool_calls::append_calls(
+            messages,
+            self.protocol,
+            text,
+            &round.calls,
+            Some(&round.output),
+        );
+        messages.extend(
+            round
+                .calls
+                .iter()
+                .zip(results)
+                .map(|(call, result)| tool_calls::output(self.protocol, &call.id, result)),
+        );
+    }
+
+    pub(crate) async fn stream(&self, mut delta: impl FnMut(&str)) -> Result<Round, String> {
         let mut request = self
             .client
-            .post(self.endpoint)
+            .post(self.endpoint.clone())
             .header("Accept", "text/event-stream")
             .json(&self.body);
         if self.protocol == Protocol::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
-        if let Some(key) = self.key {
+        if let Some(key) = &self.key {
             request = match self.protocol {
                 Protocol::Anthropic => request.header("x-api-key", key),
                 Protocol::Gemini => request.header("x-goog-api-key", key),
@@ -207,6 +289,8 @@ impl ChatModel {
         let mut finished = false;
         let mut streamed_text = false;
         let mut native_stream = native::AnthropicStream::default();
+        let mut calls = tool_calls::ChatCalls::default();
+        let mut round = Round::default();
         while let Some(chunk) = response.chunk().await.map_err(|_| "模型数据流读取失败")? {
             pending.extend_from_slice(&chunk);
             let mut consumed = 0;
@@ -220,7 +304,7 @@ impl ChatModel {
                     if !data.is_empty() {
                         if data == b"[DONE]" {
                             return if self.protocol == Protocol::ChatCompletions || finished {
-                                Ok(())
+                                self.finish_chat(calls, round)
                             } else {
                                 Err("模型数据流提前结束".into())
                             };
@@ -236,15 +320,20 @@ impl ChatModel {
                             .map_err(|_| "模型返回无法解析的流式事件")?;
                         let complete = match self.protocol {
                             Protocol::ChatCompletions => {
-                                finished |= handle_event(&event, emit)?;
+                                finished |= calls.apply(&event, emit)?;
                                 false
                             }
-                            Protocol::Responses => handle_response(&event, had_text, emit)?,
+                            Protocol::Responses => {
+                                handle_response(&event, had_text, emit, &mut round)?
+                            }
                             Protocol::Anthropic => native_stream.apply(&event, emit)?,
                             Protocol::Gemini => native::apply_gemini(&event, emit)?,
                         };
                         if complete {
-                            return Ok(());
+                            if !round.calls.is_empty() && self.body["tools"].is_null() {
+                                return Err(TOOLS_UNAVAILABLE.into());
+                            }
+                            return Ok(round);
                         }
                         data.clear();
                     }
@@ -264,35 +353,26 @@ impl ChatModel {
             }
         }
         if finished {
-            Ok(())
+            self.finish_chat(calls, round)
         } else {
             Err("模型数据流提前结束".into())
         }
     }
-}
 
-fn handle_event(event: &Value, mut delta: impl FnMut(&str)) -> Result<bool, String> {
-    if !event["error"].is_null() {
-        return Err("模型服务报告错误".into());
+    fn finish_chat(&self, calls: tool_calls::ChatCalls, round: Round) -> Result<Round, String> {
+        let round = calls.finish(round)?;
+        if !round.calls.is_empty() && self.body["tools"].is_null() {
+            return Err(TOOLS_UNAVAILABLE.into());
+        }
+        Ok(round)
     }
-    let choice = &event["choices"][0];
-    if choice["delta"]["tool_calls"]
-        .as_array()
-        .is_some_and(|calls| !calls.is_empty())
-        || choice["finish_reason"] == "tool_calls"
-    {
-        return Err(TOOLS_UNAVAILABLE.into());
-    }
-    if let Some(text) = choice["delta"]["content"].as_str() {
-        delta(text);
-    }
-    Ok(choice["finish_reason"].is_string())
 }
 
 fn handle_response(
     event: &Value,
     had_text: bool,
     mut delta: impl FnMut(&str),
+    round: &mut Round,
 ) -> Result<bool, String> {
     let incomplete = || "Responses 返回不完整，已保留部分回答".to_owned();
     match event["type"].as_str().unwrap_or("") {
@@ -320,7 +400,7 @@ fn handle_response(
                     return Err(incomplete());
                 }
                 match item["type"].as_str() {
-                    Some("function_call") => return Err(TOOLS_UNAVAILABLE.into()),
+                    Some("function_call") => round.calls.push(ToolCall::response(item)?),
                     Some("reasoning") => {}
                     Some("message") => {
                         for content in item["content"].as_array().into_iter().flatten() {
@@ -340,6 +420,8 @@ fn handle_response(
             if !had_text && !text.is_empty() {
                 delta(&text);
             }
+            tool_calls::validate(&round.calls)?;
+            round.output = output.clone();
             return Ok(true);
         }
         _ => {}

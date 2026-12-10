@@ -220,6 +220,7 @@ pub(crate) fn configure(
             Vec::new(),
             resolved.credential,
             resolved.allow_keyless,
+            Vec::new(),
         )
         .map_err(SessionError::InvalidDetail)?;
     }

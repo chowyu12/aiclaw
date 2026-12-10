@@ -12,7 +12,8 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
-    chat_model::{ChatModel, Image, Message, read_images},
+    agent_tools::Tools,
+    chat_model::{ChatModel, Image, Message, ToolCall, read_images},
     session_store::{has_column, open_existing_for_write},
 };
 
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS transcript (session_id TEXT NOT NULL REFERENCES sessi
   UNIQUE(session_id,message_id));
 ";
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SAMPLES: u64 = 8;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +108,7 @@ pub struct Turn {
     model_name: String,
     model: ChatModel,
     user: Value,
+    tools: Arc<Tools>,
 }
 
 pub fn admit(
@@ -296,7 +299,20 @@ fn prepare_turn(
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
         .unwrap_or_default();
-    let clock = request_time(input.time_zone.as_deref(), input.utc_offset_minutes);
+    let workdir: String = transaction
+        .query_row(
+            "SELECT workdir FROM sessions WHERE id=?",
+            [&input.session_id],
+            |row| row.get(0),
+        )
+        .map_err(TurnError::internal)?;
+    let tools = Arc::new(Tools::new(
+        device_zone(input.time_zone.as_deref(), input.utc_offset_minutes),
+        &workdir,
+        data_home,
+        app_db,
+    ));
+    let clock = tools.clock();
     let message_id = format!("user_{}", Uuid::new_v4().simple());
     let now = Utc::now().timestamp_millis();
     let content = if input.text.trim().is_empty() {
@@ -322,6 +338,7 @@ fn prepare_turn(
         wire,
         resolved.credential,
         resolved.allow_keyless,
+        tools.definitions(),
     )
     .map_err(TurnError::invalid)?;
     // Older databases contain only a checkpoint. Seed the complete transcript
@@ -378,12 +395,12 @@ fn prepare_turn(
         model_name: config["model"]["model"].as_str().unwrap_or("").into(),
         model,
         user,
+        tools,
     }))
 }
 
-fn request_time(zone: Option<&str>, offset: Option<i32>) -> String {
-    let timezone = zone
-        .filter(|zone| zone.len() <= 128 && *zone != "Local")
+fn device_zone(zone: Option<&str>, offset: Option<i32>) -> jiff::tz::TimeZone {
+    zone.filter(|zone| zone.len() <= 128 && *zone != "Local")
         .and_then(|zone| jiff::tz::TimeZone::get(zone).ok())
         .or_else(|| {
             offset
@@ -391,11 +408,7 @@ fn request_time(zone: Option<&str>, offset: Option<i32>) -> String {
                 .and_then(|offset| jiff::tz::Offset::from_seconds(offset * 60).ok())
                 .map(jiff::tz::TimeZone::fixed)
         })
-        .unwrap_or_else(jiff::tz::TimeZone::system);
-    jiff::Timestamp::now()
-        .to_zoned(timezone)
-        .strftime("%F %A %R (UTC%:z)")
-        .to_string()
+        .unwrap_or_else(jiff::tz::TimeZone::system)
 }
 
 fn session_instructions(history: &[Value], config: &Value, clock: &str) -> String {
@@ -417,7 +430,7 @@ fn wire_messages<'a>(
 ) -> Result<Vec<Message<'a>>, TurnError> {
     let current_images =
         read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
-    let mut messages = vec![Message {
+    let mut messages = vec![Message::Text {
         role: "system",
         text: instructions,
         images: Vec::new(),
@@ -427,28 +440,47 @@ fn wire_messages<'a>(
         if role == "system" {
             continue;
         }
-        if role == "tool"
-            || ["ToolCalls", "audio"].iter().any(|key| {
-                message[*key]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            })
+        if message["audio"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
         {
-            return Err(TurnError::invalid("此 Rust 内核尚未接入音频或工具历史续聊"));
+            return Err(TurnError::invalid("此 Rust 内核尚未接入音频历史续聊"));
+        }
+        let text = message["Content"].as_str().unwrap_or("");
+        if role == "tool" {
+            let call_id = message["ToolCallID"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| TurnError::invalid("会话工具结果缺少调用 ID"))?;
+            messages.push(Message::Result { call_id, text });
+            continue;
         }
         if matches!(role, "user" | "assistant") {
-            let text = message["Content"].as_str().unwrap_or("");
             let images = history_images(&message["Images"])?;
             if role == "assistant" && !images.is_empty() {
                 return Err(TurnError::invalid("此 Rust 内核尚未接入助手图片历史续聊"));
             }
-            if role == "assistant" && text.is_empty() {
-                continue;
+            if role == "assistant" {
+                let calls =
+                    serde_json::from_value::<Option<Vec<ToolCall>>>(message["ToolCalls"].clone())
+                        .map_err(TurnError::internal)?
+                        .unwrap_or_default();
+                if !calls.is_empty() {
+                    messages.push(Message::Calls {
+                        text,
+                        calls,
+                        state: &message["providerState"],
+                    });
+                    continue;
+                }
+                if text.is_empty() {
+                    continue;
+                }
             }
-            messages.push(Message { role, text, images });
+            messages.push(Message::Text { role, text, images });
         }
     }
-    messages.push(Message {
+    messages.push(Message::Text {
         role: "user",
         text: current,
         images: current_images,
@@ -477,8 +509,8 @@ impl Turn {
             &self.data_home,
             &self.session_id,
             &self.turn_id,
-            None,
-            "uncertain",
+            &[],
+            Some("uncertain"),
         );
     }
 
@@ -488,10 +520,11 @@ impl Turn {
             turn_id,
             data_home,
             model_name,
-            model,
+            mut model,
             user,
+            tools,
         } = self;
-        let emit = |method, extra: Value| {
+        let emit = |method: &str, extra: Value| {
             let mut params = extra;
             params["sessionId"] = json!(session_id);
             params["turnId"] = json!(turn_id);
@@ -507,51 +540,110 @@ impl Turn {
         }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
-        let id = format!("msg_{}", Uuid::new_v4().simple());
-        let sampling_id = format!("llm_{}", Uuid::new_v4().simple());
-        let at = Utc::now().timestamp_millis();
-        let mut sampling = json!({"id":sampling_id,"kind":"llm","model":model_name,"summary":model_name,"seq":1,"round":1,"startedAt":at});
-        emit("item/started", json!({"item":sampling}));
-        let mut output = String::new();
-        let mut oversized = false;
-        let result = tokio::select! {
-            biased;
-            _ = &mut stop => Err("已中断".to_owned()),
-            result = model.stream(|delta| {
-                if output.len() + delta.len() > MAX_REPLY_BYTES { oversized = true; }
-                if oversized { return; }
-                if output.is_empty() {
-                    emit("item/started", json!({"item":{"id":id,"kind":"agentMessage","at":at}}));
+        let mut sequence = 0;
+        let mut reply_bytes = 0;
+        let mut final_result = Ok(());
+        for round_number in 1..=MAX_SAMPLES {
+            sequence += 1;
+            let id = format!("msg_{}", Uuid::new_v4().simple());
+            let sampling_id = format!("llm_{}", Uuid::new_v4().simple());
+            let at = Utc::now().timestamp_millis();
+            let mut sampling = json!({"id":sampling_id,"kind":"llm","model":model_name,"summary":model_name,"seq":sequence,"round":round_number,"startedAt":at});
+            emit("item/started", json!({"item":sampling}));
+            let mut output = String::new();
+            let mut oversized = false;
+            let result = tokio::select! {
+                biased;
+                _ = &mut stop => Err("已中断".to_owned()),
+                result = model.stream(|delta| {
+                    if reply_bytes + delta.len() > MAX_REPLY_BYTES { oversized = true; }
+                    if oversized { return; }
+                    if output.is_empty() {
+                        emit("item/started", json!({"item":{"id":id,"kind":"agentMessage","at":at}}));
+                    }
+                    reply_bytes += delta.len();
+                    output.push_str(delta);
+                    emit("item/delta", json!({"itemId":id,"delta":delta}));
+                }) => result
+            };
+            let result = if oversized {
+                Err("模型回复超过大小限制".into())
+            } else {
+                result
+            };
+            let result = result.and_then(|round| {
+                if !round.calls.is_empty() && round_number == MAX_SAMPLES {
+                    return Err("工具轮次超过限制".into());
                 }
-                output.push_str(delta);
-                emit("item/delta", json!({"itemId":id,"delta":delta}));
-            }) => result
-        };
-        let result = if oversized {
-            Err("模型回复超过大小限制".into())
-        } else {
-            result
-        };
-        sampling["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
-        let assistant = (!output.is_empty()).then(
-            || json!({"ID":id,"Role":"assistant","Content":output,"At":at,"sampling":sampling}),
-        );
-        let state = if result.is_ok() {
-            "completed"
-        } else {
-            "uncertain"
-        };
-        let persisted = finish(&data_home, &session_id, &turn_id, assistant.as_ref(), state);
-        emit("item/completed", json!({"item":sampling}));
-        if !output.is_empty() {
-            emit(
-                "item/completed",
-                json!({"item":{"id":id,"kind":"agentMessage","text":output,"at":at}}),
-            );
+                Ok(round)
+            });
+            sampling["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
+            let mut assistant = json!({"ID":id,"Role":"assistant","Content":output,"At":at});
+            if let Ok(round) = &result {
+                if !round.calls.is_empty() {
+                    sampling["toolCalls"] = json!(round.calls.len());
+                    assistant["ToolCalls"] = json!(round.calls);
+                }
+                if let Some(state) = model.state(round) {
+                    assistant["providerState"] = state;
+                }
+            }
+            assistant["sampling"] = sampling.clone();
+            emit("item/completed", json!({"item":sampling}));
+            if !output.is_empty() {
+                emit(
+                    "item/completed",
+                    json!({"item":{"id":id,"kind":"agentMessage","text":output,"at":at}}),
+                );
+            }
+            let mut records = Vec::new();
+            if !output.is_empty() || assistant.get("ToolCalls").is_some() {
+                records.push(assistant);
+            }
+
+            if let Ok(round) = &result
+                && !round.calls.is_empty()
+            {
+                let mut outputs = Vec::with_capacity(round.calls.len());
+                let mut interrupted = false;
+                for call in &round.calls {
+                    sequence += 1;
+                    let (record, text) = run_tool(
+                        call,
+                        tools.clone(),
+                        &mut stop,
+                        &mut interrupted,
+                        sequence,
+                        &emit,
+                    )
+                    .await;
+                    records.push(record);
+                    outputs.push(text);
+                }
+                let state = interrupted.then_some("uncertain");
+                final_result = finish(&data_home, &session_id, &turn_id, &records, state)
+                    .map_err(|error| format!("保存会话失败：{error}"));
+                if final_result.is_err() {
+                    break;
+                }
+                if interrupted {
+                    final_result = Err("已中断".into());
+                    break;
+                }
+                model.follow_tools(&output, round, &outputs);
+                continue;
+            }
+
+            let state = if result.is_ok() {
+                "completed"
+            } else {
+                "uncertain"
+            };
+            final_result = finish(&data_home, &session_id, &turn_id, &records, Some(state))
+                .map_err(|error| format!("保存会话失败：{error}"))
+                .and(result.map(|_| ()));
+            break;
         }
-        let final_result = persisted
-            .map_err(|err| format!("保存会话失败：{err}"))
-            .and(result);
         let mut params = json!({"sessionId":session_id,"turnId":turn_id});
         if let Err(error) = final_result {
             params["error"] = json!(error);
@@ -560,29 +652,75 @@ impl Turn {
     }
 }
 
+async fn run_tool(
+    call: &ToolCall,
+    tools: Arc<Tools>,
+    stop: &mut oneshot::Receiver<()>,
+    interrupted: &mut bool,
+    seq: u64,
+    emit: &impl Fn(&str, Value),
+) -> (Value, String) {
+    let id = format!("tool_{}", Uuid::new_v4().simple());
+    let started_at = Utc::now().timestamp_millis();
+    let mut item = json!({"id":id,"kind":"toolCall","callId":call.id,"toolName":call.name,"toolArgs":call.arguments,"seq":seq,"startedAt":started_at});
+    emit("item/started", json!({"item":item}));
+    if !*interrupted && !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        *interrupted = true;
+    }
+    let result = if *interrupted {
+        Err("已中断".into())
+    } else {
+        let input = ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        };
+        let mut job = tokio::task::spawn_blocking(move || tools.execute(&input));
+        tokio::select! {
+            biased;
+            _ = stop => {
+                *interrupted = true;
+                job.abort();
+                Err("已中断".into())
+            }
+            result = &mut job => result.unwrap_or_else(|_| Err("工具执行失败".into())),
+        }
+    };
+    let failed = result.is_err();
+    let output = result.unwrap_or_else(|error| format!("错误：{error}"));
+    item["toolResult"] = json!(output);
+    item["toolFailed"] = json!(failed);
+    item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(started_at));
+    emit("item/completed", json!({"item":item}));
+    let record = json!({"ID":id,"Role":"tool","Content":output,"ToolCallID":call.id,"At":started_at,"sampling":item});
+    (record, output)
+}
+
 fn finish(
     data_home: &Path,
     session: &str,
     turn: &str,
-    assistant: Option<&Value>,
-    state: &str,
+    records: &[Value],
+    state: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(mut connection) = open_existing_for_write(data_home)? else {
         return Err("会话库不存在".into());
     };
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(message) = assistant {
+    if !records.is_empty() {
         let checkpoint: String = tx.query_row(
             "SELECT messages FROM sessions WHERE id=?",
             [session],
             |row| row.get(0),
         )?;
         let mut history: Vec<Value> = serde_json::from_str(&checkpoint)?;
-        history.push(message.clone());
-        tx.execute(
-            "INSERT INTO transcript (session_id,message_id,body) VALUES (?,?,?)",
-            params![session, message["ID"].as_str(), message.to_string()],
-        )?;
+        history.extend_from_slice(records);
+        for message in records {
+            tx.execute(
+                "INSERT INTO transcript (session_id,message_id,body) VALUES (?,?,?)",
+                params![session, message["ID"].as_str(), message.to_string()],
+            )?;
+        }
         tx.execute(
             "UPDATE sessions SET messages=?,updated_at=? WHERE id=?",
             params![
@@ -592,10 +730,12 @@ fn finish(
             ],
         )?;
     }
-    tx.execute(
-        "UPDATE submissions SET state=? WHERE session_id=? AND turn_id=? AND state='running'",
-        params![state, session, turn],
-    )?;
+    if let Some(state) = state {
+        tx.execute(
+            "UPDATE submissions SET state=? WHERE session_id=? AND turn_id=? AND state='running'",
+            params![state, session, turn],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }

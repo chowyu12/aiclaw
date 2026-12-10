@@ -1,0 +1,319 @@
+use std::{
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
+};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::chat_model::ToolCall;
+
+const MAX_READ: usize = 64 * 1024;
+const MAX_LIST: usize = 512;
+
+pub(crate) struct Tools {
+    timezone: jiff::tz::TimeZone,
+    workspace: Option<Workspace>,
+}
+
+impl Tools {
+    pub(crate) fn new(
+        timezone: jiff::tz::TimeZone,
+        workdir: &str,
+        home: &Path,
+        app_db: Option<&Path>,
+    ) -> Self {
+        let workspace = Workspace::open(workdir, home, app_db);
+        Self {
+            timezone,
+            workspace,
+        }
+    }
+
+    pub(crate) fn clock(&self) -> String {
+        jiff::Timestamp::now()
+            .to_zoned(self.timezone.clone())
+            .strftime("%F %A %R (UTC%:z)")
+            .to_string()
+    }
+
+    pub(crate) fn definitions(&self) -> Vec<Value> {
+        let mut tools = vec![definition(
+            "current_time",
+            "Get the sending device's current local date, time, weekday and UTC offset. Use this for relative dates.",
+            json!({}),
+            &[],
+        )];
+        if self.workspace.is_some() {
+            tools.push(definition(
+                "list_dir",
+                "List a directory in the selected workspace. Omit path to list the workspace root.",
+                json!({"path":{"type":"string"}}),
+                &[],
+            ));
+            tools.push(definition("read_file", "Read a page of UTF-8 text in the selected workspace. Use nextByteOffset to continue a truncated read.",
+                json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"byte_offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}), &["path"]));
+        }
+        tools
+    }
+
+    pub(crate) fn execute(&self, call: &ToolCall) -> Result<String, String> {
+        let value: Value =
+            serde_json::from_str(&call.arguments).map_err(|_| "工具参数应为 JSON 对象")?;
+        if !value.is_object() {
+            return Err("工具参数应为 JSON 对象".into());
+        }
+        if call.name == "current_time" {
+            return Ok(self.clock());
+        }
+        let workspace = self.workspace.as_ref().ok_or("此会话没有可读取的工作区")?;
+        match call.name.as_str() {
+            "list_dir" => {
+                let args: ListArgs = serde_json::from_value(value).map_err(|_| "无效的目录参数")?;
+                workspace.list(args.path.as_deref().unwrap_or("."))
+            }
+            "read_file" => {
+                let args = serde_json::from_value(value).map_err(|_| "无效的文件读取参数")?;
+                workspace.read(args)
+            }
+            _ => Err("当前会话不提供此工具".into()),
+        }
+    }
+}
+
+fn definition(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"name":name,"description":description,"parameters":{
+        "type":"object","properties":properties,"required":required,"additionalProperties":false
+    }})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    path: String,
+    offset: Option<u64>,
+    byte_offset: Option<u64>,
+    limit: Option<usize>,
+}
+
+struct Workspace {
+    directory: Dir,
+    root: PathBuf,
+    protected: Vec<PathBuf>,
+}
+
+impl Workspace {
+    fn open(workdir: &str, data_home: &Path, app_db: Option<&Path>) -> Option<Self> {
+        if workdir.trim().is_empty() {
+            return None;
+        }
+        let root = std::fs::canonicalize(workdir).ok()?;
+        let mut protected: Vec<_> = [Some(data_home), app_db.and_then(Path::parent)]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+        protected.extend(
+            [
+                "/etc/shadow",
+                "/etc/sudoers",
+                "/private/etc/master.passwd",
+                "/Library/Keychains",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+        if let Some(home) = std::env::home_dir().and_then(|path| std::fs::canonicalize(path).ok()) {
+            protected.extend(
+                [
+                    ".ssh",
+                    ".aws",
+                    ".gnupg",
+                    ".netrc",
+                    ".npmrc",
+                    ".pypirc",
+                    ".docker/config.json",
+                    ".kube/config",
+                    ".config/gcloud",
+                    ".config/gh/hosts.yml",
+                    "Library/Keychains",
+                    ".claude.json",
+                    ".claude/.credentials.json",
+                    ".codex/auth.json",
+                    ".gemini/oauth_creds.json",
+                    ".cursor/auth.json",
+                    "Library/Application Support/Google/Chrome/Default/Login Data",
+                ]
+                .into_iter()
+                .map(|path| home.join(path)),
+            );
+        }
+        if protected.iter().any(|path| under(&root, path)) {
+            return None;
+        }
+        let directory = Dir::open_ambient_dir(&root, ambient_authority()).ok()?;
+        Some(Self {
+            directory,
+            root,
+            protected,
+        })
+    }
+
+    fn relative<'a>(&self, raw: &'a str) -> Result<&'a Path, String> {
+        let path = Path::new(raw);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.root)
+                .map_err(|_| "只能读取所选工作区内的路径")?
+        } else {
+            path
+        };
+        if relative.components().any(|component| match component {
+            Component::CurDir => false,
+            Component::Normal(name) => cfg!(windows) && name.to_string_lossy().contains(':'),
+            _ => true,
+        }) || self
+            .protected
+            .iter()
+            .any(|path| under(&self.root.join(relative), path))
+        {
+            return Err("只能读取所选工作区内的普通路径和非凭据文件".into());
+        }
+        Ok(relative)
+    }
+
+    fn open_dir(&self, path: &Path) -> Result<Dir, String> {
+        let mut dir = self.directory.try_clone().map_err(|_| "无法打开工作区")?;
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                dir = dir
+                    .open_dir_nofollow(name)
+                    .map_err(|_| "无法打开工作区目录，符号链接不可访问")?;
+            }
+        }
+        Ok(dir)
+    }
+
+    fn list(&self, path: &str) -> Result<String, String> {
+        let relative = self.relative(path)?;
+        let dir = self.open_dir(relative)?;
+        let entries = dir.entries().map_err(|_| "无法列出目录")?;
+        let mut items = Vec::new();
+        let mut truncated = false;
+        for (index, entry) in entries.enumerate() {
+            if index == MAX_LIST {
+                truncated = true;
+                break;
+            }
+            let entry = entry.map_err(|_| "无法读取目录条目")?;
+            let name = entry.file_name();
+            if self
+                .protected
+                .iter()
+                .any(|path| under(&self.root.join(relative).join(&name), path))
+            {
+                continue;
+            }
+            let kind = entry.file_type().map_err(|_| "无法读取目录条目类型")?;
+            if kind.is_file() || kind.is_dir() {
+                items.push(format!(
+                    "{}{}",
+                    name.to_string_lossy(),
+                    if kind.is_dir() { "/" } else { "" }
+                ));
+            }
+        }
+        items.sort_unstable();
+        Ok(json!({"entries":items,"truncated":truncated}).to_string())
+    }
+
+    fn read(&self, args: ReadArgs) -> Result<String, String> {
+        if args.offset == Some(0)
+            || args.limit == Some(0)
+            || (args.offset.is_some() && args.byte_offset.is_some())
+        {
+            return Err("offset 和 limit 必须大于零，且 offset 不能与 byte_offset 一起使用".into());
+        }
+        let path = self.relative(&args.path)?;
+        let (parent, name) = path
+            .parent()
+            .zip(path.file_name())
+            .ok_or("请指定工作区文本文件")?;
+        let dir = self.open_dir(parent)?;
+        let metadata = dir.symlink_metadata(name).map_err(|_| "无法读取文件信息")?;
+        if !metadata.is_file() {
+            return Err("只支持读取普通文本文件".into());
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = dir.open_with(name, &options).map_err(|_| "无法读取文件")?;
+        if !file.metadata().map_err(|_| "无法读取文件信息")?.is_file() {
+            return Err("只支持读取普通文本文件".into());
+        }
+        let mut reader = BufReader::new(file);
+        let mut start = reader
+            .seek(SeekFrom::Start(args.byte_offset.unwrap_or_default()))
+            .map_err(|_| "无法定位文件偏移")?;
+        if let Some(line) = args.offset {
+            let mut limited = (&mut reader).take(16 * 1024 * 1024);
+            for _ in 1..line {
+                let count = limited.skip_until(b'\n').map_err(|_| "无法定位行号")?;
+                if limited.limit() == 0 {
+                    return Err("行号超出扫描范围，请改用 byte_offset".into());
+                }
+                if count == 0 {
+                    break;
+                }
+                start += count as u64;
+            }
+        }
+        let mut bytes = Vec::new();
+        (&mut reader)
+            .take((MAX_READ + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "无法读取文件")?;
+        let line_end = args.limit.and_then(|line| {
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'\n')
+                .nth(line - 1)
+                .map(|(end, _)| end + 1)
+        });
+        let count = line_end.unwrap_or(MAX_READ).min(MAX_READ).min(bytes.len());
+        let mut truncated = count < bytes.len();
+        let text = match std::str::from_utf8(&bytes[..count]) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && truncated => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()])
+                    .map_err(|_| "文件不是 UTF-8 文本")?
+            }
+            Err(_) => return Err("文件不是 UTF-8 文本，或 byte_offset 位于字符中间".into()),
+        };
+        if text.contains('\0') {
+            return Err("文件不是普通文本".into());
+        }
+        truncated |= text.len() < count;
+        Ok(
+            json!({"text":text,"nextByteOffset":truncated.then_some(start + text.len() as u64)})
+                .to_string(),
+        )
+    }
+}
+
+fn under(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+        || (cfg!(any(target_os = "macos", windows))
+            && Path::new(&path.to_string_lossy().to_lowercase())
+                .starts_with(root.to_string_lossy().to_lowercase()))
+}

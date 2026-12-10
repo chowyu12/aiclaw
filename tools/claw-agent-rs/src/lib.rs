@@ -1,3 +1,4 @@
+mod agent_tools;
 pub mod app_server;
 mod chat_model;
 mod credentials;
