@@ -14,7 +14,7 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn http_client() -> Result<Client, String> {
-    Client::builder()
+    crate::http_client::builder()
         .timeout(NETWORK_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

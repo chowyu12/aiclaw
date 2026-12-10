@@ -43,7 +43,7 @@ pub(crate) async fn download(
 }
 
 pub(crate) fn http_client() -> reqwest::ClientBuilder {
-    Client::builder()
+    crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(15))

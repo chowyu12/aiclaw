@@ -805,3 +805,33 @@ async fn session_search_streams_results_from_old_and_new_history_and_honors_canc
     assert!(worker.await["error"].is_object());
     assert_eq!(replacement.await["result"]["sessions"], json!([]));
 }
+
+#[test]
+fn stdio_snapshot_negotiates_timeline_and_preserves_durable_history() {
+    let data_home = tempfile::tempdir().unwrap();
+    let db = Connection::open(data_home.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        r#"
+        CREATE TABLE sessions (id TEXT, config TEXT, messages TEXT);
+        INSERT INTO sessions VALUES
+            ('known', '{"model":{"model":"fixture"}}',
+             '[{"ID":"old","Role":"user","Content":"previous message"}]');
+    "#,
+    )
+    .unwrap();
+    let frames = exchange(
+        data_home.path(),
+        concat!(
+            "{\"id\":1,\"method\":\"session/snapshot\",\"params\":{\"sessionId\":\"known\"}}\n",
+            "{\"id\":2,\"method\":\"initialize\",\"params\":{\"liveTimeline\":true}}\n",
+            "{\"id\":3,\"method\":\"session/snapshot\",\"params\":{\"sessionId\":\"known\"}}\n",
+            "{\"id\":4,\"method\":\"session/snapshot\",\"params\":{\"sessionId\":\"unknown\"}}\n",
+            "{\"id\":5,\"method\":\"shutdown\"}\n",
+        ),
+    );
+    assert_eq!(frames[0]["error"]["code"], -32602);
+    assert_eq!(frames[2]["id"], 3);
+    assert_eq!(frames[2]["result"]["items"][0]["text"], "previous message");
+    assert!(frames[2]["result"].get("turnId").is_none());
+    assert_eq!(frames[3]["error"]["code"], -32602);
+}

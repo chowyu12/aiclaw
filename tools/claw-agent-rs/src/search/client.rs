@@ -111,7 +111,7 @@ pub(super) async fn search(
     };
     let http = CLIENT
         .get_or_init(|| {
-            Client::builder()
+            crate::http_client::builder()
                 .timeout(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())

@@ -88,15 +88,8 @@ fn serve(
             }
             tasks.retain(|task: &tokio::task::JoinHandle<()>| !task.is_finished());
             requests.retain(|task: &tokio::task::JoinHandle<()>| !task.is_finished());
-            if let Some(catalog) = runtime.model_catalog_request(&line) {
-                let output = Arc::clone(&writer);
-                requests.push(executor.spawn(async move {
-                    let _ = write_frame(&output, &catalog.await);
-                }));
-                continue;
-            }
             let events = Arc::clone(&writer);
-            if let Some(search) = runtime.session_search_request(
+            if let Some(request) = runtime.background_request(
                 &line,
                 Arc::new(move |event| {
                     let _ = write_frame(&events, &event);
@@ -104,29 +97,15 @@ fn serve(
             ) {
                 let output = Arc::clone(&writer);
                 requests.push(executor.spawn(async move {
-                    let _ = write_frame(&output, &search.await);
+                    let _ = write_frame(&output, &request.await);
                 }));
                 continue;
             }
-            if let Some(probe) = runtime.search_probe_request(&line) {
-                let output = Arc::clone(&writer);
-                requests.push(executor.spawn(async move {
-                    let _ = write_frame(&output, &probe.await);
-                }));
-                continue;
-            }
-            if let Some(probe) = runtime.mcp_probe_request(&line) {
-                let output = Arc::clone(&writer);
-                requests.push(executor.spawn(async move {
-                    let _ = write_frame(&output, &probe.await);
-                }));
-                continue;
-            }
-            if let Some(oauth) = runtime.mcp_oauth_request(&line) {
-                let output = Arc::clone(&writer);
-                requests.push(executor.spawn(async move {
-                    let _ = write_frame(&output, &oauth.await);
-                }));
+            let snapshot_output = Mutex::new(Ok(()));
+            if runtime.write_timeline_snapshot(&line, &|frame| {
+                *snapshot_output.lock().unwrap() = write_frame(&writer, &frame);
+            }) {
+                snapshot_output.into_inner().unwrap()?;
                 continue;
             }
             let dispatch = executor.block_on(async { runtime.dispatch(&line) });

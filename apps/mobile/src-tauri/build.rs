@@ -1,4 +1,9 @@
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_RUST_KERNEL").is_some() {
+        tauri_build::build();
+        return;
+    }
+
     let target = std::env::var("TARGET").unwrap();
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let archive = root.join("native").join(&target);

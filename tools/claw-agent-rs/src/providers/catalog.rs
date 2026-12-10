@@ -26,7 +26,7 @@ pub(crate) async fn fetch(app_db: Option<PathBuf>, id: i64) -> Result<Value, Str
     let request = tokio::task::spawn_blocking(move || prepare(&db, id))
         .await
         .map_err(|_| "读取模型服务配置失败")??;
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()

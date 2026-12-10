@@ -247,10 +247,12 @@ async function refreshTimeline(id = current.value, selecting = false) {
       refreshWhenIdle = true
       return
     }
-    items.value = (snapshot.items || []).concat((snapshot.liveItems || []).map(item => ({...item, turnId:snapshot.turnId})))
+    const liveItems = (snapshot.liveItems || []).map(item => ({...item, turnId:snapshot.turnId}))
+    items.value = (snapshot.items || []).concat(liveItems)
     activeTurnId.value = snapshot.turnId || ''
     active.value = !!snapshot.turnId
-    if (!active.value) latestReply = null
+    const lastReply = liveItems.filter(item => item.kind === 'agentMessage').at(-1)
+    latestReply = active.value && lastReply ? {turnId:snapshot.turnId,id:lastReply.id} : null
     approvals.value = snapshot.approvals || []
     if (stopping.value) void sendStop()
   })

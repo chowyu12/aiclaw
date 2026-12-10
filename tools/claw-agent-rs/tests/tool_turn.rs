@@ -4418,3 +4418,135 @@ async fn desktop_model_can_interrupt_retry_after_and_does_not_retry_quota_errors
         );
     }
 }
+
+#[tokio::test]
+async fn live_snapshot_recovers_pending_approval_and_partial_answer_without_replaying_events() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    let runtime = Runtime::new(temporary.path().join("agent"), None).with_live_timeline();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (release_response, finish_response) = std::sync::mpsc::channel();
+    let fixture = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let _ = request_body(&first);
+        start_sse(&mut first);
+        send_goal_call(
+            &mut first,
+            "write_file",
+            json!({"path":"fixture.txt","content":"approved"}),
+        );
+        drop(first);
+        let (mut reply, _) = listener.accept().unwrap();
+        let request = request_body(&reply);
+        assert_eq!(
+            request["messages"].as_array().unwrap().last().unwrap()["role"],
+            "tool"
+        );
+        start_sse(&mut reply);
+        send_event(
+            &mut reply,
+            json!({"choices":[{"delta":{"content":"first"}}]}),
+        );
+        reply.flush().unwrap();
+        finish_response
+            .recv_timeout(Duration::from_secs(12))
+            .unwrap();
+        send_goal_text(&mut reply, " second", Some(15));
+    });
+    let response = dispatch(&runtime,"session/start",json!({"workdir":workspace,"approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}})).response.unwrap();
+    let session = response["result"]["sessionId"].as_str().unwrap();
+    let pending = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Write and reply"}),
+    );
+    let turn = pending.response.unwrap()["result"]["turnId"].clone();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let outgoing = sender.clone();
+    let worker = tokio::spawn(pending.pending.unwrap().run(Arc::new(move |event| {
+        let _ = outgoing.send(event);
+    })));
+    let snapshot = |id| {
+        assert!(
+            runtime.write_timeline_snapshot(
+                json!({"id":id,"method":"session/snapshot","params":{"sessionId":session}})
+                    .to_string()
+                    .as_bytes(),
+                &|frame| {
+                    sender.send(frame).unwrap();
+                }
+            )
+        );
+    };
+    let approval = wait_event(&mut events, "approval/request").await;
+    snapshot(10);
+    let approval_snapshot = events.recv().await.unwrap();
+    assert_eq!(approval_snapshot["id"], 10);
+    let result = &approval_snapshot["result"];
+    assert_eq!(result["turnId"], turn);
+    assert_eq!(result["approvals"], json!([approval]));
+    assert_eq!(result["items"], json!([]));
+    assert!(
+        result["liveItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "userMessage")
+    );
+    dispatch(
+        &runtime,
+        "approval/respond",
+        json!({"id":approval["id"],"approved":true}),
+    );
+    let delta = wait_event(&mut events, "item/delta").await;
+    assert_eq!(delta["params"]["delta"], "first");
+    snapshot(11);
+    let live = events.recv().await.unwrap();
+    assert_eq!(live["id"], 11);
+    assert_eq!(live["result"]["approvals"], json!([]));
+    let items = live["result"]["liveItems"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["kind"] == "toolCall")
+            .count(),
+        1
+    );
+    assert_eq!(live["result"]["items"], json!([]));
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == delta["params"]["itemId"] && item["text"] == "first")
+    );
+    release_response.send(()).unwrap();
+    assert_eq!(
+        wait_event(&mut events, "item/delta").await["params"]["delta"],
+        " second"
+    );
+    let completed = wait_event(&mut events, "turn/completed").await;
+    assert!(completed["params"]["error"].is_null());
+    worker.await.unwrap();
+    fixture.join().unwrap();
+    snapshot(12);
+    let final_snapshot = events.recv().await.unwrap();
+    assert_eq!(final_snapshot["id"], 12);
+    assert!(final_snapshot["result"].get("turnId").is_none());
+    let final_items = final_snapshot["result"]["items"].as_array().unwrap();
+    assert!(
+        final_items
+            .iter()
+            .any(|item| item["kind"] == "agentMessage" && item["text"] == "first second")
+    );
+    assert_eq!(
+        final_items
+            .iter()
+            .filter(|item| item["kind"] == "toolCall")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("fixture.txt")).unwrap(),
+        "approved"
+    );
+}

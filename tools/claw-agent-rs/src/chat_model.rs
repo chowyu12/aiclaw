@@ -179,7 +179,7 @@ impl ChatModel {
             effort.as_deref(),
             &provider_scope,
         )?;
-        let client = reqwest::Client::builder()
+        let client = crate::http_client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(600))
             .build()

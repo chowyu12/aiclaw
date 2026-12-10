@@ -753,6 +753,7 @@ try {
   await until(()=>searchTarget?.classList.contains('search-hit'))
   delete window.HTMLElement.prototype.scrollIntoView
   await checkMarkdown()
+  const spokenBeforeResume = spoken.length
   dropTimeline = true
   input(doc.querySelector('textarea'),'Foreground stream fixture')
   await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
@@ -763,8 +764,13 @@ try {
   doc.dispatchEvent(new window.Event('visibilitychange'))
   await until(()=>doc.querySelector('section').textContent.includes('Recovered partial'))
   assert.ok(button('停止'), 'a recovered turn must still be stoppable')
+  readSwitch.click()
   resumeStream()
   await until(()=>!button('停止'))
+  await until(()=>spoken.length === spokenBeforeResume + 1)
+  assert.ok(spoken.at(-1).includes('Recovered partial with exactly one suffix.'))
+  readSwitch.click()
+  await until(()=>!finishSpeech)
   const timeline = doc.querySelector('section').textContent
   assert.equal(timeline.match(/Foreground stream fixture/g)?.length,1)
   assert.equal(timeline.match(/Recovered partial with exactly one suffix\./g)?.length,1)

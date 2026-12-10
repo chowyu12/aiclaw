@@ -228,7 +228,7 @@ pub(crate) fn configure(
         .map_err(SessionError::InvalidDetail)?;
     }
     if !approval_policy.is_empty() {
-        if !matches!(approval_policy, "auto" | "always" | "bypass") {
+        if !matches!(approval_policy, "auto" | "on-write" | "always" | "bypass") {
             return Err(SessionError::Invalid("invalid desktop approval policy"));
         }
         config.insert("approvalPolicy".into(), json!(approval_policy));

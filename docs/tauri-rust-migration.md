@@ -22,12 +22,13 @@
 | 工具与审批 | 四类模型协议已接入多轮工具调用，可读取设备时间、列目录、分页读取文件，在所选工作区写入或按唯一原文编辑 UTF-8 文本。严格档位逐次确认，停止会取消待确认的写入。文件改动沿用现有账本格式，撤销前检查冲突。工具历史可续聊，原生状态按供应商、模型、协议和端点隔离。工作区外授权、文档解析、命令审批及审查、浏览器及桌面控制、子 Agent、插件技能和 Code Mode 待迁移。桌面和 stdio 可发现本地、全局和项目技能，读取旧版启停状态，在当轮使用选中技能或通过只读工具加载正文与资源 | 工具参数、工作区边界、历史与恢复、写入审批取消、原子写入与撤销冲突 |
 | MCP 与渠道 | Tauri 沿用自定义 MCP 配置。Rust 支持测试 HTTP 和 stdio 连接、分页发现工具、按会话复用连接，在模型采样之间刷新变化的工具清单。应用退出、归档会话及修改或停用服务会释放对应连接。HTTP 支持自定义请求头和桌面浏览器 OAuth 登录，沿用 Go 写入的加密授权，支持令牌刷新和退出。调用可能有副作用的工具受审批策略约束。桌面联网搜索支持 Tavily、SerpAPI 和阿里云 IQS，沿用旧版配置及加密 Key，可逐个测试，并在对话和历史中显示来源。插件提供的服务、移动市场、邮件和消息渠道待迁移 | 验证会话挂载、鉴权、工具审批与停止、公共服务兼容和市场接入 |
 | CLI | 可通过 `make build-cli` 构建 Rust 版 `aiclaw`。沿用 CLI SQLite 会话、模型数据库及 `config.json`，支持终端交互、JSONL、会话查询续聊、审批和 Ctrl+C 中断 | 四平台发布包由独立 Rust 构建矩阵生成，保留 macOS 签名和 Release 校验清单。[四平台分支构建、测试与 ZIP 校验已通过](https://github.com/chowyu12/aiclaw/actions/runs/48604959195)。正式签名流程和外部 MCP 服务兼容仍需验收 |
-| 移动 | Android 和 iOS 的更新查询与下载地址选择已移到 Rust，官网和 GitHub 查询并行，下载首选可用的官网安装包 | 检查真机更新流程，迁移 Android、iOS 本机 Agent 桥接及权限 |
+| 移动 | Android 和 iOS 的更新查询与下载地址选择已移到 Rust。启用 `rust-kernel` 可在移动端 Tauri 进程内运行 Rust Agent，复用原会话库，支持基本对话、停止、审批及会话快照。快照可还原流式正文及待审批请求，后续增量按序抵达。默认发布构建仍使用 Go 桥接 | 检查真机更新和会话恢复，补齐移动渠道和 MCP 市场、模型能力检测、附件与语音、技能和 Code Mode 后切换默认构建 |
 | 分发 | 待迁移 | 各平台构建签名、现有安装升级、GitHub Release、OSS 校验清单与官网版本同步 |
 
 ## 验证方式
 
 - Rust 内核用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml` 验证兼容性。
 - 桌面宿主用 `npm run build:renderer:tauri -w @aiclaw/desktop` 生成界面资源，再用 `cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 检查 Tauri 工程。
+- 移动 Rust 内核可用 `cargo check --locked --manifest-path apps/mobile/src-tauri/Cargo.toml --target aarch64-apple-ios --lib --features rust-kernel` 检查 iOS 构建。该选项下的 Android HTTPS 请求使用内置公共根证书。
 - 迁移过程中用旧内核与 Rust 内核读取同一份测试库，比较 JSON-RPC 结果。添加写入后，用旧版应用产生的测试库副本验证读写、升级和回退。
 - 发布验收覆盖现有入口、自动化测试、真实安装包和升级。桌面、移动与 CLI 全部切换后，移除 Go 源码、构建任务及发布依赖。

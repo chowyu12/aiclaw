@@ -20,6 +20,7 @@ use crate::{
     queue, schedule, search,
     session_search::Searches,
     skills,
+    timeline::Timeline,
     turn::{self, Admission, Turn, TurnError},
 };
 
@@ -43,6 +44,7 @@ pub struct Runtime {
     skills: Option<skills::Store>,
     desktop_roles: Arc<RwLock<Option<Value>>>,
     protected_paths: Vec<PathBuf>,
+    timeline: Timeline,
 }
 
 struct ActiveTurn {
@@ -103,6 +105,7 @@ impl Runtime {
             skills: None,
             desktop_roles: Arc::new(RwLock::new(None)),
             protected_paths: Vec::new(),
+            timeline: Timeline::default(),
         }
     }
 
@@ -150,6 +153,11 @@ impl Runtime {
 
     pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
         self.attachments = Some(attachments::Store::new(root));
+        self
+    }
+
+    pub fn with_live_timeline(self) -> Self {
+        self.timeline.enable();
         self
     }
 
@@ -398,11 +406,57 @@ impl Runtime {
         })
     }
 
+    pub fn background_request(
+        &self,
+        line: &[u8],
+        emit: Notify,
+    ) -> Option<std::pin::Pin<Box<dyn Future<Output = Value> + Send>>> {
+        if let Some(request) = self.model_catalog_request(line) {
+            return Some(Box::pin(request));
+        }
+        if let Some(request) = self.session_search_request(line, emit) {
+            return Some(Box::pin(request));
+        }
+        if let Some(request) = self.search_probe_request(line) {
+            return Some(Box::pin(request));
+        }
+        if let Some(request) = self.mcp_probe_request(line) {
+            return Some(Box::pin(request));
+        }
+        self.mcp_oauth_request(line)
+            .map(|request| Box::pin(request) as _)
+    }
+
     pub fn dispatch(&self, line: &[u8]) -> Dispatch {
         if let Ok(frame) = serde_json::from_slice::<Value>(line) {
             return self.dispatch_frame(line, &frame);
         }
         self.dispatch_base(line)
+    }
+
+    /// Write a snapshot through the host's live event transport. The callback
+    /// must write or enqueue the frame synchronously without calling Runtime.
+    pub fn write_timeline_snapshot(&self, line: &[u8], sink: &dyn Fn(Value)) -> bool {
+        let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+            return false;
+        };
+        if frame["method"] != "session/snapshot" {
+            return false;
+        }
+        let Some(id) = frame.get("id").filter(|id| id.is_i64() || id.is_string()) else {
+            return false;
+        };
+        if let Some(session) = frame["params"]["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            && self.timeline.enabled()
+        {
+            self.timeline
+                .write_snapshot(&self.data_home, session, id, &self.approvals, sink);
+        } else {
+            sink(failure(id, -32602, "invalid timeline snapshot request"));
+        }
+        true
     }
 
     pub fn session_search_request(
@@ -566,8 +620,13 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
-                "initialize" if params["capabilities"]["userInput"] == true => {
-                    self.user_input.store(true, Ordering::Release);
+                "initialize" => {
+                    if params["capabilities"]["userInput"] == true {
+                        self.user_input.store(true, Ordering::Release);
+                    }
+                    if params["liveTimeline"] == true {
+                        self.timeline.enable();
+                    }
                     return self.dispatch_base(line);
                 }
                 "memory/read" | "memory/save" => {
@@ -1013,6 +1072,7 @@ impl Runtime {
                 }
             }
         }
+        self.timeline.forget(sessions);
         if let Some(mcp) = &self.mcp {
             for session in sessions {
                 mcp.close(Some(session));
@@ -1194,10 +1254,9 @@ impl PendingTurn {
             ));
             let active = self.runtime.active.clone();
             let relay = notify.clone();
+            let timeline = self.runtime.timeline.clone();
             let live_events: Notify = Arc::new(move |event| {
-                if !retired.load(Ordering::Acquire) || event["method"] == "host/requestCancelled" {
-                    relay(event);
-                }
+                timeline.publish(event, &*relay, Some(&retired));
             });
             let (mut completed, timed_out) = {
                 let _ = goal_clock.begin(&self.runtime.data_home, &self.session_id);
@@ -1270,7 +1329,7 @@ impl PendingTurn {
                 if active.retired.load(Ordering::Acquire) {
                     return None;
                 }
-                notify(completed);
+                runtime.timeline.publish(completed, &*notify, None);
                 let had_scheduled = !active.scheduled.is_empty() || active.steering.is_some();
                 let candidate = match active.steering.take() {
                     Some(request) if successful || interrupted => Some(request),

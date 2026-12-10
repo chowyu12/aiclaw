@@ -1,11 +1,20 @@
-use std::ffi::{c_char, CStr, CString};
-use std::sync::OnceLock;
+#[cfg(not(feature = "rust-kernel"))]
+use std::{
+    ffi::{c_char, CStr, CString},
+    sync::OnceLock,
+};
 mod release;
+#[cfg(feature = "rust-kernel")]
+mod rust_kernel;
 mod workspace_file;
-use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(feature = "rust-kernel"))]
+use tauri::Emitter;
+use tauri::{AppHandle, Manager};
 
+#[cfg(not(feature = "rust-kernel"))]
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
+#[cfg(not(feature = "rust-kernel"))]
 extern "C" {
     fn MobileStart(
         home: *const c_char,
@@ -15,9 +24,9 @@ extern "C" {
     ) -> *mut c_char;
     fn MobileSend(frame: *const c_char) -> *mut c_char;
     fn MobileStop();
-
 }
 
+#[cfg(not(feature = "rust-kernel"))]
 extern "C" fn receive(value: *const c_char) {
     if let Some(app) = APP.get() {
         let frame = unsafe { CStr::from_ptr(value) }.to_string_lossy();
@@ -25,6 +34,7 @@ extern "C" fn receive(value: *const c_char) {
     }
 }
 
+#[cfg(not(feature = "rust-kernel"))]
 fn result(error: *mut c_char) -> Result<(), String> {
     if error.is_null() {
         return Ok(());
@@ -36,6 +46,7 @@ fn result(error: *mut c_char) -> Result<(), String> {
     Err(message)
 }
 
+#[cfg(not(feature = "rust-kernel"))]
 #[tauri::command]
 async fn kernel_start(app: AppHandle) -> Result<String, String> {
     let root = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
@@ -51,10 +62,23 @@ async fn kernel_start(app: AppHandle) -> Result<String, String> {
     Ok(workspace.to_string_lossy().into_owned())
 }
 
+#[cfg(not(feature = "rust-kernel"))]
 #[tauri::command]
 async fn kernel_send(frame: String) -> Result<(), String> {
     let frame = CString::new(frame).map_err(|e| e.to_string())?;
     result(unsafe { MobileSend(frame.as_ptr()) })
+}
+
+#[cfg(feature = "rust-kernel")]
+#[tauri::command]
+async fn kernel_start(app: AppHandle) -> Result<String, String> {
+    rust_kernel::start(app).await
+}
+
+#[cfg(feature = "rust-kernel")]
+#[tauri::command]
+async fn kernel_send(frame: String) -> Result<(), String> {
+    rust_kernel::send(frame).await
 }
 
 #[tauri::command]
@@ -244,7 +268,12 @@ pub fn run() {
         .expect("mobile app initialization failed")
         .run(|_, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                unsafe { MobileStop() }
+                #[cfg(not(feature = "rust-kernel"))]
+                unsafe {
+                    MobileStop()
+                }
+                #[cfg(feature = "rust-kernel")]
+                rust_kernel::stop();
             }
         });
 }

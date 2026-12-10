@@ -1,0 +1,121 @@
+//! Embedded transport for the Rust mobile kernel build.
+
+use aiclaw_app_server::runtime::Runtime;
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::mpsc;
+
+static HOST: OnceLock<Host> = OnceLock::new();
+
+struct Host {
+    runtime: Runtime,
+    workspace: PathBuf,
+    input: mpsc::Sender<String>,
+}
+
+pub(crate) async fn start(app: AppHandle) -> Result<String, String> {
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| error.to_string())?;
+    let home = root.join("private");
+    let workspace = root.join("workspace");
+    for directory in [&home, &workspace] {
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    }
+    let host = HOST.get_or_init(|| {
+        let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db")))
+            .with_live_timeline()
+            .with_attachment_root(home.join("attachments"))
+            .with_mcp_config(home.join("mcp-servers.json"))
+            .with_protected_paths(vec![home.clone()]);
+        let (input, requests) = mpsc::channel(32);
+        let version = app.package_info().version.to_string();
+        tauri::async_runtime::spawn(serve(runtime.clone(), requests, app, version));
+        Host {
+            runtime,
+            workspace,
+            input,
+        }
+    });
+    Ok(host.workspace.to_string_lossy().into_owned())
+}
+
+pub(crate) async fn send(frame: String) -> Result<(), String> {
+    if frame.len() > 16 * 1024 * 1024 {
+        return Err("RPC frame exceeds 16 MiB".into());
+    }
+    HOST.get()
+        .ok_or("Rust kernel has not started")?
+        .input
+        .send(frame)
+        .await
+        .map_err(|_| "Rust kernel stopped".into())
+}
+
+pub(crate) fn stop() {
+    if let Some(host) = HOST.get() {
+        host.runtime.interrupt_all();
+    }
+}
+
+async fn serve(
+    runtime: Runtime,
+    mut requests: mpsc::Receiver<String>,
+    app: AppHandle,
+    version: String,
+) {
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |frame| {
+        let _ = app.emit_to("main", "kernel-frame", frame.to_string());
+    });
+    while let Some(input) = requests.recv().await {
+        let bytes = input.into_bytes();
+        if let Some(request) = runtime.background_request(&bytes, notify.clone()) {
+            let notify = notify.clone();
+            tauri::async_runtime::spawn(async move { notify(request.await) });
+            continue;
+        }
+        let runtime = runtime.clone();
+        let notify = notify.clone();
+        let version = version.clone();
+        let stop = tauri::async_runtime::spawn_blocking(move || {
+            if runtime.write_timeline_snapshot(&bytes, &*notify) {
+                return false;
+            }
+            let requested = serde_json::from_slice::<Value>(&bytes).ok();
+            if let Some(requested) = requested
+                .as_ref()
+                .filter(|frame| frame["method"] == "config/locale")
+            {
+                notify(json!({"jsonrpc":"2.0","id":requested["id"],"result":{}}));
+                return false;
+            }
+            let mut dispatch = runtime.dispatch(&bytes);
+            if let Some(mut response) = dispatch.response.take() {
+                if requested.is_some_and(|request| request["method"] == "initialize")
+                    && response["result"].is_object()
+                {
+                    response["result"]["version"] = json!(version);
+                }
+                notify(response);
+            }
+            if let Some(session) = dispatch.queue_changed {
+                runtime.notify_queue(&session, &*notify);
+            }
+            if let Some(pending) = dispatch.pending {
+                tauri::async_runtime::spawn(pending.run(notify));
+            }
+            dispatch.shutdown
+        })
+        .await
+        .unwrap_or(true);
+        if stop {
+            break;
+        }
+    }
+    runtime.interrupt_all();
+}

@@ -507,7 +507,7 @@ impl Server {
                     value.set_sensitive(true);
                     headers.insert(reqwest::header::AUTHORIZATION, value);
                 }
-                let client = reqwest::Client::builder()
+                let client = crate::http_client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never())
                     .connect_timeout(Duration::from_secs(8))
