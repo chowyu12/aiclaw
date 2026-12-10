@@ -52,6 +52,16 @@ fn serve(
     let executor = tokio::runtime::Runtime::new()?;
     let runtime = Runtime::new(data_home.to_owned(), app_db.map(Path::to_owned))
         .with_mcp_config(data_home.join("mcp-servers.json"));
+    let runtime = if let Some(user_home) = std::env::home_dir() {
+        let app_dir = app_db
+            .and_then(Path::parent)
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_owned)
+            .unwrap_or_else(|| user_home.join(".aiclaw"));
+        runtime.with_skills(user_home, app_dir)
+    } else {
+        runtime
+    };
     let writer = Arc::new(Mutex::new(writer));
     let mut tasks = Vec::new();
     let mut requests = Vec::new();

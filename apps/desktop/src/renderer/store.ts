@@ -262,7 +262,7 @@ export const actions = {
       state.model = state.config.model;
       state.providerId = state.config.providerId;
       const [profiles, groups, mcpServers, skills] = await Promise.all([
-        window.aiclaw.profiles.list(), window.aiclaw.groups.read(), window.aiclaw.mcp.read(), window.aiclaw.skills.list(),
+        window.aiclaw.profiles.list(), window.aiclaw.groups.read(), window.aiclaw.mcp.read(), window.aiclaw.skills.list(state.sessionId),
       ]);
       state.profiles = profiles as {
         id: string;
@@ -524,6 +524,7 @@ export const actions = {
     state.view = "chat";
     const info = (await window.aiclaw.session.start({ workspace, projectId })) as SessionStartView;
     state.sessionId = info.sessionId;
+    void actions.loadSessionSkills(info.sessionId);
     state.sessionInfo = info;
     state.model = info.model;
     state.providerId = info.providerId;
@@ -554,6 +555,7 @@ export const actions = {
     state.error = "";
     state.sessionLoadError = "";
     state.sessionId = sessionId;
+    state.skills = [];
     // 这个会话还没有任何记录时先建一个空的：界面要有东西可渲染。
     const record = ensureLive(state.live, sessionId);
     const revision = record.revision ?? 0;
@@ -583,7 +585,10 @@ export const actions = {
         if (state.sessionId === sessionId && request === sessionRestoreRequest) state.sessionLoadError = t("打开会话失败：{error}", { error: reason });
       }
     } finally {
-      if (state.loadingSession === sessionId && request === sessionRestoreRequest) state.loadingSession = "";
+      if (state.loadingSession === sessionId && request === sessionRestoreRequest) {
+        state.loadingSession = "";
+        void actions.loadSessionSkills(sessionId);
+      }
     }
   },
 
@@ -961,13 +966,23 @@ export const actions = {
    * 重扫技能目录。顺带把当前会话重挂一遍：用户往 ~/.agents/skills 丢了一个新技能
    * 之后点的就是这个刷新，只更新列表不重挂的话，列表里有、会话里没有。
    */
+  async loadSessionSkills(sessionId: string): Promise<void> {
+    state.skills = [];
+    try {
+      const skills = await window.aiclaw.skills.list(sessionId) as SkillView[];
+      if (state.sessionId === sessionId) state.skills = skills;
+    } catch (error) {
+      if (state.sessionId === sessionId) state.error = describeError(error);
+    }
+  },
+
   async refreshSkills(): Promise<void> {
-    state.skills = (await window.aiclaw.skills.list()) as SkillView[];
+    state.skills = (await window.aiclaw.skills.list(state.sessionId)) as SkillView[];
     await actions.remountCurrentSession();
   },
 
   async toggleSkill(id: string, enabled: boolean): Promise<void> {
-    state.skills = (await window.aiclaw.skills.toggle({ id, enabled })) as SkillView[];
+    state.skills = (await window.aiclaw.skills.toggle({ id, enabled, sessionId: state.sessionId })) as SkillView[];
     await actions.remountCurrentSession();
   },
 
@@ -975,7 +990,7 @@ export const actions = {
     // 别处目录里的技能删不了，主进程会抛。把原因摆到错误条上，
     // 而不是让这个按钮看起来点了没反应。
     try {
-      state.skills = (await window.aiclaw.skills.remove(id)) as SkillView[];
+      state.skills = (await window.aiclaw.skills.remove(id, state.sessionId)) as SkillView[];
     } catch (error) {
       state.error = describeError(error);
     }

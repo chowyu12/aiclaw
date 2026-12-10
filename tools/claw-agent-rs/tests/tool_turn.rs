@@ -2003,3 +2003,204 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
     search_fixture.join().unwrap();
     model_fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("user");
+    let project = temp.path().join("project");
+    let app = home.join(".aiclaw");
+    let own = home.join(".agents/skills/report");
+    let external = home.join(".codex/skills/disabled");
+    let project_skill = project.join(".claude/skills/project");
+    for dir in [&own, &external, &project_skill, &app] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(own.join("SKILL.md"), "---\r\nname: report\r\ndescription: >\r\n  Prepare the\r\n  report\r\n---\r\nReport instruction fixture").unwrap();
+    std::fs::write(own.join("template.txt"), "Fixture report template").unwrap();
+    std::fs::write(
+        external.join("SKILL.md"),
+        "---\nname: disabled\n---\nNever expose disabled fixture",
+    )
+    .unwrap();
+    std::fs::write(
+        project_skill.join("SKILL.md"),
+        "---\nname: project\n---\nProject instruction fixture",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("skills-disabled.json"),
+        json!([external]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("outside.txt"),
+        "Not an allowed skill resource",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(temp.path().join("outside.txt"), own.join("linked.txt")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let input = request_body(&stream);
+            let encoded = input.to_string();
+            assert!(!encoded.contains("Never expose disabled fixture"));
+            start_sse(&mut stream);
+            match index {
+                0 => {
+                    let messages = input["messages"].as_array().unwrap();
+                    assert!(
+                        messages[0]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Prepare the report")
+                    );
+                    assert!(messages[0]["content"].as_str().unwrap().contains("project"));
+                    assert!(
+                        messages
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("Report instruction fixture")
+                    );
+                    assert!(
+                        !messages
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("Project instruction fixture")
+                    );
+                    let mut calls = vec![
+                        ("load_skill", json!({"name":"project"})),
+                        (
+                            "read_skill_file",
+                            json!({"name":"report","path":"template.txt"}),
+                        ),
+                        (
+                            "read_skill_file",
+                            json!({"name":"report","path":"../outside.txt"}),
+                        ),
+                    ];
+                    if cfg!(unix) {
+                        calls.push((
+                            "read_skill_file",
+                            json!({"name":"report","path":"linked.txt"}),
+                        ));
+                    }
+                    let calls: Vec<_> = calls
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (name, arguments))| {
+                            json!({
+                                "index":index,"id":format!("skill_{index}"),"type":"function",
+                                "function":{"name":name,"arguments":arguments.to_string()}
+                            })
+                        })
+                        .collect();
+                    send_event(
+                        &mut stream,
+                        json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":calls}}]}),
+                    );
+                    write!(stream, "data: [DONE]\n\n").unwrap();
+                }
+                1 => {
+                    let messages = input["messages"].as_array().unwrap();
+                    let results: Vec<_> = messages
+                        .iter()
+                        .filter(|message| message["role"] == "tool")
+                        .map(|message| message["content"].as_str().unwrap())
+                        .collect();
+                    assert!(results[0].contains("Project instruction fixture"));
+                    assert_eq!(results[1], "Fixture report template");
+                    assert!(results[2].starts_with("错误："));
+                    if cfg!(unix) {
+                        assert!(results[3].starts_with("错误："));
+                    }
+                    assert!(!encoded.contains("Not an allowed skill resource"));
+                    send_answer(&mut stream, Protocol::Chat);
+                }
+                _ => {
+                    let messages = input["messages"].as_array().unwrap();
+                    assert!(
+                        !messages
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("Report instruction fixture")
+                    );
+                    assert!(!messages[0].to_string().contains("Prepare the report"));
+                    send_answer(&mut stream, Protocol::Chat);
+                }
+            }
+        }
+    });
+    let runtime = Runtime::new(temp.path().join("agent"), None).with_skills(home, app.clone());
+    let rpc = |method: &str, payload: Value| {
+        let response = dispatch(&runtime, method, payload).response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let start = rpc(
+        "session/start",
+        json!({"workdir":project,
+        "model":{"model":"fixture","baseUrl":endpoint,"apiProtocol":"chat-completions"}}),
+    );
+    let session = start["sessionId"].as_str().unwrap();
+    let listed = rpc("skills/list", json!({"sessionId":session}));
+    let listed = listed.as_array().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|item| item["name"] == "disabled" && item["enabled"] == false)
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|item| item["name"] == "project" && item["source"] == "项目")
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|item| item["name"] == "report" && item["description"] == "Prepare the report")
+    );
+    let removal = dispatch(
+        &runtime,
+        "skills/remove",
+        json!({"id":external,"sessionId":session}),
+    )
+    .response
+    .unwrap();
+    assert!(removal["error"].is_object());
+    assert!(external.join("SKILL.md").exists());
+
+    for index in 0..2 {
+        if index == 1 {
+            rpc(
+                "skills/toggle",
+                json!({"id":"report","enabled":false,"sessionId":session}),
+            );
+            assert!(!own.join(".disabled").exists());
+        }
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"$report please"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            turn.pending.unwrap().run(Arc::new(|_| {})),
+        )
+        .await
+        .unwrap();
+    }
+    let history = rpc("session/history", json!({"sessionId":session}));
+    assert!(!history.to_string().contains("Report instruction fixture"));
+    rpc("skills/remove", json!({"id":"report","sessionId":session}));
+    assert!(!own.exists());
+    assert!(external.exists());
+    fixture.join().unwrap();
+}

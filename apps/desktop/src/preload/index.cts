@@ -139,9 +139,9 @@ const api = {
   },
   memory: { read: (sessionId = "") => ipcRenderer.invoke(IPC.memoryRead, sessionId), save: (input: import("../shared/types.js").MemorySaveInput) => ipcRenderer.invoke(IPC.memorySave, input), importRead: () => ipcRenderer.invoke(IPC.memoryImportRead) },
   skills: {
-    list: () => ipcRenderer.invoke(IPC.skillList),
+    list: (_sessionId?: string) => ipcRenderer.invoke(IPC.skillList),
     toggle: (input: unknown) => ipcRenderer.invoke(IPC.skillToggle, input),
-    remove: (id: string) => ipcRenderer.invoke(IPC.skillDelete, id),
+    remove: (id: string, _sessionId?: string) => ipcRenderer.invoke(IPC.skillDelete, id),
     openDir: () => ipcRenderer.invoke(IPC.skillOpenDir),
   },
   groups: {

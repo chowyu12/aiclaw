@@ -19,6 +19,7 @@ use crate::{
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
     mcp::{self, Mounted, MountedTool},
     session_store::{has_column, open_existing_for_write},
+    skills,
 };
 
 const WORK_SCHEMA: &str = "
@@ -118,13 +119,14 @@ pub fn admit(
     payload: Value,
     busy: bool,
 ) -> Result<Admission, TurnError> {
-    admit_with_attachments(data_home, app_db, None, payload, busy)
+    admit_with_attachments(data_home, app_db, None, None, payload, busy)
 }
 
 pub(crate) fn admit_with_attachments(
     data_home: &Path,
     app_db: Option<&Path>,
     attachments: Option<&Store>,
+    skills: Option<&skills::Store>,
     mut payload: Value,
     busy: bool,
 ) -> Result<Admission, TurnError> {
@@ -229,6 +231,7 @@ pub(crate) fn admit_with_attachments(
             data_home,
             app_db,
             attachments,
+            skills,
             input,
             &request_id,
             turn_id,
@@ -290,6 +293,7 @@ pub(crate) fn claim(
     data_home: &Path,
     app_db: Option<&Path>,
     attachments: Option<&Store>,
+    skills: Option<&skills::Store>,
     session: &str,
     request_id: &str,
 ) -> Result<Box<Turn>, TurnError> {
@@ -311,6 +315,7 @@ pub(crate) fn claim(
         data_home,
         app_db,
         attachments,
+        skills,
         input,
         request_id,
         turn_id,
@@ -328,6 +333,7 @@ fn prepare_turn(
     data_home: &Path,
     app_db: Option<&Path>,
     attachments: Option<&Store>,
+    skills: Option<&skills::Store>,
     input: Input,
     request_id: &str,
     turn_id: String,
@@ -353,6 +359,10 @@ fn prepare_turn(
         data_home,
         app_db,
         attachments.map(|store| (store.clone(), input.session_id.clone())),
+        match skills {
+            Some(store) => store.catalog(&workdir, &config["skillDirs"]),
+            None => skills::Catalog::configured(&config["skillDirs"]),
+        },
     ));
     let clock = tools.clock();
     let message_id = format!("user_{}", Uuid::new_v4().simple());
@@ -370,8 +380,13 @@ fn prepare_turn(
     if content != input.text {
         user["Shown"] = json!({"Text":input.text,"Images":images});
     }
-    let current = format!("[Current local time for this request: {clock}]\n\n{content}");
-    let instructions = session_instructions(&history, &config, &clock);
+    let selected_skills = tools.skill_selection(&input.text);
+    let current =
+        format!("[Current local time for this request: {clock}]\n\n{content}{selected_skills}");
+    let mut instructions = session_instructions(&history, &config, &clock);
+    instructions.push_str(
+        &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
+    );
     let wire = wire_messages(&history, &instructions, &current, images)?;
     let resolved =
         crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;

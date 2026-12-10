@@ -5,7 +5,7 @@ use std::{
 };
 
 use chrono::{DateTime, Local, Utc};
-use rusqlite::{Connection, OpenFlags, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 
 mod search;
@@ -102,6 +102,22 @@ fn open_read(data_home: &Path) -> rusqlite::Result<Option<Connection>> {
         Err(_) if std::fs::exists(&database).is_ok_and(|exists| !exists) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+pub(crate) fn workdir(data_home: &Path, session: &str) -> rusqlite::Result<Option<String>> {
+    if session.is_empty() {
+        return Ok(None);
+    }
+    let Some(connection) = open_read(data_home)? else {
+        return Ok(None);
+    };
+    connection
+        .query_row(
+            "SELECT workdir FROM sessions WHERE id=?",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()
 }
 
 pub(crate) fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {

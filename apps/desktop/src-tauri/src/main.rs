@@ -76,6 +76,9 @@ async fn desktop_rpc(
             | "search/update"
             | "search/delete"
             | "search/test"
+            | "skills/list"
+            | "skills/toggle"
+            | "skills/remove"
             | "mcp/read"
             | "mcp/write"
             | "mcp/probe"
@@ -354,6 +357,17 @@ fn verify_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn desktop_open_skills(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+) -> Result<String, String> {
+    verify_window(&window)?;
+    let path = host.runtime.open_skills_dir()?;
+    tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|error| error.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -364,8 +378,11 @@ fn main() {
                 .path()
                 .app_config_dir()?
                 .join("desktop-preferences.json");
-            let app_db = app.path().home_dir()?.join(".aiclaw").join("aiclaw.db");
+            let home = app.path().home_dir()?;
+            let app_dir = home.join(".aiclaw");
+            let app_db = app_dir.join("aiclaw.db");
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
+                .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
             let preferences_config = read_object(&preferences);
@@ -392,6 +409,7 @@ fn main() {
             desktop_pick_directory,
             desktop_workspace_open,
             desktop_stage_attachment,
+            desktop_open_skills,
             desktop_save_attachment
         ])
         .build(tauri::generate_context!())

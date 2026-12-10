@@ -16,6 +16,7 @@ use crate::{
     approval::{Approvals, Policy, TurnApproval},
     attachments, changes, mcp, queue, search,
     session_search::Searches,
+    skills,
     turn::{self, Admission, Turn, TurnError},
 };
 
@@ -32,6 +33,7 @@ pub struct Runtime {
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
     searches: Searches,
+    skills: Option<skills::Store>,
 }
 
 struct ActiveTurn {
@@ -80,12 +82,24 @@ impl Runtime {
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
             searches: Searches::default(),
+            skills: None,
         }
     }
 
     pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
         self.attachments = Some(attachments::Store::new(root));
         self
+    }
+
+    pub fn with_skills(mut self, user_home: PathBuf, app_dir: PathBuf) -> Self {
+        self.skills = Some(skills::Store::new(user_home, app_dir));
+        self
+    }
+
+    pub fn open_skills_dir(&self) -> Result<PathBuf, String> {
+        let dir = self.skills.as_ref().ok_or("技能目录未启用")?.personal_dir();
+        std::fs::create_dir_all(&dir).map_err(|_| "无法创建技能目录")?;
+        Ok(dir)
     }
 
     pub fn with_mcp_config(mut self, path: PathBuf) -> Self {
@@ -323,6 +337,31 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "skills/list" | "skills/toggle" | "skills/remove" => {
+                    let result = (|| {
+                        let store = self.skills.as_ref().ok_or("技能目录未启用")?;
+                        let workdir = crate::session_store::workdir(&self.data_home, session)
+                            .map_err(|_| "无法读取会话工作区")?
+                            .unwrap_or_default();
+                        match method {
+                            "skills/list" => store.list(&workdir),
+                            "skills/toggle" | "skills/remove" => {
+                                let skill_id = params["id"].as_str().ok_or("缺少技能 ID")?;
+                                let enabled = if method == "skills/toggle" {
+                                    Some(params["enabled"].as_bool().ok_or("缺少技能启停状态")?)
+                                } else {
+                                    None
+                                };
+                                store.mutate(&workdir, skill_id, enabled)
+                            }
+                            _ => unreachable!(),
+                        }
+                    })();
+                    return answer(match result {
+                        Ok(value) => reply(id, value),
+                        Err(error) => failure(id, -32602, &error),
+                    });
+                }
                 "session/search/cancel" => {
                     let Some(request_id) = params["requestId"]
                         .as_str()
@@ -618,6 +657,7 @@ impl Runtime {
                     &self.data_home,
                     self.app_db.as_deref(),
                     self.attachments.as_ref(),
+                    self.skills.as_ref(),
                     session,
                     request,
                 ) {
@@ -660,6 +700,7 @@ impl Runtime {
             &self.data_home,
             self.app_db.as_deref(),
             self.attachments.as_ref(),
+            self.skills.as_ref(),
             params,
             busy,
         ) {
@@ -740,6 +781,7 @@ impl PendingTurn {
                         &runtime.data_home,
                         runtime.app_db.as_deref(),
                         runtime.attachments.as_ref(),
+                        runtime.skills.as_ref(),
                         &session,
                         &request,
                     )

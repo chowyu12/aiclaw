@@ -193,7 +193,12 @@ export async function installTauriBridge(): Promise<void> {
       { id: "always", label: t("严格"), description: t("所有有副作用的操作（含写文件）都先请你确认。") },
       { id: "bypass", label: t("全部放行"), description: t("直接写入所选工作区，无需确认。") },
     ] },
-    skills: { list: async () => [] },
+    skills: {
+      list: (sessionId = "") => rpc("skills/list", { sessionId }),
+      toggle: (input: unknown) => rpc("skills/toggle", input),
+      remove: (id: string, sessionId = "") => rpc("skills/remove", { id, sessionId }),
+      openDir: () => invoke("desktop_open_skills"),
+    },
     configuration: { pending: async () => [] },
     approval: {
       pending: async () => (await rpc<{ approvals: ApprovalPayload[] }>("approval/pending")).approvals.map(approvalView),
