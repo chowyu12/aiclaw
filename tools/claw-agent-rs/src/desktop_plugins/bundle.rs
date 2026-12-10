@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{ERROR, Installed, PLUGINS, Plugin, empty, has_table};
-use crate::{agent_tools::open_canonical_dir, skills};
+use crate::{
+    agent_tools::open_canonical_dir,
+    skills::{self, executable::Manifest as SkillManifest},
+};
 
 const COPY_ERROR: &str = "无法复制插件目录";
 const MANIFEST_ERROR: &str = "无法读取插件清单";
@@ -66,7 +69,7 @@ struct BundleSkill {
     name: String,
     description: String,
     instruction: String,
-    permissions: Vec<String>,
+    manifest: SkillManifest,
 }
 
 struct Bundle {
@@ -104,7 +107,7 @@ impl Bundle {
             return Err("此插件的版本、平台或扩展类型暂不受支持".into());
         }
         super::settings::definitions(&plugin.manifest)?;
-        let declared = permissions(&plugin.manifest["permissions"])?;
+        let declared = normalize_permissions(&plugin.manifest["permissions"])?;
         if !plugin.manifest["permissions"].is_null() {
             plugin.manifest["permissions"] = json!(declared);
         }
@@ -145,20 +148,28 @@ impl Bundle {
             if !seen.insert(path.clone()) {
                 return Err("插件技能目录重复".into());
             }
-            let (name, description, instruction) = skills::bundle_metadata(&path)?;
-            let skill_manifest = first_json(&path, &["manifest.json"])?.unwrap_or_default();
-            if ["main", "config", "tools"].iter().any(|key| {
-                let value = &skill_manifest[key];
-                !empty(value) && value.as_str() != Some("")
-            }) {
-                return Err("该插件包含需要独立运行或配置的技能".into());
+            let raw = first_json(&path, &["manifest.json"])?.unwrap_or_default();
+            let manifest = SkillManifest::parse(&path, raw)?;
+            let (name, description, instruction) = skills::bundle_metadata(&path, &manifest)?;
+            if let Some(fields) = manifest.config.as_object() {
+                if plugin.manifest["config"].is_null() {
+                    plugin.manifest["config"] = json!({});
+                }
+                for (key, value) in fields {
+                    let existing = &plugin.manifest["config"][key];
+                    if existing.is_null() {
+                        plugin.manifest["config"][key] = value.clone();
+                    } else if existing != value {
+                        return Err("插件与技能的同名配置定义冲突".into());
+                    }
+                }
             }
             skills.push(BundleSkill {
                 dir: relative,
                 name,
                 description,
                 instruction,
-                permissions: permissions(&skill_manifest["permissions"])?,
+                manifest,
             });
         }
         let mut servers = BTreeMap::new();
@@ -179,7 +190,7 @@ impl Bundle {
         if plugin.manifest["schema_version"].as_i64() == Some(1) {
             let required = skills
                 .iter()
-                .flat_map(|skill| skill.permissions.iter().map(String::as_str))
+                .flat_map(|skill| skill.manifest.permissions.iter().map(String::as_str))
                 .chain(servers.values().map(|server| server.permission()));
             let missing: BTreeSet<_> = required
                 .filter(|name| !declared.iter().any(|entry| entry == name))
@@ -213,10 +224,12 @@ impl Bundle {
                 .and_then(|name| name.to_str())
                 .unwrap_or(&skill.name);
             db.execute(
-                "INSERT INTO skills (uuid,plugin_uuid,name,description,instruction,source,dir_name,install_dir,permissions,enabled,created_at,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,'local',?6,?7,?8,0,?9,?9)",
+                "INSERT INTO skills (uuid,plugin_uuid,name,description,instruction,source,dir_name,install_dir,permissions,main_file,config,tool_defs,version,author,enabled,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,'local',?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?14)",
                 params![Uuid::new_v4().to_string(),plugin.uuid,skill.name,skill.description,skill.instruction,
-                         dir_name,path.to_str().ok_or("技能安装路径无效")?,json!(skill.permissions).to_string(),now],
+                         dir_name,path.to_str().ok_or("技能安装路径无效")?,json!(skill.manifest.permissions).to_string(),
+                         skill.manifest.main,skill.manifest.config.to_string(),skill.manifest.tool_definitions().to_string(),
+                         skill.manifest.version,skill.manifest.author,now],
             ).map_err(|_| ERROR)?;
         }
         for (name, server) in &self.servers {
@@ -291,7 +304,7 @@ fn first_json(root: &Path, candidates: &[&str]) -> Result<Option<Value>, String>
     Ok(None)
 }
 
-fn permissions(value: &Value) -> Result<Vec<String>, String> {
+pub(crate) fn normalize_permissions(value: &Value) -> Result<Vec<String>, String> {
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -340,7 +353,10 @@ fn relative_skill_dir(relative: &str) -> Result<PathBuf, String> {
 
 fn discover_skills(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut result = Vec::new();
-    if root.join("SKILL.md").is_file() {
+    if ["SKILL.md", "manifest.json"]
+        .iter()
+        .any(|file| root.join(file).is_file())
+    {
         result.push(PathBuf::new());
     }
     let children = match fs::read_dir(root.join("skills")) {
@@ -350,7 +366,10 @@ fn discover_skills(root: &Path) -> Result<Vec<PathBuf>, String> {
     };
     for child in children {
         let child = child.map_err(|_| "无法读取插件技能目录")?;
-        if child.path().join("SKILL.md").is_file() {
+        if ["SKILL.md", "manifest.json"]
+            .iter()
+            .any(|file| child.path().join(file).is_file())
+        {
             result.push(Path::new("skills").join(child.file_name()));
         }
     }

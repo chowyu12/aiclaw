@@ -5,13 +5,13 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 mod bundle;
 pub(crate) mod settings;
 
-pub(crate) use bundle::{install, remove};
+pub(crate) use bundle::{install, normalize_permissions, remove};
 
 pub(crate) const PLUGINS: &str = "
 CREATE TABLE IF NOT EXISTS plugins (
@@ -255,6 +255,39 @@ impl Installed {
             .collect::<Vec<_>>();
         json!({"mcpServers":mcp,"mcpConflicts":conflicts,"skills":skills,"computerUse":false,"email":email})
     }
+}
+
+pub(crate) fn executable_record(
+    db_path: &Path,
+    uuid: &str,
+    skill: &Path,
+) -> Result<Option<Value>, String> {
+    let Some(db) = open(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
+        return Ok(None);
+    };
+    let has_definition: bool = db
+        .query_row(
+            "SELECT count(*)=4 FROM pragma_table_info('skills')
+           WHERE name IN ('main_file','config','tool_defs','permissions')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| ERROR)?;
+    if !has_definition {
+        return Ok(None);
+    }
+    let path = skill.to_str().ok_or("技能路径无效")?;
+    db.query_row(
+        "SELECT main_file, config, tool_defs, permissions FROM skills
+           WHERE plugin_uuid=?1 AND install_dir=?2 AND enabled AND COALESCE(main_file,'')<>'' ORDER BY id LIMIT 1",
+        params![uuid,path],
+        |row| Ok(json!({
+            "main":row.get::<_, String>(0)?,
+            "config":stored_json(row.get(1)?),
+            "tools":stored_json(row.get(2)?),
+            "permissions":stored_json(row.get(3)?)
+        })),
+    ).optional().map_err(|_| ERROR.into())
 }
 
 fn stored_json(value: Option<String>) -> Value {

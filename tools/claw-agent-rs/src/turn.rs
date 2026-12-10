@@ -997,6 +997,9 @@ fn tool_definitions(
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
     definitions.push(tool_output::definition());
+    if policy != Policy::Never {
+        definitions.extend(tools.skill_tools.definitions());
+    }
     if tools.mailbox.is_some() {
         definitions.extend(mail::definitions(
             tools.workspace().is_ok(),
@@ -2021,6 +2024,20 @@ async fn run_tool(
             }
             result = &mut job => result.unwrap_or_else(|_| Err("无法读取会话".into())),
         }
+    } else if let Some(tool) = context.tools.skill_tools.get(&call.name) {
+        match context.run_skill_tool(tool, &call.arguments, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("技能脚本已中断".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if let Some(tool) = context.mcp.get(&call.name) {
         match context.call_mcp(tool, &call.arguments, nested, stop).await {
             Ok(output) => {
@@ -3011,6 +3028,52 @@ impl ToolContext<'_> {
                 WaitError::Stopped => ToolError::Canceled,
                 WaitError::TimedOut => ToolError::Failed("等了 30 分钟，用户没有回答。".into()),
                 WaitError::Unavailable => ToolError::Failed("客户端无法提交回答。".into()),
+            })
+    }
+
+    async fn run_skill_tool(
+        &self,
+        tool: &skills::executable::Binding,
+        input: &str,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let arguments: Value = serde_json::from_str(input)
+            .map_err(|_| ToolError::Failed("技能工具参数应为 JSON 对象".into()))?;
+        if !arguments.is_object() {
+            return Err(ToolError::Failed("技能工具参数应为 JSON 对象".into()));
+        }
+        let policy = self.approval.with_policy(self.policy, |policy| policy);
+        if policy == Policy::Never {
+            return Err(ToolError::Failed("无人值守模式无法批准技能脚本".into()));
+        }
+        if policy != Policy::Bypass
+            && !self
+                .approval
+                .confirm_tool(&tool.title(), &tool.detail(input), stop, &*self.notify)
+                .await
+                .map_err(|()| ToolError::Canceled)?
+        {
+            return Err(ToolError::Declined);
+        }
+        if self.approval.stopped() {
+            return Err(ToolError::Canceled);
+        }
+        if self.approval.with_policy(self.policy, |current| {
+            current == Policy::Never || policy == Policy::Bypass && current != Policy::Bypass
+        }) {
+            return Err(ToolError::Failed(
+                "审批策略已更新，请重新发起技能调用".into(),
+            ));
+        }
+        let db = self
+            .tools
+            .app_db_path()
+            .ok_or_else(|| ToolError::Failed("插件库未启用".into()))?;
+        tool.run(db, arguments, stop)
+            .await
+            .map_err(|error| match error {
+                skills::executable::RunError::Stopped => ToolError::Canceled,
+                skills::executable::RunError::Failed(error) => ToolError::Failed(error),
             })
     }
 

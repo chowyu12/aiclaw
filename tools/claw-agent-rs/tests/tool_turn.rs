@@ -1924,6 +1924,204 @@ fn desktop_plugin_settings_preserve_legacy_credentials_and_gate_mcp() {
     assert!(toggle(true)["error"].is_object());
 }
 
+#[tokio::test]
+async fn executable_javascript_skill_runs_after_approval_and_stops() {
+    check_executable_plugin_skill("node", "run.js", r#"
+        const fs = require('node:fs');
+        const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+        if (input.tool !== 'report') process.exit(2);
+        fs.writeFileSync('started', 'yes');
+        if (input.arguments.wait) {
+          setTimeout(() => { fs.writeFileSync('late', 'bad'); }, 1500);
+        } else {
+          process.stdout.write(JSON.stringify({result:'report complete', token:input.config.token}));
+        }
+    "#).await;
+}
+
+#[tokio::test]
+async fn executable_python_skill_runs_after_approval_and_stops() {
+    check_executable_plugin_skill(
+        "python3",
+        "run.py",
+        r#"
+import json
+import sys
+import time
+from pathlib import Path
+
+payload = json.load(sys.stdin)
+assert payload["tool"] == "report"
+Path("started").write_text("yes")
+if payload["arguments"]["wait"]:
+    time.sleep(1.5)
+    Path("late").write_text("bad")
+else:
+    print(json.dumps({"result":"report complete", "token":payload["config"]["token"]}))
+"#,
+    )
+    .await;
+}
+
+async fn check_executable_plugin_skill(interpreter: &str, entry: &str, script: &str) {
+    if std::process::Command::new(interpreter)
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    let db_path = app.join("aiclaw.db");
+    let source = temp.path().join("report-plugin");
+    let skill = source.join("skills/report");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        source.join("plugin.json"),
+        r#"{
+        "name":"Report bundle","schema_version":1,
+        "permissions":["process.execute","secrets.read"],
+        "contributes":{"skills":[{"dir":"skills/report"}]}
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        skill.join("manifest.json"),
+        json!({
+            "name":"Report script","description":"Run a report",
+            "main":entry,"permissions":["process.execute","secrets.read"],
+            "config":{"token":{"type":"string","secret":true,"required":true}},
+            "tools":[{"name":"report","description":"Create a local report",
+                      "parameters":{"type":"object","properties":{"wait":{"type":"boolean"}}}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(skill.join(entry), script).unwrap();
+    let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let model = thread::spawn(move || {
+        for index in 0..5 {
+            let (mut stream, _) = model_listener.accept().unwrap();
+            let body = request_body(&stream);
+            let encoded = body.to_string();
+            assert!(!encoded.contains("private-fixture-token"));
+            start_sse(&mut stream);
+            if index == 1 || index == 3 {
+                let last = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                if index == 1 {
+                    assert!(last.contains("拒绝"), "{last}");
+                } else {
+                    assert!(last.contains("report complete"), "{last}");
+                    assert!(last.contains("[REDACTED]"), "{last}");
+                }
+                send_answer(&mut stream, Protocol::Chat);
+            } else {
+                let tool = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|item| {
+                        item["function"]["name"]
+                            .as_str()
+                            .filter(|name| name.starts_with("skill__report_"))
+                    })
+                    .expect("installed executable tool");
+                let args = json!({"wait":index == 4}).to_string();
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                        "index":0,"id":format!("report_{index}"),"type":"function","function":{"name":tool,"arguments":args}
+                    }]}}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            }
+        }
+    });
+    let runtime = Runtime::new(app.join("agent"), Some(db_path.clone()))
+        .with_desktop_mail()
+        .with_skills(temp.path().join("user"), app.clone());
+    let rpc = |method, params| {
+        let reply = dispatch(&runtime, method, params).response.unwrap();
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["result"].clone()
+    };
+    let plugin = rpc("plugin/install", json!({"path":source}));
+    let uuid = plugin["uuid"].as_str().unwrap();
+    assert_eq!(plugin["missingConfig"], json!(["token"]));
+    rpc(
+        "plugin/setConfig",
+        json!({"uuid":uuid,"key":"token","value":"private-fixture-token"}),
+    );
+    rpc("plugin/toggle", json!({"uuid":uuid,"enabled":true}));
+    let installed: String = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT install_dir FROM skills WHERE plugin_uuid=?1",
+            [uuid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let started = std::path::Path::new(&installed).join("started");
+
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = send.send(event);
+    });
+    for attempt in 0..3 {
+        let session = rpc(
+            "session/start",
+            json!({
+                "model":{"model":"fixture","baseUrl":endpoint},"approvalPolicy":"always"
+            }),
+        );
+        let session = session["sessionId"].as_str().unwrap();
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"run the report"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        let job = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+        let approval = wait_event(&mut events, "approval/request").await;
+        assert_eq!(approval["params"]["kind"], "tool");
+        assert!(approval.to_string().contains("Report script"));
+        assert!(!started.exists());
+        rpc(
+            "approval/respond",
+            json!({"id":approval["id"],"approved":attempt > 0}),
+        );
+        if attempt == 2 {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                rpc("turn/interrupt", json!({"sessionId":session}))["interrupted"],
+                true
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(8), job)
+            .await
+            .unwrap()
+            .unwrap();
+        if attempt == 0 {
+            assert!(!started.exists());
+        } else {
+            std::fs::remove_file(&started).unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert!(!std::path::Path::new(&installed).join("late").exists());
+    model.join().unwrap();
+}
+
 async fn wait_for_mcp_delete(closed: &Mutex<Vec<String>>, expected: &str) {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {

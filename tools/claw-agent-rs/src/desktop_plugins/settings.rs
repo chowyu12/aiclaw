@@ -15,7 +15,7 @@ const FIELD_ERROR: &str = "插件配置清单无效";
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-pub(super) struct Field {
+pub(crate) struct Field {
     #[serde(rename = "type")]
     kind: String,
     description: String,
@@ -23,7 +23,7 @@ pub(super) struct Field {
     secret: bool,
 }
 
-pub(super) fn definitions(manifest: &Value) -> Result<Definitions, String> {
+pub(crate) fn definitions(manifest: &Value) -> Result<Definitions, String> {
     let config = &manifest["config"];
     if config.is_null() {
         return Ok(BTreeMap::new());
@@ -187,4 +187,46 @@ pub(crate) fn set(
         )?;
     }
     tx.commit().map_err(|_| ERROR.into())
+}
+
+#[derive(Default)]
+pub(crate) struct SkillValues {
+    pub(crate) values: BTreeMap<String, String>,
+    pub(crate) secrets: Vec<String>,
+}
+
+pub(crate) fn skill_values(
+    db_path: &Path,
+    uuid: &str,
+    skill_config: &Value,
+) -> Result<SkillValues, String> {
+    let declared = definitions(&json!({"config":skill_config}))?;
+    if declared.is_empty() {
+        return Ok(SkillValues::default());
+    }
+    let db = open(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?.ok_or(ERROR)?;
+    let tx = db.unchecked_transaction().map_err(|_| ERROR)?;
+    let owner = plugin(&tx, uuid)?
+        .filter(|plugin| plugin.enabled)
+        .ok_or("插件已停用")?;
+    let fields = definitions(&owner.manifest)?;
+    let values = Values::read(&tx, uuid, &fields).map_err(|_| ERROR)?;
+    if !values.missing(db_path, &fields).is_empty() {
+        return Err("插件缺少必填配置".into());
+    }
+    let mut config = SkillValues::default();
+    for (key, field) in &declared {
+        match values.value(db_path, key) {
+            Some(value) => {
+                if values.is_secret(key, field) || fields.get(key).is_some_and(|field| field.secret)
+                {
+                    config.secrets.push(value.clone());
+                }
+                config.values.insert(key.clone(), value);
+            }
+            None if field.required => return Err("技能缺少必填配置".into()),
+            None => {}
+        }
+    }
+    Ok(config)
 }

@@ -38,6 +38,7 @@ pub(crate) struct Tools {
     host_attachments: bool,
     search_db: Option<PathBuf>,
     skills: skills::Catalog,
+    pub(crate) skill_tools: skills::executable::Tools,
     pub(crate) memory: memory::Access,
     app_db: Option<PathBuf>,
     image: Option<RoleModel>,
@@ -63,6 +64,9 @@ impl Tools {
             workspace,
             attachments,
             host_attachments: false,
+            skill_tools: app_db
+                .map(|db| skills::executable::Tools::discover(db, &skills))
+                .unwrap_or_default(),
             skills,
             memory: memory::Access::new(home, app_db, workdir),
             app_db: app_db.map(Path::to_owned),
@@ -277,6 +281,10 @@ impl Tools {
             .to_zoned(self.timezone.clone())
             .strftime("%F")
             .to_string()
+    }
+
+    pub(crate) fn app_db_path(&self) -> Option<&Path> {
+        self.app_db.as_deref()
     }
 
     pub(crate) fn skill_instructions(&self, context_window: u64) -> String {

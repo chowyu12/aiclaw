@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::agent_tools::open_canonical_dir;
 
+pub(crate) mod executable;
 mod frontmatter;
 
 const MAX_DOCUMENT_BYTES: u64 = 256 * 1024;
@@ -349,20 +350,36 @@ fn skill(
     managed: bool,
     disabled: &BTreeSet<PathBuf>,
 ) -> Option<Skill> {
-    let source_text = text_file(&location, Path::new("SKILL.md"))
-        .ok()?
-        .replace("\r\n", "\n");
+    let source_text = match text_file(&location, Path::new("SKILL.md")) {
+        Ok(text) => text.replace("\r\n", "\n"),
+        Err(_) if source.starts_with("插件 · ") => {
+            let manifest = executable::Manifest::read(&location).ok()?;
+            if manifest.main.is_empty() {
+                return None;
+            }
+            manifest.description
+        }
+        Err(_) => return None,
+    };
     let (meta, body) = frontmatter::split(&source_text);
-    let name = meta
-        .get("name")
-        .map(String::as_str)
+    let manifest = source
+        .starts_with("插件 · ")
+        .then(|| executable::Manifest::read(&location).ok())
+        .flatten();
+    let name = manifest
+        .as_ref()
+        .map(|spec| spec.name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| meta.get("name").map(String::as_str))
         .map(str::trim)
         .filter(|name| !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control))
         .unwrap_or(&dir_name)
         .to_owned();
-    let description = meta
-        .get("description")
-        .map(String::as_str)
+    let description = manifest
+        .as_ref()
+        .map(|spec| spec.description.as_str())
+        .filter(|description| !description.is_empty())
+        .or_else(|| meta.get("description").map(String::as_str))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| {
             body.lines()
@@ -397,23 +414,39 @@ fn skill(
     })
 }
 
-pub(crate) fn bundle_metadata(path: &Path) -> Result<(String, String, String), String> {
+pub(crate) fn bundle_metadata(
+    path: &Path,
+    manifest: &executable::Manifest,
+) -> Result<(String, String, String), String> {
     let dir_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("技能目录名无效")?;
-    let skill = skill(
-        path,
-        dir_name.into(),
-        path.to_owned(),
-        "",
-        false,
-        &BTreeSet::new(),
-    )
-    .ok_or("插件技能需要有效的 SKILL.md")?;
-    let instruction = text_file(path, Path::new("SKILL.md"))?;
-    let (_, body) = frontmatter::split(&instruction);
-    Ok((skill.name, skill.description, body.into()))
+    let text = match text_file(path, Path::new("SKILL.md")) {
+        Ok(text) => text.replace("\r\n", "\n"),
+        Err(error) if manifest.main.is_empty() => return Err(error),
+        Err(_) => String::new(),
+    };
+    let (meta, body) = frontmatter::split(&text);
+    let name = if manifest.name.is_empty() {
+        meta.get("name")
+            .cloned()
+            .unwrap_or_else(|| dir_name.to_owned())
+    } else {
+        manifest.name.clone()
+    };
+    let description = if manifest.description.is_empty() {
+        meta.get("description").cloned().unwrap_or_else(|| {
+            body.lines()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches(['#', ' '])
+                .to_owned()
+        })
+    } else {
+        manifest.description.clone()
+    };
+    Ok((name, description, body.into()))
 }
 
 fn read_disabled(path: &Path) -> Result<BTreeSet<PathBuf>, String> {
@@ -515,7 +548,16 @@ impl Catalog {
 
     pub(crate) fn load(&self, name: &str) -> Result<String, String> {
         let skill = self.find(name)?;
-        let raw = text_file(&skill.location, Path::new("SKILL.md"))?.replace("\r\n", "\n");
+        let raw = match text_file(&skill.location, Path::new("SKILL.md")) {
+            Ok(text) => text.replace("\r\n", "\n"),
+            Err(_)
+                if skill.source.starts_with("插件 · ")
+                    && !executable::Manifest::read(&skill.location)?.main.is_empty() =>
+            {
+                skill.description.clone()
+            }
+            Err(error) => return Err(error),
+        };
         let (_, body) = frontmatter::split(&raw);
         Ok(format!(
             "Instructions for skill {:?} (skill directory: {}):\n\n{body}",
@@ -526,6 +568,13 @@ impl Catalog {
 
     pub(crate) fn file(&self, name: &str, path: &str) -> Result<String, String> {
         text_file(&self.find(name)?.location, Path::new(path))
+    }
+
+    pub(crate) fn name_at(&self, root: &Path) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|skill| skill.location == root)
+            .map(|skill| skill.name.as_str())
     }
 
     fn find(&self, name: &str) -> Result<&Skill, String> {
