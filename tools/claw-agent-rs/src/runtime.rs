@@ -504,6 +504,9 @@ impl Runtime {
         if let Some(request) = self.desktop_mail_probe(line) {
             return Some(Box::pin(request));
         }
+        if let Some(request) = self.wechat_login_request(line) {
+            return Some(Box::pin(request));
+        }
         self.mcp_oauth_request(line)
             .map(|request| Box::pin(request) as _)
     }
@@ -533,6 +536,30 @@ impl Runtime {
         let params = frame["params"].clone();
         Some(async move {
             match settings.request(&method, params).await {
+                Ok(result) => reply(&id, result),
+                Err(error) => failure(&id, -32603, &error),
+            }
+        })
+    }
+
+    pub fn wechat_login_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        let channels = self.channels.clone()?;
+        let frame: Value = serde_json::from_slice(line).ok()?;
+        let method = frame["method"].as_str()?;
+        if !matches!(method, "wechat/loginStart" | "wechat/loginPoll") {
+            return None;
+        }
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let method = method.to_owned();
+        let params = frame["params"].clone();
+        Some(async move {
+            match channels.wechat_login(&method, params).await {
                 Ok(result) => reply(&id, result),
                 Err(error) => failure(&id, -32603, &error),
             }

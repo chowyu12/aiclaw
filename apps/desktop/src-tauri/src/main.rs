@@ -119,6 +119,8 @@ async fn desktop_rpc(
             | "plugin/delete"
             | "plugin/toggle"
             | "plugin/emailTest"
+            | "wechat/loginStart"
+            | "wechat/loginPoll"
             | "channel/status"
             | "channel/bindings"
             | "channel/authorize"
@@ -153,6 +155,9 @@ async fn desktop_rpc(
     }
     if let Some(probe) = runtime.search_probe_request(request.as_bytes()) {
         return decode_rpc_response(probe.await);
+    }
+    if let Some(login) = runtime.wechat_login_request(request.as_bytes()) {
+        return decode_rpc_response(login.await);
     }
     if let Some(probe) = runtime.desktop_mail_probe(request.as_bytes()) {
         return decode_rpc_response(probe.await);

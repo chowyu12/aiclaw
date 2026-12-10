@@ -257,6 +257,10 @@ export async function installTauriBridge(): Promise<void> {
       toggle: (input: unknown) => rpc("plugin/toggle", input),
       testEmail: (uuid: string) => rpc("plugin/emailTest", { uuid }),
     },
+    wechat: {
+      loginStart: (input: unknown) => rpc("wechat/loginStart", input),
+      loginPoll: (input: unknown) => rpc("wechat/loginPoll", input),
+    },
     channels: {
       status: async () => (await rpc<{ channels: unknown[] }>("channel/status")).channels,
       bindings: async () => (await rpc<{ bindings: unknown[] }>("channel/bindings")).bindings,

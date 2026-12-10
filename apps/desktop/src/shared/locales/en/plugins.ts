@@ -173,6 +173,7 @@ export const plugins: Record<string, string> = {
   // ---------- 插件页：微信扫码 ----------
   "正在向中继要二维码…": "Requesting a QR code from the relay…",
   "用微信扫一扫": "Scan with WeChat",
+  "微信登录成功，已保存连接凭据。": "Signed in to WeChat. The connection credentials are saved.",
   "已重新登录，连接用新凭据重连。": "Signed in again. The connection is reconnecting with the new credentials.",
   "已登录，加好了一个微信号。插件启用着的话它马上就连上。":
     "Signed in and added a WeChat account. If the plugin is enabled, it connects right away.",

@@ -18,6 +18,7 @@ use crate::{
 mod bindings;
 mod schema;
 pub(crate) mod telegram;
+mod wechat;
 pub(crate) use bindings::Route;
 
 const ERROR: &str = "无法读取或保存消息渠道";
@@ -87,6 +88,7 @@ pub(crate) struct Store(
     PathBuf,
     Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
     tokio_util::sync::CancellationToken,
+    Arc<wechat::Logins>,
 );
 
 struct Account {
@@ -97,7 +99,12 @@ struct Account {
 
 impl Store {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self(path, Default::default(), Default::default())
+        Self(
+            path,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
     }
 
     pub(crate) fn migrate_existing(&self) -> Result<(), String> {

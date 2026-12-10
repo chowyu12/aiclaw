@@ -1249,8 +1249,8 @@ export const actions = {
     await actions.refreshChannels();
   },
 
-  async wechatLoginStart(): Promise<{ token: string; image: string }> {
-    return (await window.aiclaw.wechat.loginStart()) as { token: string; image: string };
+  async wechatLoginStart(uuid: string, connectionId: string): Promise<{ token: string; image: string }> {
+    return (await window.aiclaw.wechat.loginStart({ uuid, connectionId })) as { token: string; image: string };
   },
 
   /** connectionId 空着是添加一个微信号；给了是给那个连接重新登录。 */

@@ -79,6 +79,7 @@ const renaming = reactive<Record<string, string>>({});
 /** 展开了凭据表单的连接（企微机器人刚加上时自动展开）。 */
 const editing = reactive<Record<string, boolean>>({});
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let wechatLoginGeneration = 0;
 let channelTimer: ReturnType<typeof setInterval> | undefined;
 
 // ---------- 邮件插件 ----------
@@ -197,6 +198,8 @@ onMounted(async () => {
   if (email) void actions.loadPluginConfig(email.uuid);
 });
 onUnmounted(() => {
+  wechatLoginGeneration++;
+  wechatQR.value = null;
   clearTimeout(pollTimer);
   clearInterval(channelTimer);
 });
@@ -412,13 +415,17 @@ function formatTime(iso?: string): string {
 
 async function startWeChatLogin(plugin: PluginRow, connectionId: string): Promise<void> {
   clearTimeout(pollTimer);
+  const generation = ++wechatLoginGeneration;
+  wechatQR.value = null;
   wechatStatus.value = t("正在向中继要二维码…");
   try {
-    const qr = await actions.wechatLoginStart();
+    const qr = await actions.wechatLoginStart(plugin.uuid, connectionId);
+    if (generation !== wechatLoginGeneration) return;
     wechatQR.value = { uuid: plugin.uuid, connectionId, token: qr.token, image: qr.image };
     wechatStatus.value = t("用微信扫一扫");
     void pollWeChat();
   } catch (error) {
+    if (generation !== wechatLoginGeneration) return;
     wechatQR.value = null;
     wechatStatus.value = describeError(error);
   }
@@ -435,9 +442,12 @@ async function pollWeChat(): Promise<void> {
     const result = await actions.wechatLoginPoll(current.uuid, current.token, current.connectionId);
     if (wechatQR.value?.token !== current.token) return;
     if (result.saved) {
-      wechatStatus.value = current.connectionId
-        ? t("已重新登录，连接用新凭据重连。")
-        : t("已登录，加好了一个微信号。插件启用着的话它马上就连上。");
+      const plugin = store.plugins.find((entry) => entry.uuid === current.uuid);
+      wechatStatus.value = plugin?.transportAvailable === false
+        ? t("微信登录成功，已保存连接凭据。")
+        : current.connectionId
+          ? t("已重新登录，连接用新凭据重连。")
+          : t("已登录，加好了一个微信号。插件启用着的话它马上就连上。");
       wechatQR.value = null;
       await actions.loadPlugins();
       await actions.refreshChannels();
@@ -451,6 +461,7 @@ async function pollWeChat(): Promise<void> {
     wechatStatus.value = result.status === "scaned" ? t("已扫码，请在手机上确认") : t("用微信扫一扫");
     pollTimer = setTimeout(() => void pollWeChat(), 1000);
   } catch (error) {
+    if (wechatQR.value?.token !== current.token) return;
     wechatStatus.value = describeError(error);
     wechatQR.value = null;
   }
@@ -612,7 +623,7 @@ async function pollWeChat(): Promise<void> {
               <span class="block-title">{{ t("连接") }}</span>
               <span class="actions">
                 <button class="ghost small" @click="actions.refreshChannels()">{{ t("刷新") }}</button>
-                <button v-if="!isWeChat(plugin) || plugin.transportAvailable !== false" class="primary small" @click="addConnection(plugin)">
+                <button class="primary small" @click="addConnection(plugin)">
                   {{ isWeChat(plugin) ? t("+ 添加微信号（扫码）") : t("+ 添加机器人") }}
                 </button>
               </span>
@@ -629,7 +640,7 @@ async function pollWeChat(): Promise<void> {
             </div>
             <p v-else-if="wechatStatus && isWeChat(plugin) && !wechatQR" class="hint">{{ wechatStatus }}</p>
 
-            <p v-if="plugin.connections.length === 0 && (!isWeChat(plugin) || plugin.transportAvailable !== false)" class="hint">
+            <p v-if="plugin.connections.length === 0" class="hint">
               {{ isWeChat(plugin) ? t("还没有连接。点「添加微信号」用微信扫码登录。") : t("还没有连接。点「添加机器人」填写凭据。") }}
             </p>
 
@@ -649,8 +660,8 @@ async function pollWeChat(): Promise<void> {
                 <span v-if="statusOf(connection)?.lastError" class="hint bad">{{ statusOf(connection)?.lastError }}</span>
                 <span class="actions">
                   <button class="ghost small" @click="startRename(connection)">{{ t("改名") }}</button>
-                  <button v-if="isWeChat(plugin) && plugin.transportAvailable !== false" class="ghost small" @click="startWeChatLogin(plugin, connection.uuid)">{{ t("重新扫码") }}</button>
-                  <button v-else-if="!isWeChat(plugin)" class="ghost small" @click="editing[connection.uuid] = !editing[connection.uuid]">
+                  <button v-if="isWeChat(plugin)" class="ghost small" @click="startWeChatLogin(plugin, connection.uuid)">{{ t("重新扫码") }}</button>
+                  <button v-else class="ghost small" @click="editing[connection.uuid] = !editing[connection.uuid]">
                     {{ editing[connection.uuid] ? t("收起凭据") : t("凭据") }}
                   </button>
                   <button class="icon" :title="t(`删除这个连接`)" @click="removeConnection(connection)"><SettingsIcon name="trash" /></button>

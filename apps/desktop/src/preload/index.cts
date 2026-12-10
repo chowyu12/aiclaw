@@ -131,7 +131,7 @@ const api = {
     transcribe: (wav: Uint8Array) => ipcRenderer.invoke(IPC.voiceTranscribe, wav),
   },
   wechat: {
-    loginStart: () => ipcRenderer.invoke(IPC.wechatLoginStart),
+    loginStart: (_input?: unknown) => ipcRenderer.invoke(IPC.wechatLoginStart),
     loginPoll: (input: unknown) => ipcRenderer.invoke(IPC.wechatLoginPoll, input),
   },
   mcp: {
