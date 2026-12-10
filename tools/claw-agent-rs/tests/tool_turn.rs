@@ -5789,6 +5789,38 @@ async fn code_mode_emits_mcp_images_and_approved_media_that_survives_reopening()
         assert!(!body.to_string().contains("data:audio/"));
         start_sse(&mut stream);
         send_answer(&mut stream, Protocol::Chat);
+        drop(stream);
+
+        for model in ["fixture", "text-only"] {
+            let (mut stream, _) = provider.accept().unwrap();
+            let body = request_body(&stream);
+            assert_eq!(body["model"], model);
+            let messages = body["messages"].as_array().unwrap();
+            let tool = messages
+                .iter()
+                .position(|message| message["tool_call_id"] == "media-fixture")
+                .unwrap();
+            if model == "fixture" {
+                let preview = &messages[tool + 1];
+                assert_eq!(preview["role"], "user");
+                assert_eq!(
+                    preview["content"][1]["image_url"]["url"],
+                    format!("data:image/png;base64,{PNG}")
+                );
+            } else {
+                assert!(
+                    !messages.iter().any(|message| {
+                        message["content"].as_array().is_some_and(|content| {
+                            content.iter().any(|part| part["type"] == "image_url")
+                        })
+                    }),
+                    "text-only model received an image"
+                );
+            }
+            assert!(!body.to_string().contains("data:audio/"));
+            start_sse(&mut stream);
+            send_answer(&mut stream, Protocol::Chat);
+        }
     });
     let home = root.path().join("agent");
     let runtime = Runtime::new(home.clone(), None)
@@ -5863,7 +5895,6 @@ async fn code_mode_emits_mcp_images_and_approved_media_that_survives_reopening()
         .await
         .unwrap()
         .unwrap();
-    fixture.join().unwrap();
     mcp.join().unwrap();
 
     drop(runtime);
@@ -5880,4 +5911,37 @@ async fn code_mode_emits_mcp_images_and_approved_media_that_survives_reopening()
         .unwrap();
     assert_eq!(item["content"], json!(content));
     assert_eq!(item["artifacts"], json!(paths));
+
+    let resume = dispatch(
+        &reopened,
+        "session/resume",
+        json!({"sessionId":session,"refresh":{}}),
+    )
+    .response
+    .unwrap();
+    assert!(resume["error"].is_null(), "{resume}");
+    for text_only in [false, true] {
+        if text_only {
+            let change = dispatch(&reopened, "session/configure", json!({
+                "sessionId":session,"model":{"model":"text-only","baseUrl":base,"capabilities":{"vision":"unsupported"}}
+            })).response.unwrap();
+            assert!(change["error"].is_null(), "{change}");
+        }
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let turn = dispatch(
+            &reopened,
+            "turn/start",
+            json!({"sessionId":session,"text":"Describe the earlier image"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        let worker = tokio::spawn(turn.pending.unwrap().run(Arc::new(move |event| {
+            let _ = sender.send(event);
+        })));
+        assert!(wait_event(&mut events, "turn/completed").await["params"]["error"].is_null());
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    fixture.join().unwrap();
 }

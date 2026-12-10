@@ -20,8 +20,8 @@ use crate::{
     attachments::{Claim, Store, mobile::Mobile as MobileAttachments},
     audio, changes,
     chat_model::{
-        ChatModel, Image, Message, ModelError, StreamDelta, TokenUsage, Tokens, ToolCall,
-        read_images,
+        ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
+        ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
     },
     code_mode, context, goal,
     history::thread,
@@ -303,6 +303,7 @@ impl Checkpoint {
             &current_text,
             &images,
             self.direct_images,
+            &self.effective_model,
         )
         .map_err(|error| error.message)?;
         let body = model.compacted_body(wire)?;
@@ -658,7 +659,14 @@ fn prepare_turn(
     instructions.push_str(
         &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
     );
-    let wire = wire_messages(&history, &instructions, &current, images, direct_images)?;
+    let wire = wire_messages(
+        &history,
+        &instructions,
+        &current,
+        images,
+        direct_images,
+        &resolved.config,
+    )?;
     let checkpoint = Checkpoint {
         instructions: instructions.clone(),
         current: current.clone(),
@@ -784,6 +792,7 @@ fn wire_messages<'a>(
     current: &'a str,
     images: &'a [String],
     direct_images: bool,
+    model: &Value,
 ) -> Result<Vec<Message<'a>>, TurnError> {
     let current_images = if direct_images {
         read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?
@@ -795,9 +804,13 @@ fn wire_messages<'a>(
         text: Cow::Borrowed(instructions),
         images: Vec::new(),
     }];
-    for message in history {
+    let mut previews = replay_tool_previews(history, model);
+    for (index, message) in history.iter().enumerate() {
+        if let Some(images) = previews.remove(&index) {
+            messages.push(tool_preview_message(images));
+        }
         let role = message["Role"].as_str().unwrap_or("");
-        if role == "system" {
+        if role == "system" || is_legacy_tool_preview(message) {
             continue;
         }
         let text = message["Content"].as_str().unwrap_or("");
@@ -875,12 +888,23 @@ fn wire_messages<'a>(
             });
         }
     }
+    if let Some(images) = previews.remove(&history.len()) {
+        messages.push(tool_preview_message(images));
+    }
     messages.push(Message::Text {
         role: "user",
         text: Cow::Borrowed(current),
         images: current_images,
     });
     Ok(messages)
+}
+
+fn tool_preview_message(images: Vec<Image<'_>>) -> Message<'_> {
+    Message::Text {
+        role: "user",
+        text: Cow::Borrowed(TOOL_PREVIEW_TEXT),
+        images,
+    }
 }
 
 fn history_images(images: &Value) -> Result<Vec<Image<'_>>, TurnError> {
