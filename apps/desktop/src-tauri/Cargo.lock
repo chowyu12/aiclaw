@@ -21,10 +21,12 @@ dependencies = [
 name = "aiclaw-app-server"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "jiff 0.2.46",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

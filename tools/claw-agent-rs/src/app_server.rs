@@ -28,7 +28,7 @@ struct ArchiveParams {
 }
 
 /// Dispatch one JSON-RPC frame for the stdio or in-process host.
-pub fn handle_frame(line: &[u8], data_home: &Path) -> (Option<Value>, bool) {
+pub fn handle_frame(line: &[u8], data_home: &Path, app_db: Option<&Path>) -> (Option<Value>, bool) {
     match serde_json::from_slice::<Value>(line) {
         Ok(frame) => match serde_json::from_value::<Request>(frame) {
             Ok(Request {
@@ -36,7 +36,7 @@ pub fn handle_frame(line: &[u8], data_home: &Path) -> (Option<Value>, bool) {
                 method,
                 params,
             }) if id.is_string() || id.is_i64() => {
-                let (response, shutdown) = dispatch(id, &method, params, data_home);
+                let (response, shutdown) = dispatch(id, &method, params, data_home, app_db);
                 (Some(response), shutdown)
             }
             Ok(Request { id: None, .. }) => (None, false),
@@ -46,11 +46,21 @@ pub fn handle_frame(line: &[u8], data_home: &Path) -> (Option<Value>, bool) {
     }
 }
 
-fn dispatch(id: Value, method: &str, params: Value, data_home: &Path) -> (Value, bool) {
+fn dispatch(
+    id: Value,
+    method: &str,
+    params: Value,
+    data_home: &Path,
+    app_db: Option<&Path>,
+) -> (Value, bool) {
     let result = match method {
         "initialize" => {
             json!({"version": env!("CARGO_PKG_VERSION"), "dataHome": data_home, "tools": []})
         }
+        "provider/list" => match crate::providers::list(app_db) {
+            Ok(providers) => json!({"providers":providers}),
+            Err(message) => return (error(id, -32603, &message), false),
+        },
         "session/start" | "session/resume" => {
             let outcome = if method == "session/start" {
                 session::start(data_home, params)

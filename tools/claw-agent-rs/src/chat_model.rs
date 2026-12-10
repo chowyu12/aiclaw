@@ -10,6 +10,13 @@ pub(crate) struct ChatModel {
     endpoint: Url,
     key: Option<String>,
     body: Value,
+    protocol: Protocol,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Protocol {
+    ChatCompletions,
+    Responses,
 }
 
 impl ChatModel {
@@ -17,14 +24,13 @@ impl ChatModel {
         model: &Value,
         messages: Vec<Value>,
         key: Option<String>,
+        allow_keyless: bool,
     ) -> Result<Self, String> {
-        if model["providerId"].as_i64().unwrap_or_default() > 0 {
-            return Err("此 Rust 内核尚未接入模型服务配置库".into());
-        }
-        let protocol = model["apiProtocol"].as_str().unwrap_or("");
-        if !matches!(protocol, "" | "chat-completions") {
-            return Err(format!("此 Rust 内核尚未接入模型协议 {protocol}"));
-        }
+        let protocol = match model["apiProtocol"].as_str().unwrap_or("") {
+            "" | "chat-completions" => Protocol::ChatCompletions,
+            "responses" => Protocol::Responses,
+            protocol => return Err(format!("此 Rust 内核尚未接入模型协议 {protocol}")),
+        };
         let base = model["baseUrl"]
             .as_str()
             .unwrap_or("")
@@ -41,39 +47,55 @@ impl ChatModel {
             return Err("模型端点必须是无凭据、查询参数和片段的 HTTP(S) 地址".into());
         }
         let path = endpoint.path().trim_end_matches('/');
-        if !path.ends_with("/chat/completions") {
-            endpoint.set_path(&format!("{path}/chat/completions"));
+        let suffix = match protocol {
+            Protocol::ChatCompletions => "/chat/completions",
+            Protocol::Responses => "/responses",
+        };
+        if !path.ends_with(suffix) {
+            endpoint.set_path(&format!("{path}{suffix}"));
         }
         let key = key.filter(|key| !key.trim().is_empty());
-        if key.is_none()
-            && !matches!(
-                endpoint.host(),
-                Some(url::Host::Domain("localhost"))
-                    | Some(url::Host::Ipv4(_))
-                    | Some(url::Host::Ipv6(_))
-            )
-        {
+        let private_endpoint = endpoint.host().is_some_and(|host| match host {
+            url::Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(addr) => addr.is_loopback() || addr.is_private(),
+            url::Host::Ipv6(addr) => addr
+                .to_ipv4_mapped()
+                .map_or(addr.is_loopback() || addr.is_unique_local(), |addr| {
+                    addr.is_loopback() || addr.is_private()
+                }),
+        });
+        if allow_keyless && endpoint.scheme() == "http" && !private_endpoint {
+            return Err("本地模型服务需要 HTTPS、localhost 或私有 IP 地址".into());
+        }
+        if key.is_none() && !allow_keyless && !private_endpoint {
             return Err("模型 Key 未配置".into());
         }
-        if key.is_none()
-            && !matches!(endpoint.host(), Some(url::Host::Domain("localhost")))
-            && !endpoint.host().is_some_and(|host| match host {
-                url::Host::Ipv4(addr) => addr.is_loopback() || addr.is_private(),
-                url::Host::Ipv6(addr) => addr.is_loopback() || addr.is_unique_local(),
-                _ => false,
-            })
-        {
-            return Err("无密钥模型端点必须在本机或私有网络".into());
+        let mut body = match protocol {
+            Protocol::ChatCompletions => {
+                json!({"model":model["model"],"messages":messages,"stream":true})
+            }
+            Protocol::Responses => {
+                json!({"model":model["model"],"input":messages,"stream":true,"store":false})
+            }
+        };
+        if let Some(temperature) = model["temperature"].as_f64().filter(|value| *value != 0.0) {
+            body["temperature"] = json!(temperature);
         }
-        let mut body = json!({"model":model["model"],"messages":messages,"stream":true});
-        for (source, target) in [
-            ("temperature", "temperature"),
-            ("maxTokens", "max_tokens"),
-            ("reasoningEffort", "reasoning_effort"),
-        ] {
-            let value = &model[source];
-            if !value.is_null() && value != "" && value != 0 {
-                body[target] = value.clone();
+        if let Some(max) = model["maxTokens"].as_u64().filter(|value| *value > 0) {
+            let key = if protocol == Protocol::Responses {
+                "max_output_tokens"
+            } else {
+                "max_tokens"
+            };
+            body[key] = json!(max);
+        }
+        if let Some(effort) = model["reasoningEffort"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+        {
+            match protocol {
+                Protocol::Responses => body["reasoning"] = json!({"effort":effort}),
+                Protocol::ChatCompletions => body["reasoning_effort"] = json!(effort),
             }
         }
         let client = reqwest::Client::builder()
@@ -86,6 +108,7 @@ impl ChatModel {
             endpoint,
             key,
             body,
+            protocol,
         })
     }
 
@@ -105,6 +128,7 @@ impl ChatModel {
         let mut pending = Vec::new();
         let mut data = Vec::new();
         let mut finished = false;
+        let mut streamed_text = false;
         while let Some(chunk) = response.chunk().await.map_err(|_| "模型数据流读取失败")? {
             pending.extend_from_slice(&chunk);
             let mut consumed = 0;
@@ -117,9 +141,27 @@ impl ChatModel {
                 if line.is_empty() {
                     if !data.is_empty() {
                         if data == b"[DONE]" {
-                            return Ok(());
+                            return if self.protocol == Protocol::ChatCompletions || finished {
+                                Ok(())
+                            } else {
+                                Err("Responses 模型数据流提前结束".into())
+                            };
                         }
-                        finished |= handle_event(&data, &mut delta)?;
+                        let had_text = streamed_text;
+                        let emit = |text: &str| {
+                            if !text.is_empty() {
+                                streamed_text = true;
+                                delta(text);
+                            }
+                        };
+                        match self.protocol {
+                            Protocol::ChatCompletions => finished |= handle_event(&data, emit)?,
+                            Protocol::Responses => {
+                                if handle_response(&data, had_text, emit)? {
+                                    return Ok(());
+                                }
+                            }
+                        }
                         data.clear();
                     }
                 } else if let Some(part) = line.strip_prefix(b"data:") {
@@ -162,4 +204,63 @@ fn handle_event(data: &[u8], mut delta: impl FnMut(&str)) -> Result<bool, String
         delta(text);
     }
     Ok(choice["finish_reason"].is_string())
+}
+
+fn handle_response(
+    data: &[u8],
+    had_text: bool,
+    mut delta: impl FnMut(&str),
+) -> Result<bool, String> {
+    let event: Value = serde_json::from_slice(data).map_err(|_| "模型返回无法解析的流式事件")?;
+    let incomplete = || "Responses 返回不完整，已保留部分回答".to_owned();
+    match event["type"].as_str().unwrap_or("") {
+        "error" | "response.failed" | "response.incomplete" => return Err(incomplete()),
+        "response.output_text.delta" | "response.refusal.delta" => {
+            if let Some(text) = event["delta"].as_str() {
+                delta(text);
+            }
+        }
+        "response.completed" => {
+            let response = &event["response"];
+            let output = response["output"]
+                .as_array()
+                .filter(|items| !items.is_empty())
+                .ok_or_else(incomplete)?;
+            if response["status"] != "completed" || !response["error"].is_null() {
+                return Err(incomplete());
+            }
+            let mut text = String::new();
+            for item in output {
+                if item["status"]
+                    .as_str()
+                    .is_some_and(|status| status != "completed")
+                {
+                    return Err(incomplete());
+                }
+                match item["type"].as_str() {
+                    Some("function_call") => return Err("此 Rust 内核尚未接入模型工具调用".into()),
+                    Some("reasoning") => {}
+                    Some("message") => {
+                        for content in item["content"].as_array().into_iter().flatten() {
+                            let value = match content["type"].as_str() {
+                                Some("output_text") => content["text"].as_str(),
+                                Some("refusal") => content["refusal"].as_str(),
+                                _ => None,
+                            };
+                            if let Some(value) = value {
+                                text.push_str(value);
+                            }
+                        }
+                    }
+                    _ => return Err(incomplete()),
+                }
+            }
+            if !had_text && !text.is_empty() {
+                delta(&text);
+            }
+            return Ok(true);
+        }
+        _ => {}
+    }
+    Ok(false)
 }

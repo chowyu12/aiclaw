@@ -73,7 +73,12 @@ pub struct Turn {
     user: Value,
 }
 
-pub fn admit(data_home: &Path, params: Value, busy: bool) -> Result<Admission, TurnError> {
+pub fn admit(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    params: Value,
+    busy: bool,
+) -> Result<Admission, TurnError> {
     let input: Input =
         serde_json::from_value(params.clone()).map_err(|_| TurnError::invalid("invalid params"))?;
     if input.session_id.is_empty() || input.text.trim().is_empty() {
@@ -165,8 +170,15 @@ pub fn admit(data_home: &Path, params: Value, busy: bool) -> Result<Admission, T
     let now = Utc::now().timestamp_millis();
     let user = json!({"ID": message_id,"Role":"user","Content":input.text,"RequestID":request_id,"At":now});
     let wire = wire_messages(&history, &config, &input.text, &clock)?;
-    let model = ChatModel::prepare(&config["model"], wire, std::env::var("AICLAW_LLM_KEY").ok())
-        .map_err(TurnError::invalid)?;
+    let resolved =
+        crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
+    let model = ChatModel::prepare(
+        &resolved.config,
+        wire,
+        resolved.credential,
+        resolved.allow_keyless,
+    )
+    .map_err(TurnError::invalid)?;
     // Older databases contain only a checkpoint. Seed the complete transcript
     // once before appending the first Rust turn so history does not lose it.
     let has_transcript: bool = transaction

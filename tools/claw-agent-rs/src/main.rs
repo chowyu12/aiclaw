@@ -20,17 +20,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("version" | "--version" | "-v") => println!("{}", env!("CARGO_PKG_VERSION")),
         Some("serve") => {
-            let mut data_home = env::home_dir().unwrap_or_default().join(".claw-agent");
+            let home = env::home_dir();
+            let mut data_home = home.clone().unwrap_or_default().join(".claw-agent");
+            let mut app_db = home.map(|path| path.join(".aiclaw").join("aiclaw.db"));
             for arg in args {
                 let arg = arg.to_str().ok_or("expected a UTF-8 argument")?;
                 match arg.strip_prefix("--data-home=") {
                     Some(path) if !path.is_empty() => data_home = PathBuf::from(path),
+                    _ if arg.starts_with("--app-db=") => {
+                        let path = &arg["--app-db=".len()..];
+                        app_db = (!path.is_empty()).then(|| PathBuf::from(path));
+                    }
                     _ => return Err(format!("unsupported argument: {arg}").into()),
                 }
             }
-            serve(io::stdin().lock(), io::stdout(), &data_home)?;
+            serve(
+                io::stdin().lock(),
+                io::stdout(),
+                &data_home,
+                app_db.as_deref(),
+            )?;
         }
-        _ => return Err("usage: aiclaw-app-server serve [--data-home=PATH]".into()),
+        _ => {
+            return Err("usage: aiclaw-app-server serve [--data-home=PATH] [--app-db=PATH]".into());
+        }
     }
     Ok(())
 }
@@ -39,6 +52,7 @@ fn serve(
     reader: impl BufRead,
     writer: impl Write + Send + 'static,
     data_home: &Path,
+    app_db: Option<&Path>,
 ) -> io::Result<()> {
     let runtime = Runtime::new()?;
     let writer = Arc::new(Mutex::new(writer));
@@ -75,8 +89,9 @@ fn serve(
                 match method {
                     "turn/start" => {
                         let busy = active.lock().unwrap().contains_key(session);
-                        let admission = runtime
-                            .block_on(async { turn::admit(data_home, params.clone(), busy) });
+                        let admission = runtime.block_on(async {
+                            turn::admit(data_home, app_db, params.clone(), busy)
+                        });
                         match admission {
                             Ok(Admission::Replay { turn_id, queued }) => {
                                 let mut result = json!({"turnId":turn_id});
@@ -154,6 +169,7 @@ fn serve(
                                     &json!({"id":id,"method":method,"params":{"sessionId":session}}),
                                 )?,
                                 data_home,
+                                app_db,
                             ) {
                                 if response["result"].is_object() {
                                     response["result"]["turnId"] = json!(turn_id);
@@ -166,7 +182,7 @@ fn serve(
                     _ => {}
                 }
             }
-            let (response, shutdown) = handle_frame(&line, data_home);
+            let (response, shutdown) = handle_frame(&line, data_home, app_db);
             if let Some(response) = response {
                 write_frame(&writer, &response)?;
             }
