@@ -11,15 +11,61 @@ use serde_json::{Value, json};
 
 #[tokio::test]
 async fn chat_completions_executes_and_replays_tools() {
-    run_tool_turn(false).await;
+    run_tool_turn(Protocol::Chat).await;
 }
 
 #[tokio::test]
 async fn responses_executes_and_replays_tools_with_scoped_reasoning() {
-    run_tool_turn(true).await;
+    run_tool_turn(Protocol::Responses).await;
 }
 
-async fn run_tool_turn(responses: bool) {
+#[tokio::test]
+async fn anthropic_executes_and_replays_signed_tool_blocks() {
+    run_tool_turn(Protocol::Anthropic).await;
+}
+
+#[tokio::test]
+async fn gemini_executes_and_replays_tool_parts_with_optional_wire_ids() {
+    run_tool_turn(Protocol::Gemini).await;
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Chat,
+    Responses,
+    Anthropic,
+    Gemini,
+}
+
+impl Protocol {
+    fn configured_name(self) -> &'static str {
+        match self {
+            Self::Chat => "chat-completions",
+            Self::Responses => "responses",
+            Self::Anthropic => "anthropic-messages",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    fn input(self, body: &Value) -> &Value {
+        match self {
+            Self::Chat | Self::Anthropic => &body["messages"],
+            Self::Responses => &body["input"],
+            Self::Gemini => &body["contents"],
+        }
+    }
+
+    fn signature(self) -> Option<&'static str> {
+        match self {
+            Self::Chat => None,
+            Self::Responses => Some("opaque"),
+            Self::Anthropic => Some("claude-signature"),
+            Self::Gemini => Some("gemini-signature"),
+        }
+    }
+}
+
+async fn run_tool_turn(protocol: Protocol) {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("project");
     let home = workspace.join("internal-state");
@@ -36,7 +82,7 @@ async fn run_tool_turn(responses: bool) {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let (bodies_tx, bodies_rx) = mpsc::channel();
     let fixture = thread::spawn(move || {
-        for index in 0..3 {
+        for index in 0..4 {
             let (mut stream, _) = listener.accept().unwrap();
             let body = request_body(&stream);
             bodies_tx.send(body).unwrap();
@@ -46,30 +92,15 @@ async fn run_tool_turn(responses: bool) {
             )
             .unwrap();
             if index == 0 {
-                send_tool_calls(&mut stream, responses);
-            } else if responses {
-                send_event(
-                    &mut stream,
-                    json!({"type":"response.completed","response":{"status":"completed",
-                    "output":[{"type":"message","content":[{"type":"output_text","text":"verified answer"}]}]}}),
-                );
+                send_tool_calls(&mut stream, protocol);
             } else {
-                send_event(
-                    &mut stream,
-                    json!({"choices":[{"delta":{"content":"verified answer"},"finish_reason":"stop"}]}),
-                );
-                write!(stream, "data: [DONE]\n\n").unwrap();
+                send_answer(&mut stream, protocol);
             }
         }
     });
     let runtime = Runtime::new(home.clone(), None);
-    let protocol = if responses {
-        "responses"
-    } else {
-        "chat-completions"
-    };
     let session = dispatch(&runtime, "session/start", json!({
-        "workdir":workspace, "model":{"model":"fixture","baseUrl":base_url,"apiProtocol":protocol}
+        "workdir":workspace, "model":{"model":"fixture","baseUrl":base_url,"apiProtocol":protocol.configured_name()}
     })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));
     let record = events.clone();
@@ -94,22 +125,18 @@ async fn run_tool_turn(responses: bool) {
         .enumerate()
     {
         let tool = &initial["tools"][index];
-        assert_eq!(
-            if responses {
-                &tool["name"]
-            } else {
-                &tool["function"]["name"]
-            },
-            name
-        );
+        let declared = match protocol {
+            Protocol::Chat => &tool["function"]["name"],
+            Protocol::Responses | Protocol::Anthropic => &tool["name"],
+            Protocol::Gemini => &initial["tools"][0]["functionDeclarations"][index]["name"],
+        };
+        assert_eq!(declared, name);
     }
     let follow = bodies_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let elements = if responses {
-        &follow["input"]
-    } else {
-        &follow["messages"]
-    };
-    assert_tool_outputs(elements, responses);
+    assert_tool_outputs(protocol.input(&follow), protocol);
+    if let Some(signature) = protocol.signature() {
+        assert!(follow.to_string().contains(signature));
+    }
     let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
         .response
         .unwrap();
@@ -133,6 +160,13 @@ async fn run_tool_turn(responses: bool) {
             tool_items.len()
         );
         assert!(events.last().unwrap()["params"]["error"].is_null());
+        let events = serde_json::to_string(&*events).unwrap();
+        assert!(!events.contains("hidden fixture thought"));
+        assert!(
+            !protocol
+                .signature()
+                .is_some_and(|signature| events.contains(signature))
+        );
     }
 
     let reopened = Runtime::new(home, None);
@@ -142,48 +176,125 @@ async fn run_tool_turn(responses: bool) {
         json!({"sessionId":session,"text":"Follow up"}),
     );
     assert!(follow.response.unwrap()["error"].is_null());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        follow.pending.unwrap().run(record.clone()),
+    )
+    .await
+    .unwrap();
+    let body = bodies_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_tool_outputs(protocol.input(&body), protocol);
+    if let Some(signature) = protocol.signature() {
+        assert!(body.to_string().contains(signature));
+    }
+
+    let changed = dispatch(
+        &reopened,
+        "session/configure",
+        json!({"sessionId":session,"model":{
+            "model":"replacement","baseUrl":base_url,"apiProtocol":protocol.configured_name()
+        }}),
+    )
+    .response
+    .unwrap();
+    assert!(changed["error"].is_null(), "{changed}");
+    let follow = dispatch(
+        &reopened,
+        "turn/start",
+        json!({"sessionId":session,"text":"Continue with the new model"}),
+    );
+    assert!(follow.response.unwrap()["error"].is_null());
     tokio::time::timeout(Duration::from_secs(5), follow.pending.unwrap().run(record))
         .await
         .unwrap();
     let body = bodies_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_tool_outputs(
-        if responses {
-            &body["input"]
-        } else {
-            &body["messages"]
-        },
-        responses,
-    );
+    assert_tool_outputs(protocol.input(&body), protocol);
+    if let Some(signature) = protocol.signature() {
+        assert!(!body.to_string().contains(signature));
+    }
+    assert!(!body.to_string().contains("hidden fixture thought"));
     fixture.join().unwrap();
 }
 
-fn assert_tool_outputs(elements: &Value, responses: bool) {
+fn assert_tool_outputs(elements: &Value, protocol: Protocol) {
     let elements = elements.as_array().unwrap();
-    let results: Vec<_> = if responses {
-        assert!(
-            elements
-                .iter()
-                .any(|item| item["type"] == "reasoning" && item["encrypted_content"] == "opaque")
-        );
-        elements
+    let results: Vec<_> = match protocol {
+        Protocol::Responses => elements
             .iter()
             .filter(|item| item["type"] == "function_call_output")
             .map(|item| item["output"].as_str().unwrap())
-            .collect()
-    } else {
-        let calls = elements
-            .iter()
-            .find(|item| item.get("tool_calls").is_some())
-            .unwrap();
-        assert_eq!(
-            calls["tool_calls"][2]["function"]["arguments"],
-            r#"{"path":"note.txt","offset":2,"limit":1}"#
-        );
-        elements
-            .iter()
-            .filter(|item| item["role"] == "tool")
-            .map(|item| item["content"].as_str().unwrap())
-            .collect()
+            .collect(),
+        Protocol::Chat => {
+            let calls = elements
+                .iter()
+                .find(|item| item.get("tool_calls").is_some())
+                .unwrap();
+            assert_eq!(
+                calls["tool_calls"][2]["function"]["arguments"],
+                r#"{"path":"note.txt","offset":2,"limit":1}"#
+            );
+            elements
+                .iter()
+                .filter(|item| item["role"] == "tool")
+                .map(|item| item["content"].as_str().unwrap())
+                .collect()
+        }
+        Protocol::Anthropic => {
+            let blocks: Vec<_> = elements
+                .iter()
+                .flat_map(|item| item["content"].as_array().into_iter().flatten())
+                .collect();
+            let calls: Vec<_> = blocks
+                .iter()
+                .filter(|block| block["type"] == "tool_use")
+                .collect();
+            assert_eq!(
+                calls[2]["input"],
+                json!({"path":"note.txt","offset":2,"limit":1})
+            );
+            let results: Vec<_> = blocks
+                .into_iter()
+                .filter(|block| block["type"] == "tool_result")
+                .collect();
+            assert_eq!(results[2]["tool_use_id"], "call_2");
+            assert_eq!(results[3]["is_error"], true);
+            results
+                .iter()
+                .map(|block| block["content"].as_str().unwrap())
+                .collect()
+        }
+        Protocol::Gemini => {
+            let parts: Vec<_> = elements
+                .iter()
+                .flat_map(|item| item["parts"].as_array().into_iter().flatten())
+                .collect();
+            let calls: Vec<_> = parts
+                .iter()
+                .filter_map(|part| part.get("functionCall"))
+                .collect();
+            assert_eq!(
+                calls[2]["args"],
+                json!({"path":"note.txt","offset":2,"limit":1})
+            );
+            assert!(calls[0].get("id").is_none());
+            let results: Vec<_> = parts
+                .into_iter()
+                .filter_map(|part| part.get("functionResponse"))
+                .collect();
+            assert_eq!(results[0]["name"], "current_time");
+            assert!(results[0].get("id").is_none());
+            assert_eq!(results[2]["id"], "call_2");
+            assert!(results[3]["response"]["error"].is_string());
+            results
+                .iter()
+                .map(|result| {
+                    result["response"]["result"]
+                        .as_str()
+                        .or_else(|| result["response"]["error"].as_str())
+                        .unwrap()
+                })
+                .collect()
+        }
     };
     assert!(results[0].contains("UTC+05:45"));
     assert!(results[1].contains("note.txt") && !results[1].contains("internal-state"));
@@ -237,7 +348,32 @@ fn send_event(stream: &mut TcpStream, event: Value) {
     write!(stream, "data: {event}\n\n").unwrap();
 }
 
-fn send_tool_calls(stream: &mut TcpStream, responses: bool) {
+fn send_answer(stream: &mut TcpStream, protocol: Protocol) {
+    let events = match protocol {
+        Protocol::Chat => vec![
+            json!({"choices":[{"delta":{"content":"verified answer"},"finish_reason":"stop"}]}),
+        ],
+        Protocol::Responses => vec![
+            json!({"type":"response.completed","response":{"status":"completed",
+            "output":[{"type":"message","content":[{"type":"output_text","text":"verified answer"}]}]}}),
+        ],
+        Protocol::Anthropic => vec![
+            json!({"type":"message_start"}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"verified answer"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ],
+        Protocol::Gemini => vec![
+            json!({"candidates":[{"index":0,"content":{"parts":[{"text":"verified answer"}]},"finishReason":"STOP"}]}),
+        ],
+    };
+    for event in events {
+        send_event(stream, event);
+    }
+}
+
+fn send_tool_calls(stream: &mut TcpStream, protocol: Protocol) {
     let mut calls = vec![
         ("current_time", "{}"),
         ("list_dir", "{}"),
@@ -247,34 +383,97 @@ fn send_tool_calls(stream: &mut TcpStream, responses: bool) {
     if cfg!(unix) {
         calls.push(("read_file", r#"{"path":"alias.txt"}"#));
     }
-    if responses {
-        let mut output = vec![
-            json!({"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"opaque"}),
-        ];
-        output.extend(calls.into_iter().enumerate().map(|(index, (name, arguments))| json!({
-            "type":"function_call","id":format!("fc_{index}"),"call_id":format!("call_{index}"),
-            "name":name,"arguments":arguments,"status":"completed"
-        })));
-        send_event(
-            stream,
-            json!({"type":"response.completed","response":{"status":"completed","output":output}}),
-        );
-    } else {
-        for (index, (name, arguments)) in calls.into_iter().enumerate() {
-            let (first, rest) = arguments.split_at(1);
+    match protocol {
+        Protocol::Responses => {
+            let mut output = vec![
+                json!({"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"opaque"}),
+            ];
+            output.extend(calls.into_iter().enumerate().map(|(index, (name, arguments))| json!({
+                "type":"function_call","id":format!("fc_{index}"),"call_id":format!("call_{index}"),
+                "name":name,"arguments":arguments,"status":"completed"
+            })));
             send_event(
                 stream,
-                json!({"choices":[{"delta":{"tool_calls":[{"index":index,"type":"function","id":format!("call_{index}"),"function":{"name":name,"arguments":first}}]}}]}),
-            );
-            send_event(
-                stream,
-                json!({"choices":[{"delta":{"tool_calls":[{"index":index,"function":{"arguments":rest}}]}}]}),
+                json!({"type":"response.completed","response":{"status":"completed","output":output}}),
             );
         }
-        send_event(
-            stream,
-            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
-        );
-        write!(stream, "data: [DONE]\n\n").unwrap();
+        Protocol::Chat => {
+            for (index, (name, arguments)) in calls.into_iter().enumerate() {
+                let (first, rest) = arguments.split_at(1);
+                send_event(
+                    stream,
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":index,"type":"function","id":format!("call_{index}"),"function":{"name":name,"arguments":first}}]}}]}),
+                );
+                send_event(
+                    stream,
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":index,"function":{"arguments":rest}}]}}]}),
+                );
+            }
+            send_event(
+                stream,
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+        }
+        Protocol::Anthropic => {
+            send_event(stream, json!({"type":"message_start"}));
+            send_event(
+                stream,
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            );
+            send_event(
+                stream,
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden fixture thought"}}),
+            );
+            send_event(
+                stream,
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"claude-signature"}}),
+            );
+            send_event(stream, json!({"type":"content_block_stop","index":0}));
+            for (index, (name, args)) in calls.into_iter().enumerate() {
+                let block = index + 1;
+                send_event(
+                    stream,
+                    json!({"type":"content_block_start","index":block,"content_block":{"type":"tool_use","id":format!("call_{index}"),"name":name,"input":{}}}),
+                );
+                if args != "{}" {
+                    let (first, rest) = args.split_at(1);
+                    for part in [first, rest] {
+                        send_event(
+                            stream,
+                            json!({"type":"content_block_delta","index":block,"delta":{"type":"input_json_delta","partial_json":part}}),
+                        );
+                    }
+                }
+                send_event(stream, json!({"type":"content_block_stop","index":block}));
+            }
+            send_event(
+                stream,
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            );
+            send_event(stream, json!({"type":"message_stop"}));
+        }
+        Protocol::Gemini => {
+            send_event(
+                stream,
+                json!({"candidates":[{"index":0,"content":{"parts":[{"thought":true,"text":"hidden fixture thought"}]}}]}),
+            );
+            for (index, (name, args)) in calls.into_iter().enumerate() {
+                let args: Value = serde_json::from_str(args).unwrap();
+                let part = if index == 0 {
+                    json!({"functionCall":{"name":name},"thoughtSignature":"gemini-signature"})
+                } else {
+                    json!({"functionCall":{"id":format!("call_{index}"),"name":name,"args":args}})
+                };
+                send_event(
+                    stream,
+                    json!({"candidates":[{"index":0,"content":{"parts":[part]}}]}),
+                );
+            }
+            send_event(
+                stream,
+                json!({"candidates":[{"index":0,"finishReason":"STOP"}]}),
+            );
+        }
     }
 }

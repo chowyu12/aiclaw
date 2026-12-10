@@ -24,6 +24,7 @@ pub(crate) enum Message<'a> {
     Result {
         call_id: &'a str,
         text: &'a str,
+        failed: bool,
     },
 }
 
@@ -42,7 +43,7 @@ impl Message<'_> {
     }
 }
 
-const TOOLS_UNAVAILABLE: &str = "此 Rust 内核尚未接入模型工具调用";
+const TOOLS_UNAVAILABLE: &str = "当前模型请求未启用这些工具";
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct ChatModel {
@@ -79,17 +80,13 @@ impl ChatModel {
         };
         let native = matches!(protocol, Protocol::Anthropic | Protocol::Gemini);
         for message in &messages {
-            match message {
-                Message::Text { images, .. } => {
-                    if !images.is_empty() && model["capabilities"]["vision"] == "unsupported" {
-                        return Err("当前模型不支持图片输入，请切换到支持图片的模型".into());
-                    }
-                    for image in images {
-                        image.validate_for(protocol)?;
-                    }
+            if let Message::Text { images, .. } = message {
+                if !images.is_empty() && model["capabilities"]["vision"] == "unsupported" {
+                    return Err("当前模型不支持图片输入，请切换到支持图片的模型".into());
                 }
-                _ if native => return Err("该模型协议尚未接入工具历史续聊".into()),
-                _ => {}
+                for image in images {
+                    image.validate_for(protocol)?;
+                }
             }
         }
         let base = model["baseUrl"]
@@ -157,9 +154,27 @@ impl ChatModel {
         let effort = model["reasoningEffort"].as_str().unwrap_or("");
         let explicit = model["reasoningExplicit"].as_bool().unwrap_or(false);
         let effort = crate::reasoning::wire_effort(model, effort, explicit)?;
-        let provider_scope = json!({"providerId":model["providerId"].as_i64().unwrap_or_default(),"protocol":"responses","baseUrl":base,"model":model["model"]});
+        let protocol_name = match protocol {
+            Protocol::Responses => "responses",
+            Protocol::Anthropic => "anthropic-messages",
+            Protocol::Gemini => "gemini",
+            Protocol::ChatCompletions => "chat-completions",
+        };
+        let provider_scope = json!({"providerId":model["providerId"].as_i64().unwrap_or_default(),"protocol":protocol_name,"baseUrl":base,"model":model["model"]});
+        let tools = if model["capabilities"]["tools"] == "unsupported" {
+            Vec::new()
+        } else {
+            tools
+        };
         let body = if native {
-            native::encode(protocol, model, messages, effort.as_deref())
+            native::encode(
+                protocol,
+                model,
+                messages,
+                effort.as_deref(),
+                tools,
+                &provider_scope,
+            )?
         } else {
             let mut input = Vec::new();
             for message in messages {
@@ -174,7 +189,7 @@ impl ChatModel {
                         &calls,
                         tool_calls::replayable(state, &provider_scope),
                     ),
-                    Message::Result { call_id, text } => {
+                    Message::Result { call_id, text, .. } => {
                         input.push(tool_calls::output(protocol, call_id, text))
                     }
                 }
@@ -184,7 +199,7 @@ impl ChatModel {
             } else {
                 json!({"model":model["model"],"messages":input,"stream":true})
             };
-            if !tools.is_empty() && model["capabilities"]["tools"] != "unsupported" {
+            if !tools.is_empty() {
                 body["tools"] = json!(
                     tools
                         .into_iter()
@@ -231,7 +246,7 @@ impl ChatModel {
     }
 
     pub(crate) fn state(&self, round: &Round) -> Option<Value> {
-        if self.protocol != Protocol::Responses || round.calls.is_empty() {
+        if round.calls.is_empty() || round.output.is_empty() {
             return None;
         }
         let mut result = self.provider_scope.clone();
@@ -240,6 +255,10 @@ impl ChatModel {
     }
 
     pub(crate) fn follow_tools(&mut self, text: &str, round: &Round, results: &[String]) {
+        if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
+            native::append_round(self.protocol, &mut self.body, round, results);
+            return;
+        }
         let field = if self.protocol == Protocol::Responses {
             "input"
         } else {
@@ -289,6 +308,7 @@ impl ChatModel {
         let mut finished = false;
         let mut streamed_text = false;
         let mut native_stream = native::AnthropicStream::default();
+        let mut gemini_stream = native::GeminiStream::default();
         let mut calls = tool_calls::ChatCalls::default();
         let mut round = Round::default();
         while let Some(chunk) = response.chunk().await.map_err(|_| "模型数据流读取失败")? {
@@ -326,8 +346,8 @@ impl ChatModel {
                             Protocol::Responses => {
                                 handle_response(&event, had_text, emit, &mut round)?
                             }
-                            Protocol::Anthropic => native_stream.apply(&event, emit)?,
-                            Protocol::Gemini => native::apply_gemini(&event, emit)?,
+                            Protocol::Anthropic => native_stream.apply(&event, emit, &mut round)?,
+                            Protocol::Gemini => gemini_stream.apply(&event, emit, &mut round)?,
                         };
                         if complete {
                             if !round.calls.is_empty() && self.body["tools"].is_null() {

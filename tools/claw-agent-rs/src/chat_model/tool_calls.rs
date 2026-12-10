@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::Protocol;
 
-const MAX_CALLS: usize = 16;
-const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CALLS: usize = 16;
+pub(super) const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 const INVALID_CALL: &str = "模型返回的工具调用不完整或超出限制";
 
 #[derive(Default, Deserialize, Serialize)]

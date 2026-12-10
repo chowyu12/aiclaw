@@ -452,7 +452,14 @@ fn wire_messages<'a>(
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| TurnError::invalid("会话工具结果缺少调用 ID"))?;
-            messages.push(Message::Result { call_id, text });
+            let failed = message["sampling"]["toolFailed"]
+                .as_bool()
+                .unwrap_or_else(|| text.starts_with("错误：") || text.starts_with("Error: "));
+            messages.push(Message::Result {
+                call_id,
+                text,
+                failed,
+            });
             continue;
         }
         if matches!(role, "user" | "assistant") {
