@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, audio, changes, context, goal, mcp, memory,
+    attachments, audio, changes, context, goal, mail, mcp, memory,
     providers::RoleModel,
     question::{Answer, Questions},
     queue, schedule, search,
@@ -34,6 +34,7 @@ pub struct Runtime {
     app_db: Option<PathBuf>,
     attachments: Option<attachments::Store>,
     mobile_attachments: Option<attachments::mobile::Mobile>,
+    mail: Option<mail::Settings>,
     mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     admission: Arc<Mutex<()>>,
@@ -96,6 +97,7 @@ impl Runtime {
             app_db,
             attachments: None,
             mobile_attachments: None,
+            mail: None,
             mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(Mutex::new(())),
@@ -160,6 +162,11 @@ impl Runtime {
 
     pub fn with_mobile_attachments(mut self) -> Self {
         self.mobile_attachments = Some(attachments::mobile::Mobile::default());
+        self
+    }
+
+    pub fn with_mobile_mail(mut self) -> Self {
+        self.mail = self.app_db.clone().map(mail::Settings::new);
         self
     }
 
@@ -361,6 +368,7 @@ impl Runtime {
     fn turn_services(&self) -> turn::Services<'_> {
         turn::Services {
             attachments: self.attachments.as_ref(),
+            mail: self.mail.as_ref(),
             mobile_workspace_media: self.mobile_attachments.is_some(),
             skills: self.skills.as_ref(),
             desktop_roles: self.desktop_roles.read().unwrap().clone(),
@@ -444,8 +452,42 @@ impl Runtime {
         if let Some(request) = self.mobile_mcp_request(line) {
             return Some(Box::pin(request));
         }
+        if let Some(request) = self.mobile_mail_request(line) {
+            return Some(Box::pin(request));
+        }
         self.mcp_oauth_request(line)
             .map(|request| Box::pin(request) as _)
+    }
+
+    fn mobile_mail_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        let settings = self.mail.clone()?;
+        let frame: Value = serde_json::from_slice(line).ok()?;
+        let method = frame["method"].as_str()?;
+        if !matches!(
+            method,
+            "mobile/mail/list"
+                | "mobile/mail/save"
+                | "mobile/mail/select"
+                | "mobile/mail/delete"
+                | "mobile/mail/test"
+        ) {
+            return None;
+        }
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let method = method.to_owned();
+        let params = frame["params"].clone();
+        Some(async move {
+            match settings.request(&method, params).await {
+                Ok(result) => reply(&id, result),
+                Err(error) => failure(&id, -32603, &error),
+            }
+        })
     }
 
     pub fn dispatch(&self, line: &[u8]) -> Dispatch {

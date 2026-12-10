@@ -24,7 +24,7 @@ use crate::{
     context, goal,
     history::thread,
     host_request::WaitError,
-    image_generation,
+    image_generation, mail,
     mcp::{self, Mounted, MountedTool},
     memory::{self, Scope},
     question::{Question, Questions},
@@ -328,6 +328,7 @@ pub fn admit(
 #[derive(Default)]
 pub(crate) struct Services<'a> {
     pub(crate) attachments: Option<&'a Store>,
+    pub(crate) mail: Option<&'a mail::Settings>,
     pub(crate) mobile_workspace_media: bool,
     pub(crate) skills: Option<&'a skills::Store>,
     pub(crate) desktop_roles: Option<Value>,
@@ -939,6 +940,12 @@ fn session_tools(
         },
         services.desktop_roles.as_ref().unwrap_or(&config["roles"]),
     )
+    .with_mailbox(
+        services
+            .mail
+            .filter(|_| config["enableEmail"] == true)
+            .and_then(mail::Settings::mailbox),
+    )
     .with_host_attachments(services.mobile_workspace_media && config["enableAttachments"] == true)
     .with_protected_paths(services.protected_paths)
 }
@@ -950,6 +957,12 @@ fn tool_definitions(
     policy: Policy,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
+    if tools.mailbox.is_some() {
+        definitions.extend(mail::definitions(
+            tools.workspace().is_ok(),
+            policy != Policy::Never,
+        ));
+    }
     definitions.extend(goal::definitions(policy != Policy::Never));
     if schedules {
         definitions.extend(schedule::definitions(policy != Policy::Never));
@@ -1789,6 +1802,23 @@ async fn run_tool(
             }
             result = context.tools.search_web(&call.arguments) => result,
         }
+    } else if mail::is_tool(&call.name) {
+        match context.mail_tool(&call.name, &call.arguments, stop).await {
+            Ok((text, path)) => {
+                artifact = path;
+                Ok(text)
+            }
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("邮件操作已中断。若已发起发送，请先核对结果。".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "read_attachment"
         && let Some(attachments) = context.attachments
     {
@@ -1937,7 +1967,122 @@ enum ToolError {
     Failed(String),
 }
 
+async fn wait_mail<T>(
+    task: impl std::future::Future<Output = Result<T, String>>,
+    stop: &mut oneshot::Receiver<()>,
+) -> Result<T, ToolError> {
+    tokio::select! {
+        biased;
+        _ = stop => Err(ToolError::Canceled),
+        result = tokio::time::timeout(mail::TIMEOUT, task) => result
+            .map_err(|_| ToolError::Failed("邮件服务器连接超时".into()))?
+            .map_err(ToolError::Failed),
+    }
+}
+
 impl ToolContext<'_> {
+    async fn mail_tool(
+        &self,
+        name: &str,
+        arguments: &str,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<(String, Option<String>), ToolError> {
+        let mailbox = self
+            .tools
+            .mailbox
+            .as_ref()
+            .ok_or_else(|| ToolError::Failed("当前会话未配置邮箱".into()))?;
+        let account = mailbox.account().map_err(ToolError::Failed)?;
+        let args = mail::Query::parse(arguments).map_err(ToolError::Failed)?;
+        if matches!(name, "email_list" | "email_read") {
+            let read = async {
+                if name == "email_list" {
+                    mail::list(&account, &args).await
+                } else {
+                    mail::read(&account, &args).await
+                }
+            };
+            return wait_mail(read, stop).await.map(|text| (text, None));
+        }
+        let policy = || self.approval.with_policy(self.policy, |policy| policy);
+        if policy() == Policy::Never {
+            return Err(ToolError::Failed(
+                "无人值守模式无法执行邮件写入或发送".into(),
+            ));
+        }
+        if name == "email_attachment" {
+            let (file, bytes) = wait_mail(mail::download(&account, &args), stop).await?;
+            let target = if args.path.trim().is_empty() {
+                format!("邮件附件/{file}")
+            } else {
+                args.path
+            };
+            let workspace = self.tools.workspace().map_err(ToolError::Failed)?;
+            let confirmed = !matches!(policy(), Policy::Auto | Policy::Bypass);
+            if confirmed
+                && !self
+                    .approval
+                    .confirm_write(
+                        "保存邮件附件",
+                        &target,
+                        self.tools.workspace_path(),
+                        stop,
+                        &*self.notify,
+                    )
+                    .await
+                    .map_err(|()| ToolError::Canceled)?
+            {
+                return Err(ToolError::Declined);
+            }
+            let path = self.approval.with_policy(self.policy, |policy| {
+                if policy == Policy::Never
+                    || (!matches!(policy, Policy::Auto | Policy::Bypass) && !confirmed)
+                {
+                    return Err(ToolError::Failed(
+                        "审批策略已更新，请重新发起附件保存".into(),
+                    ));
+                }
+                workspace
+                    .save_binary_output(&target, &bytes, || self.approval.stopped())
+                    .map_err(ToolError::Failed)
+            })?;
+            return Ok((
+                format!("已保存邮件附件 {path}。附件内容来自外部。"),
+                Some(path),
+            ));
+        }
+        let reply = name == "email_reply";
+        let prepared = wait_mail(
+            mail::prepare(&account, args, self.tools.workspace().ok(), reply),
+            stop,
+        )
+        .await?;
+        let title = if reply {
+            "回复邮件"
+        } else {
+            "发送邮件"
+        };
+        if !self
+            .approval
+            .confirm_tool(title, &prepared.detail, stop, &*self.notify)
+            .await
+            .map_err(|()| ToolError::Canceled)?
+        {
+            return Err(ToolError::Declined);
+        }
+        if policy() == Policy::Never || mailbox.account().map_err(ToolError::Failed)? != account {
+            return Err(ToolError::Failed(
+                "邮箱配置或审批策略已更新，请重新发起邮件发送".into(),
+            ));
+        }
+        let text = tokio::select! {
+            biased;
+            _ = stop => return Err(ToolError::Canceled),
+            result = mail::send(&account, prepared) => result.map_err(ToolError::Failed)?,
+        };
+        Ok((text, None))
+    }
+
     async fn goal_tool(
         &self,
         call: &ToolCall,

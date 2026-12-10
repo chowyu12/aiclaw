@@ -32,6 +32,7 @@ pub(crate) async fn start(app: AppHandle) -> Result<String, String> {
             .with_live_timeline()
             .with_mobile_attachments()
             .with_mobile_mcp()
+            .with_mobile_mail()
             .with_protected_paths(vec![home.clone()]);
         let (input, requests) = mpsc::channel(32);
         let version = app.package_info().version.to_string();

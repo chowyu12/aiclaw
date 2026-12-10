@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    attachments::Store, audio, chat_model::ToolCall, image_generation, memory,
+    attachments::Store, audio, chat_model::ToolCall, image_generation, mail, memory,
     providers::RoleModel, search, skills,
 };
 
@@ -35,6 +35,7 @@ pub(crate) struct Tools {
     image: Option<RoleModel>,
     stt: Option<RoleModel>,
     tts: Option<RoleModel>,
+    pub(crate) mailbox: Option<mail::Mailbox>,
 }
 
 impl Tools {
@@ -59,10 +60,16 @@ impl Tools {
             image: app_db.and_then(|_| RoleModel::configured(&roles["image"])),
             stt: app_db.and_then(|_| RoleModel::configured(&roles["stt"])),
             tts: app_db.and_then(|_| RoleModel::configured(&roles["tts"])),
+            mailbox: None,
             search_db: app_db
                 .filter(|path| search::is_enabled(path))
                 .map(Path::to_owned),
         }
+    }
+
+    pub(crate) fn with_mailbox(mut self, mailbox: Option<mail::Mailbox>) -> Self {
+        self.mailbox = mailbox;
+        self
     }
 
     pub(crate) fn with_host_attachments(mut self, enabled: bool) -> Self {

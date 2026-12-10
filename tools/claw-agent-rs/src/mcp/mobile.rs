@@ -1,16 +1,15 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use chrono::Utc;
 use reqwest::header::{HeaderName, HeaderValue};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::credentials::{contains_encrypted_credentials, open_credential, seal_credential};
+use crate::plugin_configs::{self, Key};
 
 use super::{Config, Server, Transport, read_only};
 
@@ -20,14 +19,6 @@ const STORE_ERROR: &str = "Could not read or save the MCP connection";
 const REMOVED: &str = "MCP connection was removed";
 const PROBE_ERROR: &str =
     "MCP connection failed. Check the Streamable HTTP address and the service credentials.";
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS plugin_configs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    plugin_uuid TEXT NOT NULL, connection_id TEXT NOT NULL DEFAULT '',
-    key TEXT NOT NULL, value TEXT, secret NUMERIC NOT NULL, updated_at DATETIME
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_config_conn_key
-    ON plugin_configs(plugin_uuid, connection_id, key);";
 
 #[derive(Clone)]
 pub(super) struct Mobile {
@@ -129,8 +120,8 @@ impl Config {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|_| STORE_ERROR)?;
                 if method == "mobile/mcp/delete" {
-                    tx.execute("DELETE FROM plugin_configs WHERE plugin_uuid='mobile-mcp' AND connection_id=?1 AND key='connection'",
-                        [&input.connection.id]).map_err(|_| STORE_ERROR)?;
+                    plugin_configs::delete(&tx, key(&input.connection.id))
+                        .map_err(|_| STORE_ERROR)?;
                 } else {
                     let mut saved = read_saved(db, &tx, &input.connection.id)?;
                     saved.enabled = input.connection.enabled;
@@ -289,35 +280,25 @@ impl Saved {
     }
 }
 
+fn key(id: &str) -> Key<'_> {
+    Key("mobile-mcp", id, "connection")
+}
+
 fn load(db: &Path, id: &str) -> Result<Saved, String> {
     if !valid_id(id) {
         return Err("Invalid MCP connection parameters".into());
     }
-    if !db.exists() {
-        return Err(REMOVED.into());
-    }
-    let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| STORE_ERROR)?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(|_| STORE_ERROR)?;
-    let exists = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plugin_configs')",
-        [], |row| row.get::<_, bool>(0),
-    ).map_err(|_| STORE_ERROR)?;
-    if !exists {
-        return Err(REMOVED.into());
-    }
+    let connection = plugin_configs::open(db, false)
+        .map_err(|_| STORE_ERROR)?
+        .ok_or(REMOVED)?;
     read_saved(db, &connection, id)
 }
 
 fn read_saved(db: &Path, connection: &Connection, id: &str) -> Result<Saved, String> {
-    let raw: String = connection.query_row(
-        "SELECT value FROM plugin_configs WHERE plugin_uuid='mobile-mcp' AND connection_id=?1 AND key='connection'",
-        [id], |row| row.get(0),
-    ).optional().map_err(|_| STORE_ERROR)?.ok_or(REMOVED)?;
-    let decrypted = open_credential(db, &raw).map_err(|_| STORE_ERROR)?;
-    let saved: Saved = serde_json::from_str(&decrypted).map_err(|_| STORE_ERROR)?;
+    let raw = plugin_configs::read(db, connection, key(id))
+        .map_err(|_| STORE_ERROR)?
+        .ok_or(REMOVED)?;
+    let saved: Saved = serde_json::from_str(&raw).map_err(|_| STORE_ERROR)?;
     if saved.id != id {
         return Err(STORE_ERROR.into());
     }
@@ -325,28 +306,14 @@ fn read_saved(db: &Path, connection: &Connection, id: &str) -> Result<Saved, Str
 }
 
 fn writable(db: &Path) -> Result<Connection, String> {
-    let connection = Connection::open(db).map_err(|_| STORE_ERROR)?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(|_| STORE_ERROR)?;
-    connection.execute_batch(SCHEMA).map_err(|_| STORE_ERROR)?;
-    Ok(connection)
+    plugin_configs::open(db, true)
+        .map_err(|_| STORE_ERROR)?
+        .ok_or_else(|| STORE_ERROR.into())
 }
 
 fn write_saved(db: &Path, connection: &Connection, saved: &Saved) -> Result<(), String> {
     let raw = serde_json::to_string(saved).map_err(|_| STORE_ERROR)?;
-    let create_key = !contains_encrypted_credentials(connection).map_err(|_| STORE_ERROR)?;
-    let stored = seal_credential(db, &raw, create_key).map_err(|_| STORE_ERROR)?;
-    connection
-        .execute(
-            "INSERT INTO plugin_configs(plugin_uuid,connection_id,key,value,secret,updated_at)
-         VALUES('mobile-mcp',?1,'connection',?2,1,?3)
-         ON CONFLICT(plugin_uuid,connection_id,key) DO UPDATE SET
-         value=excluded.value,secret=excluded.secret,updated_at=excluded.updated_at",
-            params![saved.id, stored, Utc::now().to_rfc3339()],
-        )
-        .map_err(|_| STORE_ERROR)?;
-    Ok(())
+    plugin_configs::write(db, connection, key(&saved.id), &raw).map_err(|_| STORE_ERROR.into())
 }
 
 #[cfg(test)]

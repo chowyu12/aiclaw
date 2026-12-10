@@ -179,20 +179,29 @@ impl Workspace {
         bytes: &[u8],
         stopped: impl Fn() -> bool,
     ) -> Result<String, String> {
-        if stopped() {
-            return Err("已中断".into());
-        }
         let name = format!(
             "{kind}-{}-{}.{extension}",
             chrono::Utc::now().format("%Y%m%d-%H%M%S"),
             uuid::Uuid::new_v4().simple()
         );
-        let relative = format!("generated/{name}");
-        let (parent, name) = path_parts(self.relative(&relative)?)?;
+        self.save_binary_output(&format!("generated/{name}"), bytes, stopped)
+    }
+
+    pub(crate) fn save_binary_output(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        stopped: impl Fn() -> bool,
+    ) -> Result<String, String> {
+        if stopped() {
+            return Err("已中断".into());
+        }
+        let relative = self.relative(path)?;
+        let (parent, name) = path_parts(relative)?;
         let directory = self
             .write_parent(parent, true, &stopped)?
             .ok_or("无法打开生成目录")?;
-        let temporary = format!(".aiclaw-{kind}-{}.tmp", uuid::Uuid::new_v4().simple());
+        let temporary = format!(".aiclaw-output-{}.tmp", uuid::Uuid::new_v4().simple());
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -217,7 +226,7 @@ impl Workspace {
             Ok::<(), String>(())
         })();
         let _ = directory.remove_file(&temporary);
-        result.map(|()| relative)
+        result.map(|()| relative.to_string_lossy().into_owned())
     }
 
     fn write_parent(

@@ -4754,3 +4754,112 @@ async fn mobile_documents_and_workspace_audio_keep_session_scope_and_cancel_pend
         .unwrap();
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn mobile_mail_never_starts_smtp_before_external_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("private");
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let smtp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", model.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for index in 0..2 {
+            let (mut stream, _) = model.accept().unwrap();
+            let body = request_body(&stream);
+            start_sse(&mut stream);
+            if index == 0 {
+                for name in [
+                    "email_list",
+                    "email_read",
+                    "email_reply",
+                    "email_send",
+                    "email_attachment",
+                ] {
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == name)
+                    );
+                }
+                assert!(!body.to_string().contains("fixture-password"));
+                let arguments = json!({"to":"recipient@example.org","subject":"Subject fixture","body":"hello fixture"}).to_string();
+                let call = json!({"choices":[{"delta":{"tool_calls":[{
+                    "index":0,"id":"outgoing","type":"function",
+                    "function":{"name":"email_send","arguments":arguments}
+                }]}}]});
+                writeln!(stream, "data: {call}\n").unwrap();
+                writeln!(
+                    stream,
+                    "data: {}\n",
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+                )
+                .unwrap();
+                writeln!(stream, "data: [DONE]\n").unwrap();
+            } else {
+                assert!(body["messages"].to_string().contains("用户拒绝了这次操作"));
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+    let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db"))).with_mobile_mail();
+    std::fs::create_dir(&home).unwrap();
+    let config = json!({"id":1,"method":"mobile/mail/save","params":{
+        "Address":"me@example.org","Password":"fixture-password","SMTPHost":"localhost",
+        "SMTPPort":smtp.local_addr().unwrap().port()
+    }});
+    let saved = runtime
+        .background_request(config.to_string().as_bytes(), Arc::new(|_| {}))
+        .unwrap()
+        .await;
+    assert_eq!(saved["result"]["selected"], "me@example.org", "{saved}");
+    let response = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":temp.path(),"enableEmail":true,"approvalPolicy":"bypass",
+            "model":{"model":"fixture","baseUrl":url,"apiProtocol":"chat-completions"}
+        }),
+    )
+    .response
+    .unwrap();
+    let session = response["result"]["sessionId"].as_str().unwrap();
+    let first = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Send a test message"}),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(first.pending.unwrap().run(Arc::new(move |frame| {
+        let _ = tx.send(frame);
+    })));
+    let approval = wait_event(&mut rx, "approval/request").await;
+    let prompt = approval["params"].to_string();
+    for value in ["recipient@example.org", "Subject fixture", "hello fixture"] {
+        assert!(prompt.contains(value), "{prompt}");
+    }
+    assert!(!prompt.contains("fixture-password"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), smtp.accept())
+            .await
+            .is_err()
+    );
+    let denied = json!({"id":approval["id"],"result":{"approved":false}});
+    assert!(
+        runtime
+            .dispatch(denied.to_string().as_bytes())
+            .response
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), smtp.accept())
+            .await
+            .is_err()
+    );
+    fixture.join().unwrap();
+}
