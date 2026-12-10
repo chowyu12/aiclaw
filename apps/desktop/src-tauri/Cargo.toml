@@ -1,0 +1,15 @@
+[package]
+name = "aiclaw-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+aiclaw-app-server = { path = "../../../tools/claw-agent-rs" }
+tauri = "2"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

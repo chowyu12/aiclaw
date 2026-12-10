@@ -12,6 +12,9 @@ aiclaw.db
 /apps/*/node_modules/
 /apps/*/dist/
 
+/tools/claw-agent-rs/target/
+/apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/
 # Go 内核的本机产物
 /tools/claw-agent/claw-agent
 /tools/claw-agent/claw-agent.exe
