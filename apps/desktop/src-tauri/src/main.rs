@@ -72,6 +72,9 @@ async fn desktop_rpc(
             | "mcp/read"
             | "mcp/write"
             | "mcp/probe"
+            | "mcp/oauth/login"
+            | "mcp/oauth/status"
+            | "mcp/oauth/logout"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
@@ -82,6 +85,21 @@ async fn desktop_rpc(
     }
     if let Some(probe) = runtime.mcp_probe_request(request.as_bytes()) {
         return decode_rpc_response(probe.await);
+    }
+    if let Some(oauth) = runtime.mcp_oauth_request(request.as_bytes()) {
+        let mut result = decode_rpc_response(oauth.await)?;
+        if let Some(url) = result
+            .as_object_mut()
+            .and_then(|object| object.remove("authorizationUrl"))
+            && let Some(url) = url.as_str()
+            && tauri_plugin_opener::open_url(url, None::<&str>).is_err()
+        {
+            if let Some(resource) = params["url"].as_str() {
+                runtime.cancel_mcp_oauth(resource);
+            }
+            return Err("无法打开浏览器进行 MCP 授权".into());
+        }
+        return Ok(result);
     }
     let events = window.clone();
     let dispatch = tauri::async_runtime::spawn_blocking(move || {

@@ -86,7 +86,12 @@ impl Runtime {
     }
 
     pub fn with_mcp_config(mut self, path: PathBuf) -> Self {
-        self.mcp = Some(mcp::Config::new(path));
+        let dir = self
+            .app_db
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .unwrap_or(&self.data_home);
+        self.mcp = Some(mcp::Config::new(path, dir.join("mcp-oauth.enc")));
         self
     }
 
@@ -132,7 +137,7 @@ impl Runtime {
             turn.stop();
         }
         if let Some(mcp) = &self.mcp {
-            mcp.close(None);
+            mcp.shutdown();
         }
     }
 
@@ -172,7 +177,7 @@ impl Runtime {
     pub fn mcp_probe_request(
         &self,
         line: &[u8],
-    ) -> Option<impl Future<Output = Value> + Send + 'static> {
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
         let frame = serde_json::from_slice::<Value>(line).ok()?;
         if frame["method"] != "mcp/probe" {
             return None;
@@ -189,6 +194,42 @@ impl Runtime {
             };
             reply(&id, config.probe(&server).await)
         })
+    }
+
+    pub fn mcp_oauth_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        let frame = serde_json::from_slice::<Value>(line).ok()?;
+        let method = frame["method"].as_str()?;
+        if !matches!(
+            method,
+            "mcp/oauth/login" | "mcp/oauth/status" | "mcp/oauth/logout"
+        ) {
+            return None;
+        }
+        let method = method.to_owned();
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let params = frame["params"].clone();
+        let config = self.mcp.clone();
+        Some(async move {
+            let Some(config) = config else {
+                return failure(&id, -32602, "MCP 服务配置不可用");
+            };
+            match config.oauth_request(&method, params).await {
+                Ok(result) => reply(&id, result),
+                Err(error) => failure(&id, -32603, &error),
+            }
+        })
+    }
+
+    pub fn cancel_mcp_oauth(&self, url: &str) {
+        if let Some(config) = &self.mcp {
+            config.cancel_oauth(url);
+        }
     }
 
     fn dispatch_frame(&self, line: &[u8], frame: &Value) -> Dispatch {

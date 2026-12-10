@@ -92,6 +92,13 @@ fn serve(
                 }));
                 continue;
             }
+            if let Some(oauth) = runtime.mcp_oauth_request(&line) {
+                let output = Arc::clone(&writer);
+                requests.push(executor.spawn(async move {
+                    let _ = write_frame(&output, &oauth.await);
+                }));
+                continue;
+            }
             let dispatch = executor.block_on(async { runtime.dispatch(&line) });
             if let Some(response) = dispatch.response {
                 write_frame(&writer, &response)?;

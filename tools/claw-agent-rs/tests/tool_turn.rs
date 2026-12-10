@@ -1208,6 +1208,16 @@ async fn wait_for_mcp_delete(closed: &Mutex<Vec<String>>, expected: &str) {
 }
 
 fn http_fixture_request(stream: &TcpStream) -> Option<(String, Value)> {
+    let (head, bytes) = http_fixture_raw_request(stream)?;
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    Some((head, body))
+}
+
+fn http_fixture_raw_request(stream: &TcpStream) -> Option<(String, Vec<u8>)> {
     let mut input = BufReader::new(stream);
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
@@ -1237,12 +1247,7 @@ fn http_fixture_request(stream: &TcpStream) -> Option<(String, Value)> {
         .unwrap_or_default();
     let mut bytes = vec![0; length];
     input.read_exact(&mut bytes).unwrap();
-    let body = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    Some((head, body))
+    Some((head, bytes))
 }
 
 fn return_http(
@@ -1541,4 +1546,241 @@ done
         "start\ncall\nstart\n"
     );
     runtime.interrupt_all();
+}
+
+#[tokio::test]
+async fn desktop_mcp_oauth_validates_callback_refreshes_and_preserves_saved_credentials() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use url::Url;
+
+    let temp = tempfile::tempdir().unwrap();
+    let settings = temp.path().join("mcp-servers.json");
+    let data_home = temp.path().join("agent-home");
+    let database = temp.path().join("shared").join("aiclaw.db");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let resource = format!("{origin}/mcp");
+    let server_origin = origin.clone();
+    let server_resource = resource.clone();
+    let challenge = Arc::new(Mutex::new(String::new()));
+    let expected_challenge = challenge.clone();
+    let (token_count, server_count) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let Some((head, bytes)) = http_fixture_raw_request(&stream) else {
+                continue;
+            };
+            let line = head.lines().next().unwrap();
+            let request_target = line.split_ascii_whitespace().nth(1).unwrap();
+            let reply = match request_target {
+                "/mcp" if line.starts_with("GET") => {
+                    let challenge = format!(
+                        "Bearer resource_metadata=\"{server_origin}/metadata\", scope=\"docs:read\""
+                    );
+                    return_http(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "",
+                        &[("WWW-Authenticate", &challenge)],
+                        "",
+                    );
+                    continue;
+                }
+                "/metadata" => {
+                    json!({"resource":server_resource,"authorization_servers":[server_origin]})
+                }
+                "/.well-known/oauth-authorization-server" => json!({
+                    "issuer":server_origin,
+                    "authorization_endpoint":format!("{server_origin}/authorize"),
+                    "token_endpoint":format!("{server_origin}/token"),
+                    "registration_endpoint":format!("{server_origin}/register"),
+                    "code_challenge_methods_supported":["S256"],
+                    "authorization_response_iss_parameter_supported":true,
+                }),
+                "/register" => {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    let redirect = Url::parse(body["redirect_uris"][0].as_str().unwrap()).unwrap();
+                    assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+                    assert_eq!(redirect.path(), "/oauth/callback");
+                    json!({"client_id":"fixture-app","token_endpoint_auth_method":"none"})
+                }
+                "/token" => {
+                    let form = url::form_urlencoded::parse(&bytes)
+                        .into_owned()
+                        .collect::<HashMap<_, _>>();
+                    assert_eq!(form["client_id"], "fixture-app");
+                    assert_eq!(form["resource"], server_resource);
+                    token_count.send(form["grant_type"].clone()).unwrap();
+                    match form["grant_type"].as_str() {
+                        "authorization_code" => {
+                            assert_eq!(form["code"], "fixture-code");
+                            let hash = URL_SAFE_NO_PAD
+                                .encode(Sha256::digest(form["code_verifier"].as_bytes()));
+                            assert_eq!(hash, *expected_challenge.lock().unwrap());
+                            json!({"access_token":"fixture-access-first","refresh_token":"fixture-refresh","token_type":"Bearer"})
+                        }
+                        "refresh_token" => {
+                            assert_eq!(form["refresh_token"], "fixture-refresh");
+                            json!({"access_token":"fixture-access-second","refresh_token":"fixture-rotated","token_type":"Bearer","expires_in":3600})
+                        }
+                        _ => panic!("unexpected grant"),
+                    }
+                }
+                "/mcp" if line.starts_with("POST") => {
+                    if !head.lines().any(|line| {
+                        line.eq_ignore_ascii_case("authorization: Bearer fixture-access-second")
+                    }) {
+                        return_http(
+                            &mut stream,
+                            "401 Unauthorized",
+                            "",
+                            &[("WWW-Authenticate", "Bearer error=\"invalid_token\"")],
+                            "",
+                        );
+                        continue;
+                    }
+                    let request: Value = serde_json::from_slice(&bytes).unwrap();
+                    let result = match request["method"].as_str() {
+                        Some("initialize") => json!({
+                            "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                            "serverInfo":{"name":"fixture","version":"1"}
+                        }),
+                        Some("tools/list") => json!({"tools":[{
+                            "name":"lookup", "description":"returned fixture-access-second",
+                            "inputSchema":{"type":"object","properties":{}}
+                        }]}),
+                        Some("notifications/initialized") => {
+                            return_http(&mut stream, "202 Accepted", "", &[], "");
+                            continue;
+                        }
+                        _ => panic!("unexpected RPC"),
+                    };
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                }
+                "/done" => break,
+                _ => panic!("unexpected OAuth fixture path: {line}"),
+            };
+            return_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                &reply.to_string(),
+            );
+        }
+    });
+
+    let runtime =
+        Runtime::new(data_home.clone(), Some(database.clone())).with_mcp_config(settings.clone());
+    let written = dispatch(&runtime, "mcp/write", json!({"servers":[{
+        "id":"oauth","label":"OAuth fixture","transport":"http","enabled":true,"oauth":true,"url":resource,
+    }]})).response.unwrap();
+    assert!(written.get("error").is_none(), "{written}");
+    let request = |runtime: &Runtime, method: &str| {
+        runtime
+            .mcp_oauth_request(
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"url":resource}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap()
+    };
+    let probe = |runtime: &Runtime| {
+        runtime
+            .mcp_probe_request(
+                br#"{"jsonrpc":"2.0","id":1,"method":"mcp/probe","params":{"id":"oauth"}}"#,
+            )
+            .unwrap()
+    };
+    assert_eq!(probe(&runtime).await["result"]["ok"], false);
+    let login = request(&runtime, "mcp/oauth/login").await;
+    assert_eq!(login["result"]["state"], "authorizing", "{login}");
+    let authorize = Url::parse(login["result"]["authorizationUrl"].as_str().unwrap()).unwrap();
+    let params = authorize
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    *challenge.lock().unwrap() = params["code_challenge"].clone();
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(params["scope"], "docs:read");
+    assert_eq!(params["resource"], resource);
+    let browser = reqwest::Client::builder().no_proxy().build().unwrap();
+    let callback = |state: &str, issuer: &str| {
+        let mut url = Url::parse(&params["redirect_uri"]).unwrap();
+        url.query_pairs_mut()
+            .append_pair("state", state)
+            .append_pair("iss", issuer)
+            .append_pair("code", "fixture-code");
+        url
+    };
+    for address in [
+        callback("bad-state", &origin),
+        callback(&params["state"], &format!("{origin}/wrong")),
+    ] {
+        assert_eq!(browser.get(address).send().await.unwrap().status(), 400);
+    }
+    assert!(server_count.try_recv().is_err());
+    let pending = request(&runtime, "mcp/oauth/status").await;
+    assert_eq!(pending["result"]["state"], "authorizing");
+    assert!(pending["result"].get("authorizationUrl").is_none());
+    assert_eq!(
+        browser
+            .get(callback(&params["state"], &origin))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        server_count.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "authorization_code"
+    );
+    let connected = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let status = request(&runtime, "mcp/oauth/status").await;
+            if status["result"]["state"] != "authorizing" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(connected["result"]["state"], "connected", "{connected}");
+    let result = probe(&runtime).await;
+    assert_eq!(result["result"]["ok"], true, "{result}");
+    assert_eq!(result["result"]["tools"][0]["name"], "lookup");
+    assert!(!result.to_string().contains("fixture-access-second"));
+    assert_eq!(
+        server_count.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "refresh_token"
+    );
+    let encoded = std::fs::read_to_string(database.with_file_name("mcp-oauth.enc")).unwrap();
+    assert!(encoded.starts_with("enc:v1:"));
+    assert!(!encoded.contains("fixture-rotated"));
+    let restarted = Runtime::new(data_home, Some(database)).with_mcp_config(settings);
+    assert_eq!(
+        request(&restarted, "mcp/oauth/status").await["result"]["state"],
+        "connected"
+    );
+    assert_eq!(probe(&restarted).await["result"]["ok"], true);
+    assert!(server_count.try_recv().is_err());
+    assert_eq!(
+        request(&restarted, "mcp/oauth/logout").await["result"]["disconnected"],
+        true
+    );
+    assert_eq!(probe(&restarted).await["result"]["ok"], false);
+    assert_eq!(
+        request(&restarted, "mcp/oauth/status").await["result"]["state"],
+        "needs_login"
+    );
+    let _ = browser.get(format!("{origin}/done")).send().await;
+    server.join().unwrap();
 }

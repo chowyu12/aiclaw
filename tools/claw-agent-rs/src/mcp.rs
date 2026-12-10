@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
+mod oauth;
 mod reuse;
 use reuse::{Binding, Fingerprint, Pool, Slot};
 
@@ -72,6 +73,7 @@ pub(crate) struct Config {
     path: PathBuf,
     writer: Arc<Mutex<()>>,
     pool: Arc<Mutex<Pool>>,
+    oauth: oauth::Manager,
 }
 
 #[derive(Deserialize)]
@@ -103,9 +105,10 @@ enum Transport {
 }
 
 impl Config {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf, oauth_path: PathBuf) -> Self {
         Self {
             path,
+            oauth: oauth::Manager::new(oauth_path),
             writer: Arc::new(Mutex::new(())),
             pool: Arc::new(Mutex::new(Pool::default())),
         }
@@ -173,6 +176,41 @@ impl Config {
         self.pool.lock().unwrap().close(session);
     }
 
+    pub(crate) fn shutdown(&self) {
+        self.oauth.shutdown();
+        self.close(None);
+    }
+
+    pub(crate) async fn oauth_request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let url = params["url"].as_str().ok_or("缺少 MCP OAuth 服务地址")?;
+        match method {
+            "mcp/oauth/status" => self.oauth.status(url),
+            "mcp/oauth/logout" => self.oauth.logout(url),
+            "mcp/oauth/login" => {
+                let resource = oauth::resource_key(url)?;
+                let configured = self.read()?.iter().any(|row| {
+                    row["oauth"] == true
+                        && row["transport"] == "http"
+                        && row["url"]
+                            .as_str()
+                            .and_then(|url| oauth::resource_key(url).ok())
+                            .as_ref()
+                            == Some(&resource)
+                });
+                if !configured {
+                    return Err("请先保存启用 OAuth 的 MCP 服务配置".into());
+                }
+                let input = serde_json::from_value(params).map_err(|_| "MCP OAuth 登录参数无效")?;
+                self.oauth.begin(input).await
+            }
+            _ => Err("未知的 MCP OAuth 操作".into()),
+        }
+    }
+
+    pub(crate) fn cancel_oauth(&self, url: &str) {
+        self.oauth.cancel(url);
+    }
+
     pub(crate) async fn probe(&self, id: &str) -> Value {
         let start = Instant::now();
         let result = async {
@@ -182,9 +220,10 @@ impl Config {
                 .find(|row| row["id"] == id)
                 .ok_or("找不到 MCP 服务")?;
             let server = Server::parse(row)?;
-            let redactor = server.redactor()?;
-            let (_, catalog) = server.connect_and_list().await?;
-            Ok::<_, String>(catalog.tools.iter().map(|tool| json!({
+            let connection = server.open(&self.oauth).await?;
+            let (_, tools) = connection.catalog();
+            let redactor = &connection.redactor;
+            Ok::<_, String>(tools.iter().map(|tool| json!({
                 "name":redactor.text(&tool.name),
                 "description":tool.description.as_deref().map(|text| redactor.text(text)),
                 "readOnly":read_only(tool)
@@ -230,10 +269,11 @@ impl Config {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         for (server, slot) in slots {
             let permit = permit.clone();
+            let oauth = self.oauth.clone();
             tasks.spawn(async move {
                 let result = tokio::time::timeout_at(deadline, async {
                     let _permit = permit.acquire().await.map_err(|_| "MCP 启动已取消")?;
-                    slot.acquire(&server).await
+                    slot.acquire(&server, &oauth).await
                 })
                 .await
                 .unwrap_or_else(|_| Err("MCP 启动超时".into()));
@@ -320,33 +360,53 @@ impl Server {
         }
     }
 
-    async fn connect_and_list(&self) -> Result<(Client, Catalog), String> {
+    async fn open(&self, oauth: &oauth::Manager) -> Result<Connection, String> {
         timeout(CONNECT_TIMEOUT, async {
-            let client = self.connect().await?;
-            let generation = client.service().generation.load(Ordering::Acquire);
-            let tools = if client
-                .peer_info()
-                .is_some_and(|info| info.capabilities.tools.is_none())
-            {
-                Vec::new()
+            let mut bearer = if self.oauth && matches!(self.transport, Transport::Http) {
+                Some(oauth.bearer(&self.url).await?)
             } else {
-                list_tools(&client).await?
+                None
             };
-            Ok((
-                client,
-                Catalog {
-                    tools,
-                    generation,
-                    fetched_at: Instant::now(),
-                    retry_after: None,
-                },
-            ))
+            let (client, catalog) = match self.connect_and_list(bearer.as_ref()).await {
+                Err(_) if bearer.as_ref().is_some_and(|token| !token.is_current()) => {
+                    bearer = Some(oauth.bearer(&self.url).await?);
+                    self.connect_and_list(bearer.as_ref()).await?
+                }
+                result => result?,
+            };
+            let redactor = self.redactor(bearer.as_ref())?;
+            Ok(Connection::new(client, redactor, catalog, bearer))
         })
         .await
         .map_err(|_| "MCP 启动超时")?
     }
 
-    async fn connect(&self) -> Result<Client, String> {
+    async fn connect_and_list(
+        &self,
+        bearer: Option<&oauth::Bearer>,
+    ) -> Result<(Client, Catalog), String> {
+        let client = self.connect(bearer).await?;
+        let generation = client.service().generation.load(Ordering::Acquire);
+        let tools = if client
+            .peer_info()
+            .is_some_and(|info| info.capabilities.tools.is_none())
+        {
+            Vec::new()
+        } else {
+            list_tools(&client, bearer).await?
+        };
+        Ok((
+            client,
+            Catalog {
+                tools,
+                generation,
+                fetched_at: Instant::now(),
+                retry_after: None,
+            },
+        ))
+    }
+
+    async fn connect(&self, bearer: Option<&oauth::Bearer>) -> Result<Client, String> {
         // This client uses initialize. The SDK's newer stateless protocol needs server/discover.
         let mut info = ClientConfig::default().with_protocol_version(ProtocolVersion::V_2025_11_25);
         info.client_info.name = "AIClaw".into();
@@ -376,9 +436,6 @@ impl Server {
                     .map_err(|_| "MCP 进程握手失败".into())
             }
             Transport::Http => {
-                if self.oauth {
-                    return Err("此 Rust 版本尚未接入 MCP OAuth 登录".into());
-                }
                 let url = endpoint(&self.url)?;
                 let mut headers = HashMap::new();
                 for (name, value) in &self.headers {
@@ -403,6 +460,12 @@ impl Server {
                         return Err("MCP 请求头定义重复".into());
                     }
                 }
+                if let Some(bearer) = bearer {
+                    let mut value = HeaderValue::from_str(&format!("Bearer {}", bearer.token()))
+                        .map_err(|_| "MCP OAuth 令牌无效")?;
+                    value.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, value);
+                }
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never())
@@ -418,6 +481,9 @@ impl Server {
                 let transport = StreamableHttpClientTransport::with_client(client, config);
                 handler.serve(transport).await.map_err(|error| {
                     if error.is_authorization_required() {
+                        if let Some(bearer) = bearer {
+                            bearer.reject();
+                        }
                         "MCP 服务要求鉴权，请检查请求头或授权状态".into()
                     } else {
                         "MCP HTTP 握手失败，请检查连接地址和鉴权请求头".into()
@@ -427,7 +493,7 @@ impl Server {
         }
     }
 
-    fn redactor(&self) -> Result<Redactor, String> {
+    fn redactor(&self, bearer: Option<&oauth::Bearer>) -> Result<Redactor, String> {
         let mut secrets = vec![self.url.as_str().to_owned()];
         if let Ok(url) = url::Url::parse(&self.url) {
             secrets.extend(
@@ -447,6 +513,9 @@ impl Server {
             }
         }
         secrets.retain(|value| value.trim().len() >= 4);
+        if let Some(bearer) = bearer {
+            secrets.push(bearer.token().to_owned());
+        }
         secrets.sort_unstable();
         secrets.dedup();
         if secrets.is_empty() {
@@ -506,7 +575,7 @@ fn endpoint(value: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
-async fn list_tools(client: &Client) -> Result<Vec<Tool>, String> {
+async fn list_tools(client: &Client, bearer: Option<&oauth::Bearer>) -> Result<Vec<Tool>, String> {
     let mut cursor = None;
     let mut seen = HashSet::new();
     let mut names = HashSet::new();
@@ -515,10 +584,14 @@ async fn list_tools(client: &Client) -> Result<Vec<Tool>, String> {
         let params = cursor
             .take()
             .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
-        let page = client
-            .list_tools(params)
-            .await
-            .map_err(|_| "MCP 工具清单读取失败")?;
+        let page = client.list_tools(params).await.map_err(|error| {
+            if error.is_authorization_required()
+                && let Some(bearer) = bearer
+            {
+                bearer.reject();
+            }
+            "MCP 工具清单读取失败"
+        })?;
         if tools.len() + page.tools.len() > MAX_TOOLS_PER_SERVER {
             return Err("MCP 工具清单超过数量限制".into());
         }
@@ -557,6 +630,7 @@ struct Connection {
     client: Client,
     redactor: Redactor,
     catalog: Mutex<Catalog>,
+    bearer: Option<oauth::Bearer>,
 }
 
 pub(crate) struct MountedTool {
@@ -683,7 +757,7 @@ impl Connection {
         // Leave the throttle in place when a stopped turn drops an in-progress list request.
         self.catalog.lock().unwrap().retry_after =
             Some((generation, Instant::now() + TOOL_REFRESH_BACKOFF));
-        let tools = list_tools(&self.client).await?;
+        let tools = list_tools(&self.client, self.bearer.as_ref()).await?;
         *self.catalog.lock().unwrap() = Catalog {
             tools,
             generation,
@@ -740,7 +814,12 @@ impl MountedTool {
         let result = match result {
             Ok(Ok(result)) => result,
             Ok(Err(ServiceError::McpError(_))) => return Err("MCP 服务返回了工具错误".into()),
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
+                if error.is_authorization_required()
+                    && let Some(bearer) = &self.connection.bearer
+                {
+                    bearer.reject();
+                }
                 self.interrupt();
                 return Err("MCP 调用失败，结果待核对".into());
             }

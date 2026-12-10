@@ -7,7 +7,7 @@ use std::{
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{CONNECT_TIMEOUT, Catalog, Client, Connection, Mounted, Redactor, Server, Tool};
+use super::{CONNECT_TIMEOUT, Catalog, Client, Connection, Mounted, Redactor, Server, Tool, oauth};
 
 const MAX_CACHED_CONNECTIONS: usize = 64;
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -46,15 +46,23 @@ impl Slot {
         self.connection.lock().unwrap().take();
     }
 
-    pub(super) async fn acquire(&self, server: &Server) -> Result<Arc<Connection>, String> {
+    pub(super) async fn acquire(
+        &self,
+        server: &Server,
+        oauth: &oauth::Manager,
+    ) -> Result<Arc<Connection>, String> {
         tokio::select! {
             biased;
             _ = self.retired.cancelled() => Err("MCP 服务配置已更新".into()),
-            result = self.open(server) => result,
+            result = self.open(server, oauth) => result,
         }
     }
 
-    async fn open(&self, server: &Server) -> Result<Arc<Connection>, String> {
+    async fn open(
+        &self,
+        server: &Server,
+        oauth: &oauth::Manager,
+    ) -> Result<Arc<Connection>, String> {
         {
             let mut connection = self.connection.lock().unwrap();
             if let Some(existing) = connection.as_ref().filter(|client| !client.is_closed()) {
@@ -62,9 +70,7 @@ impl Slot {
             }
             connection.take();
         }
-        let redactor = server.redactor()?;
-        let (client, catalog) = server.connect_and_list().await?;
-        let connection = Arc::new(Connection::new(client, redactor, catalog));
+        let connection = Arc::new(server.open(oauth).await?);
         let mut cached = self.connection.lock().unwrap();
         if self.is_retired() {
             return Err("MCP 服务配置已更新".into());
@@ -156,10 +162,16 @@ pub(super) struct Binding {
 }
 
 impl Connection {
-    pub(super) fn new(client: Client, redactor: Redactor, catalog: Catalog) -> Self {
+    pub(super) fn new(
+        client: Client,
+        redactor: Redactor,
+        catalog: Catalog,
+        bearer: Option<oauth::Bearer>,
+    ) -> Self {
         Self {
             client,
             redactor,
+            bearer,
             catalog: Mutex::new(catalog),
         }
     }
@@ -171,6 +183,10 @@ impl Connection {
 
     pub(super) fn is_closed(&self) -> bool {
         self.client.is_closed()
+            || self
+                .bearer
+                .as_ref()
+                .is_some_and(|token| !token.is_current())
     }
 }
 
