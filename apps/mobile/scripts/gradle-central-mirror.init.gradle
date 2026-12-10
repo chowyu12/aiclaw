@@ -1,0 +1,28 @@
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+def centralMirror = URI.create("https://maven-central.storage-download.googleapis.com/maven2/")
+def redirectCentral = { repositories ->
+    repositories.withType(MavenArtifactRepository).configureEach { repository ->
+        if (repository.url?.host in ["repo.maven.apache.org", "repo1.maven.org"]) {
+            repository.url = centralMirror
+        }
+    }
+}
+
+gradle.beforeSettings { settings ->
+    // This also runs for buildSrc. Keep the portal for plugin markers outside Central.
+    settings.pluginManagement.repositories {
+        maven {
+            name = "GoogleMavenCentralMirror"
+            url = centralMirror
+        }
+        google()
+        gradlePluginPortal()
+    }
+    redirectCentral(settings.dependencyResolutionManagement.repositories)
+}
+
+gradle.beforeProject { project ->
+    redirectCentral(project.buildscript.repositories)
+    redirectCentral(project.repositories)
+}

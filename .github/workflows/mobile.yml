@@ -48,6 +48,12 @@ jobs:
           key: ${{ env.AICLAW_MOBILE_KERNEL }}
           cache-on-failure: true
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Configure the Maven Central mirror on the Android runner
+        if: matrix.platform == 'android'
+        run: |
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home/init.d"
+          cp apps/mobile/scripts/gradle-central-mirror.init.gradle "$gradle_home/init.d/"
       - name: Prepare Android tools
         if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'go'
         run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
