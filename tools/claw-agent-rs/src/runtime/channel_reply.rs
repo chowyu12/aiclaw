@@ -13,7 +13,10 @@ use crate::{
 impl Runtime {
     pub async fn run_desktop_channels(&self, notify: Notify) {
         if let Some(store) = &self.channels {
-            store.run_telegram(self.clone(), notify).await;
+            tokio::join!(
+                store.run_telegram(self.clone(), notify.clone()),
+                store.run_wechat(self.clone(), notify)
+            );
         }
     }
 
@@ -22,7 +25,7 @@ impl Runtime {
         store: &Store,
         route: &mut Route,
         text: &str,
-        message: i64,
+        message: &str,
         stop: &CancellationToken,
         notify: Notify,
     ) -> Result<Option<String>, &'static str> {
@@ -43,12 +46,13 @@ impl Runtime {
         let store = store.clone();
         let binding = route.clone();
         let input = text.to_owned();
+        let message = message.to_owned();
         let cancel = stop.clone();
         let admission = tokio::task::spawn_blocking(move || {
-            scoped.admit_channel(&store, binding, input, message, &cancel)
+            scoped.admit_channel(&store, binding, input, &message, &cancel)
         })
         .await
-        .map_err(|_| "无法启动 Telegram 对话")??;
+        .map_err(|_| "无法启动渠道对话")??;
         let Some((session, pending)) = admission else {
             return Ok(None);
         };
@@ -91,7 +95,7 @@ impl Runtime {
         }
         let (text, failed) = &mut *response.lock().unwrap();
         if *failed {
-            return Err("Telegram 对话执行失败，请在桌面查看会话记录");
+            return Err("渠道对话执行失败，请在桌面查看会话记录");
         }
         Ok(text.take().filter(|text| !text.trim().is_empty()))
     }
@@ -101,7 +105,7 @@ impl Runtime {
         store: &Store,
         route: Route,
         text: String,
-        update: i64,
+        update: &str,
         stop: &CancellationToken,
     ) -> Result<Option<(String, super::PendingTurn)>, &'static str> {
         let model = json!({"providerId":route.provider,"model":route.model});
@@ -123,7 +127,7 @@ impl Runtime {
                 Err(session::SessionError::Invalid("session is archived, missing or closing")) => {
                     false
                 }
-                Err(_) => return Err("Telegram 会话模型不可用"),
+                Err(_) => return Err("渠道会话模型不可用"),
             }
         } else {
             false
@@ -137,16 +141,16 @@ impl Runtime {
                     "model":model,"title":route.title,"approvalPolicy":"never",
                 }),
             )
-            .map_err(|_| "无法创建 Telegram 会话")?;
+            .map_err(|_| "无法创建渠道会话")?;
             created["sessionId"]
                 .as_str()
-                .ok_or("无法创建 Telegram 会话")?
+                .ok_or("无法创建渠道会话")?
                 .to_owned()
         };
         if stop.is_cancelled()
             || !store
                 .attach_session(&route, &session)
-                .map_err(|_| "无法保存 Telegram 会话关联")?
+                .map_err(|_| "无法保存渠道会话关联")?
         {
             return Ok(None);
         }
@@ -154,7 +158,7 @@ impl Runtime {
             &Value::Null,
             json!({
                 "sessionId":session,"text":text,"idleOnly":true,
-                "requestId":format!("telegram-{}-{update}",route.connection)
+                "requestId":format!("{}-{}-{update}",route.channel,route.connection)
             }),
             &session,
         );
@@ -165,7 +169,7 @@ impl Runtime {
             .as_ref()
             .is_some_and(|response| response["error"].is_object())
         {
-            Err("Telegram 会话忙碌或模型不可用")
+            Err("渠道会话忙碌或模型不可用")
         } else {
             // Retried update, already admitted by the request ledger.
             Ok(None)

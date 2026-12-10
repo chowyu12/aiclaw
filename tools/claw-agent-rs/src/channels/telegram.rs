@@ -1,14 +1,14 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{task::JoinHandle, time};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{BUNDLES, ERROR, Store, account, accounts, lookup, resolve};
+use super::{ERROR, Store, account, lookup, workers};
 use crate::{
     desktop_plugins::settings::{self, Values},
     runtime::Runtime,
@@ -17,7 +17,7 @@ use crate::{
 const API: &str = "https://api.telegram.org";
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Bot {
     pub(super) plugin: String,
     pub(super) connection: String,
@@ -30,11 +30,30 @@ impl Bot {
         let hash = Sha256::digest(self.token.as_bytes());
         hash.iter().map(|byte| format!("{byte:02x}")).collect()
     }
+}
 
-    fn status(&self, state: &str, attempts: u32, error: &str) -> Value {
-        json!({"pluginUuid":self.plugin,"pluginName":"Telegram","channelId":"telegram",
-            "displayName":"Telegram","connectionId":self.connection,"connectionName":self.name,
-            "state":state,"attempts":attempts,"lastError":error})
+impl workers::Bot for Bot {
+    const CHANNEL: &'static str = "telegram";
+    const NAME: &'static str = "Telegram";
+
+    fn load(store: &Store, db: &Connection, id: &str) -> Result<Option<Self>, String> {
+        bot(store, db, id)
+    }
+
+    fn identity(&self) -> String {
+        self.key()
+    }
+
+    fn connection(&self) -> &str {
+        &self.connection
+    }
+
+    fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
+    fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -61,39 +80,9 @@ pub(super) fn bot(store: &Store, db: &Connection, connection: &str) -> Result<Op
     }))
 }
 
-fn configured(store: &Store) -> Result<Vec<Bot>, String> {
-    let Some(db) = store.open(false)? else {
-        return Ok(Vec::new());
-    };
-    let tx = db.unchecked_transaction().map_err(|_| ERROR)?;
-    let bundle = BUNDLES
-        .iter()
-        .find(|bundle| bundle.channel() == "telegram")
-        .expect("Telegram bundle");
-    let plugin = resolve(Some(&tx), bundle)?;
-    if !plugin.enabled {
-        return Ok(Vec::new());
-    }
-    accounts(&tx, &plugin.uuid)?
-        .into_iter()
-        .filter_map(|account| bot(store, &tx, &account.uuid).transpose())
-        .collect()
-}
-
-struct Worker {
-    token: String,
-    name: String,
-    stop: CancellationToken,
-    task: JoinHandle<()>,
-}
-
 impl Store {
     pub(crate) async fn run_telegram(&self, runtime: Runtime, notify: crate::runtime::Notify) {
         self.run_telegram_at(runtime, notify, API).await;
-    }
-
-    pub(crate) fn stop(&self) {
-        self.2.cancel();
     }
 
     async fn run_telegram_at(
@@ -102,98 +91,24 @@ impl Store {
         notify: crate::runtime::Notify,
         endpoint: &str,
     ) {
-        let Ok(client) = crate::http_client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(8))
+        let Ok(client) = workers::http_client()
             .timeout(Duration::from_secs(37))
             .build()
         else {
             return;
         };
-        let mut workers: BTreeMap<String, Worker> = BTreeMap::new();
-        let mut ticker = time::interval(Duration::from_millis(800));
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.2.cancelled() => break,
-                _ = ticker.tick() => {}
-            }
-            let store = self.clone();
-            // If the settings store is unreadable, retire live workers until it recovers.
-            let bots = tokio::task::spawn_blocking(move || configured(&store))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            let mut current = BTreeMap::new();
-            let mut duplicates = BTreeMap::new();
-            let mut used = std::collections::HashSet::new();
-            for bot in bots {
-                if used.insert(bot.key()) {
-                    current.insert(bot.connection.clone(), bot);
-                } else {
-                    duplicates.insert(
-                        bot.connection.clone(),
-                        bot.status("failed", 0, "同一个 Telegram 机器人已用于另一个连接"),
-                    );
-                }
-            }
-            self.1
-                .lock()
-                .unwrap()
-                .retain(|id, _| current.contains_key(id));
-            let stale: Vec<_> = workers
-                .iter()
-                .filter(|(id, worker)| {
-                    worker.task.is_finished()
-                        || current
-                            .get(*id)
-                            .is_none_or(|bot| bot.token != worker.token || bot.name != worker.name)
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in stale {
-                let worker = workers.remove(&id).expect("existing worker");
-                worker.stop.cancel();
-                let _ = worker.task.await;
-                self.1.lock().unwrap().remove(&id);
-            }
-            self.1.lock().unwrap().extend(duplicates);
-            for (id, bot) in current {
-                if workers.contains_key(&id) {
-                    continue;
-                }
-                let stop = self.2.child_token();
-                let token = bot.token.clone();
-                let name = bot.name.clone();
-                let context = Poller {
-                    client: client.clone(),
-                    endpoint: endpoint.into(),
-                    store: self.clone(),
-                    runtime: runtime.clone(),
-                    notify: notify.clone(),
-                    stop: stop.clone(),
-                };
-                let task = tokio::spawn(async move {
-                    context.run(bot).await;
-                });
-                workers.insert(
-                    id,
-                    Worker {
-                        token,
-                        name,
-                        stop,
-                        task,
-                    },
-                );
-            }
-        }
-        for worker in workers.into_values() {
-            worker.stop.cancel();
-            let _ = worker.task.await;
-        }
-        self.1.lock().unwrap().clear();
+        self.run_channel_workers(move |bot, stop| {
+            let context = Poller {
+                client: client.clone(),
+                endpoint: endpoint.into(),
+                store: self.clone(),
+                runtime: runtime.clone(),
+                notify: notify.clone(),
+                stop,
+            };
+            async move { context.run(bot).await }
+        })
+        .await;
     }
 }
 
@@ -255,11 +170,7 @@ impl Poller {
     }
 
     fn report(&self, bot: &Bot, state: &str, attempts: u32, error: &str) {
-        self.store
-            .1
-            .lock()
-            .unwrap()
-            .insert(bot.connection.clone(), bot.status(state, attempts, error));
+        self.store.report_worker(bot, state, attempts, error);
     }
 
     async fn poll(&self, bot: &Bot, next: &mut i64) -> Result<(), &'static str> {
@@ -305,7 +216,7 @@ impl Poller {
                                 &self.store,
                                 &mut route,
                                 &message.text,
-                                update.update_id,
+                                &update.update_id.to_string(),
                                 &self.stop,
                                 self.notify.clone(),
                             )

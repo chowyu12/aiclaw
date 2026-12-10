@@ -151,30 +151,39 @@ impl Store {
                 rusqlite::params![bot.connection,bot.key(),next_offset],
             ).map_err(|_| ERROR)?;
             if advanced == 0 { return Ok(None); }
-            db.execute(
-                "INSERT INTO channel_bindings(plugin_uuid,channel_id,connection_id,external_key,display_name,
-                     allowed,approval_policy,last_message,created_at,updated_at)
-                 VALUES(?1,'telegram',?2,?3,?4,0,'never',?5,?5,?5)
-                 ON CONFLICT(plugin_uuid,channel_id,connection_id,external_key) DO UPDATE SET
-                     display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE channel_bindings.display_name END,
-                     last_message=excluded.last_message, updated_at=excluded.updated_at",
-                rusqlite::params![bot.plugin,bot.connection,external,display,now()],
-            ).map_err(|_| ERROR)?;
-            read_route(db, &bot.plugin, &bot.connection, external)
+            observe_binding(db, &bot.plugin, "telegram", &bot.connection, external, display)
         })
     }
 
     pub(crate) fn attach_session(&self, route: &Route, session: &str) -> Result<bool, String> {
         self.write(|db| {
-            let Some(current) = read_route(db,&route.plugin,&route.connection,&route.external)? else {
+            let Some(current) = read_route(
+                db,
+                &route.plugin,
+                &route.channel,
+                &route.connection,
+                &route.external,
+            )?
+            else {
                 return Ok(false);
             };
-            if current != *route { return Ok(false); }
-            let changed = db.execute(
-                "UPDATE channel_bindings SET thread_uuid=?4,updated_at=?5
-                 WHERE plugin_uuid=?1 AND channel_id='telegram' AND connection_id=?2 AND external_key=?3",
-                 rusqlite::params![route.plugin,route.connection,route.external,session,now()],
-            ).map_err(|_| ERROR)?;
+            if current != *route {
+                return Ok(false);
+            }
+            let changed = db
+                .execute(
+                    "UPDATE channel_bindings SET thread_uuid=?4,updated_at=?5
+                 WHERE plugin_uuid=?1 AND channel_id=?6 AND connection_id=?2 AND external_key=?3",
+                    rusqlite::params![
+                        route.plugin,
+                        route.connection,
+                        route.external,
+                        session,
+                        now(),
+                        route.channel
+                    ],
+                )
+                .map_err(|_| ERROR)?;
             Ok(changed == 1)
         })
     }
@@ -190,14 +199,42 @@ impl Store {
         let tx = db.unchecked_transaction().map_err(|_| ERROR)?;
         Ok(super::telegram::bot(self, &tx, &bot.connection)?
             .is_some_and(|current| current.token == bot.token)
-            && read_route(&tx, &route.plugin, &route.connection, &route.external)?.as_ref()
+            && read_route(
+                &tx,
+                &route.plugin,
+                &route.channel,
+                &route.connection,
+                &route.external,
+            )?
+            .as_ref()
                 == Some(route))
     }
 }
 
-fn read_route(
+pub(super) fn observe_binding(
     db: &rusqlite::Connection,
     plugin: &str,
+    channel: &str,
+    connection: &str,
+    external: &str,
+    display: &str,
+) -> Result<Option<Route>, String> {
+    db.execute(
+        "INSERT INTO channel_bindings(plugin_uuid,channel_id,connection_id,external_key,display_name,
+             allowed,approval_policy,last_message,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,0,'never',?6,?6,?6)
+         ON CONFLICT(plugin_uuid,channel_id,connection_id,external_key) DO UPDATE SET
+             display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE channel_bindings.display_name END,
+             last_message=excluded.last_message, updated_at=excluded.updated_at",
+        rusqlite::params![plugin,channel,connection,external,display,now()],
+    ).map_err(|_| ERROR)?;
+    read_route(db, plugin, channel, connection, external)
+}
+
+pub(super) fn read_route(
+    db: &rusqlite::Connection,
+    plugin: &str,
+    channel: &str,
     connection: &str,
     external: &str,
 ) -> Result<Option<Route>, String> {
@@ -206,15 +243,15 @@ fn read_route(
         "SELECT COALESCE(b.thread_uuid,''),b.provider_id,b.model_name,COALESCE(b.display_name,''),c.name
            FROM channel_bindings b JOIN channel_connections c ON c.uuid=b.connection_id AND c.plugin_uuid=b.plugin_uuid
                 JOIN plugins p ON p.uuid=b.plugin_uuid
-          WHERE b.plugin_uuid=?1 AND b.channel_id='telegram' AND b.connection_id=?2
+          WHERE b.plugin_uuid=?1 AND b.channel_id=?4 AND b.connection_id=?2
             AND b.external_key=?3 AND b.allowed AND p.enabled AND b.provider_id>0 AND TRIM(b.model_name)<>''",
-        params![plugin,connection,external],
+        params![plugin,connection,external,channel],
         |row| {
             let other: String = row.get(3)?;
             let name: String = row.get(4)?;
             let title = if other.is_empty() { format!("{name} · {external}") }
                 else if other.starts_with(&name) { other } else { format!("{name} · {other}") };
-            Ok(Route {plugin:plugin.into(),connection:connection.into(),channel:"telegram".into(),external:external.into(),
+            Ok(Route {plugin:plugin.into(),connection:connection.into(),channel:channel.into(),external:external.into(),
                 session:row.get(0)?,provider:row.get(1)?,model:row.get(2)?,title})
         },
     ).optional().map_err(|_| ERROR.into())

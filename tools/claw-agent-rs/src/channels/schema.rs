@@ -18,7 +18,15 @@ CREATE TABLE IF NOT EXISTS channel_bindings (
 );
 CREATE TABLE IF NOT EXISTS rust_telegram_offsets (
     connection_id TEXT PRIMARY KEY, bot_key TEXT NOT NULL, next_offset INTEGER NOT NULL
-);";
+);
+CREATE TABLE IF NOT EXISTS rust_wechat_cursors (
+    connection_id TEXT PRIMARY KEY, bot_key TEXT NOT NULL, cursor TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rust_wechat_receipts (
+    id INTEGER PRIMARY KEY, connection_id TEXT NOT NULL, bot_key TEXT NOT NULL, event_key TEXT NOT NULL,
+    UNIQUE(connection_id, bot_key, event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_rust_wechat_receipts_conn ON rust_wechat_receipts(connection_id,id);";
 
 pub(super) fn ensure(db: &Connection) -> Result<(), String> {
     let error = |_| ERROR;

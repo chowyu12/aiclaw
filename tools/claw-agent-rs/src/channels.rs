@@ -19,6 +19,7 @@ mod bindings;
 mod schema;
 pub(crate) mod telegram;
 mod wechat;
+mod workers;
 pub(crate) use bindings::Route;
 
 const ERROR: &str = "无法读取或保存消息渠道";
@@ -175,7 +176,7 @@ impl Store {
                 "uuid":plugin.uuid,"pluginId":bundle.id(),"name":bundle.name(),
                 "description":bundle.manifest["description"],"version":bundle.manifest["version"],
                 "source":"builtin","enabled":plugin.enabled,"permissions":bundle.manifest["permissions"],
-                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":bundle.channel()=="telegram","textOnly":bundle.channel()=="telegram"
+                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":matches!(bundle.channel(),"telegram"|"wechat"),"textOnly":matches!(bundle.channel(),"telegram"|"wechat")
             }))
         }).collect()
     }
@@ -271,7 +272,7 @@ impl Store {
                 if !ready {
                     return Err("请先添加并配置渠道连接".into());
                 }
-                if plugin.bundle.channel() != "telegram" {
+                if !matches!(plugin.bundle.channel(), "telegram" | "wechat") {
                     return Err("此渠道的消息收发正在迁移".into());
                 }
             }
@@ -345,6 +346,16 @@ impl Store {
                     .map_err(|_| ERROR)?;
                     db.execute(
                         "DELETE FROM rust_telegram_offsets WHERE connection_id=?1",
+                        [id],
+                    )
+                    .map_err(|_| ERROR)?;
+                    db.execute(
+                        "DELETE FROM rust_wechat_cursors WHERE connection_id=?1",
+                        [id],
+                    )
+                    .map_err(|_| ERROR)?;
+                    db.execute(
+                        "DELETE FROM rust_wechat_receipts WHERE connection_id=?1",
                         [id],
                     )
                     .map_err(|_| ERROR)?;
