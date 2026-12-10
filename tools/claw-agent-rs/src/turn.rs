@@ -1070,6 +1070,7 @@ fn tool_definitions(
         definitions.extend(browser::definitions(
             policy != Policy::Never,
             host.supports_capture(),
+            host.extension_selected(),
         ));
     }
     definitions.push(tool_output::definition());

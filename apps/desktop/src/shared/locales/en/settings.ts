@@ -232,8 +232,11 @@ export const settings: Record<string, string> = {
     "Once on, the “Tools” menu at the top of the chat shows how much it actually saves.",
 
   // ---------- 配置页：浏览器 ----------
-  "浏览器：在 AIClaw 窗口打开网页、点击和填写": "Browser: open pages, click controls, and fill forms in an AIClaw window",
-  "浏览器扩展接入仍在迁移。": "The browser extension is still being migrated.",
+  "Chrome／Edge 扩展当前支持配对和列出标签页。网页操作可使用 AIClaw 自带窗口。": "The Chrome or Edge extension supports pairing and listing tabs. Use the built-in AIClaw window to operate pages.",
+  "已连接 {browser}": "Connected to {browser}",
+  "请在浏览器配对页核对代码后点「允许」。": "Check the code on the browser pairing page and select Allow.",
+  "在 Chrome／Edge 的扩展管理页打开开发者模式，选择「加载已解压的扩展程序」，再选择此目录。": "On the Chrome or Edge extensions page, turn on Developer mode, select Load unpacked, and choose this folder.",
+  "打开扩展目录": "Open extension folder",
   "网页在独立窗口打开。切换到关闭后会关闭这些窗口。": "Pages open in separate windows. Turning this off closes those windows.",
   "浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）":
     "Browser: the model opens pages and clicks, fills, and reads by element number (once on, you can use your own Chrome / Edge)",

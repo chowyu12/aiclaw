@@ -11,7 +11,7 @@ use std::{
 
 use aiclaw_app_server::runtime::Runtime;
 use serde_json::{Value, json};
-use tauri::{Emitter, Manager, State, WebviewWindow};
+use tauri::{Emitter, Manager, State, WebviewWindow, path::BaseDirectory};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
@@ -32,8 +32,10 @@ const CONFIG_FIELDS: &[&str] = &[
     "roles",
     "browser",
     "browserBackend",
+    "browserPairToken",
 ];
 const AGENT_EVENT: &str = "aiclaw://agent-event";
+const BROWSER_BRIDGE_EVENT: &str = "aiclaw://browser-bridge";
 
 struct DesktopHost {
     runtime: Runtime,
@@ -372,10 +374,11 @@ fn desktop_preferences(
     legacy.retain(|key, _| CONFIG_FIELDS.contains(&key.as_str()));
     let mut preferences = read_object(&host.preferences)?;
     preferences.retain(|key, _| CONFIG_FIELDS.contains(&key.as_str()));
+    let save = patch.is_some();
     if let Some(patch) = patch {
         let patch = patch.as_object().ok_or("无效的桌面配置")?;
         for (key, value) in patch {
-            if !CONFIG_FIELDS.contains(&key.as_str()) {
+            if key == "browserPairToken" || !CONFIG_FIELDS.contains(&key.as_str()) {
                 return Err(format!("此设置尚未迁移到 Tauri 桌面端：{key}"));
             }
             let valid = match key.as_str() {
@@ -383,7 +386,7 @@ fn desktop_preferences(
                 "roles" => valid_roles(value),
                 "profile" => matches!(value.as_str(), Some("auto" | "always" | "bypass")),
                 "browser" => value.is_boolean(),
-                "browserBackend" => matches!(value.as_str(), Some("builtin")),
+                "browserBackend" => matches!(value.as_str(), Some("builtin" | "extension")),
                 _ => value.is_string(),
             };
             if !valid {
@@ -391,17 +394,14 @@ fn desktop_preferences(
             }
         }
         preferences.extend(patch.clone());
-        let parent = host.preferences.parent().ok_or("无效的配置路径")?;
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let mut temp =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        serde_json::to_writer_pretty(&mut temp, &preferences).map_err(|error| error.to_string())?;
-        temp.as_file()
-            .sync_all()
-            .map_err(|error| error.to_string())?;
-        temp.persist(&host.preferences)
-            .map_err(|error| error.to_string())?;
     }
+    sync_browser(
+        &host.browser,
+        &legacy,
+        &mut preferences,
+        &host.preferences,
+        save,
+    )?;
     legacy.extend(preferences);
     host.runtime
         .set_desktop_policy(desktop_policy(legacy.get("profile")))?;
@@ -411,11 +411,125 @@ fn desktop_preferences(
             .filter(|roles| valid_roles(roles))
             .cloned(),
     );
-    host.browser.configure(
-        legacy.get("browser").and_then(Value::as_bool) == Some(true)
-            && legacy.get("browserBackend").and_then(Value::as_str) != Some("extension"),
-    );
     Ok(Value::Object(legacy))
+}
+
+fn write_preferences(
+    path: &Path,
+    preferences: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let parent = path.parent().ok_or("无效的配置路径")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    serde_json::to_writer_pretty(&mut temp, preferences).map_err(|error| error.to_string())?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temp.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn sync_browser(
+    browser: &browser::DesktopBrowser,
+    legacy: &serde_json::Map<String, Value>,
+    preferences: &mut serde_json::Map<String, Value>,
+    path: &Path,
+    mut save: bool,
+) -> Result<(), String> {
+    let field = |key| preferences.get(key).or_else(|| legacy.get(key));
+    let enabled = field("browser").and_then(Value::as_bool) == Some(true);
+    let extension = field("browserBackend").and_then(Value::as_str) == Some("extension");
+    let token = if enabled && extension {
+        match field("browserPairToken")
+            .and_then(Value::as_str)
+            .filter(|token| {
+                (24..=128).contains(&token.len())
+                    && token
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+            }) {
+            Some(token) => Some(token.to_owned()),
+            None => {
+                let token = browser::extension::new_token()?;
+                preferences.insert("browserPairToken".into(), json!(token));
+                save = true;
+                Some(token)
+            }
+        }
+    } else {
+        None
+    };
+    if save {
+        write_preferences(path, preferences)?;
+    }
+    browser.extension.configure(token);
+    browser.configure(enabled && !extension);
+    Ok(())
+}
+
+fn browser_extension_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let bundled = app
+        .path()
+        .resolve("browser-extension", BaseDirectory::Resource)
+        .ok();
+    bundled
+        .filter(|path| path.join("manifest.json").is_file())
+        .or_else(|| {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../browser-extension");
+            std::fs::canonicalize(source)
+                .ok()
+                .filter(|path| path.join("manifest.json").is_file())
+        })
+}
+
+fn extension_view(app: &tauri::AppHandle, mut state: Value) -> Value {
+    state["extensionTabsOnly"] = json!(true);
+    state["browsers"] = json!([]);
+    state["extensionDir"] = json!(
+        browser_extension_path(app)
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or_default()
+    );
+    state
+}
+
+#[tauri::command]
+fn desktop_browser_bridge(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    action: String,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    let bridge = &host.browser.extension;
+    match action.as_str() {
+        "status" => Ok(extension_view(
+            window.app_handle(),
+            bridge.status().borrow().clone(),
+        )),
+        "repair" => {
+            let _guard = host.config_write.lock().map_err(|_| "无法保存桌面配置")?;
+            let legacy = read_object(&host.legacy_dir.join("config.json"))?;
+            let mut preferences = read_object(&host.preferences)?;
+            let token = browser::extension::new_token()?;
+            preferences.insert("browserPairToken".into(), json!(token));
+            sync_browser(
+                &host.browser,
+                &legacy,
+                &mut preferences,
+                &host.preferences,
+                true,
+            )?;
+            Ok(json!(token))
+        }
+        "reveal" => {
+            let directory =
+                browser_extension_path(window.app_handle()).ok_or("找不到浏览器扩展目录")?;
+            tauri_plugin_opener::open_path(directory, None::<&str>)
+                .map_err(|_| "无法打开浏览器扩展目录")?;
+            Ok(Value::Null)
+        }
+        _ => Err("无效的浏览器扩展操作".into()),
+    }
 }
 
 fn valid_roles(value: &Value) -> bool {
@@ -694,7 +808,20 @@ fn main() {
             let app_dir = home.join(".aiclaw");
             let default_workspace = home.join("aiclaw");
             let app_db = app_dir.join("aiclaw.db");
-            let browser = Arc::new(browser::DesktopBrowser::new(app.handle().clone()));
+            let bridge = browser::extension::Bridge::new(browser::extension::PORT);
+            let browser = Arc::new(browser::DesktopBrowser::new(
+                app.handle().clone(),
+                bridge.clone(),
+            ));
+            let browser_app = app.handle().clone();
+            let mut status = bridge.status();
+            tauri::async_runtime::spawn(bridge.run());
+            tauri::async_runtime::spawn(async move {
+                while status.changed().await.is_ok() {
+                    let view = extension_view(&browser_app, status.borrow_and_update().clone());
+                    let _ = browser_app.emit_to("main", BROWSER_BRIDGE_EVENT, view);
+                }
+            });
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
                 .with_code_worker(std::env::current_exe()?)
                 .with_user_input()
@@ -705,17 +832,12 @@ fn main() {
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
-            let preferences_config = read_object(&preferences);
+            let mut preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
-            if let (Ok(preferences), Ok(legacy)) = (&preferences_config, &legacy_config) {
-                let browser_enabled = preferences.get("browser").or_else(|| legacy.get("browser"));
-                let backend = preferences
-                    .get("browserBackend")
-                    .or_else(|| legacy.get("browserBackend"));
-                browser.configure(
-                    browser_enabled.and_then(Value::as_bool) == Some(true)
-                        && backend.and_then(Value::as_str) != Some("extension"),
-                );
+            if let (Ok(config), Ok(legacy)) = (&mut preferences_config, &legacy_config) {
+                if let Err(error) = sync_browser(&browser, legacy, config, &preferences, false) {
+                    eprintln!("{error}");
+                }
             }
             let policy = match (&preferences_config, &legacy_config) {
                 (Ok(preferences), Ok(legacy)) => {
@@ -760,6 +882,7 @@ fn main() {
             desktop_rpc,
             updater::desktop_update,
             desktop_preferences,
+            desktop_browser_bridge,
             desktop_groups,
             desktop_pick_directory,
             desktop_workspace_open,
@@ -779,6 +902,7 @@ fn main() {
                 host.exiting.store(true, Ordering::Release);
                 host.runtime.interrupt_all();
                 host.browser.configure(false);
+                host.browser.extension.configure(None);
             }
         });
 }

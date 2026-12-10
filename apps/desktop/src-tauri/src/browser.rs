@@ -19,6 +19,7 @@ use tauri::{
 use tokio::sync::{oneshot, watch};
 
 mod download;
+pub(crate) mod extension;
 mod screenshot;
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(22);
@@ -44,6 +45,7 @@ struct Page {
 
 pub(crate) struct DesktopBrowser {
     app: AppHandle,
+    pub(crate) extension: Arc<extension::Bridge>,
     enabled: AtomicBool,
     pages: Mutex<HashMap<String, Page>>,
     next: AtomicU64,
@@ -51,9 +53,10 @@ pub(crate) struct DesktopBrowser {
 }
 
 impl DesktopBrowser {
-    pub(crate) fn new(app: AppHandle) -> Self {
+    pub(crate) fn new(app: AppHandle, extension: Arc<extension::Bridge>) -> Self {
         Self {
             app,
+            extension,
             enabled: AtomicBool::new(false),
             pages: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
@@ -78,7 +81,7 @@ impl DesktopBrowser {
     }
 
     fn open(&self, session: &str, url: url::Url) -> Result<Page, String> {
-        if !self.enabled() {
+        if !self.enabled.load(Ordering::Acquire) {
             return Err("浏览器已停用".into());
         }
         {
@@ -121,7 +124,7 @@ impl DesktopBrowser {
             downloads,
         };
         let mut pages = self.pages.lock().unwrap();
-        if !self.enabled() || pages.len() >= MAX_WINDOWS {
+        if !self.enabled.load(Ordering::Acquire) || pages.len() >= MAX_WINDOWS {
             drop(pages);
             let _ = page.window.destroy();
             return Err("浏览器已停用或打开的窗口过多".into());
@@ -133,12 +136,22 @@ impl DesktopBrowser {
 
 impl BrowserHost for DesktopBrowser {
     fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.enabled.load(Ordering::Acquire) || self.extension.selected()
+    }
+
+    fn extension_selected(&self) -> bool {
+        self.extension.selected()
     }
 
     fn action<'a>(&'a self, session: &'a str, action: Action) -> BrowserResult<'a> {
         Box::pin(async move {
-            if !self.enabled() {
+            if self.extension.selected() {
+                if matches!(action, Action::Tabs) {
+                    return self.extension.list_tabs().await;
+                }
+                return Err("当前扩展连接只支持列出标签页".into());
+            }
+            if !self.enabled.load(Ordering::Acquire) {
                 return Err("浏览器已停用".into());
             }
             if let Action::Navigate(url) = action {
@@ -158,6 +171,7 @@ impl BrowserHost for DesktopBrowser {
             match action {
                 Action::Extract => page.read(true).await,
                 Action::Snapshot => page.read(false).await,
+                Action::Tabs => Err("请在设置里启用浏览器扩展".into()),
                 Action::Screenshot => Err("浏览器截图需通过图片工具返回".into()),
                 Action::Back => {
                     let prior = page.load.borrow().started;
@@ -202,16 +216,17 @@ impl BrowserHost for DesktopBrowser {
     }
 
     fn supports_capture(&self) -> bool {
-        cfg!(any(
-            target_os = "macos",
-            target_os = "windows",
-            target_os = "linux"
-        ))
+        !self.extension.selected()
+            && cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))
     }
 
     fn capture<'a>(&'a self, session: &'a str) -> BrowserCapture<'a> {
         Box::pin(async move {
-            if !self.enabled() {
+            if !self.enabled.load(Ordering::Acquire) || self.extension.selected() {
                 return Err("浏览器已停用".into());
             }
             let page = self.existing(session).ok_or("请先打开一个网页")?;

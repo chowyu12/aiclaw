@@ -13,6 +13,7 @@ type ScheduledTaskData = Omit<ScheduledTaskView, "describe">;
 
 const EVENTS = "aiclaw://agent-event";
 const UPDATE_PROGRESS = "aiclaw://update-progress";
+const BROWSER_BRIDGE = "aiclaw://browser-bridge";
 const emptyGroups: SessionGroupsView = { groups: [], assignments: {}, collapsed: {}, seenAt: {} };
 
 const rpc = <T>(method: string, params: unknown = {}) =>
@@ -72,6 +73,7 @@ export async function installTauriBridge(): Promise<void> {
   const questionHandlers = new Set<EventHandler>();
   const scheduleHandlers = new Set<EventHandler>();
   const updateProgressHandlers = new Set<EventHandler>();
+  const browserBridgeHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
     if (payload.method === "approval/request" && payload.id) {
       const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
@@ -93,8 +95,11 @@ export async function installTauriBridge(): Promise<void> {
   const unlistenUpdate = await listen(UPDATE_PROGRESS, ({ payload }) => {
     for (const handler of updateProgressHandlers) handler(payload);
   }, { target: "main" });
+  const unlistenBrowser = await listen(BROWSER_BRIDGE, ({ payload }) => {
+    for (const handler of browserBridgeHandlers) handler(payload);
+  }, { target: "main" });
   window.addEventListener("pagehide", () => {
-    void Promise.allSettled([Promise.resolve().then(unlisten), Promise.resolve().then(unlistenUpdate)]);
+    void Promise.allSettled([Promise.resolve().then(unlisten), Promise.resolve().then(unlistenUpdate), Promise.resolve().then(unlistenBrowser)]);
   }, { once: true });
 
   const namespaces: Partial<Record<keyof AiclawApi, object>> = {
@@ -119,8 +124,9 @@ export async function installTauriBridge(): Promise<void> {
       test: (params: unknown) => rpc("search/test", params),
     },
     browserBridge: {
-      status: async () => ({ builtinOnly: true, listening: false, port: 0,
-        browser: "", extensionVersion: "", extensionDir: "", pairingCode: "", browsers: [] }),
+      status: () => invoke("desktop_browser_bridge", { action: "status" }),
+      repair: () => invoke("desktop_browser_bridge", { action: "repair" }),
+      reveal: () => invoke("desktop_browser_bridge", { action: "reveal" }),
     },
     groups: {
       read: readGroups,
@@ -306,7 +312,10 @@ export async function installTauriBridge(): Promise<void> {
       prepare: () => invoke("desktop_update", { action: "prepare" }),
     },
     on: {
-      browserBridge: noopSubscription,
+      browserBridge: (handler: EventHandler) => {
+        browserBridgeHandlers.add(handler);
+        return () => browserBridgeHandlers.delete(handler);
+      },
       agentEvent: (handler: EventHandler) => {
         handlers.add(handler);
         return () => handlers.delete(handler);

@@ -571,12 +571,36 @@ async function purge(): Promise<void> {
           :checked="store.config.browser"
           @change="saveField({ browser: ($event.target as HTMLInputElement).checked })"
         />
-        <span>{{ bridge?.builtinOnly ? t("浏览器：在 AIClaw 窗口打开网页、点击和填写") : t("浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）") }}</span>
+        <span>{{ t("浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）") }}</span>
       </label>
-      <div v-if="store.config.browser && bridge?.builtinOnly" class="field backend">
-        <p v-if="store.config.browserBackend === 'extension'" class="guide-lead">{{ t("浏览器扩展接入仍在迁移。") }}</p>
-        <button v-if="store.config.browserBackend === 'extension'" class="link" @click="useBackend('builtin')">{{ t("改回 AIClaw 自带窗口") }}</button>
-        <p v-else class="guide-lead">{{ t("网页在独立窗口打开。切换到关闭后会关闭这些窗口。") }}</p>
+      <div v-if="store.config.browser && bridge?.extensionTabsOnly" class="field backend">
+        <template v-if="store.config.browserBackend === 'extension'">
+          <p class="guide-lead">{{ t("Chrome／Edge 扩展当前支持配对和列出标签页。网页操作可使用 AIClaw 自带窗口。") }}</p>
+          <p v-if="bridge.browser" class="bridge-status ok"><span class="dot" />{{ t("已连接 {browser}", { browser: bridge.browser }) }}</p>
+          <p v-if="bridge.error" class="bridge-status bad"><span class="dot" />{{ bridge.error }}</p>
+          <div v-if="bridge.pairingCode" class="pairing">
+            <span class="pair-code">{{ bridge.pairingCode }}</span>
+            <span>{{ t("请在浏览器配对页核对代码后点「允许」。") }}</span>
+          </div>
+          <div v-if="bridge.extensionDir" class="extension-folder">
+            <strong>{{ t("扩展目录") }}</strong>
+            <code class="path">{{ bridge.extensionDir }}</code>
+            <p>{{ t("在 Chrome／Edge 的扩展管理页打开开发者模式，选择「加载已解压的扩展程序」，再选择此目录。") }}</p>
+            <div class="row links">
+              <button class="link" @click="copyExtensionPath">{{ extensionPathCopied ? t("已复制") : t("复制目录路径") }}</button>
+              <button class="link" @click="revealExtension">{{ t("打开扩展目录") }}</button>
+            </div>
+          </div>
+          <div class="row links">
+            <button class="link" :disabled="!store.config.browserPairToken" @click="copyToken">{{ tokenCopied ? t("已复制") : t("复制配对码") }}</button>
+            <button class="link" @click="repairToken">{{ t("重新生成") }}</button>
+            <button class="link" @click="useBackend('builtin')">{{ t("改回 AIClaw 自带窗口") }}</button>
+          </div>
+        </template>
+        <template v-else>
+          <p class="guide-lead">{{ t("网页在独立窗口打开。切换到关闭后会关闭这些窗口。") }}</p>
+          <button class="link" @click="useBackend('extension')">{{ t("连接我的浏览器") }}</button>
+        </template>
       </div>
       <div v-else-if="store.config.browser" class="field backend">
         <p v-if="!bridge?.browser && unsupportedDefault" class="note browser-default-note">{{ t("系统默认浏览器 {name} 暂不支持扩展连接，请选择已支持的浏览器。", { name: bridge?.defaultBrowserName ?? '' }) }}</p>
