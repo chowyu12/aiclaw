@@ -19,6 +19,8 @@ test('small PNG and JPEG keep original bytes; other or oversized images normaliz
   width=20;height=10;await readImage(new File(['x'],'other.webp',{type:'image/webp'}));assert.equal(formats.at(-1),'image/jpeg');
   assert.equal(closed,5);assert.ok(orientations.every((option:any)=>option.imageOrientation==='from-image'));
   assert.match(imageDataURL('iVBORw0KGgo='),/^data:image\/png/);
+  assert.match(imageDataURL('R0lGODlh'),/^data:image\/gif;/);
+  assert.match(imageDataURL(Buffer.from('RIFF\x20\0\0\0WEBP').toString('base64')), /^data:image\/webp;/);
  } finally {globalThis.createImageBitmap=oldBitmap;(globalThis as any).document=oldDocument;}
 });
 

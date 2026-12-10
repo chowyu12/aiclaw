@@ -2,31 +2,33 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::Protocol;
+use super::{Message, Protocol};
 
 pub(super) fn encode(
     protocol: Protocol,
     model: &Value,
-    messages: Vec<Value>,
+    messages: Vec<Message<'_>>,
     effort: Option<&str>,
 ) -> Value {
     let anthropic = protocol == Protocol::Anthropic;
     let mut system = Vec::new();
     let mut turns: Vec<Value> = Vec::new();
     let parts_key = if anthropic { "content" } else { "parts" };
-    for message in messages {
-        let text = message["content"].as_str().unwrap_or("");
-        if text.is_empty() {
+    for Message { role, text, images } in messages {
+        let mut blocks = Vec::new();
+        if !text.is_empty() {
+            blocks.push(if anthropic {
+                json!({"type":"text","text":text})
+            } else {
+                json!({"text":text})
+            });
+        }
+        blocks.extend(images.into_iter().map(|image| image.wire(protocol)));
+        if blocks.is_empty() {
             continue;
         }
-        let role = message["role"].as_str().unwrap_or("");
-        let block = if anthropic {
-            json!({"type":"text","text":text})
-        } else {
-            json!({"text":text})
-        };
         if role == "system" {
-            system.push(block);
+            system.extend(blocks);
             continue;
         }
         let role = if !anthropic && role == "assistant" {
@@ -37,10 +39,10 @@ pub(super) fn encode(
         if let Some(previous) = turns.last_mut().filter(|entry| entry["role"] == role) {
             previous[parts_key]
                 .as_array_mut()
-                .expect("native text parts")
-                .push(block);
+                .expect("native content parts")
+                .extend(blocks);
         } else {
-            turns.push(json!({"role":role, parts_key:[block]}));
+            turns.push(json!({"role":role, parts_key:blocks}));
         }
     }
 

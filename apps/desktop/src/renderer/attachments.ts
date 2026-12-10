@@ -221,9 +221,13 @@ export async function readTextFile(file: File): Promise<TextAttachment> {
   return { kind: "text", name: file.name, text, truncated };
 }
 
-/** Incoming history carries bytes without MIME; keep PNG previews correctly typed. */
+/** Incoming history carries base64 bytes without a MIME type. */
 export function imageDataURL(data: string): string {
-  return `data:${data.startsWith("iVBOR") ? "image/png" : "image/jpeg"};base64,${data}`;
+  let mime = "image/jpeg";
+  if (data.startsWith("iVBORw0KGgo")) mime = "image/png";
+  else if (data.startsWith("R0lGOD")) mime = "image/gif";
+  else if (data.startsWith("UklGR") && data.slice(11, 16) === "XRUJQ") mime = "image/webp";
+  return `data:${mime};base64,${data}`;
 }
 
 /** Only a single local raster image path can turn a text paste into an attachment. */

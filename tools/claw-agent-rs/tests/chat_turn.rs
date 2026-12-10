@@ -9,6 +9,9 @@ use std::{
 
 use serde_json::{Value, json};
 
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR2kAAAAASUVORK5CYII=";
+
 fn rpc(mut input: impl Write, id: u64, method: &str, params: Value) {
     writeln!(
         input,
@@ -30,17 +33,17 @@ fn encrypted_provider_uses_latest_saved_endpoint_without_exposing_key() {
 }
 
 #[test]
-fn responses_text_turn_streams_and_can_be_interrupted() {
+fn responses_image_turn_streams_and_can_be_interrupted() {
     run_turns(false, "responses");
 }
 
 #[test]
-fn anthropic_text_turn_streams_and_can_be_interrupted() {
+fn anthropic_image_turn_streams_and_can_be_interrupted() {
     run_turns(false, "anthropic-messages");
 }
 
 #[test]
-fn gemini_text_turn_streams_and_can_be_interrupted() {
+fn gemini_image_turn_streams_and_can_be_interrupted() {
     run_turns(false, "gemini");
 }
 
@@ -49,6 +52,8 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
     let anthropic = protocol == "anthropic-messages";
     let gemini = protocol == "gemini";
     let native = anthropic || gemini;
+    let with_image = saved_provider || protocol != "chat-completions";
+    let user_text = if native { "" } else { "你好" };
     let store = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -279,14 +284,48 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
     rpc(&mut input, 1, "session/start", json!({"model":model}));
     let start = next();
     let session = start["result"]["sessionId"].as_str().unwrap();
-    let message =
-        json!({"sessionId": session,"requestId":"first","text":"你好","timeZone":"Asia/Kathmandu"});
+    let mut message = json!({"sessionId": session,"requestId":"first","text":user_text,"timeZone":"Asia/Kathmandu"});
+    if gemini {
+        message.as_object_mut().unwrap().remove("text");
+    }
+    if with_image {
+        let mut invalid = message.clone();
+        invalid["images"] = json!(["not an image"]);
+        rpc(&mut input, 20, "turn/start", invalid);
+        assert_eq!(next()["error"]["code"], -32602);
+        message["images"] = json!([PNG]);
+    }
     rpc(&mut input, 2, "turn/start", message.clone());
     let ack = next();
     let turn = ack["result"]["turnId"].as_str().unwrap();
     assert_eq!(next()["method"], "turn/started");
     let body = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let messages = if responses { "input" } else { "messages" };
+    let user_parts = |body: &Value| {
+        if anthropic {
+            body["messages"][0]["content"].clone()
+        } else if gemini {
+            body["contents"][0]["parts"].clone()
+        } else {
+            body[messages][1]["content"].clone()
+        }
+    };
+    let assert_image = |parts: &Value| {
+        let data_url = format!("data:image/png;base64,{PNG}");
+        let expected = match protocol {
+            "anthropic-messages" => {
+                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}})
+            }
+            "gemini" => json!({"inlineData":{"mimeType":"image/png","data":PNG}}),
+            "responses" => json!({"type":"input_image","image_url":data_url}),
+            _ => json!({"type":"image_url","image_url":{"url":data_url}}),
+        };
+        assert_eq!(parts[1], expected);
+    };
+    let parts = user_parts(&body);
+    if with_image {
+        assert_image(&parts);
+    }
     if responses {
         assert_eq!(body["store"], false);
     }
@@ -307,23 +346,54 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
         );
         body["contents"][0]["parts"][0]["text"].as_str()
     } else {
-        body[messages][1]["content"].as_str()
+        if with_image {
+            parts[0]["text"].as_str()
+        } else {
+            parts.as_str()
+        }
     };
     assert!(text.unwrap().contains("UTC+05:45"));
+    if user_text.is_empty() {
+        assert!(text.unwrap().contains("1 image(s) with no text"));
+    }
     let mut reply = String::new();
+    let mut user_completed = false;
     let complete = loop {
         let event = next();
         match event["method"].as_str() {
             Some("item/delta") => reply.push_str(event["params"]["delta"].as_str().unwrap()),
+            Some("item/completed") if event["params"]["item"]["kind"] == "userMessage" => {
+                let item = &event["params"]["item"];
+                assert_eq!(item["text"], user_text);
+                if with_image {
+                    assert_eq!(item["images"], json!([PNG]));
+                }
+                user_completed = true;
+            }
             Some("turn/completed") => break event,
             _ => {}
         }
     };
     assert_eq!(reply, "你好");
+    assert!(user_completed);
     assert!(complete["params"]["error"].is_null());
 
     rpc(&mut input, 3, "turn/start", message);
     assert_eq!(next()["result"]["turnId"], turn);
+    if with_image {
+        rpc(
+            &mut input,
+            21,
+            "turn/start",
+            json!({"sessionId":session,"requestId":"first","text":user_text,"images":["changed"]}),
+        );
+        assert!(
+            next()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("requestId already used")
+        );
+    }
     rpc(
         &mut input,
         4,
@@ -331,7 +401,14 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
         json!({"sessionId":session}),
     );
     let history = next();
-    assert_eq!(history["result"]["items"][0]["text"], "你好");
+    if user_text.is_empty() {
+        assert!(history["result"]["items"][0]["text"].is_null());
+    } else {
+        assert_eq!(history["result"]["items"][0]["text"], user_text);
+    }
+    if with_image {
+        assert_eq!(history["result"]["items"][0]["images"], json!([PNG]));
+    }
     assert_eq!(history["result"]["items"][2]["text"], "你好");
 
     if let Some(db) = &provider_db {
@@ -366,6 +443,9 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
     let ack = next();
     let turn = ack["result"]["turnId"].as_str().unwrap();
     let body = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    if with_image {
+        assert_image(&user_parts(&body));
+    }
     if !saved_provider {
         if !gemini {
             assert_eq!(body["model"], "replacement");

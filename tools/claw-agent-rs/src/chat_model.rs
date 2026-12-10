@@ -3,7 +3,32 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use url::Url;
 
+mod image;
 mod native;
+
+pub(crate) use image::{Image, read_images};
+
+pub(crate) struct Message<'a> {
+    pub role: &'a str,
+    pub text: &'a str,
+    pub images: Vec<Image<'a>>,
+}
+
+impl Message<'_> {
+    fn openai(self, protocol: Protocol) -> Value {
+        let Self { role, text, images } = self;
+        if images.is_empty() {
+            return json!({"role":role,"content":text});
+        }
+        let mut content = vec![json!({"type":if protocol == Protocol::Responses {
+            "input_text"
+        } else {
+            "text"
+        },"text":text})];
+        content.extend(images.into_iter().map(|image| image.wire(protocol)));
+        json!({"role":role,"content":content})
+    }
+}
 
 const TOOLS_UNAVAILABLE: &str = "此 Rust 内核尚未接入模型工具调用";
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
@@ -27,7 +52,7 @@ enum Protocol {
 impl ChatModel {
     pub(crate) fn prepare(
         model: &Value,
-        messages: Vec<Value>,
+        messages: Vec<Message<'_>>,
         key: Option<String>,
         allow_keyless: bool,
     ) -> Result<Self, String> {
@@ -38,6 +63,14 @@ impl ChatModel {
             "gemini" => Protocol::Gemini,
             protocol => return Err(format!("此 Rust 内核尚未接入模型协议 {protocol}")),
         };
+        if messages.iter().any(|message| !message.images.is_empty()) {
+            if model["capabilities"]["vision"] == "unsupported" {
+                return Err("当前模型不支持图片输入，请切换到支持图片的模型".into());
+            }
+            for image in messages.iter().flat_map(|message| &message.images) {
+                image.validate_for(protocol)?;
+            }
+        }
         let base = model["baseUrl"]
             .as_str()
             .unwrap_or("")
@@ -106,6 +139,10 @@ impl ChatModel {
         let body = if matches!(protocol, Protocol::Anthropic | Protocol::Gemini) {
             native::encode(protocol, model, messages, effort.as_deref())
         } else {
+            let messages: Vec<_> = messages
+                .into_iter()
+                .map(|message| message.openai(protocol))
+                .collect();
             let mut body = if protocol == Protocol::Responses {
                 json!({"model":model["model"],"input":messages,"stream":true,"store":false})
             } else {

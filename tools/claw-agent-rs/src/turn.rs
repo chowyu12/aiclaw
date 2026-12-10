@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
-    chat_model::ChatModel,
+    chat_model::{ChatModel, Image, Message, read_images},
     session_store::{has_column, open_existing_for_write},
 };
 
@@ -30,13 +30,15 @@ const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 struct Input {
     session_id: String,
+    #[serde(default)]
     text: String,
     request_id: Option<String>,
     time_zone: Option<String>,
     utc_offset_minutes: Option<i32>,
-    images: Option<Vec<Value>>,
+    images: Option<Vec<String>>,
     audio_paths: Option<Vec<Value>>,
     references: Option<Vec<Value>>,
+    attachment_claims: Option<Vec<Value>>,
 }
 
 pub struct TurnError {
@@ -81,15 +83,20 @@ pub fn admit(
 ) -> Result<Admission, TurnError> {
     let input: Input =
         serde_json::from_value(params.clone()).map_err(|_| TurnError::invalid("invalid params"))?;
-    if input.session_id.is_empty() || input.text.trim().is_empty() {
-        return Err(TurnError::invalid("需要会话 ID 和消息正文"));
+    let images = input.images.as_deref().unwrap_or_default();
+    if input.session_id.is_empty() || (input.text.trim().is_empty() && images.is_empty()) {
+        return Err(TurnError::invalid("需要会话 ID 和消息正文或图片"));
     }
-    if [&input.images, &input.audio_paths, &input.references]
-        .iter()
-        .any(|items| items.as_ref().is_some_and(|items| !items.is_empty()))
+    if [
+        &input.audio_paths,
+        &input.references,
+        &input.attachment_claims,
+    ]
+    .iter()
+    .any(|items| items.as_ref().is_some_and(|items| !items.is_empty()))
     {
         return Err(TurnError::invalid(
-            "此 Rust 内核尚未接入图片、音频和会话引用",
+            "此 Rust 内核尚未接入文档、音频和会话引用",
         ));
     }
     let request_id = input
@@ -99,9 +106,14 @@ pub fn admit(
     if request_id.len() > 256 {
         return Err(TurnError::invalid("requestId is too long"));
     }
-    let digest = Sha256::digest(input.text.as_bytes());
+    let (fingerprint_type, digest) = if images.is_empty() {
+        ("rust-text", Sha256::digest(input.text.as_bytes()))
+    } else {
+        let content = serde_json::to_vec(&(&input.text, images)).map_err(TurnError::internal)?;
+        ("rust-images", Sha256::digest(&content))
+    };
     let fingerprint = format!(
-        "rust-text:{}",
+        "{fingerprint_type}:{}",
         digest
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -168,8 +180,22 @@ pub fn admit(
     let clock = request_time(input.time_zone.as_deref(), input.utc_offset_minutes);
     let message_id = format!("user_{}", Uuid::new_v4().simple());
     let now = Utc::now().timestamp_millis();
-    let user = json!({"ID": message_id,"Role":"user","Content":input.text,"RequestID":request_id,"At":now});
-    let wire = wire_messages(&history, &config, &input.text, &clock)?;
+    let content = if input.text.trim().is_empty() {
+        format!("(The user sent {} image(s) with no text.)", images.len())
+    } else {
+        input.text.clone()
+    };
+    let mut user =
+        json!({"ID": message_id,"Role":"user","Content":content,"RequestID":request_id,"At":now});
+    if !images.is_empty() {
+        user["Images"] = json!(images);
+    }
+    if content != input.text {
+        user["Shown"] = json!({"Text":input.text,"Images":images});
+    }
+    let current = format!("[Current local time for this request: {clock}]\n\n{content}");
+    let instructions = session_instructions(&history, &config, &clock);
+    let wire = wire_messages(&history, &instructions, &current, images)?;
     let resolved =
         crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
     let model = ChatModel::prepare(
@@ -217,7 +243,11 @@ pub fn admit(
             params![
                 json!(history).to_string(),
                 now,
-                input.text.trim().chars().take(40).collect::<String>(),
+                if input.text.trim().is_empty() {
+                    "图片消息".into()
+                } else {
+                    input.text.trim().chars().take(40).collect::<String>()
+                },
                 input.session_id
             ],
         )
@@ -265,46 +295,75 @@ fn request_time(zone: Option<&str>, offset: Option<i32>) -> String {
         .to_string()
 }
 
-fn wire_messages(
-    history: &[Value],
-    config: &Value,
-    text: &str,
-    clock: &str,
-) -> Result<Vec<Value>, TurnError> {
+fn session_instructions(history: &[Value], config: &Value, clock: &str) -> String {
     let saved = history
         .first()
         .filter(|entry| entry["Role"] == "system")
         .and_then(|entry| entry["Content"].as_str());
     let instructions = saved.or(config["instructions"].as_str()).unwrap_or("");
-    let mut messages = vec![json!({"role":"system","content":format!(
+    format!(
         "{instructions}\nCurrent local time for this request: {clock}. Use this date for today, relative dates and scheduled events. Earlier dates in the conversation are historical."
-    )})];
+    )
+}
+
+fn wire_messages<'a>(
+    history: &'a [Value],
+    instructions: &'a str,
+    current: &'a str,
+    images: &'a [String],
+) -> Result<Vec<Message<'a>>, TurnError> {
+    let current_images =
+        read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
+    let mut messages = vec![Message {
+        role: "system",
+        text: instructions,
+        images: Vec::new(),
+    }];
     for message in history {
         let role = message["Role"].as_str().unwrap_or("");
         if role == "system" {
             continue;
         }
         if role == "tool"
-            || ["ToolCalls", "Images", "audio"].iter().any(|key| {
+            || ["ToolCalls", "audio"].iter().any(|key| {
                 message[*key]
                     .as_array()
                     .is_some_and(|items| !items.is_empty())
             })
         {
-            return Err(TurnError::invalid(
-                "此 Rust 内核尚未接入多模态或工具历史续聊",
-            ));
+            return Err(TurnError::invalid("此 Rust 内核尚未接入音频或工具历史续聊"));
         }
         if matches!(role, "user" | "assistant") {
-            let content = message["Content"].as_str().unwrap_or("");
-            if role == "assistant" && content.is_empty() {
+            let text = message["Content"].as_str().unwrap_or("");
+            let images = history_images(&message["Images"])?;
+            if role == "assistant" && !images.is_empty() {
+                return Err(TurnError::invalid("此 Rust 内核尚未接入助手图片历史续聊"));
+            }
+            if role == "assistant" && text.is_empty() {
                 continue;
             }
-            messages.push(json!({"role":role,"content":content}));
+            messages.push(Message { role, text, images });
         }
     }
-    messages.push(json!({"role":"user","content":format!("[Current local time for this request: {clock}]\n\n{text}")}));
+    messages.push(Message {
+        role: "user",
+        text: current,
+        images: current_images,
+    });
     Ok(messages)
+}
+
+fn history_images(images: &Value) -> Result<Vec<Image<'_>>, TurnError> {
+    let Some(images) = images.as_array() else {
+        return Ok(Vec::new());
+    };
+    let data = images
+        .iter()
+        .map(|image| image.as_str().ok_or("历史图片编码无效"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(TurnError::invalid)?;
+    read_images(data.into_iter())
+        .map_err(|error| TurnError::invalid(format!("历史图片无法读取：{error}")))
 }
 
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
@@ -336,7 +395,13 @@ impl Turn {
             notify(json!({"jsonrpc":"2.0","method":method,"params":params}));
         };
         emit("turn/started", json!({}));
-        let user_item = json!({"id":user["ID"],"kind":"userMessage","text":user["Content"],"requestId":user["RequestID"],"at":user["At"]});
+        let text = user["Shown"]["Text"]
+            .as_str()
+            .or_else(|| user["Content"].as_str());
+        let mut user_item = json!({"id":user["ID"],"kind":"userMessage","text":text,"requestId":user["RequestID"],"at":user["At"]});
+        if let Some(images) = user.get("Images") {
+            user_item["images"] = images.clone();
+        }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
         let id = format!("msg_{}", Uuid::new_v4().simple());
