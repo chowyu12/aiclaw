@@ -18,6 +18,7 @@ struct Fixture {
     updates: VecDeque<Value>,
     replies: Vec<Value>,
     model_requests: Vec<Value>,
+    searches: usize,
 }
 
 #[tokio::test]
@@ -85,9 +86,10 @@ async fn telegram_registers_external_chats_and_only_replies_while_allowed() {
     let store = Store::new(path.clone());
     let worker_store = store.clone();
     let app = runtime.clone();
+    let bot_endpoint = endpoint.clone();
     let worker = tokio::spawn(async move {
         worker_store
-            .run_telegram_at(app, Arc::new(|_| {}), &endpoint)
+            .run_telegram_at(app, Arc::new(|_| {}), &bot_endpoint)
             .await;
     });
     let bindings = || call("channel/bindings", json!({}))["bindings"].clone();
@@ -159,12 +161,44 @@ async fn telegram_registers_external_chats_and_only_replies_while_allowed() {
     );
     assert!(!statuses.to_string().contains("fixture-bot-token"));
 
+    let search = call(
+        "search/create",
+        json!({"provider":"tavily","baseUrl":endpoint,"apiKey":"fixture-search-key","enabled":true}),
+    );
     fixture
         .lock()
         .unwrap()
         .updates
-        .push_back(message(58, "😀 @sample_bot delayed", true));
-    eventually(|| fixture.lock().unwrap().model_requests.len() == 3).await;
+        .push_back(message(58, "😀 @sample_bot search", true));
+    eventually(|| fixture.lock().unwrap().replies.len() == 2).await;
+    {
+        let collected = fixture.lock().unwrap();
+        assert_eq!(collected.searches, 1);
+        for model in &collected.model_requests[2..4] {
+            let tools = model["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["function"]["name"], "web_search");
+            assert!(!model.to_string().contains("fixture-search-key"));
+        }
+        assert!(
+            collected.model_requests[3]
+                .to_string()
+                .contains("https://example.com/channel-fixture")
+        );
+        assert_eq!(collected.replies[1]["text"], "result from search");
+    }
+    call("search/update", json!({"id":search["id"],"enabled":false}));
+    fixture
+        .lock()
+        .unwrap()
+        .updates
+        .push_back(message(59, "😀 @sample_bot delayed", true));
+    eventually(|| fixture.lock().unwrap().model_requests.len() == 5).await;
+    assert!(
+        fixture.lock().unwrap().model_requests[4]
+            .get("tools")
+            .is_none()
+    );
     call("channel/revoke", key);
     eventually(|| {
         call("session/history", json!({"sessionId":session}))
@@ -173,7 +207,7 @@ async fn telegram_registers_external_chats_and_only_replies_while_allowed() {
     })
     .await;
     time::sleep(Duration::from_millis(190)).await;
-    assert_eq!(fixture.lock().unwrap().replies.len(), 1);
+    assert_eq!(fixture.lock().unwrap().replies.len(), 2);
     call("plugin/toggle", json!({"uuid":owner,"enabled":false}));
     eventually(|| store.request("channel/status", &json!({})).unwrap()["channels"] == json!([]))
         .await;
@@ -185,7 +219,7 @@ async fn telegram_registers_external_chats_and_only_replies_while_allowed() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(offset, 59);
+    assert_eq!(offset, 60);
     store.stop();
     time::timeout(Duration::from_secs(5), worker)
         .await
@@ -243,6 +277,16 @@ async fn request(stream: TcpStream, fixture: Arc<Mutex<Fixture>>) {
             "application/json",
             json!({"ok":true,"result":{}}).to_string(),
         )
+    } else if method == "/search" {
+        assert_eq!(input["query"], "channel search fixture");
+        assert_eq!(input["api_key"], "fixture-search-key");
+        fixture.lock().unwrap().searches += 1;
+        (
+            "application/json",
+            json!({"results":[{"title":"Fixture","url":"https://example.com/channel-fixture",
+                "content":"Tool result fixture-search-key"}]})
+            .to_string(),
+        )
     } else if method == "/v1/chat/completions" {
         let count = {
             let mut state = fixture.lock().unwrap();
@@ -252,12 +296,18 @@ async fn request(stream: TcpStream, fixture: Arc<Mutex<Fixture>>) {
         let choice = if count == 1 {
             json!({"delta":{"tool_calls":[{"index":0,"id":"unexpected","type":"function",
                 "function":{"name":"list_threads","arguments":"{}"}}]},"finish_reason":"tool_calls"})
+        } else if count == 3 {
+            json!({"delta":{"tool_calls":[{"index":0,"id":"search","type":"function",
+                "function":{"name":"web_search","arguments":r#"{"query":"channel search fixture"}"#}}]},
+                "finish_reason":"tool_calls"})
         } else {
-            let text = if count == 3 {
-                time::sleep(Duration::from_millis(600)).await;
-                "delayed response"
-            } else {
-                "reply from Rust"
+            let text = match count {
+                4 => "result from search",
+                5 => {
+                    time::sleep(Duration::from_millis(600)).await;
+                    "delayed response"
+                }
+                _ => "reply from Rust",
             };
             json!({"delta":{"content":text},"finish_reason":"stop"})
         };

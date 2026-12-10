@@ -155,7 +155,7 @@ pub struct Turn {
     schedules: Option<schedule::Store>,
     code_mode: bool,
     external_text: bool,
-    external_attachments: bool,
+    external_tools: Vec<String>,
 }
 
 struct Checkpoint {
@@ -584,7 +584,6 @@ fn prepare_turn(
     let policy = Policy::parse(config["approvalPolicy"].as_str().unwrap_or_default())
         .map_err(TurnError::invalid)?;
     let text_only = services.external_text || input.session_id.starts_with("c_");
-    let external_attachments = services.external_text && services.attachments.is_some();
     let user_input = !text_only && services.user_input && policy != Policy::Never;
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
@@ -599,12 +598,6 @@ fn prepare_turn(
     let roles = services.desktop_roles.as_ref().unwrap_or(&config["roles"]);
     let mut resolved =
         crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
-    if text_only && !external_attachments {
-        if !resolved.config["capabilities"].is_object() {
-            resolved.config["capabilities"] = json!({});
-        }
-        resolved.config["capabilities"]["tools"] = json!("unsupported");
-    }
     let direct_images = vision::use_direct_images(&resolved.config, &config["modelSeesImages"]);
     let vision = if !direct_images && !images.is_empty() {
         read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
@@ -625,6 +618,30 @@ fn prepare_turn(
         &input.session_id,
         device_zone(input.time_zone.as_deref(), input.utc_offset_minutes),
     ));
+    let external_definitions: Vec<_> = if services.external_text {
+        tools
+            .definitions(false)
+            .into_iter()
+            .filter(|tool| {
+                matches!(
+                    tool["name"].as_str(),
+                    Some("web_search" | "read_attachment")
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let external_tools = external_definitions
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    if text_only && external_definitions.is_empty() {
+        if !resolved.config["capabilities"].is_object() {
+            resolved.config["capabilities"] = json!({});
+        }
+        resolved.config["capabilities"]["tools"] = json!("unsupported");
+    }
     let mut audio_paths = input.audio_paths.clone().unwrap_or_default();
     if !audio_paths.is_empty() {
         tools.audio_model("stt").map_err(TurnError::invalid)?;
@@ -727,14 +744,8 @@ fn prepare_turn(
         wire,
         resolved.credential,
         resolved.allow_keyless,
-        if external_attachments {
-            tools
-                .definitions(false)
-                .into_iter()
-                .filter(|tool| tool["name"] == "read_attachment")
-                .collect()
-        } else if text_only {
-            Vec::new()
+        if text_only {
+            external_definitions
         } else {
             tool_definitions(&tools, user_input, services.schedules.is_some(), policy)
         },
@@ -812,7 +823,7 @@ fn prepare_turn(
         schedules: services.schedules.cloned(),
         code_mode: !text_only && config["codeMode"] == true,
         external_text: text_only,
-        external_attachments,
+        external_tools,
     }))
 }
 
@@ -1113,7 +1124,7 @@ impl Turn {
             schedules,
             code_mode: _,
             external_text,
-            external_attachments,
+            external_tools,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -1552,7 +1563,7 @@ impl Turn {
                     && round
                         .calls
                         .iter()
-                        .any(|call| !external_attachments || call.name != "read_attachment")
+                        .any(|call| !external_tools.contains(&call.name))
                 {
                     return Err("外部会话无法执行此工具".into());
                 }
