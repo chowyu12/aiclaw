@@ -19,6 +19,7 @@ struct Fixture {
     typing: Vec<Value>,
     model: Vec<Value>,
     downloads: Vec<String>,
+    completed: usize,
 }
 
 #[tokio::test]
@@ -100,9 +101,18 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
     let store = Store::new(db_path.clone());
     let worker_store = store.clone();
     let worker_runtime = runtime.clone();
+    let events = fixture.clone();
     let worker = tokio::spawn(async move {
         worker_store
-            .run_wechat_at(worker_runtime, Arc::new(|_| {}), Some(&endpoint))
+            .run_wechat_at(
+                worker_runtime,
+                Arc::new(move |event| {
+                    if event["method"] == "turn/completed" {
+                        events.lock().unwrap().completed += 1;
+                    }
+                }),
+                Some(&endpoint),
+            )
             .await;
     });
     let bindings = || call("channel/bindings", json!({}))["bindings"].clone();
@@ -164,7 +174,10 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
     .unwrap();
     eventually(|| !fixture.lock().unwrap().typing.is_empty()).await;
     call("channel/revoke", route.clone());
+    let mut media_route = route.clone();
+    media_route["model"] = json!("fixture-media");
     release_model.notify_one();
+    eventually(|| fixture.lock().unwrap().completed == 3).await;
     eventually(|| {
         fixture
             .lock()
@@ -179,7 +192,7 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
     assert_eq!(status["channels"][0]["state"], "running");
     assert!(!status.to_string().contains("fixture-token"));
 
-    call("channel/authorize", route);
+    call("channel/authorize", media_route);
     let mut with_media = message(14, "read the picture and file");
     with_media["item_list"].as_array_mut().unwrap().extend([
         image_item(),
@@ -239,9 +252,76 @@ async fn wechat_registers_then_replies_once_and_honors_revocation() {
             .windows(b"context-fixture-token".len())
             .any(|window| window == b"context-fixture-token")
     );
+    let received_elsewhere = |id: u64, text: &str| {
+        let mut incoming = message(id, text);
+        incoming["from_user_id"] = json!("another-sender");
+        incoming
+    };
+    fixture.lock().unwrap().batches.push_back(batch(
+        "register-other",
+        [received_elsewhere(15, "register another conversation")],
+    ));
+    eventually(|| bindings().as_array().is_some_and(|rows| rows.len() == 2)).await;
+    let mut other_route = route;
+    other_route["externalKey"] = json!("another-sender");
+    call("channel/authorize", other_route);
+
+    fixture
+        .lock()
+        .unwrap()
+        .batches
+        .push_back(batch("slow", [message(16, "held first")]));
+    eventually(|| fixture.lock().unwrap().model.len() == 6).await;
+    fixture.lock().unwrap().batches.push_back(batch(
+        "later",
+        [
+            message(17, "later same sender"),
+            received_elsewhere(18, "fast other sender"),
+        ],
+    ));
+    eventually(|| fixture.lock().unwrap().replies.len() == 4).await;
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(state.model.len(), 7);
+        assert_eq!(state.replies[3]["msg"]["to_user_id"], "another-sender");
+        assert_eq!(
+            state.replies[3]["msg"]["item_list"][0]["text_item"]["text"],
+            "fast reply"
+        );
+    }
+    release_model.notify_one();
+    eventually(|| fixture.lock().unwrap().replies.len() == 6).await;
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(
+            state.replies[4]["msg"]["item_list"][0]["text_item"]["text"],
+            "first reply"
+        );
+        assert_eq!(
+            state.replies[5]["msg"]["item_list"][0]["text_item"]["text"],
+            "next reply"
+        );
+        assert_eq!(state.model.len(), 8);
+    }
+
+    fixture.lock().unwrap().batches.push_back(batch(
+        "disable",
+        [
+            message(19, "hold on disable"),
+            message(20, "skip after disable"),
+        ],
+    ));
+    eventually(|| fixture.lock().unwrap().model.len() == 9).await;
     call("plugin/toggle", json!({"uuid":owner,"enabled":false}));
+    eventually(|| fixture.lock().unwrap().completed == 8).await;
     eventually(|| store.request("channel/status", &json!({})).unwrap()["channels"] == json!([]))
         .await;
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(state.model.len(), 9);
+        assert_eq!(state.replies.len(), 6);
+    }
+    release_model.notify_one();
     store.stop();
     time::timeout(Duration::from_secs(5), worker)
         .await
@@ -359,7 +439,10 @@ async fn handle(
             ("application/json", result.to_string())
         }
         "/ilink/bot/getconfig" => {
-            assert_eq!(input["ilink_user_id"], "fixture-sender");
+            assert!(matches!(
+                input["ilink_user_id"].as_str(),
+                Some("fixture-sender" | "another-sender")
+            ));
             assert_eq!(input["context_token"], "context-fixture-token");
             (
                 "application/json",
@@ -377,13 +460,15 @@ async fn handle(
             ("application/json", json!({"ret":0}).to_string())
         }
         "/v1/chat/completions" => {
+            let current =
+                input["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
             let count = {
                 let mut state = fixture.lock().unwrap();
                 state.model.push(input);
                 state.model.len()
             };
             model_started.send(count).unwrap();
-            if count == 3 {
+            if count == 3 || current.contains("held first") || current.contains("hold on disable") {
                 release.notified().await;
             }
             let choice = if count == 4 {
@@ -400,7 +485,16 @@ async fn handle(
                 json!({"delta":{"tool_calls":[{"index":0,"id":"read-fixture","type":"function",
                     "function":{"name":"read_attachment","arguments":args}}]},"finish_reason":"tool_calls"})
             } else {
-                json!({"delta":{"content":"reply from Rust"},"finish_reason":"stop"})
+                let text = if current.contains("held first") {
+                    "first reply"
+                } else if current.contains("later same sender") {
+                    "next reply"
+                } else if current.contains("fast other sender") {
+                    "fast reply"
+                } else {
+                    "reply from Rust"
+                };
+                json!({"delta":{"content":text},"finish_reason":"stop"})
             };
             (
                 "text/event-stream",

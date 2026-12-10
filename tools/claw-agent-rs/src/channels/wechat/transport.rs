@@ -1,6 +1,10 @@
-use std::time::Duration;
+use std::{
+    collections::{HashSet, VecDeque},
+    time::Duration,
+};
 
 use base64::prelude::*;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -21,6 +25,10 @@ use crate::{
 const VERSION: &str = "1.0.3";
 const READ_LIMIT: usize = 1024 * 1024;
 const HASH_HISTORY: i64 = 4096;
+const CONCURRENT_CONVERSATIONS: usize = 4;
+// Pause new polls under load. A response already in progress may add one
+// batch above this threshold, bounded by READ_LIMIT.
+const POLL_BACKLOG: usize = 32;
 
 #[derive(Clone, PartialEq)]
 struct Bot {
@@ -111,13 +119,13 @@ impl Bot {
         .map_err(|_| ERROR.into())
     }
 
-    fn accept_batch<'a>(
+    fn accept_batch(
         &self,
         store: &Store,
         before: &str,
         after: &str,
-        messages: &'a [Message],
-    ) -> Result<Option<Vec<&'a Message>>, String> {
+        messages: Vec<Message>,
+    ) -> Result<Option<Vec<Message>>, String> {
         if before == after && messages.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -127,6 +135,7 @@ impl Bot {
                 return Ok(None);
             }
             let mut allowed = Vec::new();
+            let received = !messages.is_empty();
             for message in messages {
                 let fresh = db.execute(
                     "INSERT OR IGNORE INTO rust_wechat_receipts(connection_id,bot_key,event_key) VALUES (?1,?2,?3)",
@@ -137,7 +146,7 @@ impl Bot {
                     allowed.push(message);
                 }
             }
-            if !messages.is_empty() {
+            if received {
                 db.execute(
                     "DELETE FROM rust_wechat_receipts WHERE connection_id=?1 AND id <= (
                         SELECT id FROM rust_wechat_receipts WHERE connection_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
@@ -373,31 +382,68 @@ fn collect_content(
 
 impl Poller {
     async fn run(&self, bot: &Bot) {
+        let mut pending = VecDeque::<Message>::new();
+        let mut active = HashSet::new();
+        let mut deliveries = FuturesUnordered::new();
         let mut failures = 0u32;
+        let mut poll = Box::pin(self.poll_after(bot, Duration::ZERO));
         while !self.stop.is_cancelled() {
-            let result = self.poll(bot).await;
-            if self.stop.is_cancelled() {
-                break;
+            while active.len() < CONCURRENT_CONVERSATIONS {
+                let Some(index) = pending
+                    .iter()
+                    .position(|message| !active.contains(&message.sender))
+                else {
+                    break;
+                };
+                let message = pending.remove(index).expect("queued message");
+                active.insert(message.sender.clone());
+                deliveries.push(async move {
+                    if let Err(error) = self.deliver(bot, &message).await
+                        && !self.stop.is_cancelled()
+                    {
+                        self.store.report_worker(bot, "running", 0, &error);
+                    }
+                    message.sender
+                });
             }
-            let delay = match result {
-                Ok(false) => break,
-                Ok(true) => {
-                    failures = 0;
-                    Duration::from_millis(100)
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => break,
+                Some(sender) = deliveries.next(), if !deliveries.is_empty() => {
+                    active.remove(&sender);
                 }
-                Err(error) => {
-                    failures = failures.saturating_add(1);
-                    self.store.report_worker(bot, "retrying", failures, &error);
-                    Duration::from_secs((3_u64 << failures.saturating_sub(1).min(4)).min(60))
+                result = &mut poll, if pending.len() < POLL_BACKLOG => {
+                    let delay = match result {
+                        Ok(None) => break,
+                        Ok(Some(messages)) => {
+                            pending.extend(messages);
+                            failures = 0;
+                            Duration::from_millis(100)
+                        }
+                        Err(_) if self.stop.is_cancelled() => break,
+                        Err(error) => {
+                            failures = failures.saturating_add(1);
+                            self.store.report_worker(bot, "retrying", failures, &error);
+                            Duration::from_secs((3_u64 << failures.saturating_sub(1).min(4)).min(60))
+                        }
+                    };
+                    poll.set(self.poll_after(bot, delay));
                 }
-            };
-            tokio::select! { _ = self.stop.cancelled() => break, _ = time::sleep(delay) => {} }
+            }
         }
+        // Let admitted turns observe cancellation and retire their runtime state.
+        self.stop.cancel();
+        while deliveries.next().await.is_some() {}
     }
 
-    async fn poll(&self, bot: &Bot) -> Result<bool, String> {
+    async fn poll_after(&self, bot: &Bot, delay: Duration) -> Result<Option<Vec<Message>>, String> {
+        time::sleep(delay).await;
+        self.poll(bot).await
+    }
+
+    async fn poll(&self, bot: &Bot) -> Result<Option<Vec<Message>>, String> {
         let Some(db) = self.store.open(false)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let cursor = bot.cursor(&db, &bot.key())?;
         drop(db);
@@ -419,19 +465,11 @@ impl Poller {
             .enumerate()
             .filter_map(|(index, value)| Message::read(value, next, index))
             .collect();
-        let Some(allowed) = bot.accept_batch(&self.store, &cursor, next, &messages)? else {
-            return Ok(false);
-        };
-        self.store.report_worker(bot, "running", 0, "");
-        for message in allowed {
-            if self.stop.is_cancelled() {
-                break;
-            }
-            if let Err(error) = self.deliver(bot, message).await {
-                self.store.report_worker(bot, "running", 0, &error);
-            }
+        let allowed = bot.accept_batch(&self.store, &cursor, next, messages)?;
+        if allowed.is_some() {
+            self.store.report_worker(bot, "running", 0, "");
         }
-        Ok(true)
+        Ok(allowed)
     }
 
     async fn deliver(&self, bot: &Bot, message: &Message) -> Result<(), String> {
