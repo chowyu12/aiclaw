@@ -31,6 +31,7 @@
 - 桌面宿主用 `npm run build:renderer:tauri -w @aiclaw/desktop` 生成界面资源，再用 `cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 检查 Tauri 工程。
 - 桌面预览安装包由迁移分支的 Tauri desktop packages 流水线构建。可在本机用 `npm run build:tauri -w @aiclaw/desktop -- --bundles app -- --locked` 构建 macOS 应用包。
 - 移动 Rust 内核可用 `cargo check --locked --manifest-path apps/mobile/src-tauri/Cargo.toml --target aarch64-apple-ios --lib --features rust-kernel` 检查 iOS 构建。该选项下的 Android HTTPS 请求使用内置公共根证书。
+- 迁移分支的 Mobile packages 流水线构建内嵌 Rust 的 Android 预览 APK 与未签名 iOS IPA，并在模拟器中用旧会话库验证内核启动。常规发布仍使用 Go 内核，直到移动端实现完成并通过升级验收。
 - 移动 MCP 实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib public_mobile_mcp_catalogs_and_connections -- --ignored --nocapture`，覆盖目录查询、带请求头的配置提示、公开服务工具发现、启用、实际工具调用和停用。
 - 公共模型目录实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib live_public_catalog_sync_marks_configured_models -- --ignored`，验证两个目录能为已配置的模型补全能力。
 - 迁移过程中用旧内核与 Rust 内核读取同一份测试库，比较 JSON-RPC 结果。添加写入后，用旧版应用产生的测试库副本验证读写、升级和回退。

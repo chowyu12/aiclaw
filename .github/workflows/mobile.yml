@@ -1,15 +1,26 @@
 name: Mobile packages
 on:
   push:
-    branches: ['codex/mobile-local-agent']
+    branches: ['codex/mobile-local-agent', 'codex/tauri-rust-migration']
   workflow_dispatch:
+    inputs:
+      rust_kernel:
+        description: Build the embedded Rust kernel preview
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      rust_kernel:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   mobile:
+    env:
+      AICLAW_MOBILE_KERNEL: ${{ (inputs.rust_kernel || (github.event_name == 'push' && github.ref == 'refs/heads/codex/tauri-rust-migration')) && 'rust' || 'go' }}
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
+        if: env.AICLAW_MOBILE_KERNEL == 'go'
         with:
           go-version-file: go.mod
       - uses: actions/setup-node@v4
@@ -33,15 +45,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/mobile/src-tauri -> target
+          key: ${{ env.AICLAW_MOBILE_KERNEL }}
           cache-on-failure: true
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Prepare Android tools
-        if: matrix.platform == 'android'
+        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'go'
         run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
       - name: Build embedded kernel and frontend
         working-directory: apps/mobile
         run: |
-          bash scripts/build-kernel.sh ${{ matrix.platform }}
+          if [[ "$AICLAW_MOBILE_KERNEL" == go ]]; then
+            bash scripts/build-kernel.sh ${{ matrix.platform }}
+          fi
           npm run build
           npx --no-install tauri ${{ matrix.platform }} init --ci
           if [[ "${{ matrix.platform }}" == android ]]; then
@@ -50,7 +65,7 @@ jobs:
             cp src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/
           fi
       - name: Build and sign Android APK
-        if: matrix.platform == 'android'
+        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'go'
         working-directory: apps/mobile
         env:
           KEYSTORE: ${{ secrets.AICLAW_ANDROID_KEYSTORE }}
@@ -71,6 +86,24 @@ jobs:
           mkdir -p packages
           "$build_tools" sign --ks "$RUNNER_TEMP/mobile.p12" --ks-pass env:STORE_PASSWORD --out packages/AIClaw-android-arm64.apk "$apk"
           "$build_tools" verify packages/AIClaw-android-arm64.apk
+      - name: Build Android Rust preview APK
+        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'rust'
+        working-directory: apps/mobile
+        run: |
+          set -euo pipefail
+          bash scripts/build-android-apk.sh --debug --target aarch64 --features rust-kernel
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*debug*.apk' -print -quit)
+          test -s "$apk"
+          unzip -Z1 "$apk" > apk-entries.txt
+          grep -Fx lib/arm64-v8a/libaiclaw_mobile_lib.so apk-entries.txt
+          if grep -Eq '^lib/[^/]+/libagent\.so$' apk-entries.txt; then
+            echo "The Rust APK contains the legacy Go library" >&2
+            exit 1
+          fi
+          build_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$build_tools" verify "$apk"
+          mkdir -p packages
+          cp "$apk" packages/AIClaw-android-arm64-rust-preview.apk
       - name: Build iPhone application
         if: matrix.platform == 'ios'
         working-directory: apps/mobile
@@ -81,7 +114,11 @@ jobs:
           fi
           ruby scripts/test-configure-ios.rb
           ruby scripts/configure-ios.rb
-          npx --no-install tauri ios build --ci --no-sign --archive-only
+          options=(--ci --no-sign --archive-only)
+          if [[ "$AICLAW_MOBILE_KERNEL" == rust ]]; then
+            options+=(--features rust-kernel)
+          fi
+          npx --no-install tauri ios build "${options[@]}"
           app=$(find src-tauri/gen/apple -path '*.xcarchive/Products/Applications/*.app' -type d -print -quit)
           test -d "$app"
           mkdir -p packages Payload
