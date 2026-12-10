@@ -160,6 +160,17 @@ jobs:
       - name: Enable Android emulator acceleration
         if: matrix.platform == 'android'
         run: sudo chmod 666 /dev/kvm
+      - name: Install the Android emulator with download retries
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          for delay in 0 3 10; do
+            sleep "$delay"
+            if sdkmanager --install emulator --channel=0; then
+              exit 0
+            fi
+          done
+          exit 1
       - name: Launch the mobile client in an Android emulator
         if: matrix.platform == 'android'
         uses: reactivecircus/android-emulator-runner@v2
