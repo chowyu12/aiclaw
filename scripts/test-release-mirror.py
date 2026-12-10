@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import re
 import tempfile
 import sys
 from types import SimpleNamespace
@@ -16,11 +17,17 @@ from unittest.mock import patch
 m = runpy.run_path(str(Path(__file__).with_name("sync-release-mirror.py")))
 
 
-def release(tag):
-    names = ["AIClaw-android-arm64.apk", "AIClaw-ios-arm64-unsigned.ipa", "SHA256SUMS.txt", "AIClaw-" + tag + "-win-x64-setup.exe"]
-    for prefix, targets in (("", ["mac-arm64", "mac-x64", "win-x64", "linux-x64"]),
-                            ("CLI-", ["darwin-arm64", "darwin-x64", "windows-x64", "linux-x64"])):
-        names.extend("AIClaw-" + prefix + tag + "-" + target + ".zip" for target in targets)
+def release(tag, tauri=False):
+    names = ["AIClaw-android-arm64.apk", "AIClaw-ios-arm64-unsigned.ipa", "SHA256SUMS.txt"]
+    desktop = (
+        ["tauri-mac-arm64.dmg", "tauri-mac-x64.dmg", "tauri-win-x64-setup.exe",
+         "tauri-linux-x64.AppImage", "tauri-linux-x64.deb"]
+        if tauri else
+        ["win-x64-setup.exe", "mac-arm64.zip", "mac-x64.zip", "win-x64.zip", "linux-x64.zip"]
+    )
+    names.extend(f"AIClaw-{tag}-{suffix}" for suffix in desktop)
+    names.extend(f"AIClaw-CLI-{tag}-{target}.zip"
+                 for target in ("darwin-arm64", "darwin-x64", "windows-x64", "linux-x64"))
     return dict(tag_name=tag, draft=False, prerelease=False,
                 assets=[dict(name=n, size=1, digest="sha256:" + hashlib.sha256(b"x").hexdigest()) for n in names])
 
@@ -31,6 +38,56 @@ class MirrorTest(unittest.TestCase):
         for field, value in (("draft", True), ("prerelease", True), ("assets", raw["assets"][1:])):
             with self.assertRaises(ValueError):
                 m["manifest"](dict(raw, **{field: value}))
+
+    def test_native_release_requires_every_platform_and_keeps_upgrade_aliases(self):
+        tag = "v3.16.0"
+        raw = release(tag, tauri=True)
+        native = [asset for asset in raw["assets"] if "-tauri-" in asset["name"]]
+        self.assertEqual(len(native), 5)
+        self.assertEqual(len(m["manifest"](raw)["assets"]), 12)
+        legacy = [asset for asset in release(tag)["assets"] if asset not in raw["assets"]]
+        bridge = dict(raw, assets=raw["assets"] + legacy)
+        self.assertEqual(len(m["manifest"](bridge)["assets"]), 17)
+        for missing in native:
+            with self.assertRaisesRegex(ValueError, re.escape(missing["name"])):
+                m["manifest"](dict(bridge, assets=[asset for asset in bridge["assets"] if asset != missing]))
+        with self.assertRaisesRegex(ValueError, "duplicated"):
+            m["manifest"](dict(bridge, assets=bridge["assets"] + native[:1]))
+
+    def test_homepage_replaces_legacy_desktop_links_and_updates_both_linux_formats(self):
+        old = "v3.15.18"
+        old_prefix = f'{m["ORIGIN"]}/{old}/AIClaw-{old}'
+        homepage = (
+            f'<a href="{old_prefix}-mac-arm64.zip">Apple 芯片 ↓</a>'
+            f'<a href="{old_prefix}-mac-x64.zip">Intel 芯片 ↓</a>'
+            f'<a href="{old_prefix}-win-x64-setup.exe">下载安装程序 ↓</a>'
+            f'<article><h3>Linux</h3><p>x86_64 · 解压后运行</p>'
+            f'<div><a href="{old_prefix}-linux-x64.zip">下载 ZIP ↓</a></div></article>'
+            f'<img src="/assets/ui-{old}/logo.png">'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            index = Path(tmp) / "index.html"
+            index.write_text(homepage, encoding="utf-8")
+            for tag in ("v3.16.0", "v3.16.1"):
+                raw = release(tag, tauri=True)
+                raw["assets"] += [asset for asset in release(tag)["assets"] if asset not in raw["assets"]]
+                ready = m["manifest"](raw)
+                m["update_index"](index, ready)
+                updated = index.read_text(encoding="utf-8")
+                for asset in ready["assets"]:
+                    if "-tauri-" in asset["name"]:
+                        self.assertEqual(updated.count(asset["oss_download_url"]), 1)
+                self.assertNotIn("下载 ZIP", updated)
+                self.assertIn("下载 AppImage", updated)
+                self.assertIn("下载 DEB", updated)
+                self.assertIn(f"/assets/ui-{old}/logo.png", updated)
+                m["update_index"](index, ready)
+                self.assertEqual(index.read_text(encoding="utf-8"), updated)
+            m["update_index"](index, m["manifest"](release("v3.16.2")))
+            updated = index.read_text(encoding="utf-8")
+            self.assertNotIn("-tauri-", updated)
+            self.assertIn("下载 ZIP", updated)
+            self.assertIn("解压后运行", updated)
 
     def test_receipt_is_uploaded_last_and_corrupt_input_never_publishes_it(self):
         raw = release("v3.15.3")

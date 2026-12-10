@@ -24,6 +24,17 @@ ACCELERATED_ENDPOINT = "https://oss-accelerate.aliyuncs.com"
 ORIGIN = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases"
 UPLOAD_WORKERS = 8
 
+# macOS and Windows have one download per architecture. Linux offers both
+# formats, with AppImage occupying the old portable-download slot.
+NATIVE_DESKTOP = {
+    "mac-arm64.zip": "tauri-mac-arm64.dmg",
+    "mac-x64.zip": "tauri-mac-x64.dmg",
+    "win-x64-setup.exe": "tauri-win-x64-setup.exe",
+    "linux-x64.zip": "tauri-linux-x64.AppImage",
+}
+NATIVE_LINUX_DEB = "tauri-linux-x64.deb"
+LEGACY_DESKTOP = {*NATIVE_DESKTOP, "win-x64.zip"}
+
 
 def version(tag):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
@@ -31,16 +42,23 @@ def version(tag):
     return tuple(map(int, tag[1:].split(".")))
 
 
+def desktop_names(tag, suffixes):
+    return {f"AIClaw-{tag}-{suffix}" for suffix in suffixes}
+
+
+def release_requirements(tag, names):
+    common = {"AIClaw-android-arm64.apk", "AIClaw-ios-arm64-unsigned.ipa", "SHA256SUMS.txt"}
+    common.update(f"AIClaw-CLI-{tag}-{platform}.zip"
+                  for platform in ("darwin-arm64", "darwin-x64", "windows-x64", "linux-x64"))
+    native = desktop_names(tag, {*NATIVE_DESKTOP.values(), NATIVE_LINUX_DEB})
+    return common | (native if names & native else desktop_names(tag, LEGACY_DESKTOP))
+
+
 def manifest(release):
     tag = release["tag_name"]
     version(tag)
     if release["draft"] or release["prerelease"]:
         raise ValueError("Expected a published stable release")
-    expected = {"AIClaw-android-arm64.apk", "AIClaw-ios-arm64-unsigned.ipa", "SHA256SUMS.txt",
-                "AIClaw-" + tag + "-win-x64-setup.exe"}
-    for prefix, platforms in (("AIClaw-", ("mac-arm64", "mac-x64", "win-x64", "linux-x64")),
-                              ("AIClaw-CLI-", ("darwin-arm64", "darwin-x64", "windows-x64", "linux-x64"))):
-        expected.update(prefix + tag + "-" + platform + ".zip" for platform in platforms)
     assets = []
     for asset in sorted(release["assets"], key=lambda item: item["name"]):
         name = asset["name"]
@@ -54,8 +72,11 @@ def manifest(release):
             entry["oss_download_url"] = ORIGIN + path
         assets.append(entry)
     names = {a["name"] for a in assets}
-    if not expected.issubset(names) or len(names) != len(assets):
-        raise ValueError("Release files missing or duplicated")
+    missing = release_requirements(tag, names) - names
+    if missing:
+        raise ValueError("Release files missing: " + ", ".join(sorted(missing)))
+    if len(names) != len(assets):
+        raise ValueError("Release files duplicated")
     return {"tag_name": tag, "assets": assets}
 
 
@@ -77,13 +98,58 @@ def update_index(path, manifest):
     updated = re.sub(r">" + release_tag + r"(?= 发布说明</a>)", ">" + tag, updated)
     origins = (SITE, ORIGIN, "https://github.com/chowyu12/aiclaw/releases/download")
     base = "(?:" + "|".join(map(re.escape, origins)) + ")"
+    targets = {asset["name"]: asset.get("oss_download_url", asset["browser_download_url"])
+               for asset in manifest["assets"]}
     for asset in manifest["assets"]:
         name = re.escape(asset["name"]).replace(re.escape(tag), release_tag)
         href = r'href="' + base + "/" + release_tag + "/" + name + '"'
-        target = asset.get("oss_download_url", asset["browser_download_url"])
-        updated = re.sub(href, 'href="' + target + '"', updated)
+        updated = re.sub(href, 'href="' + targets[asset["name"]] + '"', updated)
+    updated = update_desktop_links(updated, tag, targets, base, release_tag)
     if updated != html:
         atomic_write(path, updated)
+
+
+def update_desktop_links(html, tag, targets, base, release_tag):
+    desktop_prefix = "AIClaw-" + release_tag + "-"
+    href_prefix = r'href="' + base + "/" + release_tag + "/" + desktop_prefix
+    prefix = f"AIClaw-{tag}-"
+    for legacy, native in NATIVE_DESKTOP.items():
+        target = targets.get(prefix + native)
+        if target:
+            html = re.sub(href_prefix + re.escape(legacy) + '"', 'href="' + target + '"', html)
+        elif legacy_target := targets.get(prefix + legacy):
+            html = re.sub(href_prefix + re.escape(native) + '"', 'href="' + legacy_target + '"', html)
+
+    appimage = targets.get(prefix + NATIVE_DESKTOP["linux-x64.zip"])
+    deb = targets.get(prefix + NATIVE_LINUX_DEB)
+    if appimage and deb:
+        appimage_link = f'href="{appimage}"'
+        html = re.sub(
+            r"(<h3>Linux</h3><p>)x86_64 · 解压后运行",
+            r"\g<1>x86_64 · AppImage / Debian",
+            html,
+        )
+        html = re.sub(re.escape(appimage_link) + r">下载 ZIP(?=\s*↓</a>)",
+                      appimage_link + ">下载 AppImage", html)
+        if f'href="{deb}"' not in html:
+            html = re.sub(
+                r"(<a\b[^>]*" + re.escape(appimage_link) + r"[^>]*>[^<]*</a>)",
+                lambda match: match[0] + f'<a href="{deb}">下载 DEB ↓</a>',
+                html,
+                count=1,
+            )
+    elif linux_zip := targets.get(prefix + "linux-x64.zip"):
+        html = re.sub(
+            r"(<h3>Linux</h3><p>)x86_64 · AppImage / Debian",
+            r"\g<1>x86_64 · 解压后运行",
+            html,
+        )
+        zip_link = f'href="{linux_zip}"'
+        html = re.sub(re.escape(zip_link) + r">下载 AppImage(?=\s*↓</a>)",
+                      zip_link + ">下载 ZIP", html)
+        html = re.sub(r"<a " + href_prefix + re.escape(NATIVE_LINUX_DEB) + r'">下载 DEB ↓</a>',
+                      "", html)
+    return html
 
 
 def read_json(url):
