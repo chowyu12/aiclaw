@@ -371,7 +371,9 @@ export const actions = {
     }).catch(error => actions.showError(describeError(error)));
     window.aiclaw.on.question((payload) => {
       const question = payload as QuestionPayload;
-      if (!state.questions.some((item) => item.id === question.id)) state.questions.push(question);
+      if (!completedHostTurns.has(`${question.sessionId}:${question.turnId}`)
+        && !cancelledHostRequests.has(question.id)
+        && !state.questions.some((item) => item.id === question.id)) state.questions.push(question);
     });
     const pendingHostGeneration = hostGeneration;
     void window.aiclaw.question

@@ -16,6 +16,7 @@ use crate::{
     approval::{Approvals, Policy, TurnApproval},
     attachments, audio, changes, mcp, memory,
     providers::RoleModel,
+    question::{Answer, Questions},
     queue, search,
     session_search::Searches,
     skills,
@@ -35,6 +36,8 @@ pub struct Runtime {
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
+    questions: Questions,
+    user_input: Arc<AtomicBool>,
     searches: Searches,
     skills: Option<skills::Store>,
     desktop_roles: Arc<RwLock<Option<Value>>>,
@@ -85,6 +88,8 @@ impl Runtime {
             active: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
+            questions: Questions::default(),
+            user_input: Arc::new(AtomicBool::new(false)),
             searches: Searches::default(),
             skills: None,
             desktop_roles: Arc::new(RwLock::new(None)),
@@ -93,6 +98,11 @@ impl Runtime {
 
     pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
         self.attachments = Some(attachments::Store::new(root));
+        self
+    }
+
+    pub fn with_user_input(self) -> Self {
+        self.user_input.store(true, Ordering::Release);
         self
     }
 
@@ -170,6 +180,7 @@ impl Runtime {
             attachments: self.attachments.as_ref(),
             skills: self.skills.as_ref(),
             desktop_roles: self.desktop_roles.read().unwrap().clone(),
+            user_input: self.user_input.load(Ordering::Acquire),
         }
     }
 
@@ -362,6 +373,22 @@ impl Runtime {
         if frame.get("method").is_none()
             && let Some(id) = frame["id"]
                 .as_str()
+                .filter(|id| id.starts_with("question_"))
+        {
+            let response = frame
+                .get("result")
+                .and_then(|value| serde_json::from_value::<Answer>(value.clone()).ok());
+            self.questions.respond(id, response);
+            return Dispatch {
+                response: None,
+                shutdown: false,
+                pending: None,
+                queue_changed: None,
+            };
+        }
+        if frame.get("method").is_none()
+            && let Some(id) = frame["id"]
+                .as_str()
                 .filter(|id| id.starts_with("approval_"))
         {
             self.approvals
@@ -379,6 +406,10 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "initialize" if params["capabilities"]["userInput"] == true => {
+                    self.user_input.store(true, Ordering::Release);
+                    return self.dispatch_base(line);
+                }
                 "memory/read" | "memory/save" => {
                     let result = (|| {
                         let needs_workspace = !session.is_empty()
@@ -518,6 +549,22 @@ impl Runtime {
                     return answer(reply(
                         id,
                         json!({"accepted":self.approvals.respond(request, approved)}),
+                    ));
+                }
+                "question/pending" => {
+                    return answer(reply(id, json!({"questions":self.questions.pending()})));
+                }
+                "question/respond" => {
+                    let Some(request) = params["id"].as_str() else {
+                        return answer(failure(id, -32602, "缺少提问请求 ID"));
+                    };
+                    let Ok(response) = serde_json::from_value::<Answer>(params["answer"].clone())
+                    else {
+                        return answer(failure(id, -32602, "回答格式无效"));
+                    };
+                    return answer(reply(
+                        id,
+                        json!({"accepted":self.questions.respond(request, Some(response))}),
                     ));
                 }
                 "changes/list" => {
@@ -830,6 +877,7 @@ impl PendingTurn {
                     approval,
                     self.runtime.mcp.as_ref(),
                     Arc::new(move |id| active.lock().unwrap().contains_key(id)),
+                    &self.runtime.questions,
                 )
                 .await;
             let runtime = self.runtime.clone();

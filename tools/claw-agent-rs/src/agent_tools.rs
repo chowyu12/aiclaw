@@ -70,7 +70,7 @@ impl Tools {
             .to_string()
     }
 
-    pub(crate) fn definitions(&self) -> Vec<Value> {
+    pub(crate) fn definitions(&self, user_input: bool) -> Vec<Value> {
         let mut tools = vec![definition(
             "current_time",
             "Get the sending device's current local date, time, weekday and UTC offset. Use this for relative dates.",
@@ -157,6 +157,9 @@ impl Tools {
                 &[],
             ),
         ]);
+        if user_input {
+            tools.push(crate::question::definition());
+        }
         tools
     }
 

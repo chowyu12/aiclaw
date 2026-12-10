@@ -66,6 +66,8 @@ async fn desktop_rpc(
             | "turn/interrupt"
             | "approval/pending"
             | "approval/respond"
+            | "question/pending"
+            | "question/respond"
             | "changes/list"
             | "changes/undo"
             | "files/browse"
@@ -468,6 +470,7 @@ fn main() {
             let default_workspace = home.join("aiclaw");
             let app_db = app_dir.join("aiclaw.db");
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
+                .with_user_input()
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));

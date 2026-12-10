@@ -1124,7 +1124,7 @@ const forking = ref(false);
             v-for="question in currentQuestions"
             :key="question.id"
             :question="question"
-            @answer="(answer) => actions.answerQuestion(question.id, answer)"
+            :answer="(answer) => actions.answerQuestion(question.id, answer)"
           />
 
           <section v-if="queuedInputs.length || queueEdit" class="input-queue" :aria-label="t('待发送消息')">

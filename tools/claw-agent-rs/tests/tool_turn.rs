@@ -2981,3 +2981,174 @@ async fn desktop_thread_mentions_read_legacy_and_new_history_without_expanding_t
     assert_eq!(history["items"][0]["text"], text);
     assert_eq!(history["items"][0]["references"], refs);
 }
+
+#[tokio::test]
+async fn interactive_questions_resume_after_answer_or_skip_and_cancel_on_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for round in 0..7 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let tools = body["tools"].as_array().unwrap();
+            let tool = tools
+                .iter()
+                .find(|tool| tool["function"]["name"] == "ask_user");
+            assert_eq!(tool.is_some(), round >= 2, "round {round}");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            match round {
+                0 | 1 => send_answer(&mut stream, Protocol::Chat),
+                3 | 5 => {
+                    let returned = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .rev()
+                        .find(|message| message["role"] == "tool")
+                        .unwrap();
+                    if round == 3 {
+                        assert_eq!(
+                            returned["content"],
+                            "用户选了：草稿、简版\n用户写道：无需截图"
+                        );
+                    } else {
+                        assert!(
+                            returned["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains("用户跳过了这个问题")
+                        );
+                    }
+                    send_answer(&mut stream, Protocol::Chat);
+                }
+                _ => {
+                    let args = json!({"question":" 用哪个格式？ ","options":[
+                        {"label":"草稿"},{"label":"简版","description":"只保留结论"},{"label":"草稿"},{"label":" "}
+                    ],"multiSelect":true});
+                    let event = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("ask-{round}"),"type":"function",
+                        "function":{"name":"ask_user","arguments":args.to_string()}}]}}]});
+                    writeln!(stream, "data: {event}\n").unwrap();
+                    writeln!(
+                        stream,
+                        "data: {}\n",
+                        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+                    )
+                    .unwrap();
+                    writeln!(stream, "data: [DONE]\n").unwrap();
+                }
+            }
+        }
+    });
+    let rpc = |method, params| {
+        let response = dispatch(&runtime, method, params).response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let session = |policy| {
+        rpc(
+            "session/start",
+            json!({"approvalPolicy":policy,
+            "model":{"model":"fixture","baseUrl":base,"apiProtocol":"chat-completions"}}),
+        )["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let start = |session: &str| {
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"生成摘要"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        turn.pending.unwrap()
+    };
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |value| {
+        let _ = send.send(value);
+    });
+    start(&session("auto")).run(notify.clone()).await;
+    rpc("initialize", json!({"capabilities":{"userInput":true}}));
+    start(&session("never")).run(notify.clone()).await;
+    let interactive = session("bypass");
+    for mode in ["answer", "skip", "stop"] {
+        let running = tokio::spawn(start(&interactive).run(notify.clone()));
+        let event = wait_event(&mut events, "userInput/request").await;
+        let id = event["id"].as_str().unwrap();
+        let turn_id = event["params"]["turnId"].as_str().unwrap();
+        let pending = rpc("question/pending", json!({}));
+        assert_eq!(pending["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(pending["questions"][0]["id"], id);
+        assert_eq!(pending["questions"][0]["sessionId"], interactive);
+        assert_eq!(pending["questions"][0]["question"], "用哪个格式？");
+        assert_eq!(
+            pending["questions"][0]["options"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(pending["questions"][0]["multiSelect"], true);
+        assert!(!running.is_finished());
+        match mode {
+            "answer" => {
+                let invalid = dispatch(
+                    &runtime,
+                    "question/respond",
+                    json!({"id":id,"answer":{"selected":123}}),
+                )
+                .response
+                .unwrap();
+                assert_eq!(invalid["error"]["code"], -32602);
+                assert_eq!(rpc("question/pending", json!({}))["questions"][0]["id"], id);
+                assert_eq!(
+                    rpc(
+                        "question/respond",
+                        json!({"id":id,"answer":{
+                            "selected":["无效选项","草稿","草稿","简版"],"text":" 无需截图 "
+                        }})
+                    )["accepted"],
+                    true
+                );
+            }
+            "skip" => {
+                let raw =
+                    json!({"jsonrpc":"2.0","id":id,"result":{"skipped":true,"text":"ignored"}});
+                assert!(
+                    runtime
+                        .dispatch(raw.to_string().as_bytes())
+                        .response
+                        .is_none()
+                );
+            }
+            _ => {
+                rpc(
+                    "turn/interrupt",
+                    json!({"sessionId":interactive,"turnId":turn_id}),
+                );
+                let cancelled = wait_event(&mut events, "host/requestCancelled").await;
+                assert_eq!(cancelled["params"]["id"], id);
+                assert_eq!(cancelled["params"]["method"], "userInput/request");
+            }
+        }
+        let completed = wait_event(&mut events, "turn/completed").await;
+        assert_eq!(completed["params"]["turnId"], turn_id);
+        assert_eq!(completed["params"]["error"].is_string(), mode == "stop");
+        tokio::time::timeout(Duration::from_secs(4), running)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rpc("question/pending", json!({}))["questions"], json!([]));
+        assert_eq!(
+            rpc(
+                "question/respond",
+                json!({"id":id,"answer":{"skipped":true}})
+            )["accepted"],
+            false
+        );
+    }
+    fixture.join().unwrap();
+}

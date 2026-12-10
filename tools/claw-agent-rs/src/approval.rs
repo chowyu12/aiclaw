@@ -1,24 +1,16 @@
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
 };
 
+use crate::host_request::{Requests, WaitError};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
-use uuid::Uuid;
 
 #[derive(Clone, Default)]
 pub(crate) struct Approvals {
-    pending: Arc<Mutex<HashMap<String, Pending>>>,
+    pending: Requests<bool>,
     desktop_policy: Arc<RwLock<Option<Policy>>>,
-}
-
-struct Pending {
-    payload: Value,
-    answer: oneshot::Sender<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,53 +46,11 @@ impl Approvals {
     }
 
     pub(crate) fn pending(&self) -> Vec<Value> {
-        self.pending
-            .lock()
-            .unwrap()
-            .values()
-            .map(|entry| entry.payload.clone())
-            .collect()
+        self.pending.pending()
     }
 
     pub(crate) fn respond(&self, id: &str, approved: bool) -> bool {
-        self.pending
-            .lock()
-            .unwrap()
-            .remove(id)
-            .is_some_and(|entry| entry.answer.send(approved).is_ok())
-    }
-
-    fn request(&self, payload: Value) -> Request {
-        let id = format!("approval_{}", Uuid::new_v4().simple());
-        let (answer, response) = oneshot::channel();
-        let mut pending = payload.clone();
-        pending["id"] = json!(id);
-        self.pending.lock().unwrap().insert(
-            id.clone(),
-            Pending {
-                payload: pending,
-                answer,
-            },
-        );
-        Request {
-            id,
-            payload,
-            response,
-            approvals: self.clone(),
-        }
-    }
-}
-
-struct Request {
-    id: String,
-    payload: Value,
-    response: oneshot::Receiver<bool>,
-    approvals: Approvals,
-}
-
-impl Drop for Request {
-    fn drop(&mut self) {
-        self.approvals.pending.lock().unwrap().remove(&self.id);
+        self.pending.respond(id, Some(approved))
     }
 }
 
@@ -167,22 +117,23 @@ impl TurnApproval {
         if self.stopped() {
             return Err(());
         }
-        let mut request = self
+        match self
             .approvals
-            .request(json!({"sessionId":self.session,"turnId":self.turn,
-            "kind":kind,"title":title,"detail":detail,"cwd":cwd}));
-        notify(
-            json!({"jsonrpc":"2.0","id":request.id,"method":"approval/request","params":request.payload}),
-        );
-        tokio::select! {
-            biased;
-            _ = stop => {
-                let id = request.id.clone();
-                drop(request);
-                notify(json!({"jsonrpc":"2.0","method":"host/requestCancelled","params":{"id":id,"method":"approval/request"}}));
-                Err(())
-            }
-            response = &mut request.response => Ok(response.unwrap_or(false)),
+            .pending
+            .ask(
+                "approval",
+                "approval/request",
+                json!({"sessionId":self.session,"turnId":self.turn,
+                "kind":kind,"title":title,"detail":detail,"cwd":cwd}),
+                None,
+                stop,
+                notify,
+            )
+            .await
+        {
+            Ok(approved) => Ok(approved),
+            Err(WaitError::Unavailable) => Ok(false),
+            Err(WaitError::Stopped | WaitError::TimedOut) => Err(()),
         }
     }
 }

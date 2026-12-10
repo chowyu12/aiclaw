@@ -7,12 +7,14 @@ import { renderMarkdown } from "../markdown";
 import { attachmentDisplayText } from "../attachments";
 import { t } from "../i18n";
 import FileReferences from "./FileReferences.vue";
+import QuestionCard from "./QuestionCard.vue";
 
 const pane = ref<HTMLElement>();
 const history = ref<HTMLElement>();
 const input = ref<HTMLTextAreaElement>();
 const id = computed(() => store.sideSessionId);
 const record = computed(() => store.live[id.value]);
+const questions = computed(() => store.questions.filter(question => question.sessionId === id.value));
 const draft = computed(() => draftFor(id.value));
 const choices = computed(() => store.sessions.filter(session => !session.archivedAt));
 const width = ref(420);
@@ -88,8 +90,14 @@ onUnmounted(() => { end(); observer.disconnect(); });
       </template>
     </div>
     <footer v-if="!isChannelSession(id)">
+      <QuestionCard
+        v-for="question in questions"
+        :key="question.id"
+        :question="question"
+        :answer="(answer) => actions.answerQuestion(question.id, answer)"
+      />
       <textarea ref="input" v-model="draft.text" :placeholder="t('发送消息…')" :disabled="!store.sideSessionReady || store.sideLoading" @keydown="keySend"></textarea>
-      <div><span v-if="record?.busy" role="status">{{ t('正在处理…') }}</span><button v-if="record?.busy" @click="actions.interrupt(id)">{{ t('停止') }}</button><button :disabled="!store.sideSessionReady || store.sideLoading || !draft.text.trim()" @click="send">{{ record?.busy ? t('排队发送') : t('发送') }}</button></div>
+      <div class="composer-actions"><span v-if="record?.busy" role="status">{{ t('正在处理…') }}</span><button v-if="record?.busy" @click="actions.interrupt(id)">{{ t('停止') }}</button><button :disabled="!store.sideSessionReady || store.sideLoading || !draft.text.trim()" @click="send">{{ record?.busy ? t('排队发送') : t('发送') }}</button></div>
     </footer>
   </section>
 </template>
@@ -114,6 +122,6 @@ button { border:0; border-radius:6px; background:var(--surface-2); color:var(--i
 .side-notice { padding:10px 16px; font-size:12px; color:var(--muted); }
 footer { margin:10px; padding:10px; border:1px solid var(--rule); border-radius:12px; }
 textarea { width:100%; min-height:65px; resize:vertical; border:0; background:transparent; color:var(--ink); font:inherit; outline:none; }
-footer > div { display:flex; justify-content:flex-end; align-items:center; gap:8px; font-size:12px; color:var(--muted); }
+.composer-actions { display:flex; justify-content:flex-end; align-items:center; gap:8px; font-size:12px; color:var(--muted); }
 @media(max-width:800px) { .side-conversation { max-width:60%; min-width:260px; } }
 </style>

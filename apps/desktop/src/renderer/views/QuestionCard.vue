@@ -3,6 +3,7 @@ import { computed, ref, type DeepReadonly } from "vue";
 import type { QuestionAnswer, QuestionPayload } from "../../shared/types";
 import { t } from "../i18n";
 import { renderQuestionMarkdown } from "../markdown";
+import { describeError } from "../errors";
 
 /**
  * 模型提的一个问题（ask_user）：几个选项，也可以自己写，或者跳过。
@@ -12,12 +13,15 @@ import { renderQuestionMarkdown } from "../markdown";
  * 正在输入框里写的草稿。
  */
 // store 导出的是只读对象，这里照收。
-const props = defineProps<{ question: DeepReadonly<QuestionPayload> }>();
-const emit = defineEmits<{ answer: [answer: QuestionAnswer] }>();
+const props = defineProps<{
+  question: DeepReadonly<QuestionPayload>;
+  answer: (answer: QuestionAnswer) => Promise<void>;
+}>();
 
 const selected = ref<string[]>([]);
 const text = ref("");
 const sending = ref(false);
+const error = ref("");
 
 const canSubmit = computed(() => !sending.value && (selected.value.length > 0 || text.value.trim() !== ""));
 
@@ -33,14 +37,24 @@ function toggle(label: string): void {
 
 function submit(): void {
   if (!canSubmit.value) return;
-  sending.value = true;
-  emit("answer", { selected: [...selected.value], text: text.value.trim() });
+  void respond({ selected: [...selected.value], text: text.value.trim() });
 }
 
 function skip(): void {
+  void respond({ skipped: true });
+}
+
+async function respond(answer: QuestionAnswer): Promise<void> {
   if (sending.value) return;
   sending.value = true;
-  emit("answer", { skipped: true });
+  error.value = "";
+  try {
+    await props.answer(answer);
+  } catch (cause) {
+    error.value = describeError(cause);
+  } finally {
+    sending.value = false;
+  }
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -56,7 +70,7 @@ function onKeydown(event: KeyboardEvent): void {
   <div class="question" role="group" :aria-label="t(`AIClaw 的提问`)">
     <div class="head">
       <span class="badge">{{ t("等你回答") }}</span>
-      <span class="hint">{{ question.multiSelect ? t("可以选多个，也可以自己写") : t("选一个，也可以自己写") }}</span>
+      <span v-if="question.options.length" class="hint">{{ question.multiSelect ? t("可以选多个，也可以自己写") : t("选一个，也可以自己写") }}</span>
     </div>
     <p class="text" v-html="renderQuestionMarkdown(question.question, true)"></p>
     <div v-if="question.options.length > 0" class="options">
@@ -80,13 +94,15 @@ function onKeydown(event: KeyboardEvent): void {
       v-model="text"
       class="other"
       rows="1"
+      maxlength="4000"
       :placeholder="question.options.length > 0 ? t(`其他（可选）：直接写你的回答`) : t(`写下你的回答`)"
       @keydown="onKeydown"
     />
+    <p v-if="error" class="answer-error" role="alert">{{ error }}</p>
     <div class="actions">
       <button type="button" class="skip" :disabled="sending" @click="skip">{{ t("跳过") }}</button>
-      <button type="button" class="send" :disabled="!canSubmit" @click="submit">
-        {{ sending ? t("已提交") : t("提交") }}
+      <button type="button" class="send" :disabled="!canSubmit" :aria-busy="sending" @click="submit">
+        {{ t("提交") }}
       </button>
     </div>
   </div>
@@ -130,6 +146,12 @@ function onKeydown(event: KeyboardEvent): void {
   font-size: 13.5px;
   line-height: 1.6;
   white-space: pre-wrap;
+}
+
+.answer-error {
+  margin: 0;
+  color: var(--danger);
+  overflow-wrap: anywhere;
 }
 
 .options {

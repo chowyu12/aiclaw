@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DEFAULT_CONFIG, normalizeConfig } from "../main/config-defaults";
 import { fileLanguage, type TextFilePreview } from "../shared/file-preview";
-import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, SessionGroupsView, SessionStartView } from "../shared/types";
+import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, QuestionAnswer, QuestionPayload, SessionGroupsView, SessionStartView } from "../shared/types";
 import type { AiclawApi } from "../preload/index.cts";
 import { t } from "./i18n";
 
@@ -62,10 +62,16 @@ export async function installTauriBridge(): Promise<void> {
   window.addEventListener("drop", preventWebviewFileNavigation);
   const handlers = new Set<EventHandler>();
   const approvalHandlers = new Set<EventHandler>();
+  const questionHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
     if (payload.method === "approval/request" && payload.id) {
       const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
       for (const handler of approvalHandlers) handler(approval);
+      return;
+    }
+    if (payload.method === "userInput/request" && payload.id) {
+      const question: QuestionPayload = { ...(payload.params as Omit<QuestionPayload, "id">), id: payload.id };
+      for (const handler of questionHandlers) handler(question);
       return;
     }
     for (const handler of handlers) handler(payload);
@@ -217,7 +223,11 @@ export async function installTauriBridge(): Promise<void> {
       respond: async (id: string, approved: boolean, scope?: "once" | "session") =>
         (await rpc<{ accepted: boolean }>("approval/respond", { id, approved, scope })).accepted,
     },
-    question: { pending: async () => [] },
+    question: {
+      pending: async () => (await rpc<{ questions: QuestionPayload[] }>("question/pending")).questions,
+      respond: async (id: string, answer: QuestionAnswer) =>
+        (await rpc<{ accepted: boolean }>("question/respond", { id, answer })).accepted,
+    },
     clipboard: {
       write: async (text: string) => { await navigator.clipboard.writeText(text); return true; },
     },
@@ -231,7 +241,11 @@ export async function installTauriBridge(): Promise<void> {
         approvalHandlers.add(handler);
         return () => approvalHandlers.delete(handler);
       },
-      configuration: noopSubscription, question: noopSubscription,
+      configuration: noopSubscription,
+      question: (handler: EventHandler) => {
+        questionHandlers.add(handler);
+        return () => questionHandlers.delete(handler);
+      },
       runtimeStatus: noopSubscription, updateProgress: noopSubscription, updateCheck: noopSubscription,
     },
   };

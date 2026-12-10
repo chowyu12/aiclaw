@@ -19,9 +19,11 @@ use crate::{
     audio, changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
     history::thread,
+    host_request::WaitError,
     image_generation,
     mcp::{self, Mounted, MountedTool},
     memory::{self, Scope},
+    question::{Question, Questions},
     session_store::{has_column, open_existing_for_write},
     skills, vision,
 };
@@ -132,6 +134,7 @@ pub struct Turn {
     vision: Option<vision::Fallback>,
     audio: Vec<String>,
     references: Vec<thread::Reference>,
+    user_input: bool,
 }
 
 pub fn admit(
@@ -148,6 +151,7 @@ pub(crate) struct Services<'a> {
     pub(crate) attachments: Option<&'a Store>,
     pub(crate) skills: Option<&'a skills::Store>,
     pub(crate) desktop_roles: Option<Value>,
+    pub(crate) user_input: bool,
 }
 
 pub(crate) fn admit_with_services(
@@ -381,6 +385,7 @@ fn prepare_turn(
     let config: Value = serde_json::from_str(&config).map_err(TurnError::internal)?;
     let policy = Policy::parse(config["approvalPolicy"].as_str().unwrap_or_default())
         .map_err(TurnError::invalid)?;
+    let user_input = services.user_input && policy != Policy::Never;
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
         .unwrap_or_default();
@@ -460,7 +465,7 @@ fn prepare_turn(
         wire,
         resolved.credential,
         resolved.allow_keyless,
-        tools.definitions(),
+        tools.definitions(user_input),
     )
     .map_err(TurnError::invalid)?;
     // Older databases contain only a checkpoint. Seed the complete transcript
@@ -526,6 +531,7 @@ fn prepare_turn(
         vision,
         audio: input.audio_paths.unwrap_or_default(),
         references: input.references,
+        user_input,
     }))
 }
 
@@ -693,6 +699,7 @@ impl Turn {
         approval: Arc<TurnApproval>,
         mcp: Option<&mcp::Config>,
         active_thread: ActiveThread,
+        questions: &Questions,
     ) -> Value {
         let Self {
             session_id,
@@ -706,6 +713,7 @@ impl Turn {
             vision,
             audio: audio_tokens,
             references,
+            user_input,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -834,7 +842,7 @@ impl Turn {
         };
         let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools| {
             let definitions = tools
-                .definitions()
+                .definitions(user_input)
                 .into_iter()
                 .chain(mounted.definitions())
                 .collect::<Vec<_>>();
@@ -858,6 +866,7 @@ impl Turn {
             data_home: &data_home,
             session_id: &session_id,
             active_thread,
+            questions: user_input.then_some(questions),
             approval,
             notify: notify.clone(),
         };
@@ -1015,6 +1024,17 @@ async fn run_tool(
     let mut preview = None;
     let result = if *interrupted {
         Err("已中断".into())
+    } else if call.name == "ask_user" {
+        match context.ask_user(&call.arguments, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+            Err(ToolError::Declined) => unreachable!("a question does not need approval"),
+        }
     } else if matches!(call.name.as_str(), "write_file" | "edit_file") {
         match context.write(call, stop).await {
             Ok((text, path)) => {
@@ -1177,6 +1197,7 @@ struct ToolContext<'a> {
     data_home: &'a Path,
     session_id: &'a str,
     active_thread: ActiveThread,
+    questions: Option<&'a Questions>,
     approval: Arc<TurnApproval>,
     policy: Policy,
     notify: Notify,
@@ -1189,6 +1210,40 @@ enum ToolError {
 }
 
 impl ToolContext<'_> {
+    async fn ask_user(
+        &self,
+        arguments: &str,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let questions = self
+            .questions
+            .filter(|_| {
+                self.approval
+                    .with_policy(self.policy, |policy| policy != Policy::Never)
+            })
+            .ok_or_else(|| {
+                ToolError::Failed("此会话无法显示提问卡片。请在回复中提出问题。".into())
+            })?;
+        if self.approval.stopped() {
+            return Err(ToolError::Canceled);
+        }
+        let question = Question::parse(arguments).map_err(ToolError::Failed)?;
+        question
+            .ask(
+                questions,
+                self.session_id,
+                &self.approval.turn,
+                stop,
+                &*self.notify,
+            )
+            .await
+            .map_err(|error| match error {
+                WaitError::Stopped => ToolError::Canceled,
+                WaitError::TimedOut => ToolError::Failed("等了 30 分钟，用户没有回答。".into()),
+                WaitError::Unavailable => ToolError::Failed("客户端无法提交回答。".into()),
+            })
+    }
+
     async fn call_mcp(
         &self,
         tool: &MountedTool,
