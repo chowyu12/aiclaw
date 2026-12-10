@@ -3152,3 +3152,133 @@ async fn interactive_questions_resume_after_answer_or_skip_and_cancel_on_stop() 
     }
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_schedules_run_in_background_reuse_sessions_and_finish_followups() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().join("agent"), None)
+        .with_schedules(temp.path().join("schedules.json"));
+    let workspace = temp.path().join("workspace");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let model = json!({"model":"fixture","baseUrl":base,"apiProtocol":"chat-completions"});
+    let rpc = |method, params| {
+        let reply = dispatch(&runtime, method, params).response.unwrap();
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["result"].clone()
+    };
+    let setup = |mode, original: Option<&str>| {
+        rpc(
+            "schedule/save",
+            json!({"name":"日报","prompt":"检查文件","enabled":true,"mode":mode,
+            "sessionId":original,"stopWhen":"文件已处理","rule":{"kind":"interval","everyMinutes":5}}),
+        )
+    };
+    let cron = setup("cron", None);
+    let cron_id = cron["id"].as_str().unwrap();
+    let original = rpc("session/start", json!({"model":model,"workdir":workspace}));
+    let original = original["sessionId"].as_str().unwrap();
+    let followup = setup("followup", Some(original));
+    let followup_id = followup["id"].as_str().unwrap().to_owned();
+    let (send_id, receive_id) = mpsc::channel::<String>();
+    let fixture_task = followup_id.clone();
+    let fixture = thread::spawn(move || {
+        for round in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            let current = messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .unwrap();
+            let text = current["content"].as_str().unwrap();
+            assert!(text.contains("检查文件"));
+            assert_eq!(text.contains("call schedule_report"), round >= 2);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            if round == 2 {
+                let run = receive_id.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(text.contains(&run));
+                let args = json!({"id":fixture_task,"run_id":run,"result":"已处理","result_key":"processed","complete":true});
+                let event = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"report","type":"function",
+                    "function":{"name":"schedule_report","arguments":args.to_string()}}]}}]});
+                writeln!(stream, "data: {event}\n").unwrap();
+                writeln!(
+                    stream,
+                    "data: {}\n",
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+                )
+                .unwrap();
+                writeln!(stream, "data: [DONE]\n").unwrap();
+            } else {
+                if round == 3 {
+                    assert!(messages.iter().any(|message| message["role"] == "tool"
+                        && message["content"] == "已记录本次检查结果"));
+                }
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+    let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = out.send(event);
+    });
+    let tasks = || rpc("schedule/list", json!({})).as_array().unwrap().clone();
+    let mut previous = None;
+    for _ in 0..2 {
+        let (session, pending) = runtime
+            .run_schedule(cron_id, false, model.clone(), &workspace)
+            .unwrap();
+        assert_ne!(session, original);
+        if let Some(prior) = &previous {
+            assert_eq!(&session, prior);
+        }
+        assert!(
+            runtime
+                .run_schedule(cron_id, false, model.clone(), &workspace)
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(5), pending.run(notify.clone()))
+            .await
+            .unwrap();
+        let completed = wait_event(&mut events, "schedule/completed").await;
+        assert_eq!(completed["params"]["sessionId"], session);
+        assert_eq!(completed["params"]["ok"], true);
+        let current = tasks()
+            .into_iter()
+            .find(|task| task["id"] == cron_id)
+            .unwrap();
+        assert_eq!(current["lastStatus"], "ok");
+        assert_eq!(current["anchorAt"], cron["anchorAt"]);
+        previous = Some(session);
+    }
+    let (session, pending) = runtime
+        .run_schedule(&followup_id, false, model.clone(), &workspace)
+        .unwrap();
+    assert_eq!(session, original);
+    let running = tasks()
+        .into_iter()
+        .find(|task| task["id"] == followup_id)
+        .unwrap();
+    send_id
+        .send(running["lastRunId"].as_str().unwrap().to_owned())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pending.run(notify))
+        .await
+        .unwrap();
+    let completed = wait_event(&mut events, "schedule/completed").await;
+    assert_eq!(completed["params"]["detail"], "已处理");
+    let task = tasks()
+        .into_iter()
+        .find(|task| task["id"] == followup_id)
+        .unwrap();
+    assert_eq!(task["lastStatus"], "ok");
+    assert_eq!(task["enabled"], false);
+    assert_eq!(task["stoppedReason"], "文件已处理");
+    assert_eq!(task["lastResultKey"], "processed");
+    fixture.join().unwrap();
+}

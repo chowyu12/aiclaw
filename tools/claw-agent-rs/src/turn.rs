@@ -24,6 +24,7 @@ use crate::{
     mcp::{self, Mounted, MountedTool},
     memory::{self, Scope},
     question::{Question, Questions},
+    schedule,
     session_store::{has_column, open_existing_for_write},
     skills, vision,
 };
@@ -135,6 +136,7 @@ pub struct Turn {
     audio: Vec<String>,
     references: Vec<thread::Reference>,
     user_input: bool,
+    schedules: Option<schedule::Store>,
 }
 
 pub fn admit(
@@ -152,6 +154,7 @@ pub(crate) struct Services<'a> {
     pub(crate) skills: Option<&'a skills::Store>,
     pub(crate) desktop_roles: Option<Value>,
     pub(crate) user_input: bool,
+    pub(crate) schedules: Option<&'a schedule::Store>,
 }
 
 pub(crate) fn admit_with_services(
@@ -465,7 +468,7 @@ fn prepare_turn(
         wire,
         resolved.credential,
         resolved.allow_keyless,
-        tools.definitions(user_input),
+        tool_definitions(&tools, user_input, services.schedules.is_some(), policy),
     )
     .map_err(TurnError::invalid)?;
     // Older databases contain only a checkpoint. Seed the complete transcript
@@ -532,6 +535,7 @@ fn prepare_turn(
         audio: input.audio_paths.unwrap_or_default(),
         references: input.references,
         user_input,
+        schedules: services.schedules.cloned(),
     }))
 }
 
@@ -681,6 +685,19 @@ fn history_images(images: &Value) -> Result<Vec<Image<'_>>, TurnError> {
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 pub(crate) type ActiveThread = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+fn tool_definitions(
+    tools: &Tools,
+    user_input: bool,
+    schedules: bool,
+    policy: Policy,
+) -> Vec<Value> {
+    let mut definitions = tools.definitions(user_input);
+    if schedules {
+        definitions.extend(schedule::definitions(policy != Policy::Never));
+    }
+    definitions
+}
+
 impl Turn {
     pub(crate) fn abandon(self) {
         let _ = finish(
@@ -714,6 +731,7 @@ impl Turn {
             audio: audio_tokens,
             references,
             user_input,
+            schedules,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -840,9 +858,9 @@ impl Turn {
                 .map_or_else(|| "已中断".into(), |error| format!("保存会话失败：{error}"));
             return json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":session_id,"turnId":turn_id,"error":error}});
         };
+        let has_schedules = schedules.is_some();
         let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools| {
-            let definitions = tools
-                .definitions(user_input)
+            let definitions = tool_definitions(tools, user_input, has_schedules, policy)
                 .into_iter()
                 .chain(mounted.definitions())
                 .collect::<Vec<_>>();
@@ -867,6 +885,7 @@ impl Turn {
             session_id: &session_id,
             active_thread,
             questions: user_input.then_some(questions),
+            schedules,
             approval,
             notify: notify.clone(),
         };
@@ -1024,6 +1043,23 @@ async fn run_tool(
     let mut preview = None;
     let result = if *interrupted {
         Err("已中断".into())
+    } else if matches!(
+        call.name.as_str(),
+        "schedule_create" | "schedule_delete" | "schedule_list" | "schedule_report"
+    ) {
+        match context.schedule_tool(call, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "ask_user" {
         match context.ask_user(&call.arguments, stop).await {
             Ok(text) => Ok(text),
@@ -1198,6 +1234,7 @@ struct ToolContext<'a> {
     session_id: &'a str,
     active_thread: ActiveThread,
     questions: Option<&'a Questions>,
+    schedules: Option<schedule::Store>,
     approval: Arc<TurnApproval>,
     policy: Policy,
     notify: Notify,
@@ -1210,6 +1247,112 @@ enum ToolError {
 }
 
 impl ToolContext<'_> {
+    async fn schedule_tool(
+        &self,
+        call: &ToolCall,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let store = self
+            .schedules
+            .clone()
+            .ok_or_else(|| ToolError::Failed("定时任务未启用".into()))?;
+        let name = call.name.clone();
+        let args = call.arguments.clone();
+        let session = self.session_id.to_owned();
+        let turn = self.approval.turn.clone();
+        let approval = self.approval.clone();
+        let modifies = matches!(name.as_str(), "schedule_create" | "schedule_delete");
+        let mut input = Value::Null;
+        let mut confirmed = false;
+        if modifies {
+            let args: Value = serde_json::from_str(&args)
+                .map_err(|_| ToolError::Failed("定时任务参数无效".into()))?;
+            let (title, detail) = if name == "schedule_create" {
+                input = schedule::model_input(&args, &session, self.tools.workspace_path())
+                    .map_err(ToolError::Failed)?;
+                ("新建定时任务", input.to_string())
+            } else {
+                let id = args["id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| ToolError::Failed("缺少定时任务 ID".into()))?;
+                input = json!(id);
+                ("删除定时任务", id.to_owned())
+            };
+            let policy = approval.with_policy(self.policy, |policy| policy);
+            if policy == Policy::Never {
+                return Err(ToolError::Failed("无人值守模式无法批准定时任务修改".into()));
+            }
+            confirmed = policy != Policy::Bypass;
+            if confirmed
+                && !approval
+                    .confirm_tool(title, &detail, stop, &*self.notify)
+                    .await
+                    .map_err(|()| ToolError::Canceled)?
+            {
+                return Err(ToolError::Declined);
+            }
+        }
+        let fallback = self.policy;
+        let mut job = tokio::task::spawn_blocking(move || {
+            if approval.stopped() {
+                return Err("已中断".into());
+            }
+            match name.as_str() {
+                "schedule_list" => store
+                    .list()
+                    .map(|tasks| (json!({"tasks":tasks}).to_string(), None)),
+                "schedule_report" => store
+                    .report(&session, &turn, &args)
+                    .map(|text| (text, None)),
+                _ => approval.with_policy(fallback, |policy| {
+                    if policy == Policy::Never || policy != Policy::Bypass && !confirmed {
+                        return Err("审批策略已更新，请重新发起定时任务修改".into());
+                    }
+                    if approval.stopped() {
+                        return Err("已中断".into());
+                    }
+                    let text = if name == "schedule_create" {
+                        store.save(input)?.to_string()
+                    } else {
+                        let id = input.as_str().ok_or("缺少定时任务 ID")?;
+                        if !store.delete(id)? {
+                            return Err("定时任务不存在".into());
+                        }
+                        format!("已删除定时任务 {id}")
+                    };
+                    Ok((text, store.list().ok()))
+                }),
+            }
+        });
+        // Let durable changes finish before the turn records their outcome. Read and
+        // report requests can be dropped promptly when the user interrupts the turn.
+        let result = if modifies {
+            job.await
+        } else {
+            tokio::select! {
+                biased;
+                _ = stop => { job.abort(); return Err(ToolError::Canceled); },
+                result = &mut job => result,
+            }
+        };
+        let (text, tasks) = result
+            .map_err(|_| ToolError::Failed("定时任务处理失败".into()))?
+            .map_err(|error| {
+                if self.approval.stopped() {
+                    ToolError::Canceled
+                } else {
+                    ToolError::Failed(error)
+                }
+            })?;
+        if let Some(tasks) = tasks {
+            (self.notify)(
+                json!({"jsonrpc":"2.0","method":"schedule/changed","params":{"tasks":tasks}}),
+            );
+        }
+        Ok(text)
+    }
+
     async fn ask_user(
         &self,
         arguments: &str,

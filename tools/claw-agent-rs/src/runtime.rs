@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -17,7 +17,7 @@ use crate::{
     attachments, audio, changes, mcp, memory,
     providers::RoleModel,
     question::{Answer, Questions},
-    queue, search,
+    queue, schedule, search,
     session_search::Searches,
     skills,
     turn::{self, Admission, Turn, TurnError},
@@ -37,6 +37,7 @@ pub struct Runtime {
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
     questions: Questions,
+    schedules: Option<schedule::Store>,
     user_input: Arc<AtomicBool>,
     searches: Searches,
     skills: Option<skills::Store>,
@@ -69,6 +70,7 @@ pub struct PendingTurn {
     stop: Option<oneshot::Receiver<()>>,
     runtime: Runtime,
     session_id: String,
+    schedule_run: bool,
 }
 
 pub struct Dispatch {
@@ -89,6 +91,7 @@ impl Runtime {
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
             questions: Questions::default(),
+            schedules: None,
             user_input: Arc::new(AtomicBool::new(false)),
             searches: Searches::default(),
             skills: None,
@@ -104,6 +107,92 @@ impl Runtime {
     pub fn with_user_input(self) -> Self {
         self.user_input.store(true, Ordering::Release);
         self
+    }
+
+    pub fn with_schedules(mut self, path: PathBuf) -> Self {
+        self.schedules = Some(schedule::Store::open(path));
+        self
+    }
+
+    pub fn schedules_due(&self) -> Result<(Vec<String>, bool), String> {
+        self.schedules
+            .as_ref()
+            .ok_or("定时任务未启用")?
+            .due(chrono::Utc::now())
+    }
+
+    pub fn emit_schedules(&self, notify: &(dyn Fn(Value) + Sync)) {
+        if let Some(store) = &self.schedules
+            && let Ok(tasks) = store.list()
+        {
+            notify(json!({"jsonrpc":"2.0","method":"schedule/changed","params":{"tasks":tasks}}));
+        }
+    }
+
+    pub fn run_schedule(
+        &self,
+        id: &str,
+        automatic: bool,
+        model: Value,
+        default_workspace: &Path,
+    ) -> Result<(String, PendingTurn), String> {
+        let store = self.schedules.as_ref().ok_or("定时任务未启用")?;
+        let run = store.claim(id, automatic, chrono::Utc::now())?;
+        let result: Result<(String, PendingTurn), String> = (|| {
+            let mut session = None;
+            if let Some(previous) = run.previous() {
+                let available = crate::session_store::is_active_root(&self.data_home, previous)
+                    .map_err(|_| "无法读取原会话")?;
+                if available {
+                    session = Some(previous.to_owned());
+                }
+            }
+            let session = match session {
+                Some(session) => session,
+                None if run.followup() => return Err("原会话不存在或已归档".into()),
+                None => {
+                    let workspace = if run.workspace().is_empty() {
+                        default_workspace
+                    } else {
+                        Path::new(run.workspace())
+                    };
+                    let response = self.dispatch_schedule_request("session/start", json!({
+                        "workdir":workspace, "model":model, "title":format!("⏰ {}", run.name()),
+                        "enableAppConfig":false
+                    }));
+                    let result = schedule_result(&response)?;
+                    result["sessionId"]
+                        .as_str()
+                        .ok_or("无法创建任务会话")?
+                        .to_owned()
+                }
+            };
+            store.bind(&run, &session, "")?;
+            let mut dispatch = self.dispatch_schedule_request(
+                "turn/start",
+                json!({
+                    "sessionId":session,"text":run.prompt(),"requestId":run.id,"idleOnly":true
+                }),
+            );
+            let receipt = schedule_result(&dispatch)?;
+            let turn_id = receipt["turnId"].as_str().ok_or("任务没有启动")?;
+            store.bind(&run, &session, turn_id)?;
+            let mut pending = dispatch.pending.take().ok_or("任务没有启动")?;
+            pending.schedule_run = true;
+            Ok((session, pending))
+        })();
+        if let Err(error) = &result {
+            store.fail_start(&run, error);
+        }
+        result
+    }
+
+    fn dispatch_schedule_request(&self, method: &str, params: Value) -> Dispatch {
+        self.dispatch(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+                .to_string()
+                .as_bytes(),
+        )
     }
 
     pub fn with_skills(mut self, user_home: PathBuf, app_dir: PathBuf) -> Self {
@@ -181,6 +270,7 @@ impl Runtime {
             skills: self.skills.as_ref(),
             desktop_roles: self.desktop_roles.read().unwrap().clone(),
             user_input: self.user_input.load(Ordering::Acquire),
+            schedules: self.schedules.as_ref(),
         }
     }
 
@@ -567,6 +657,27 @@ impl Runtime {
                         json!({"accepted":self.questions.respond(request, Some(response))}),
                     ));
                 }
+                "schedule/list" | "schedule/save" | "schedule/toggle" | "schedule/delete" => {
+                    let result = (|| {
+                        let store = self.schedules.as_ref().ok_or("定时任务未启用")?;
+                        match method {
+                            "schedule/list" => store.list().map(|tasks| json!(tasks)),
+                            "schedule/save" => store.save(params.clone()),
+                            "schedule/toggle" => {
+                                let task = params["id"].as_str().ok_or("缺少任务 ID")?;
+                                let enabled = params["enabled"].as_bool().ok_or("缺少启停状态")?;
+                                store.toggle(task, enabled).map(|updated| json!(updated))
+                            }
+                            _ => store
+                                .delete(params["id"].as_str().ok_or("缺少任务 ID")?)
+                                .map(|deleted| json!(deleted)),
+                        }
+                    })();
+                    return answer(match result {
+                        Ok(value) => reply(id, value),
+                        Err(error) => failure(id, -32602, &error),
+                    });
+                }
                 "changes/list" => {
                     return queue_result(
                         id,
@@ -740,6 +851,7 @@ impl Runtime {
                 stop: Some(stop),
                 runtime: self.clone(),
                 session_id,
+                schedule_run: false,
             }),
         }
     }
@@ -883,6 +995,7 @@ impl PendingTurn {
             let runtime = self.runtime.clone();
             let session = self.session_id.clone();
             let notify = notify.clone();
+            let schedule_run = std::mem::take(&mut self.schedule_run);
             let next = tokio::task::spawn_blocking(move || {
                 let _admission = runtime.admission.lock().unwrap();
                 let mut active = runtime
@@ -893,6 +1006,19 @@ impl PendingTurn {
                     .expect("finishing active turn");
                 let successful = completed["params"]["error"].is_null();
                 let interrupted = completed["params"]["error"] == "已中断";
+                if schedule_run
+                    && let Some(store) = &runtime.schedules
+                    && let Some(turn_id) = completed["params"]["turnId"].as_str()
+                {
+                    match store.complete(&session, turn_id, completed["params"]["error"].as_str()) {
+                        Ok(Some(result)) => {
+                            runtime.emit_schedules(&*notify);
+                            notify(json!({"jsonrpc":"2.0","method":"schedule/completed","params":result}));
+                        }
+                        Err(error) => eprintln!("Failed to store scheduled turn completion: {error}"),
+                        Ok(None) => {}
+                    }
+                }
                 notify(completed);
                 let had_scheduled = !active.scheduled.is_empty() || active.steering.is_some();
                 let candidate = match active.steering.take() {
@@ -933,6 +1059,11 @@ impl Drop for PendingTurn {
             // Transport disappeared between durable admission and acknowledgement.
             // Retain the user's text and expose the unfinished submission for recovery.
             let _admission = self.runtime.admission.lock().unwrap();
+            if self.schedule_run
+                && let Some(store) = &self.runtime.schedules
+            {
+                let _ = store.complete(&self.session_id, &turn.turn_id, Some("任务未启动"));
+            }
             turn.abandon();
             self.runtime.active.lock().unwrap().remove(&self.session_id);
         }
@@ -946,6 +1077,16 @@ fn answer(response: Value) -> Dispatch {
         pending: None,
         queue_changed: None,
     }
+}
+
+fn schedule_result(dispatch: &Dispatch) -> Result<&Value, String> {
+    let response = dispatch.response.as_ref().ok_or("任务未收到内核响应")?;
+    if let Some(message) = response["error"]["message"].as_str() {
+        return Err(message.into());
+    }
+    response
+        .get("result")
+        .ok_or_else(|| "任务未收到内核结果".into())
 }
 
 fn queue_result(id: &Value, result: Result<Value, TurnError>, changed: Option<&str>) -> Dispatch {

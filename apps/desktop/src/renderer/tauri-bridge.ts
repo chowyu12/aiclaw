@@ -4,10 +4,12 @@ import { DEFAULT_CONFIG, normalizeConfig } from "../main/config-defaults";
 import { fileLanguage, type TextFilePreview } from "../shared/file-preview";
 import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, QuestionAnswer, QuestionPayload, SessionGroupsView, SessionStartView } from "../shared/types";
 import type { AiclawApi } from "../preload/index.cts";
+import { describeRule, type ScheduledTaskInput, type ScheduledTaskView } from "../shared/schedule";
 import { t } from "./i18n";
 
 type Unsubscribe = () => void;
 type EventHandler = (payload: unknown) => void;
+type ScheduledTaskData = Omit<ScheduledTaskView, "describe">;
 
 const EVENTS = "aiclaw://agent-event";
 const emptyGroups: SessionGroupsView = { groups: [], assignments: {}, collapsed: {}, seenAt: {} };
@@ -41,6 +43,10 @@ function approvalView(approval: ApprovalPayload): ApprovalPayload {
   return { ...approval, title: t(approval.title) };
 }
 
+function scheduleView(task: ScheduledTaskData): ScheduledTaskView {
+  return { ...task, describe: describeRule(task.rule) };
+}
+
 // This bridge is used only by the Tauri migration build. Calls without a native
 // implementation fail locally and never acquire a generic native capability.
 function pendingNamespace(name: string, implementation: object = {}): object {
@@ -63,6 +69,7 @@ export async function installTauriBridge(): Promise<void> {
   const handlers = new Set<EventHandler>();
   const approvalHandlers = new Set<EventHandler>();
   const questionHandlers = new Set<EventHandler>();
+  const scheduleHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
     if (payload.method === "approval/request" && payload.id) {
       const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
@@ -72,6 +79,11 @@ export async function installTauriBridge(): Promise<void> {
     if (payload.method === "userInput/request" && payload.id) {
       const question: QuestionPayload = { ...(payload.params as Omit<QuestionPayload, "id">), id: payload.id };
       for (const handler of questionHandlers) handler(question);
+      return;
+    }
+    if (payload.method === "schedule/changed") {
+      const tasks = (payload.params as { tasks: ScheduledTaskData[] }).tasks.map(scheduleView);
+      for (const handler of scheduleHandlers) handler(tasks);
       return;
     }
     for (const handler of handlers) handler(payload);
@@ -228,6 +240,13 @@ export async function installTauriBridge(): Promise<void> {
       respond: async (id: string, answer: QuestionAnswer) =>
         (await rpc<{ accepted: boolean }>("question/respond", { id, answer })).accepted,
     },
+    schedules: {
+      list: async () => (await rpc<ScheduledTaskData[]>("schedule/list")).map(scheduleView),
+      save: async (task: ScheduledTaskInput) => scheduleView(await rpc<ScheduledTaskData>("schedule/save", task)),
+      remove: (id: string) => rpc<boolean>("schedule/delete", { id }),
+      toggle: (id: string, enabled: boolean) => rpc<boolean>("schedule/toggle", { id, enabled }),
+      runNow: (id: string) => invoke<string>("desktop_run_schedule", { id }),
+    },
     clipboard: {
       write: async (text: string) => { await navigator.clipboard.writeText(text); return true; },
     },
@@ -236,7 +255,11 @@ export async function installTauriBridge(): Promise<void> {
         handlers.add(handler);
         return () => handlers.delete(handler);
       },
-      computerStatus: noopSubscription, schedules: noopSubscription, openSession: noopSubscription,
+      computerStatus: noopSubscription, openSession: noopSubscription,
+      schedules: (handler: EventHandler) => {
+        scheduleHandlers.add(handler);
+        return () => scheduleHandlers.delete(handler);
+      },
       approval: (handler: EventHandler) => {
         approvalHandlers.add(handler);
         return () => approvalHandlers.delete(handler);

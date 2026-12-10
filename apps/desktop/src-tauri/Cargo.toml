@@ -12,8 +12,10 @@ aiclaw-app-server = { path = "../../../tools/claw-agent-rs" }
 serde_json = "1"
 tauri = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tempfile = "3"
+tokio = { version = "1", features = ["time"] }
 url = "2"
 
 [features]

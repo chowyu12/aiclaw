@@ -17,6 +17,7 @@ mod question;
 mod queue;
 mod reasoning;
 pub mod runtime;
+mod schedule;
 mod search;
 mod session;
 mod session_search;

@@ -134,6 +134,20 @@ pub(crate) fn active_workdir(data_home: &Path, session: &str) -> rusqlite::Resul
         .optional()
 }
 
+pub(crate) fn is_active_root(data_home: &Path, session: &str) -> rusqlite::Result<bool> {
+    let Some(connection) = open_read(data_home)? else {
+        return Ok(false);
+    };
+    let archived = if has_column(&connection, "archived_at")? {
+        " AND archived_at=0"
+    } else {
+        ""
+    };
+    connection.query_row(&format!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND COALESCE(json_extract(config,'$.parentId'),'')='' {archived})"
+    ), [session], |row| row.get(0))
+}
+
 pub(crate) fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?)",

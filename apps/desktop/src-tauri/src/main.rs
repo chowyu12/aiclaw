@@ -3,13 +3,17 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use aiclaw_app_server::runtime::Runtime;
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 
 const CONFIG_FIELDS: &[&str] = &[
     "providerId",
@@ -24,6 +28,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "profile",
     "roles",
 ];
+const AGENT_EVENT: &str = "aiclaw://agent-event";
 
 struct DesktopHost {
     runtime: Runtime,
@@ -31,6 +36,7 @@ struct DesktopHost {
     preferences: PathBuf,
     config_write: Mutex<()>,
     default_workspace: PathBuf,
+    exiting: AtomicBool,
 }
 
 #[tauri::command]
@@ -68,6 +74,10 @@ async fn desktop_rpc(
             | "approval/respond"
             | "question/pending"
             | "question/respond"
+            | "schedule/list"
+            | "schedule/save"
+            | "schedule/toggle"
+            | "schedule/delete"
             | "changes/list"
             | "changes/undo"
             | "files/browse"
@@ -407,6 +417,109 @@ fn read_object(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
     }
 }
 
+async fn run_scheduled(
+    app: tauri::AppHandle,
+    id: String,
+    automatic: bool,
+) -> Result<String, String> {
+    let native = app.clone();
+    let (runtime, result, chinese) = tauri::async_runtime::spawn_blocking(move || {
+        let host = native.state::<DesktopHost>();
+        let runtime = host.runtime.clone();
+        let mut chinese = false;
+        let result = (|| {
+            if host.exiting.load(Ordering::Acquire) {
+                return Err("应用正在退出".into());
+            }
+            let model = {
+                let _config = host.config_write.lock().map_err(|_| "无法读取应用配置")?;
+                let mut merged = read_object(&host.legacy_dir.join("config.json"))?;
+                merged.extend(read_object(&host.preferences)?);
+                chinese = merged.get("language").is_some_and(|language| language == "zh-CN");
+                json!({
+                    "providerId":merged.get("providerId").and_then(Value::as_i64).unwrap_or(0),
+                    "model":merged.get("model").and_then(Value::as_str).unwrap_or(""),
+                    "contextWindow":merged.get("contextWindow").and_then(Value::as_u64).unwrap_or(0),
+                    "reasoningEffort":merged.get("reasoningEffort").and_then(Value::as_str).unwrap_or("medium")
+                })
+            };
+            runtime.run_schedule(&id, automatic, model, &host.default_workspace)
+        })();
+        runtime.emit_schedules(&|event| {
+            let _ = native.emit_to("main", AGENT_EVENT, &event);
+        });
+        (runtime, result, chinese)
+    }).await.map_err(|_| "无法启动定时任务")?;
+    let (session, pending) = result?;
+    if app.state::<DesktopHost>().exiting.load(Ordering::Acquire) {
+        runtime.interrupt_all();
+    }
+    tauri::async_runtime::spawn(pending.run(Arc::new(move |event| {
+        if event["method"] == "schedule/completed" && event["params"]["announce"] == true {
+            show_schedule_notification(&app, &event["params"], chinese);
+        }
+        let _ = app.emit_to("main", AGENT_EVENT, &event);
+    })));
+    Ok(session)
+}
+
+fn show_schedule_notification(app: &tauri::AppHandle, result: &Value, chinese: bool) {
+    let name = result["name"].as_str().unwrap_or_default();
+    let title = match (chinese, result["ok"] == true) {
+        (true, true) => format!("定时任务「{name}」已完成"),
+        (true, false) => format!("定时任务「{name}」未完成"),
+        (false, true) => format!("Scheduled task completed: {name}"),
+        (false, false) => format!("Scheduled task failed: {name}"),
+    };
+    let detail: String = result["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .collect();
+    if let Err(error) = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(detail)
+        .show()
+    {
+        eprintln!("Failed to show scheduled task notification: {error}");
+    }
+}
+
+#[tauri::command]
+async fn desktop_run_schedule(window: WebviewWindow, id: String) -> Result<String, String> {
+    verify_window(&window)?;
+    run_scheduled(window.app_handle().clone(), id, false).await
+}
+
+async fn poll_schedules(app: tauri::AppHandle) {
+    use std::time::Duration;
+
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    while !app.state::<DesktopHost>().exiting.load(Ordering::Acquire) {
+        let runtime = app.state::<DesktopHost>().runtime.clone();
+        let native = app.clone();
+        let due = tauri::async_runtime::spawn_blocking(move || {
+            let (due, changed) = runtime.schedules_due()?;
+            if changed {
+                runtime.emit_schedules(&|event| {
+                    let _ = native.emit_to("main", AGENT_EVENT, &event);
+                });
+            }
+            Ok::<_, String>(due)
+        })
+        .await;
+        if let Ok(Ok(tasks)) = due {
+            for id in tasks {
+                let _ = run_scheduled(app.clone(), id, true).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
 fn verify_window(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
         return Err("Desktop commands are limited to the main window".into());
@@ -458,6 +571,7 @@ fn desktop_open_skills(
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let legacy_dir = app.path().config_dir()?.join("aiclaw");
@@ -471,6 +585,7 @@ fn main() {
             let app_db = app_dir.join("aiclaw.db");
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
                 .with_user_input()
+                .with_schedules(legacy_dir.join("schedules.json"))
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
@@ -500,7 +615,9 @@ fn main() {
                 preferences,
                 config_write: Mutex::new(()),
                 default_workspace,
+                exiting: AtomicBool::new(false),
             });
+            tauri::async_runtime::spawn(poll_schedules(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -513,6 +630,7 @@ fn main() {
             desktop_transcribe_voice,
             desktop_stage_audio,
             desktop_open_skills,
+            desktop_run_schedule,
             desktop_memory_import,
             desktop_save_attachment
         ])
@@ -520,7 +638,9 @@ fn main() {
         .expect("failed to start AIClaw desktop host")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
-                app.state::<DesktopHost>().runtime.interrupt_all();
+                let host = app.state::<DesktopHost>();
+                host.exiting.store(true, Ordering::Release);
+                host.runtime.interrupt_all();
             }
         });
 }

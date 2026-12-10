@@ -230,6 +230,13 @@ impl Tools {
             .ok_or_else(|| "此会话没有可用的工作区".into())
     }
 
+    pub(crate) fn workspace_path(&self) -> &str {
+        self.workspace
+            .as_ref()
+            .and_then(|workspace| workspace.root.to_str())
+            .unwrap_or("")
+    }
+
     pub(crate) fn execute(&self, call: &ToolCall) -> Result<String, String> {
         let value: Value =
             serde_json::from_str(&call.arguments).map_err(|_| "工具参数应为 JSON 对象")?;
