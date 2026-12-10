@@ -8,6 +8,7 @@ use std::{
 use aiclaw_app_server::runtime::Runtime;
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 const CONFIG_FIELDS: &[&str] = &[
     "providerId",
@@ -45,6 +46,7 @@ async fn desktop_rpc(
             | "session/list"
             | "session/listArchived"
             | "session/history"
+            | "session/configure"
             | "session/rename"
             | "session/archive"
             | "turn/start"
@@ -124,6 +126,25 @@ fn desktop_groups(window: WebviewWindow, host: State<'_, DesktopHost>) -> Result
     )?))
 }
 
+#[tauri::command]
+async fn desktop_pick_directory(window: WebviewWindow) -> Result<Option<String>, String> {
+    verify_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        window
+            .dialog()
+            .file()
+            .blocking_pick_folder()
+            .map(|path| {
+                path.into_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn read_object(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
     match std::fs::read(path) {
         Ok(contents) => {
@@ -150,6 +171,7 @@ fn verify_window(window: &WebviewWindow) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let legacy_dir = app.path().config_dir()?.join("aiclaw");
             let preferences = app
@@ -168,7 +190,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
             desktop_preferences,
-            desktop_groups
+            desktop_groups,
+            desktop_pick_directory
         ])
         .build(tauri::generate_context!())
         .expect("failed to start AIClaw desktop host")

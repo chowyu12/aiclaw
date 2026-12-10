@@ -22,6 +22,7 @@ CREATE INDEX IF NOT EXISTS sessions_updated_at ON sessions (updated_at DESC);
 #[derive(Debug)]
 pub(crate) enum SessionError {
     Invalid(&'static str),
+    InvalidDetail(String),
     Internal(String),
 }
 
@@ -102,20 +103,7 @@ pub(crate) fn resume(data_home: &Path, input: Value) -> SessionResult<Value> {
         return Err(unavailable);
     };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let query = if has_column(&transaction, "archived_at")? {
-        "SELECT config, workdir FROM sessions WHERE id = ? AND archived_at = 0"
-    } else {
-        "SELECT config, workdir FROM sessions WHERE id = ?"
-    };
-    let Some((config, workdir)) = transaction
-        .query_row(query, [session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .optional()?
-    else {
-        return Err(unavailable);
-    };
-    let mut config: Map<String, Value> = serde_json::from_str(&config)?;
+    let (mut config, workdir) = read_active_config(&transaction, session_id)?;
     if let Some(refresh) = refresh {
         apply_refresh(&mut config, refresh)?;
     }
@@ -137,6 +125,154 @@ pub(crate) fn resume(data_home: &Path, input: Value) -> SessionResult<Value> {
     }
     transaction.commit()?;
     Ok(session_result(session_id, &config))
+}
+
+pub(crate) fn configure(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    input: Value,
+) -> SessionResult<Value> {
+    let params = input
+        .as_object()
+        .ok_or(SessionError::Invalid("invalid params"))?;
+    for field in [
+        "sessionId",
+        "workspace",
+        "reasoningEffort",
+        "approvalPolicy",
+    ] {
+        validate_optional_string(params, field)?;
+    }
+    let session_id = string(params, "sessionId");
+    if session_id.is_empty() {
+        return Err(SessionError::Invalid("invalid params"));
+    }
+    let workspace = params.get("workspace").and_then(Value::as_str);
+    let effort = params.get("reasoningEffort").and_then(Value::as_str);
+    let approval_policy = string(params, "approvalPolicy");
+    let model_input = match params.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(model)) if string(model, "model").trim().is_empty() => {
+            validate_optional_string(model, "model")?;
+            None
+        }
+        Some(model) => Some(parse_model(model.clone(), true)?),
+    };
+    let exclusive = effort.is_some() || !approval_policy.is_empty();
+    if exclusive
+        && (session_id.starts_with("c_")
+            || workspace.is_some()
+            || model_input.is_some()
+            || effort.is_some() && !approval_policy.is_empty())
+    {
+        return Err(SessionError::Invalid(
+            "推理强度和审批策略需要单独更新桌面会话",
+        ));
+    }
+    if let Some(workspace) = workspace.map(str::trim).filter(|value| !value.is_empty()) {
+        let directory = std::fs::metadata(workspace).is_ok_and(|value| value.is_dir());
+        if !directory {
+            return Err(SessionError::Invalid("工作区不可用，或不是目录"));
+        }
+    }
+
+    let Some(mut connection) = open_existing_for_write(data_home)? else {
+        return Err(SessionError::Invalid(
+            "session is archived, missing or closing",
+        ));
+    };
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (mut config, saved_workdir) = read_active_config(&tx, session_id)?;
+    let old_model = config.get("model").cloned().unwrap_or(Value::Null);
+    let mut next_model = model_input.clone().unwrap_or_else(|| old_model.clone());
+    if model_input.is_some() {
+        if next_model["providerId"].as_i64().unwrap_or_default() == 0
+            && next_model["baseUrl"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            for field in ["providerId", "baseUrl", "apiProtocol"] {
+                if next_model[field].is_null() || next_model[field] == "" || next_model[field] == 0
+                {
+                    next_model[field] = old_model[field].clone();
+                }
+            }
+        }
+        if next_model["reasoningEffort"] == old_model["reasoningEffort"]
+            && old_model["reasoningExplicit"] == true
+        {
+            next_model["reasoningExplicit"] = json!(true);
+        }
+    }
+    if model_input.is_some() || effort.is_some() {
+        let mut resolved =
+            crate::providers::resolve(app_db, &next_model).map_err(SessionError::InvalidDetail)?;
+        if let Some(effort) = effort {
+            next_model["reasoningEffort"] = json!(effort);
+            next_model["reasoningExplicit"] = json!(true);
+            resolved.config["reasoningEffort"] = json!(effort);
+            resolved.config["reasoningExplicit"] = json!(true);
+        }
+        crate::chat_model::ChatModel::prepare(
+            &resolved.config,
+            Vec::new(),
+            resolved.credential,
+            resolved.allow_keyless,
+        )
+        .map_err(SessionError::InvalidDetail)?;
+    }
+    if !approval_policy.is_empty() {
+        if !matches!(approval_policy, "auto" | "always" | "bypass") {
+            return Err(SessionError::Invalid("invalid desktop approval policy"));
+        }
+        config.insert("approvalPolicy".into(), json!(approval_policy));
+    }
+    let next_workdir = workspace.map(str::trim).unwrap_or(&saved_workdir);
+    let public_model = parse_model(next_model.clone(), true)?;
+    config.insert("workdir".into(), json!(next_workdir));
+    config.insert("model".into(), next_model.clone());
+    if model_input.is_some() {
+        // Context accounting belongs to the model that produced it.
+        config.remove("contextUsage");
+    }
+    tx.execute(
+        "UPDATE sessions SET config=?1, model=?2, workdir=?3,
+         updated_at=CASE WHEN ?4 THEN ?5 ELSE updated_at END WHERE id=?6",
+        params![
+            Value::Object(config).to_string(),
+            next_model["model"].as_str().unwrap_or(""),
+            next_workdir,
+            workspace.is_some() || model_input.is_some(),
+            Utc::now().timestamp_millis(),
+            session_id
+        ],
+    )?;
+    tx.commit()?;
+    Ok(json!({"model":public_model}))
+}
+
+fn read_active_config(
+    connection: &Connection,
+    session_id: &str,
+) -> SessionResult<(Map<String, Value>, String)> {
+    let query = if has_column(connection, "archived_at")? {
+        "SELECT config, workdir FROM sessions WHERE id = ? AND archived_at = 0"
+    } else {
+        "SELECT config, workdir FROM sessions WHERE id = ?"
+    };
+    let Some((config, workdir)) = connection
+        .query_row(query, [session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()?
+    else {
+        return Err(SessionError::Invalid(
+            "session is archived, missing or closing",
+        ));
+    };
+    Ok((serde_json::from_str(&config)?, workdir))
 }
 
 fn apply_refresh(

@@ -61,16 +61,19 @@ fn dispatch(
             Ok(providers) => json!({"providers":providers}),
             Err(message) => return (error(id, -32603, &message), false),
         },
-        "session/start" | "session/resume" => {
-            let outcome = if method == "session/start" {
-                session::start(data_home, params)
-            } else {
-                session::resume(data_home, params)
+        "session/start" | "session/resume" | "session/configure" => {
+            let outcome = match method {
+                "session/start" => session::start(data_home, params),
+                "session/configure" => session::configure(data_home, app_db, params),
+                _ => session::resume(data_home, params),
             };
             match outcome {
                 Ok(result) => result,
                 Err(session::SessionError::Invalid(message)) => {
                     return (error(id, -32602, message), false);
+                }
+                Err(session::SessionError::InvalidDetail(message)) => {
+                    return (error(id, -32602, &message), false);
                 }
                 Err(session::SessionError::Internal(message)) => {
                     return (error(id, -32603, &message), false);

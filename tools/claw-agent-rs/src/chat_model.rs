@@ -89,10 +89,9 @@ impl ChatModel {
             };
             body[key] = json!(max);
         }
-        if let Some(effort) = model["reasoningEffort"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-        {
+        let effort = model["reasoningEffort"].as_str().unwrap_or("");
+        let explicit = model["reasoningExplicit"].as_bool().unwrap_or(false);
+        if let Some(effort) = crate::reasoning::wire_effort(model, effort, explicit)? {
             match protocol {
                 Protocol::Responses => body["reasoning"] = json!({"effort":effort}),
                 Protocol::ChatCompletions => body["reasoning_effort"] = json!(effort),

@@ -415,3 +415,80 @@ fn session_start_and_resume_preserve_workspace_and_persist_refresh() {
         "old message"
     );
 }
+
+#[test]
+fn session_configure_is_atomic_and_preserves_saved_history() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("new-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let run = |method, params| {
+        let request = json!({"id":1,"method":method,"params":params});
+        exchange(home.path(), &format!("{request}\n")).remove(0)
+    };
+    let started = run(
+        "session/start",
+        json!({"model":{
+            "model":"first", "baseUrl":"http://127.0.0.1:1/v1", "apiProtocol":"responses",
+            "capabilities":{"reasoning":"supported","reasoningEfforts":"low,high"}
+        }}),
+    );
+    let id = started["result"]["sessionId"].as_str().unwrap();
+    let db = Connection::open(home.path().join("sessions.db")).unwrap();
+    db.execute("UPDATE sessions SET messages=?1,config=json_set(config,'$.contextUsage',json('{}')) WHERE id=?2",
+        [r#"[{"Role":"user","Content":"persisted"}]"#, id]).unwrap();
+    let read = || -> Value {
+        let config: String = db
+            .query_row("SELECT config FROM sessions WHERE id=?", [id], |r| r.get(0))
+            .unwrap();
+        serde_json::from_str(&config).unwrap()
+    };
+    let old = read();
+    let bad = run(
+        "session/configure",
+        json!({"sessionId":id,"model":{
+        "model":"bad","baseUrl":"file:///tmp"
+    },"workspace":workspace}),
+    );
+    assert_eq!(bad["error"]["code"], -32602);
+    assert_eq!(read(), old);
+
+    let tuned = run(
+        "session/configure",
+        json!({"sessionId":id,"reasoningEffort":"high"}),
+    );
+    assert_eq!(tuned["result"]["model"]["reasoningExplicit"], true);
+    assert_eq!(read()["contextUsage"], json!({}));
+    let rejected = run(
+        "session/configure",
+        json!({"sessionId":id,"reasoningEffort":"ultra"}),
+    );
+    assert_eq!(rejected["error"]["code"], -32602);
+    assert_eq!(read()["model"]["reasoningEffort"], "high");
+
+    let selected = run(
+        "session/configure",
+        json!({"sessionId":id,"workspace":workspace,"model":{
+            "model":"second","contextWindow":100000
+        }}),
+    );
+    assert_eq!(selected["result"]["model"]["model"], "second");
+    assert_eq!(
+        selected["result"]["model"]["baseUrl"],
+        "http://127.0.0.1:1/v1"
+    );
+    assert_eq!(selected["result"]["model"]["apiProtocol"], "responses");
+    assert!(read().get("contextUsage").is_none());
+    let resumed = run("session/resume", json!({"sessionId":id}));
+    assert_eq!(resumed["result"]["workspace"], json!(workspace));
+    assert_eq!(resumed["result"]["model"], "second");
+    assert_eq!(
+        run("session/history", json!({"sessionId":id}))["result"]["items"][0]["text"],
+        "persisted"
+    );
+    run("session/configure", json!({"sessionId":id,"workspace":""}));
+    assert!(
+        run("session/resume", json!({"sessionId":id}))["result"]
+            .get("workspace")
+            .is_none()
+    );
+}

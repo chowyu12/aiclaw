@@ -255,6 +255,22 @@ fn run_turns(saved_provider: bool, responses: bool) {
         )
         .unwrap();
     }
+    if !saved_provider {
+        rpc(
+            &mut input,
+            13,
+            "session/configure",
+            json!({"sessionId":session,"model":{"model":"replacement"}}),
+        );
+        assert_eq!(next()["result"]["model"]["model"], "replacement");
+        rpc(
+            &mut input,
+            14,
+            "session/configure",
+            json!({"sessionId":session,"reasoningEffort":"low"}),
+        );
+        assert_eq!(next()["result"]["model"]["reasoningEffort"], "low");
+    }
     rpc(
         &mut input,
         5,
@@ -264,6 +280,14 @@ fn run_turns(saved_provider: bool, responses: bool) {
     let ack = next();
     let turn = ack["result"]["turnId"].as_str().unwrap();
     let body = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    if !saved_provider {
+        assert_eq!(body["model"], "replacement");
+        if responses {
+            assert_eq!(body["reasoning"]["effort"], "low");
+        } else {
+            assert_eq!(body["reasoning_effort"], "low");
+        }
+    }
     assert_eq!(
         body[messages][2],
         json!({"role":"assistant","content":"你好"})

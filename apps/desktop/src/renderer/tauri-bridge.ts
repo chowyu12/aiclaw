@@ -26,6 +26,11 @@ async function history(sessionId: string): Promise<HistoryItemView[]> {
   return (await rpc<{ items: HistoryItemView[] | null }>("session/history", { sessionId })).items ?? [];
 }
 
+const readGroups = async (): Promise<SessionGroupsView> => ({
+  ...emptyGroups,
+  ...await invoke<Partial<SessionGroupsView>>("desktop_groups"),
+});
+
 function noopSubscription(): Unsubscribe {
   return () => undefined;
 }
@@ -58,8 +63,9 @@ export async function installTauriBridge(): Promise<void> {
     },
     providers: { list: async () => (await rpc<{ providers: unknown[] }>("provider/list")).providers },
     groups: {
-      read: async () => ({ ...emptyGroups, ...await invoke<Partial<SessionGroupsView>>("desktop_groups") }),
+      read: readGroups,
     },
+    dialog: { pickDirectory: () => invoke<string | null>("desktop_pick_directory") },
     session: {
       start: async (input?: { workspace?: string }) => {
         const config = await readConfig();
@@ -79,6 +85,19 @@ export async function installTauriBridge(): Promise<void> {
       archive: async (sessionId: string, archived: boolean) => (
         await rpc<{ sessions: string[] }>("session/archive", { sessionId, archived })
       ).sessions,
+      configure: ({ sessionId, ...model }: { sessionId: string; providerId: number; model: string; contextWindow: number; reasoningEffort?: string }) =>
+        rpc("session/configure", { sessionId, model }),
+      reasoning: async (sessionId: string, reasoningEffort: string) =>
+        (await rpc<{ model: { reasoningEffort: string } }>("session/configure", { sessionId, reasoningEffort })).model.reasoningEffort,
+      setWorkspace: async ({ sessionId, workspace }: { sessionId: string; workspace: string }) => {
+        let selected = workspace.trim();
+        if (!selected) {
+          const groups = await readGroups();
+          selected = groups.groups.find(group => group.id === groups.assignments[sessionId])?.directories?.[0] ?? "";
+        }
+        await rpc("session/configure", { sessionId, workspace: selected });
+        return selected;
+      },
       send: async (input: Record<string, unknown>) => {
         const timeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
         const utcOffsetMinutes = -new Date().getTimezoneOffset();
