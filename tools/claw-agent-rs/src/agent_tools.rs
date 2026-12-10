@@ -171,6 +171,8 @@ impl Tools {
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
             tools.push(definition("write_xlsx", "Create or update an Excel workbook in the selected workspace. Unlisted sheets are preserved. Replace clears the named sheet; update writes only the provided cells. A string starting with = is a formula. Prefix a literal = with a single quote. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"sheets":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string"},"rows":{"type":"array","items":{"type":"array","items":{"type":["string","number","boolean","null"]}}},"start":{"type":"string"},"mode":{"type":"string","enum":["update","replace"]}},"required":["name","rows"],"additionalProperties":false}},"header_bold":{"type":"boolean"},"auto_width":{"type":"boolean"}}), &["path", "sheets"]));
+            tools.push(definition("write_pptx", "Create or replace a 16:9 PowerPoint presentation in the selected workspace. Each slide may contain a title, bullets and speaker notes. Use layout=title for a cover slide and indent bullets by two spaces per level. Approval follows the session policy.",
+                json!({"path":{"type":"string"},"title":{"type":"string"},"slides":{"type":"array","minItems":1,"items":{"type":"object","properties":{"title":{"type":"string"},"bullets":{"type":"array","items":{"type":"string"}},"notes":{"type":"string"},"layout":{"type":"string","enum":["content","title"]}},"additionalProperties":false}}}), &["path", "slides"]));
             tools.push(definition("edit_file", "Replace one exact occurrence of old_text in a UTF-8 workspace file. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
             if self.stt.is_some() {
@@ -275,7 +277,9 @@ impl Tools {
         match name {
             "edit_file" => workspace.prepare_edit(args),
             "write_file" => workspace.prepare_write(args),
-            "write_docx" | "edit_docx" | "write_xlsx" => workspace.prepare_office_write(name, args),
+            "write_docx" | "edit_docx" | "write_xlsx" | "write_pptx" => {
+                workspace.prepare_office_write(name, args)
+            }
             _ => Err("未知的文件写入工具".into()),
         }
     }

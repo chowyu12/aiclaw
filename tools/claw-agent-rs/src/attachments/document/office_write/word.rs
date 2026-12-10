@@ -1,13 +1,13 @@
 use std::{fmt::Write, io::Cursor, sync::LazyLock};
 
-use quick_xml::escape::escape;
 use regex::Regex;
 
-use super::{MAIN, REL, WORD, XML, ZipWriter, display, run_content, write_part};
+use super::{
+    CONTENT_TYPES, MAIN, PKG_REL, REL, WORD, XML, ZipWriter, core_properties, display, run_content,
+    write_part,
+};
 
 const DOCUMENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
-const PKG_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const CORE: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
 
 pub(super) fn package(content: &str, title: &str) -> Result<Vec<u8>, String> {
     let mut body = Body::default();
@@ -19,7 +19,7 @@ pub(super) fn package(content: &str, title: &str) -> Result<Vec<u8>, String> {
         body.xml
     );
     let types = format!(
-        r#"{XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+        r#"{XML}<Types xmlns="{CONTENT_TYPES}">
     <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
     <Default Extension="xml" ContentType="application/xml"/>
     <Override PartName="/{MAIN}" ContentType="{DOCUMENT_TYPE}.document.main+xml"/>
@@ -40,10 +40,6 @@ pub(super) fn package(content: &str, title: &str) -> Result<Vec<u8>, String> {
     <Relationship Id="rId2" Type="{REL}/numbering" Target="numbering.xml"/>
     </Relationships>"#
     );
-    let core = format!(
-        r#"{XML}<cp:coreProperties xmlns:cp="{CORE}" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{}</dc:title><dc:creator>AIClaw</dc:creator></cp:coreProperties>"#,
-        escape(title)
-    );
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, value) in [
         ("[Content_Types].xml", types),
@@ -52,7 +48,7 @@ pub(super) fn package(content: &str, title: &str) -> Result<Vec<u8>, String> {
         ("word/_rels/document.xml.rels", document_relationships),
         ("word/styles.xml", styles()),
         ("word/numbering.xml", numbering(body.ordered)),
-        ("docProps/core.xml", core),
+        ("docProps/core.xml", core_properties(title)),
     ] {
         write_part(&mut zip, name, &value)?;
     }

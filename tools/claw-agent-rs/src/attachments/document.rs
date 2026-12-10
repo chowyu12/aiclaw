@@ -475,7 +475,9 @@ fn extract_xml(bytes: &[u8], kind: OfficeContent) -> Result<String, String> {
             {
                 output.push('\t')
             }
-            Event::Empty(tag) if tag.local_name().as_ref() == "br" => output.push('\n'),
+            Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == "br" => {
+                output.push('\n')
+            }
             Event::DocType(_) => return Err("文档包含不支持的 XML 文档类型声明".into()),
             Event::Eof => return Ok(output),
             _ => {}

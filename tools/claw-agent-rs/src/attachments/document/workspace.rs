@@ -8,6 +8,8 @@ use super::{
 use serde::Deserialize;
 use serde_json::Value;
 
+mod presentation_markup;
+
 const PAGE_BYTES: usize = 60 * 1024;
 const SHEET_ROWS: u32 = 200;
 const SHEET_COLUMNS: u32 = 32;
@@ -76,9 +78,9 @@ fn presentation(bytes: &[u8], args: &OfficeRead) -> Result<Value, String> {
     for number in start..=end {
         let part = &parts[number - 1];
         let item = archive.by_name(part).map_err(display)?;
-        let body = extract_xml(&read_expanded(item)?, OfficeContent::Slide)?;
+        let data = read_expanded(item)?;
+        let mut slide = presentation_markup::slide(&data, number)?;
         let notes = speaker_notes(&mut archive, part)?;
-        let mut slide = format!("## Slide {number}\n\n{}", body.trim());
         if !notes.trim().is_empty() {
             let _ = write!(slide, "\n\n### Speaker notes\n\n{}", notes.trim());
         }

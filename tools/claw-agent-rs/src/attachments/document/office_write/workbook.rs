@@ -11,7 +11,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{REL, XML, ZipWriter, display, validate_xml_text, write_part};
+use super::{CONTENT_TYPES, PKG_REL, REL, XML, ZipWriter, display, validate_xml_text, write_part};
 use crate::attachments::document::{Zip, checked_zip, read_expanded, resolve_office_target};
 
 mod sheet;
@@ -19,8 +19,6 @@ mod sheet;
 const SHEET_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const STRICT_SHEET_NS: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
 const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
-const PKG_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const XLSX_PART: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
 const MACRO_PART: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
 const MAX_ROW: u32 = 1_048_576;

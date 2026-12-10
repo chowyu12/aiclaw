@@ -9,12 +9,15 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::display;
 
+mod presentation;
 mod word;
 mod word_edit;
 mod workbook;
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PKG_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const MAIN: &str = "word/document.xml";
 
@@ -22,6 +25,7 @@ pub(crate) enum OfficeWrite {
     Word(Word),
     EditWord(EditWord),
     Workbook(workbook::Workbook),
+    Presentation(presentation::Presentation),
 }
 
 #[derive(Deserialize)]
@@ -61,6 +65,7 @@ impl OfficeWrite {
                 Self::EditWord(args)
             }
             "write_xlsx" => return workbook::Workbook::parse(args).map(Self::Workbook),
+            "write_pptx" => return presentation::Presentation::parse(args).map(Self::Presentation),
             _ => return Err("未知的 Office 写入工具".into()),
         };
         let extension = Path::new(input.path())
@@ -80,6 +85,7 @@ impl OfficeWrite {
             Self::Word(args) => &args.path,
             Self::EditWord(args) => &args.path,
             Self::Workbook(args) => &args.path,
+            Self::Presentation(args) => &args.path,
         }
     }
 
@@ -92,6 +98,7 @@ impl OfficeWrite {
                 &args.new_text,
             ),
             Self::Workbook(args) => args.render(before),
+            Self::Presentation(args) => args.render(),
         }
     }
 }
@@ -110,6 +117,13 @@ fn write_part(zip: &mut ZipWriter<Cursor<Vec<u8>>>, name: &str, xml: &str) -> Re
     )
     .map_err(display)?;
     zip.write_all(xml.as_bytes()).map_err(display)
+}
+
+fn core_properties(title: &str) -> String {
+    format!(
+        r#"{XML}<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{}</dc:title><dc:creator>AIClaw</dc:creator></cp:coreProperties>"#,
+        escape(title)
+    )
 }
 
 fn run_content(output: &mut String, prefix: &str, namespace: &str, text: &str) {
