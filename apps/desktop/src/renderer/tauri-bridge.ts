@@ -61,7 +61,12 @@ export async function installTauriBridge(): Promise<void> {
       start: () => rpc("initialize", { clientName: "aiclaw-tauri" }),
       status: async () => ({ state: "ready" }),
     },
-    providers: { list: async () => (await rpc<{ providers: unknown[] }>("provider/list")).providers },
+    providers: {
+      list: async () => (await rpc<{ providers: unknown[] }>("provider/list")).providers,
+      create: (params: unknown) => rpc("provider/create", params),
+      update: (params: unknown) => rpc("provider/update", params),
+      remove: (id: number) => rpc("provider/delete", { id }),
+    },
     groups: {
       read: readGroups,
     },

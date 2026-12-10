@@ -1,11 +1,14 @@
 use std::{path::Path, time::Duration};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, types::ValueRef};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
+
+mod mutations;
+pub(crate) use mutations::{create, delete, update};
+
+use crate::credentials::open_credential;
 
 struct Provider {
     id: i64,
@@ -136,6 +139,13 @@ fn field(row: &Row<'_>, name: &str) -> rusqlite::Result<String> {
 
 fn read_provider(row: &Row<'_>) -> rusqlite::Result<Provider> {
     let api = field(row, "api_protocol")?;
+    let kind: String = row.get("type")?;
+    let manual = if row.as_ref().column_index("routing_mode").is_ok() {
+        field(row, "routing_mode")? == "manual"
+    } else {
+        (!api.is_empty() && api != "chat-completions")
+            || matches!(kind.as_str(), "claude" | "gemini")
+    };
     let read_json = |key| {
         field(row, key)
             .map(|body| serde_json::from_str::<Value>(&body).unwrap_or_else(|_| json!({})))
@@ -143,7 +153,7 @@ fn read_provider(row: &Row<'_>) -> rusqlite::Result<Provider> {
     Ok(Provider {
         id: row.get("id")?,
         name: row.get("name")?,
-        kind: row.get("type")?,
+        kind,
         base_url: field(row, "base_url")?,
         api_protocol: if api.is_empty() {
             "chat-completions".into()
@@ -152,51 +162,12 @@ fn read_provider(row: &Row<'_>) -> rusqlite::Result<Provider> {
         },
         enabled: row.get("enabled")?,
         stored_key: field(row, "api_key")?,
-        manual: field(row, "routing_mode")? == "manual",
+        manual,
         metadata: read_json("model_metadata")?,
         overrides: read_json("model_overrides")?,
         capabilities: read_json("capability_overrides")?,
         models: serde_json::from_str(&field(row, "models")?).unwrap_or_default(),
     })
-}
-
-fn open_credential(db_path: &Path, stored: &str) -> Result<String, String> {
-    let Some(encoded) = stored.strip_prefix("enc:v1:") else {
-        if stored.starts_with("enc:") {
-            return Err("模型凭据版本不受支持".into());
-        }
-        return Ok(stored.to_owned());
-    };
-    let unreadable = || "模型凭据解不开：请检查主密钥或保存新的凭据".to_owned();
-    let env_key = std::env::var("AICLAW_MASTER_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty());
-    let key_storage = match env_key {
-        Some(value) => value,
-        None => std::fs::read_to_string(db_path.with_file_name("secret.key"))
-            .map_err(|_| unreadable())?,
-    };
-    let key_storage = key_storage.trim().as_bytes();
-    if key_storage.len() != 64 || !key_storage.iter().all(u8::is_ascii_hexdigit) {
-        return Err(unreadable());
-    }
-    let mut key = [0u8; 32];
-    for (byte, pair) in key.iter_mut().zip(key_storage.chunks_exact(2)) {
-        *byte = std::str::from_utf8(pair)
-            .ok()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            .ok_or_else(unreadable)?;
-    }
-    let mut ciphertext = STANDARD.decode(encoded).map_err(|_| unreadable())?;
-    if ciphertext.len() < 12 + 16 {
-        return Err(unreadable());
-    }
-    let nonce = Nonce::try_assume_unique_for_key(&ciphertext[..12]).map_err(|_| unreadable())?;
-    let cipher = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).map_err(|_| unreadable())?);
-    let plain = cipher
-        .open_in_place(nonce, Aad::empty(), &mut ciphertext[12..])
-        .map_err(|_| unreadable())?;
-    String::from_utf8(plain.to_vec()).map_err(|_| unreadable())
 }
 
 impl Provider {
@@ -326,9 +297,8 @@ impl Provider {
         }
         if !capabilities.contains_key("vision")
             && self.models.iter().any(|entry| {
-                entry.split_once('#').is_some_and(|(name, marks)| {
-                    name == model && marks.split(',').any(|mark| mark == "vision")
-                })
+                let (name, _, roles) = mutations::split_model(entry);
+                name == model && roles[0]
             })
         {
             merge_capabilities(
@@ -381,7 +351,7 @@ impl Provider {
         let credential = open_credential(path, &self.stored_key).ok();
         let mut routes = Map::new();
         for entry in &self.models {
-            let model = entry.split('#').next().unwrap_or(entry);
+            let (model, _, _) = mutations::split_model(entry);
             routes.insert(model.into(), self.route(model, credential.as_deref()));
         }
         let default = self.route("", credential.as_deref());

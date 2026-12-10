@@ -61,6 +61,17 @@ fn dispatch(
             Ok(providers) => json!({"providers":providers}),
             Err(message) => return (error(id, -32603, &message), false),
         },
+        "provider/create" | "provider/update" | "provider/delete" => {
+            let outcome = match method {
+                "provider/create" => crate::providers::create(app_db, params),
+                "provider/update" => crate::providers::update(app_db, params),
+                _ => crate::providers::delete(app_db, &params).map(|()| json!({})),
+            };
+            match outcome {
+                Ok(result) => result,
+                Err(message) => return (error(id, -32602, &message), false),
+            }
+        }
         "session/start" | "session/resume" | "session/configure" => {
             let outcome = match method {
                 "session/start" => session::start(data_home, params),

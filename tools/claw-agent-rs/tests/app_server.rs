@@ -12,6 +12,11 @@ fn exchange(data_home: &Path, input: &str) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_aiclaw-app-server"))
         .arg("serve")
         .arg(format!("--data-home={}", data_home.display()))
+        .arg(format!(
+            "--app-db={}",
+            data_home.join("aiclaw.db").display()
+        ))
+        .env_remove("AICLAW_MASTER_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -491,4 +496,153 @@ fn session_configure_is_atomic_and_preserves_saved_history() {
             .get("workspace")
             .is_none()
     );
+}
+
+#[test]
+fn provider_mutations_encrypt_credentials_and_keep_existing_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |method, params| {
+        let request = json!({"id":1,"method":method,"params":params});
+        let response = exchange(home.path(), &format!("{request}\n")).remove(0);
+        let wire = response.to_string();
+        assert!(!wire.contains("sensitive-fixture-key"));
+        assert!(!wire.contains("enc:v1:"));
+        response
+    };
+    let listed = run("provider/list", json!({}));
+    assert_eq!(listed["result"]["providers"], json!([]));
+    assert!(!home.path().join("aiclaw.db").exists());
+    let created = run(
+        "provider/create",
+        json!({
+            "name":" Channel ", "type":"ollama","baseUrl":"http://localhost:11434/v1/",
+            "apiKey":" sensitive-fixture-key ","apiProtocol":"chat-completions",
+            "models":["qwen#vision@64"," QWEN#stt@128 ", "other"],
+        }),
+    );
+    let provider = &created["result"];
+    let id = provider["id"].as_i64().unwrap();
+    assert_eq!(provider["name"], "Channel");
+    assert_eq!(provider["models"], json!(["qwen#vision,stt@128", "other"]));
+    assert_eq!(
+        provider["modelRoutes"]["qwen"]["capabilities"]["vision"],
+        "supported"
+    );
+    assert_eq!(provider["routingMode"], "manual");
+    assert_eq!(provider["apiKeySet"], true);
+    let db = Connection::open(home.path().join("aiclaw.db")).unwrap();
+    let stored = || -> String {
+        db.query_row("SELECT api_key FROM providers WHERE id=?", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    let ciphertext = stored();
+    assert!(ciphertext.starts_with("enc:v1:"));
+    assert!(!ciphertext.contains("sensitive-fixture-key"));
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("secret.key"))
+            .unwrap()
+            .trim()
+            .len(),
+        64
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(home.path().join("secret.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let invalid = run(
+        "provider/update",
+        json!({"id":id,"baseUrl":"http://localhost:1234/v1"}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+    assert_eq!(stored(), ciphertext);
+    let disabled = run(
+        "provider/update",
+        json!({"id":id,"enabled":false,"name":"Renamed"}),
+    );
+    assert_eq!(disabled["result"]["name"], "Renamed");
+    assert_eq!(disabled["result"]["enabled"], false);
+    assert_eq!(stored(), ciphertext);
+
+    let key_file = home.path().join("secret.key");
+    let backup = std::fs::read(&key_file).unwrap();
+    std::fs::remove_file(&key_file).unwrap();
+    let no_key = run(
+        "provider/create",
+        json!({"name":"other","apiKey":"sensitive-fixture-key"}),
+    );
+    assert_eq!(no_key["error"]["code"], -32602);
+    assert!(!key_file.exists());
+    std::fs::write(key_file, backup).unwrap();
+
+    let session = run(
+        "session/start",
+        json!({"model":{"providerId":id,"model":"qwen"}}),
+    );
+    let session_id = session["result"]["sessionId"].as_str().unwrap();
+    let cleared = run(
+        "provider/update",
+        json!({"id":id,"apiKey":"","baseUrl":"http://localhost:1234/v1"}),
+    );
+    assert_eq!(cleared["result"]["apiKeySet"], false);
+    assert!(stored().is_empty());
+    assert_eq!(
+        run("provider/delete", json!({"id":id}))["result"],
+        json!({})
+    );
+    assert_eq!(
+        run("provider/list", json!({}))["result"]["providers"],
+        json!([])
+    );
+    assert_eq!(
+        run("session/list", json!({}))["result"]["sessions"][0]["id"],
+        session_id
+    );
+    assert_eq!(
+        run(
+            "turn/start",
+            json!({"sessionId":session_id,"text":"new input"})
+        )["error"]["code"],
+        -32602
+    );
+}
+
+#[test]
+fn legacy_provider_route_survives_first_rust_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Connection::open(home.path().join("aiclaw.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE providers (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,type TEXT,base_url TEXT,
+          api_key TEXT,models TEXT,enabled INTEGER,api_protocol TEXT);
+         INSERT INTO providers VALUES
+           (7,'compat','claude','https://example.invalid/v1','legacy','[\"claude\"]',1,'chat-completions'),
+           (8,'native','openai','https://example.invalid/v1','','[\"gpt\"]',1,'responses'),
+           (9,'default','openai','https://example.invalid/v1','','[\"gpt\"]',1,'chat-completions');",
+    ).unwrap();
+    let run = |method, params| {
+        let request = json!({"id":1,"method":method,"params":params});
+        exchange(home.path(), &format!("{request}\n")).remove(0)["result"].clone()
+    };
+    let legacy = run("provider/list", json!({}));
+    assert_eq!(
+        legacy["providers"][0]["modelRoutes"]["claude"]["apiProtocol"],
+        "chat-completions"
+    );
+    assert_eq!(legacy["providers"][1]["routingMode"], "manual");
+    assert_eq!(legacy["providers"][2]["routingMode"], "auto");
+    let updated = run("provider/update", json!({"id":9,"name":"renamed"}));
+    assert_eq!(updated["name"], "renamed");
+    let migrated = run("provider/list", json!({}));
+    assert_eq!(migrated["providers"][0], legacy["providers"][0]);
+    assert_eq!(migrated["providers"][1], legacy["providers"][1]);
 }

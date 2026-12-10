@@ -41,6 +41,9 @@ async fn desktop_rpc(
         method.as_str(),
         "initialize"
             | "provider/list"
+            | "provider/create"
+            | "provider/update"
+            | "provider/delete"
             | "session/start"
             | "session/resume"
             | "session/list"
