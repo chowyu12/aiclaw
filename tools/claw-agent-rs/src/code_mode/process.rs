@@ -15,7 +15,7 @@ use tokio::{
 use super::*;
 
 const WORKER_ARG: &str = "--aiclaw-code-worker";
-const FRAME_BYTES: usize = 8 * 1024 * 1024;
+const FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Initialization {
@@ -174,7 +174,7 @@ fn decode<T: DeserializeOwned>(frame: &[u8]) -> io::Result<T> {
     if frame.len() > FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Code Mode frame exceeds 8 MiB",
+            "Code Mode frame exceeds 16 MiB",
         ));
     }
     if frame.last() != Some(&b'\n') {
@@ -191,7 +191,7 @@ fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {
     if frame.len() >= FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Code Mode frame exceeds 8 MiB",
+            "Code Mode frame exceeds 16 MiB",
         ));
     }
     frame.push(b'\n');

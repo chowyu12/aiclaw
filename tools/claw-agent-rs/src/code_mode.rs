@@ -16,11 +16,12 @@ use rquickjs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const SCRIPT_BYTES: usize = 1024 * 1024;
-pub(crate) const VALUE_BYTES: usize = 1024 * 1024;
+const VALUE_BYTES: usize = 1024 * 1024;
+pub(crate) const TOOL_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const STORE_BYTES: usize = 8 * VALUE_BYTES;
 const STORE_KEYS: usize = 256;
 const OUTPUT_CHUNK_BYTES: usize = 256 * 1024;
@@ -30,6 +31,9 @@ const MAX_CELLS: usize = 8;
 mod process;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use process::worker_command;
+
+mod media;
+pub(crate) use media::{Data as MediaData, Kind as MediaKind, MAX_OBSERVATION_BYTES, Media};
 
 const CPU_BUDGET: Duration = Duration::from_secs(30);
 const CELL_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -105,7 +109,7 @@ impl Catalog {
             .collect::<Vec<_>>()
             .join(", ");
         let description = format!(
-            "Run JavaScript with top-level await and return. Call await tools.NAME({{...}}); inspect complete input schemas using tools.tool_describe({{name:'NAME'}}) or tools.tool_search({{query:'...'}}). Results are parsed JSON or text. Each call uses the session's usual approval policy. Helpers: text(value), store(key,value), load(key), notify(value), yield_control(), exit(), setTimeout(), clearTimeout(), ALL_TOOLS. On a running cell use wait with its cell_id. Use read_tool_output for retained output references; do not repeat actions to recreate output. Tools include {names}."
+            "Run JavaScript with top-level await and return. Call await tools.NAME({{...}}); inspect complete input schemas using tools.tool_describe({{name:'NAME'}}) or tools.tool_search({{query:'...'}}). Results are parsed JSON or text. Each call uses the session's usual approval policy. Helpers: text(value), image(dataUrlOrBlock), generatedImage(dataUrlOrBlock), audio(dataUrlOrBlockOrLocalFile), store(key,value), load(key), notify(value), yield_control(), exit(), setTimeout(), clearTimeout(), ALL_TOOLS. On a running cell use wait with its cell_id. Use read_tool_output for retained output references; do not repeat actions to recreate output. Tools include {names}."
         );
         vec![
             json!({"name":"exec","description":description,"parameters":{"type":"object","properties":{
@@ -263,12 +267,19 @@ impl Cells {
     }
 }
 
+pub(crate) struct QueuedMedia {
+    pub(crate) media: Media,
+    _item: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
 pub(crate) enum Event {
     Output {
         text: String,
         truncated: bool,
     },
     Yield,
+    Media(QueuedMedia),
     Invoke {
         name: String,
         arguments: String,
@@ -419,6 +430,10 @@ enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         truncated: bool,
     },
+    Media {
+        kind: MediaKind,
+        value: String,
+    },
     Store {
         key: String,
         value: String,
@@ -434,6 +449,8 @@ struct Host {
     events: mpsc::Sender<Event>,
     calls: usize,
     messages: usize,
+    media_items: Arc<Semaphore>,
+    media_bytes: Arc<Semaphore>,
 }
 
 impl Host {
@@ -444,6 +461,8 @@ impl Host {
             events,
             calls: 0,
             messages: 0,
+            media_items: Arc::new(Semaphore::new(media::MAX_ITEMS)),
+            media_bytes: Arc::new(Semaphore::new(MAX_OBSERVATION_BYTES)),
         }
     }
 
@@ -454,6 +473,28 @@ impl Host {
         }
         match request {
             Request::Invoke { name, arguments } => self.invoke(name, arguments).await,
+            Request::Media { kind, value } => {
+                let media = Media::parse(kind, &value)?;
+                let item = self
+                    .media_items
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| "Code Mode 最多保留 16 个未收集的媒体")?;
+                let bytes = self
+                    .media_bytes
+                    .clone()
+                    .try_acquire_many_owned(media.pending_bytes() as u32)
+                    .map_err(|_| "Code Mode 未收集的媒体超过 16 MiB")?;
+                self.events
+                    .send(Event::Media(QueuedMedia {
+                        media,
+                        _item: item,
+                        _bytes: bytes,
+                    }))
+                    .await
+                    .map_err(|_| "Code Mode 已停止")?;
+                Ok(String::new())
+            }
             Request::Store { key, value } => {
                 if value.len() > VALUE_BYTES || serde_json::from_str::<Value>(&value).is_err() {
                     return Err("Code Mode 存储需要有效 JSON".into());
@@ -527,7 +568,7 @@ impl Host {
             .map_err(|_| "Code Mode 已停止")?;
         let result = result.await.map_err(|_| "Code Mode 已停止")?;
         match result {
-            Ok(value) if value.len() > VALUE_BYTES => {
+            Ok(value) if value.len() > TOOL_RESULT_BYTES => {
                 Err("工具结果超过 Code Mode 单次读取上限，请分页读取".into())
             }
             Err(error) => Err(limit_text(&error, VALUE_BYTES).to_owned()),
@@ -606,6 +647,22 @@ fn execute(
                 .unwrap_or_default()
         })
         .map_err(display)?;
+        let media_bridge = Rc::clone(&bridge);
+        let media = Function::new(ctx.clone(), move |kind: String, value: String| {
+            if value.len() > media::MAX_ARGUMENT_BYTES {
+                return "Code Mode 媒体超过 8 MiB".into();
+            }
+            let kind = match kind.as_str() {
+                "image" => MediaKind::Image,
+                "generatedImage" => MediaKind::GeneratedImage,
+                "audio" => MediaKind::Audio,
+                _ => return "未知的 Code Mode 媒体类型".into(),
+            };
+            media_bridge(Request::Media { kind, value })
+                .err()
+                .unwrap_or_default()
+        })
+        .map_err(display)?;
         let store_bridge = Rc::clone(&bridge);
         let store = Function::new(ctx.clone(), move |key: String, value: String| {
             if key.len() > 256 || value.len() > VALUE_BYTES {
@@ -636,7 +693,7 @@ fn execute(
             .map_err(display)?;
         let summary = ctx.json_parse(summary.to_string()).map_err(display)?;
         let helpers: Object = install
-            .call((invoke, output, store, load, now, summary))
+            .call((invoke, output, media, store, load, now, summary))
             .catch(&ctx)
             .map_err(display)?;
         let timer: Function = helpers.get("timer").map_err(display)?;

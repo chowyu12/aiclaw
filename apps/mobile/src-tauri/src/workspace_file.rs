@@ -13,8 +13,14 @@ pub fn media_type(name: &str) -> Option<&'static str> {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
         "mp3" => Some("audio/mpeg"),
         "wav" => Some("audio/wav"),
+        "m4a" => Some("audio/mp4"),
+        "ogg" | "opus" => Some("audio/ogg"),
+        "webm" => Some("audio/webm"),
+        "flac" => Some("audio/flac"),
+        "aac" => Some("audio/aac"),
         _ => None,
     }
 }

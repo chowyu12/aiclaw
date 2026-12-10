@@ -825,6 +825,20 @@ pub(crate) struct MountedOutput {
     pub(crate) failed: bool,
 }
 
+impl MountedOutput {
+    fn bounded(mut text: String, failed: bool) -> Self {
+        let complete = text.len() <= crate::tool_output::RETAINED_BYTES;
+        if !complete {
+            text.truncate(text.floor_char_boundary(crate::tool_output::RETAINED_BYTES));
+        }
+        Self {
+            text,
+            complete,
+            failed,
+        }
+    }
+}
+
 impl MountedTool {
     pub(crate) fn usage_source(&self) -> String {
         format!("mcp:{}", self.redact(&self.label))
@@ -863,6 +877,7 @@ impl MountedTool {
     pub(crate) async fn call(
         &self,
         arguments: serde_json::Map<String, Value>,
+        preserve_envelope: bool,
     ) -> Result<MountedOutput, String> {
         self.check_available()?;
         let result = timeout(
@@ -890,12 +905,20 @@ impl MountedTool {
             }
         };
         let failed = result.is_error == Some(true);
+        if preserve_envelope
+            && (result.structured_content.is_some()
+                || result.content.iter().any(|item| item.as_text().is_none()))
+        {
+            let mut envelope = serde_json::to_value(&result).map_err(|_| "无法读取 MCP 结果")?;
+            self.connection.redactor.value(&mut envelope);
+            return Ok(MountedOutput::bounded(envelope.to_string(), failed));
+        }
         let blocks = result
             .content
             .iter()
             .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
             .collect::<Vec<_>>();
-        let mut text = if let Some(mut structured) = result.structured_content {
+        let text = if let Some(mut structured) = result.structured_content {
             self.connection.redactor.value(&mut structured);
             let data = structured.to_string();
             if blocks.is_empty() {
@@ -908,16 +931,7 @@ impl MountedTool {
         } else {
             blocks.join("\n")
         };
-        text = self.redact(&text);
-        let complete = text.len() <= crate::tool_output::RETAINED_BYTES;
-        if !complete {
-            text.truncate(text.floor_char_boundary(crate::tool_output::RETAINED_BYTES));
-        }
-        Ok(MountedOutput {
-            text,
-            complete,
-            failed,
-        })
+        Ok(MountedOutput::bounded(self.redact(&text), failed))
     }
 }
 

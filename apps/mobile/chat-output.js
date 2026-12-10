@@ -6,7 +6,8 @@ export function mobileOutput(workspace, language) {
   const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true })
   const web = /^https?:\/\//i
   const root = workspace?.replace(/^\/data\/data\//, '/data/user/0/')
-  const mediaFile = /\.(png|jpe?g|webp|mp3|wav)$/i
+  const mediaFile = /\.(png|jpe?g|webp|gif|mp3|wav|m4a|ogg|opus|webm|flac|aac)$/i
+  const inlineImage = /^data:image\/(?:png|jpeg|gif|webp);base64,/i
   function localFile(href, encoded = true) {
     let name
     try { name = encoded ? decodeURIComponent(href) : href } catch { return '' }
@@ -60,6 +61,7 @@ export function mobileOutput(workspace, language) {
         paths.push(...result.media)
       }
       const media = []
+      const images = (item.content || []).filter(block => block.type === "image" && inlineImage.test(block.url))
       for (const name of paths) {
         if (!mediaFile.test(name) || seen.has(name)) continue
         seen.add(name)
@@ -76,11 +78,12 @@ export function mobileOutput(workspace, language) {
         if (parent) {
           parent.steps.push(item)
           parent.media.push(...media)
+          parent.images.push(...images)
           if (item.toolName === 'exec') scripts.set(item.id, parent)
           continue
         }
       }
-      const row = { item, html, media, sourceMessage: item.kind === 'userMessage' ? scanMessage(item.text) : undefined, steps: item.toolName ? [item] : [] }
+      const row = { item, html, media, images, sourceMessage: item.kind === 'userMessage' ? scanMessage(item.text) : undefined, steps: item.toolName ? [item] : [] }
       if (item.toolName === 'exec') scripts.set(item.id, row)
       rows.push(row)
     }

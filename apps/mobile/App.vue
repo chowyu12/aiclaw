@@ -1039,7 +1039,7 @@ async function answer(f, approved) {
           </div>
         </div>
         <article
-          v-for="{ item: i, html, media, steps, sourceMessage } in visibleItems"
+          v-for="{ item: i, html, media, images, steps, sourceMessage } in visibleItems"
           :key="i.id"
           :class="{ 'search-hit': focusedItem === i.id, mine: i.kind === 'userMessage', reply: i.kind === 'agentMessage' }"
         >
@@ -1066,6 +1066,8 @@ async function answer(f, approved) {
           <div v-else>{{ sourceMessage?.text ?? i.text }}</div>
           <button v-for="source in sourceMessage?.links" :key="source.link" class="page-source"
             @click="action(() => openSource(source.link))">{{ source.label }}</button>
+          <MediaImage v-for="(image, index) in images" :key="'tool-image-' + index"
+            :url="image.url" :alt="image.hint || t('图片')" @preview="preview = { type: 'image', url: image.url }" />
           <GeneratedMedia v-for="path in media" :name="path" :key="path" @preview="preview=$event" @actions="mediaActions=$event"/>
         </article>
         <RecoveryCard v-for="r in pending" :key="r.requestId || r.turnId" :record="r" :items="items" :disabled="busy" :running="active"

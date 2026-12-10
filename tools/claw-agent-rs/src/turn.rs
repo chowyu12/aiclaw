@@ -1521,7 +1521,7 @@ impl Turn {
                     accounting.extend(tool.usage);
                     accounting.extend(tool.child_usage);
                     if previews.len() < 2 {
-                        previews.extend(tool.preview);
+                        previews.extend(tool.previews.into_iter().take(2 - previews.len()));
                     }
                 }
                 let state = interrupted.then_some("uncertain");
@@ -1721,7 +1721,7 @@ async fn wait_to_retry(stop: &mut oneshot::Receiver<()>, delay: Duration) -> boo
 struct ToolResult {
     record: Value,
     output: String,
-    preview: Option<String>,
+    previews: Vec<String>,
     usage: Option<usage::Event>,
     child_usage: Vec<usage::Event>,
 }
@@ -1747,11 +1747,8 @@ async fn run_tool(
     }
     let attempted = !*interrupted;
     let mut outcome = None;
-    let mut artifact = None;
-    let mut preview = None;
+    let mut evidence = CodeEvidence::default();
     let mut complete_output = true;
-    let mut children = Vec::new();
-    let mut child_usage = Vec::new();
     let result = if *interrupted {
         Err("已中断".into())
     } else if call.name == "read_tool_output" {
@@ -1787,9 +1784,7 @@ async fn run_tool(
             interrupted,
             sequence,
             &child_emit,
-            &mut children,
-            &mut child_usage,
-            &mut preview,
+            &mut evidence,
         )
         .await
     } else if matches!(
@@ -1848,7 +1843,7 @@ async fn run_tool(
     ) {
         match context.write(call, stop).await {
             Ok((text, path)) => {
-                artifact = Some(path);
+                evidence.artifacts.push(path);
                 Ok(text)
             }
             Err(ToolError::Declined) => {
@@ -1866,8 +1861,8 @@ async fn run_tool(
         match context.generate_image(&call.arguments, stop).await {
             Ok((path, image)) => {
                 let text = format!("已生成并保存到 {path}。");
-                artifact = Some(path);
-                preview = image;
+                evidence.artifacts.push(path);
+                evidence.previews.extend(image);
                 Ok(text)
             }
             Err(ToolError::Declined) => {
@@ -1884,7 +1879,7 @@ async fn run_tool(
     } else if matches!(call.name.as_str(), "speak" | "transcribe_audio") {
         match context.run_audio(call, stop).await {
             Ok((text, path)) => {
-                artifact = path;
+                evidence.artifacts.extend(path);
                 Ok(text)
             }
             Err(ToolError::Declined) => {
@@ -1925,7 +1920,7 @@ async fn run_tool(
     } else if mail::is_tool(&call.name) {
         match context.mail_tool(&call.name, &call.arguments, stop).await {
             Ok((text, path)) => {
-                artifact = path;
+                evidence.artifacts.extend(path);
                 Ok(text)
             }
             Err(ToolError::Declined) => {
@@ -1980,7 +1975,7 @@ async fn run_tool(
             result = &mut job => result.unwrap_or_else(|_| Err("无法读取会话".into())),
         }
     } else if let Some(tool) = context.mcp.get(&call.name) {
-        match context.call_mcp(tool, &call.arguments, stop).await {
+        match context.call_mcp(tool, &call.arguments, nested, stop).await {
             Ok(output) => {
                 complete_output = output.complete;
                 if output.failed {
@@ -2035,7 +2030,7 @@ async fn run_tool(
         crate::history::sources(&call.name, &output, None)
     };
     let preview_limit = if nested {
-        code_mode::VALUE_BYTES
+        code_mode::TOOL_RESULT_BYTES
     } else {
         tool_output::PREVIEW_BYTES
     };
@@ -2068,17 +2063,23 @@ async fn run_tool(
     item["durationMs"] = json!(elapsed);
     let mut record =
         json!({"ID":id,"Role":"tool","Content":output,"ToolCallID":call.id,"At":started_at});
-    if let Some(path) = artifact {
-        item["artifacts"] = json!([path]);
+    if !evidence.artifacts.is_empty() {
+        item["artifacts"] = json!(evidence.artifacts);
         record["artifacts"] = item["artifacts"].clone();
+    }
+    if !evidence.content.is_empty() {
+        item["content"] = json!(evidence.content);
     }
     if !sources.is_empty() {
         item["sources"] = json!(sources);
         record["sources"] = item["sources"].clone();
     }
     emit("item/completed", json!({"item":item}));
-    if !children.is_empty() {
-        item["codeChildren"] = json!(children);
+    if let Some(content) = item.as_object_mut().and_then(|item| item.remove("content")) {
+        record["outputContent"] = content;
+    }
+    if !evidence.children.is_empty() {
+        item["codeChildren"] = json!(evidence.children);
     }
     record["sampling"] = item;
     let usage = attempted.then(|| usage::Event {
@@ -2104,9 +2105,9 @@ async fn run_tool(
     ToolResult {
         record,
         output,
-        preview,
+        previews: evidence.previews,
         usage,
-        child_usage,
+        child_usage: evidence.accounting,
     }
 }
 
@@ -2138,6 +2139,15 @@ impl CodeContext {
     }
 }
 
+#[derive(Default)]
+struct CodeEvidence {
+    children: Vec<Value>,
+    accounting: Vec<usage::Event>,
+    previews: Vec<String>,
+    artifacts: Vec<String>,
+    content: Vec<Value>,
+}
+
 fn code_title(call: &ToolCall) -> Option<String> {
     if call.name != "exec" {
         return None;
@@ -2154,9 +2164,7 @@ async fn run_code(
     interrupted: &mut bool,
     sequence: &mut u64,
     emit: &(dyn Fn(&str, Value) + Sync),
-    children: &mut Vec<Value>,
-    accounting: &mut Vec<usage::Event>,
-    preview: &mut Option<String>,
+    evidence: &mut CodeEvidence,
 ) -> Result<String, String> {
     let code = context.code.as_ref().ok_or("当前会话未启用 Code Mode")?;
     let (id, mut cell, limits) = match call.name.as_str() {
@@ -2188,6 +2196,7 @@ async fn run_code(
     };
     let deadline = tokio::time::Instant::now() + limits.wait;
     let mut output = String::new();
+    let mut media = Vec::new();
     let mut truncated = false;
     let result = loop {
         let event = tokio::select! {
@@ -2214,6 +2223,7 @@ async fn run_code(
                     truncated = worker_truncated || keep < text.len();
                 }
             }
+            Some(code_mode::Event::Media(item)) => media.push(item),
             Some(code_mode::Event::Yield) => {
                 code.cells.lock().unwrap().insert(id.clone(), cell);
                 break None;
@@ -2264,17 +2274,22 @@ async fn run_code(
                         tool = &mut pending => tool,
                     }
                 };
-                let mut evidence = tool.record["sampling"].clone();
+                let mut child_evidence = tool.record["sampling"].clone();
                 for field in ["toolArgs", "toolResult"] {
-                    if let Some(text) = evidence[field].as_str().filter(|text| text.len() > 8192) {
-                        evidence[field] =
+                    if let Some(text) = child_evidence[field]
+                        .as_str()
+                        .filter(|text| text.len() > 8192)
+                    {
+                        child_evidence[field] =
                             json!(format!("{}…", &text[..text.floor_char_boundary(8192)]));
                     }
                 }
-                children.push(evidence);
-                accounting.extend(tool.usage);
-                if preview.is_none() {
-                    *preview = tool.preview;
+                evidence.children.push(child_evidence);
+                evidence.accounting.extend(tool.usage);
+                if evidence.previews.len() < 2 {
+                    evidence
+                        .previews
+                        .extend(tool.previews.into_iter().take(2 - evidence.previews.len()));
                 }
                 if *interrupted {
                     cell.stop().await;
@@ -2307,17 +2322,26 @@ async fn run_code(
             context.data_home, context.session_id, output, limits.bytes, !truncated,
         ) => preview,
     };
-    match result {
-        None => {
-            let _ = std::fmt::Write::write_fmt(
-                &mut output,
-                format_args!("\nScript running with cell ID {id}. Use wait to continue."),
-            );
-            Ok(output.trim().to_owned())
+    let media_error = match collect_code_media(context, media, evidence, &mut output, stop).await {
+        Ok(()) => None,
+        Err(ToolError::Canceled) => {
+            *interrupted = true;
+            return Err("已中断".into());
         }
-        Some(Ok(())) => Ok(output.trim().to_owned()),
-        Some(Err(error)) if output.trim().is_empty() => Err(error),
-        Some(Err(error)) => Err(format!("{}\n{error}", output.trim_end())),
+        Err(ToolError::Declined) => Some("用户拒绝保存 Code Mode 媒体".into()),
+        Err(ToolError::Failed(error)) => Some(error),
+    };
+    if result.is_none() {
+        let _ = std::fmt::Write::write_fmt(
+            &mut output,
+            format_args!("\nScript running with cell ID {id}. Use wait to continue."),
+        );
+    }
+    let result = media_error.map_or_else(|| result.unwrap_or(Ok(())), Err);
+    match result {
+        Ok(()) => Ok(output.trim().to_owned()),
+        Err(error) if output.trim().is_empty() => Err(error),
+        Err(error) => Err(format!("{}\n{error}", output.trim_end())),
     }
 }
 
@@ -2340,7 +2364,111 @@ async fn wait_mail<T>(
     }
 }
 
+async fn collect_code_media(
+    context: &ToolContext<'_>,
+    media: Vec<code_mode::QueuedMedia>,
+    evidence: &mut CodeEvidence,
+    output: &mut String,
+    stop: &mut oneshot::Receiver<()>,
+) -> Result<(), ToolError> {
+    let mut media_bytes = 0;
+    for item in media {
+        let tools = context.tools.clone();
+        let mut job = tokio::task::spawn_blocking(move || item.media.resolve(&tools));
+        let (kind, data, hint) = tokio::select! {
+            biased;
+            _ = &mut *stop => { job.abort(); return Err(ToolError::Canceled); }
+            result = &mut job => result
+                .map_err(|_| ToolError::Failed("无法读取 Code Mode 媒体".into()))?
+                .map_err(ToolError::Failed)?,
+        };
+        media_bytes += data.encoded_bytes();
+        if media_bytes > code_mode::MAX_OBSERVATION_BYTES {
+            return Err(ToolError::Failed("Code Mode 媒体输出超过 16 MiB".into()));
+        }
+        let preview =
+            !kind.is_audio() && evidence.previews.len() < 2 && data.bytes.len() <= 4 * 1024 * 1024;
+        let url = data.data_url();
+        if let Some(prefix) = kind.artifact() {
+            let path = context.save_code_media(prefix, data, stop).await?;
+            use std::fmt::Write as _;
+            let _ = write!(output, "\n{prefix} output: {path}");
+            if !hint.is_empty() {
+                let _ = write!(output, "\n{hint}");
+            }
+            evidence.artifacts.push(path);
+        }
+        if preview && let Some((_, encoded)) = url.split_once(',') {
+            evidence.previews.push(encoded.to_owned());
+        }
+        evidence
+            .content
+            .push(json!({"type":kind,"url":url,"hint":hint}));
+    }
+    Ok(())
+}
+
 impl ToolContext<'_> {
+    async fn save_code_media(
+        &self,
+        kind: &'static str,
+        data: code_mode::MediaData,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            return Err(ToolError::Canceled);
+        }
+        self.tools
+            .workspace()
+            .and_then(|workspace| workspace.check_generated_dir())
+            .map_err(ToolError::Failed)?;
+        let policy = self.approval.with_policy(self.policy, |policy| policy);
+        if policy == Policy::Never {
+            return Err(ToolError::Failed(
+                "无人值守模式无法批准保存 Code Mode 媒体".into(),
+            ));
+        }
+        let confirmed = policy != Policy::Bypass;
+        if confirmed
+            && !self
+                .approval
+                .confirm_write(
+                    "保存 Code Mode 媒体",
+                    "generated/",
+                    self.tools.workspace_path(),
+                    stop,
+                    &*self.notify,
+                )
+                .await
+                .map_err(|()| ToolError::Canceled)?
+        {
+            return Err(ToolError::Declined);
+        }
+        let tools = self.tools.clone();
+        let approval = self.approval.clone();
+        let fallback = self.policy;
+        // Once admitted, wait for the atomic operation and its outcome.
+        let result = tokio::task::spawn_blocking(move || {
+            approval.with_policy(fallback, |policy| {
+                if policy == Policy::Never || policy != Policy::Bypass && !confirmed {
+                    return Err("审批策略已更新，请重新发起保存".into());
+                }
+                tools
+                    .workspace()?
+                    .save_generated_media(kind, data.extension, &data.bytes, || approval.stopped())
+            })
+        })
+        .await
+        .map_err(|_| ToolError::Failed("Code Mode 媒体保存结果待核对".into()))?;
+        result.map_err(|error| {
+            if self.approval.stopped() {
+                ToolError::Canceled
+            } else {
+                ToolError::Failed(error)
+            }
+        })
+    }
+
     async fn mail_tool(
         &self,
         name: &str,
@@ -2647,6 +2775,7 @@ impl ToolContext<'_> {
         &self,
         tool: &MountedTool,
         input: &str,
+        preserve_envelope: bool,
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<mcp::MountedOutput, ToolError> {
         tool.check_available().map_err(ToolError::Failed)?;
@@ -2687,7 +2816,7 @@ impl ToolContext<'_> {
                 tool.interrupt();
                 Err(ToolError::Canceled)
             },
-            result = tool.call(arguments) => result.map_err(ToolError::Failed),
+            result = tool.call(arguments, preserve_envelope) => result.map_err(ToolError::Failed),
         }
     }
 

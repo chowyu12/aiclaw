@@ -1,4 +1,4 @@
-(invoke, output, save, read, now, catalog) => {
+(invoke, output, emitMedia, save, read, now, catalog) => {
   "use strict";
   const parse = JSON.parse;
   const stringify = JSON.stringify;
@@ -21,6 +21,12 @@
     const error = output(value, shouldYield);
     if (error) throw new Error(error);
   };
+  const media = (kind, value) => {
+    const encoded = stringify(value);
+    if (encoded === undefined) throw new TypeError("Expected media content");
+    const error = emitMedia(kind, encoded);
+    if (error) throw new Error(error);
+  };
   const globals = {
     // A blocking Atomics.wait call would bypass the VM interrupt handler.
     Atomics: undefined,
@@ -28,6 +34,9 @@
     tools: Object.freeze(tools),
     ALL_TOOLS: entries,
     text: value => print(text(value) + "\n", false),
+    image: value => media("image", value),
+    generatedImage: value => media("generatedImage", value),
+    audio: value => media("audio", value),
     notify: value => print(text(value) + "\n", true),
     yield_control: () => print("", true),
     exit: () => { throw earlyExit; },

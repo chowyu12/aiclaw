@@ -5673,3 +5673,211 @@ async fn code_mode_joins_workers_before_turn_completion_and_cancels_pending_writ
     assert!(!workspace.join("interrupted.txt").exists());
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn code_mode_emits_mcp_images_and_approved_media_that_survives_reopening() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+s2ZsAAAAASUVORK5CYII=";
+    const WAV: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("input.wav"), WAV).unwrap();
+    let media_server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_url = format!("http://{}/mcp", media_server.local_addr().unwrap());
+    let mcp = thread::spawn(move || {
+        loop {
+            let (mut stream, _) = media_server.accept().unwrap();
+            let (header, request) = http_fixture_request(&stream).unwrap();
+            if !header.starts_with("POST") {
+                return_http(&mut stream, "405 Method Not Allowed", "text/plain", &[], "");
+                continue;
+            }
+            let method = request["method"].as_str().unwrap();
+            let body = match method {
+                "initialize" => {
+                    json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"media","version":"1"}})
+                }
+                "notifications/initialized" => {
+                    return_http(&mut stream, "202 Accepted", "text/plain", &[], "");
+                    continue;
+                }
+                "tools/list" => {
+                    json!({"tools":[{"name":"picture_metadata","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]})
+                }
+                "tools/call" => json!({
+                    "content":[{"type":"image","data":PNG,"mimeType":"image/png"}],
+                    "structuredContent":{"fixture":true}
+                }),
+                other => panic!("unexpected MCP method {other}"),
+            };
+            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":body});
+            return_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                &response.to_string(),
+            );
+            if method == "tools/call" {
+                break;
+            }
+        }
+    });
+    let settings = root.path().join("mcp-servers.json");
+    std::fs::write(
+        &settings,
+        json!([{
+            "id":"media","label":"media","enabled":true,"transport":"http","url":remote_url
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", provider.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = provider.accept().unwrap();
+        let _ = request_body(&stream);
+        start_sse(&mut stream);
+        let arguments = json!({
+            "title":"Emit media",
+            "code":r#"
+                const match = await tools.tool_search({query:'picture_metadata'});
+                const result = await tools[match.tools[0].name]({});
+                if (!result.structuredContent.fixture) throw new Error('missing MCP structured content');
+                image(result.content[0]);
+                generatedImage({image_url:'data:image/png;base64,' + result.content[0].data,output_hint:'Saved picture'});
+                audio({path:'input.wav',mimeType:'audio/wav',output_hint:'Saved recording'});
+                let refused = false;
+                try { image('https://invalid.example/image.png'); } catch { refused = true; }
+                if (!refused) throw new Error('accepted a remote URL');
+                return 'text-output';
+            "#,
+        });
+        send_event(
+            &mut stream,
+            json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"media-fixture","type":"function","function":{"name":"exec","arguments":arguments.to_string()}}
+        ]},"finish_reason":"tool_calls"}]}),
+        );
+        write!(stream, "data: [DONE]\n\n").unwrap();
+        drop(stream);
+
+        let (mut stream, _) = provider.accept().unwrap();
+        let body = request_body(&stream);
+        let messages = body["messages"].as_array().unwrap();
+        let tool = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        let output = tool["content"].as_str().unwrap();
+        assert!(
+            output.contains("text-output")
+                && output.contains("Saved recording")
+                && output.contains("Saved picture"),
+            "{output}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["content"][1]["image_url"]["url"]
+                    == format!("data:image/png;base64,{PNG}"))
+        );
+        assert!(!body.to_string().contains("data:audio/"));
+        start_sse(&mut stream);
+        send_answer(&mut stream, Protocol::Chat);
+    });
+    let home = root.path().join("agent");
+    let runtime = Runtime::new(home.clone(), None)
+        .with_mcp_config(settings)
+        .with_code_worker(std::path::PathBuf::from(env!(
+            "CARGO_BIN_EXE_aiclaw-app-server"
+        )));
+    let session = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":workspace,"codeMode":true,"approvalPolicy":"always",
+            "model":{"model":"fixture","baseUrl":base,"capabilities":{"vision":"supported"}}
+        }),
+    )
+    .response
+    .unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Use the media"}),
+    );
+    let worker = tokio::spawn(turn.pending.unwrap().run(Arc::new(move |event| {
+        let _ = sender.send(event);
+    })));
+
+    for expected_files in 0..2 {
+        let approval = wait_event(&mut events, "approval/request").await;
+        assert_eq!(approval["params"]["kind"], "write");
+        assert_eq!(
+            std::fs::read_dir(workspace.join("generated"))
+                .map(|dir| dir.count())
+                .unwrap_or(0),
+            expected_files
+        );
+        assert_eq!(
+            dispatch(
+                &runtime,
+                "approval/respond",
+                json!({"id":approval["id"],"approved":true})
+            )
+            .response
+            .unwrap()["result"]["accepted"],
+            true
+        );
+    }
+    let completed = wait_event(&mut events, "item/completed").await;
+    assert_eq!(completed["params"]["item"]["toolName"], "exec");
+    let content = completed["params"]["item"]["content"].as_array().unwrap();
+    assert_eq!(
+        content
+            .iter()
+            .map(|it| it["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["image", "generatedImage", "audio"]
+    );
+    let paths = completed["params"]["item"]["artifacts"].as_array().unwrap();
+    assert_eq!(
+        std::fs::read(workspace.join(paths[0].as_str().unwrap())).unwrap(),
+        STANDARD.decode(PNG).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(workspace.join(paths[1].as_str().unwrap())).unwrap(),
+        WAV
+    );
+    assert!(wait_event(&mut events, "turn/completed").await["params"]["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.join().unwrap();
+    mcp.join().unwrap();
+
+    drop(runtime);
+    std::fs::remove_file(workspace.join("input.wav")).unwrap();
+    let reopened = Runtime::new(home, None);
+    let history = dispatch(&reopened, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let item = history["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["toolName"] == "exec")
+        .unwrap();
+    assert_eq!(item["content"], json!(content));
+    assert_eq!(item["artifacts"], json!(paths));
+}
