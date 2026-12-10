@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use serde_json::{Value, json};
 use url::Url;
@@ -13,7 +13,7 @@ pub(crate) use tool_calls::{Round, ToolCall};
 pub(crate) enum Message<'a> {
     Text {
         role: &'a str,
-        text: &'a str,
+        text: Cow<'a, str>,
         images: Vec<Image<'a>>,
     },
     Calls {
@@ -176,7 +176,7 @@ impl ChatModel {
             for message in messages {
                 match message {
                     Message::Text { role, text, images } => {
-                        input.push(Message::text(role, text, images, protocol))
+                        input.push(Message::text(role, &text, images, protocol))
                     }
                     Message::Calls { text, calls, state } => tool_calls::append_calls(
                         &mut input,
@@ -270,6 +270,29 @@ impl ChatModel {
                 .zip(results)
                 .map(|(call, result)| tool_calls::output(self.protocol, &call.id, result)),
         );
+    }
+
+    pub(crate) fn append_current_context(&mut self, text: &str) {
+        let field = match self.protocol {
+            Protocol::Gemini => "contents",
+            Protocol::Responses => "input",
+            _ => "messages",
+        };
+        let Some(turns) = self.body[field].as_array_mut() else {
+            return;
+        };
+        if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
+            native::merge_parts(
+                self.protocol,
+                turns,
+                "user",
+                native::text_parts(self.protocol, text),
+            );
+        } else if let Some(last) = turns.last_mut().filter(|item| item["role"] == "user") {
+            if let Some(prior) = last["content"].as_str() {
+                last["content"] = json!(format!("{prior}\n\n{text}"));
+            }
+        }
     }
 
     pub(crate) fn attach_generated_preview(&mut self, encoded: &str) {

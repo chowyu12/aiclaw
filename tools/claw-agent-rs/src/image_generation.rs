@@ -10,17 +10,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::providers;
+use crate::providers::RoleModel;
 
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4 + 128 * 1024;
 const DEADLINE: Duration = Duration::from_secs(300);
-
-#[derive(Clone)]
-pub(crate) struct Role {
-    pub(crate) model: String,
-    provider_id: i64,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,24 +43,9 @@ enum Protocol {
     Gemini,
 }
 
-impl Role {
-    pub(crate) fn configured(role: &Value) -> Option<Self> {
-        let provider_id = role["providerId"].as_i64().filter(|id| *id > 0)?;
-        let model = role["model"].as_str()?.trim();
-        if model.is_empty() || model.len() > 512 {
-            return None;
-        }
-        Some(Self {
-            model: model.into(),
-            provider_id,
-        })
-    }
-
-    pub(crate) fn resolve(&self, path: &Path) -> Result<Generator, String> {
-        let model = providers::resolve(
-            Some(path),
-            &json!({"providerId":self.provider_id,"model":self.model}),
-        )?;
+impl Generator {
+    pub(crate) fn for_role(role: &RoleModel, path: &Path) -> Result<Self, String> {
+        let model = role.resolve(path)?;
         let base = model.config["baseUrl"]
             .as_str()
             .ok_or("画图模型地址未配置")?;
@@ -97,7 +76,7 @@ impl Role {
                 ));
             }
             Protocol::Gemini => {
-                let name = self.model.strip_prefix("models/").unwrap_or(&self.model);
+                let name = role.model.strip_prefix("models/").unwrap_or(&role.model);
                 if name.is_empty() || name.contains(['/', '?', '#', '\\']) {
                     return Err("无效的 Gemini 画图模型 ID".into());
                 }
@@ -123,7 +102,7 @@ impl Role {
         Ok(Generator {
             client: http_client().build().map_err(|_| "无法初始化画图连接")?,
             endpoint,
-            model: self.model.clone(),
+            model: role.model.clone(),
             key: model.credential,
             protocol,
         })

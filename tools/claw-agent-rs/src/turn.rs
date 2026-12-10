@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -21,7 +22,7 @@ use crate::{
     mcp::{self, Mounted, MountedTool},
     memory::{self, Scope},
     session_store::{has_column, open_existing_for_write},
-    skills,
+    skills, vision,
 };
 
 const WORK_SCHEMA: &str = "
@@ -113,6 +114,7 @@ pub struct Turn {
     user: Value,
     tools: Arc<Tools>,
     policy: Policy,
+    vision: Option<vision::Fallback>,
 }
 
 pub fn admit(
@@ -358,6 +360,20 @@ fn prepare_turn(
             |row| row.get(0),
         )
         .map_err(TurnError::internal)?;
+    let roles = services.desktop_roles.as_ref().unwrap_or(&config["roles"]);
+    let resolved =
+        crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
+    let direct_images = vision::use_direct_images(&resolved.config, &config["modelSeesImages"]);
+    let vision = if !direct_images && !images.is_empty() {
+        read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
+        Some(
+            vision::Fallback::configured(app_db, &roles["vision"]).ok_or_else(|| {
+                TurnError::invalid("当前对话模型不能接收图片，请配置独立看图模型")
+            })?,
+        )
+    } else {
+        None
+    };
     let tools = Arc::new(Tools::new(
         device_zone(input.time_zone.as_deref(), input.utc_offset_minutes),
         &workdir,
@@ -370,9 +386,7 @@ fn prepare_turn(
             Some(store) => store.catalog(&workdir, &config["skillDirs"]),
             None => skills::Catalog::configured(&config["skillDirs"]),
         },
-        image_generation::Role::configured(
-            &services.desktop_roles.as_ref().unwrap_or(&config["roles"])["image"],
-        ),
+        crate::providers::RoleModel::configured(&roles["image"]),
     ));
     let clock = tools.clock();
     let message_id = format!("user_{}", Uuid::new_v4().simple());
@@ -398,9 +412,7 @@ fn prepare_turn(
     instructions.push_str(
         &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
     );
-    let wire = wire_messages(&history, &instructions, &current, images)?;
-    let resolved =
-        crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
+    let wire = wire_messages(&history, &instructions, &current, images, direct_images)?;
     let model = ChatModel::prepare(
         &resolved.config,
         wire,
@@ -465,6 +477,7 @@ fn prepare_turn(
         user,
         tools,
         policy,
+        vision,
     }))
 }
 
@@ -498,12 +511,16 @@ fn wire_messages<'a>(
     instructions: &'a str,
     current: &'a str,
     images: &'a [String],
+    direct_images: bool,
 ) -> Result<Vec<Message<'a>>, TurnError> {
-    let current_images =
-        read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
+    let current_images = if direct_images {
+        read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?
+    } else {
+        Vec::new()
+    };
     let mut messages = vec![Message::Text {
         role: "system",
-        text: instructions,
+        text: Cow::Borrowed(instructions),
         images: Vec::new(),
     }];
     for message in history {
@@ -534,7 +551,34 @@ fn wire_messages<'a>(
             continue;
         }
         if matches!(role, "user" | "assistant") {
-            let images = history_images(&message["Images"])?;
+            let raw_images = if message["Images"]
+                .as_array()
+                .is_some_and(|images| !images.is_empty())
+            {
+                &message["Images"]
+            } else {
+                &message["Shown"]["Images"]
+            };
+            let mut wire_text = Cow::Borrowed(text);
+            let images = if direct_images {
+                history_images(raw_images)?
+            } else {
+                if let Some(description) = message["visionDescription"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                {
+                    wire_text = Cow::Owned(format!("{text}\n\n{description}"));
+                } else if raw_images
+                    .as_array()
+                    .is_some_and(|images| !images.is_empty())
+                    && !text.contains("[Description of the ")
+                {
+                    wire_text = Cow::Owned(format!(
+                        "{text}\n\n[Earlier image attachments are unavailable to the current text-only model.]"
+                    ));
+                }
+                Vec::new()
+            };
             if role == "assistant" && !images.is_empty() {
                 return Err(TurnError::invalid("此 Rust 内核尚未接入助手图片历史续聊"));
             }
@@ -555,12 +599,16 @@ fn wire_messages<'a>(
                     continue;
                 }
             }
-            messages.push(Message::Text { role, text, images });
+            messages.push(Message::Text {
+                role,
+                text: wire_text,
+                images,
+            });
         }
     }
     messages.push(Message::Text {
         role: "user",
-        text: current,
+        text: Cow::Borrowed(current),
         images: current_images,
     });
     Ok(messages)
@@ -608,6 +656,7 @@ impl Turn {
             user,
             tools,
             policy,
+            vision,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -625,6 +674,50 @@ impl Turn {
         }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
+        if let Some(vision) = vision {
+            let stage_id = format!("vision_{}", Uuid::new_v4().simple());
+            let at = Utc::now().timestamp_millis();
+            let mut item =
+                json!({"id":stage_id,"kind":"notice","text":"正在理解图片","startedAt":at});
+            emit("item/started", json!({"item":item}));
+            let images = user["Images"]
+                .as_array()
+                .expect("a vision turn includes images");
+            let result = tokio::select! {
+                biased;
+                _ = &mut stop => Err("已中断".into()),
+                result = vision.describe(images) => result,
+            };
+            item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
+            match result.and_then(|description| {
+                remember_vision_description(&data_home, &session_id, &user, &description)
+                    .map_err(|_| "无法保存图片描述".to_owned())?;
+                Ok(description)
+            }) {
+                Ok(description) => {
+                    item["text"] = json!("已理解图片");
+                    model.append_current_context(&description);
+                    emit("item/completed", json!({"item":item}));
+                }
+                Err(error) => {
+                    let message = if error == "已中断" {
+                        error
+                    } else {
+                        format!("看图模型「{}」处理失败：{error}", vision.model())
+                    };
+                    item["text"] = json!(message);
+                    item["toolFailed"] = json!(true);
+                    emit("item/completed", json!({"item":item}));
+                    let result = finish(&data_home, &session_id, &turn_id, &[], Some("uncertain"));
+                    let message = result
+                        .err()
+                        .map_or(message, |error| format!("保存会话失败：{error}"));
+                    return json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+                        "sessionId":session_id,"turnId":turn_id,"error":message
+                    }});
+                }
+            }
+        }
         let mounted = if let Some(config) = mcp.filter(|_| model.tools_enabled()) {
             tokio::select! {
                 biased;
@@ -1179,6 +1272,43 @@ impl ToolContext<'_> {
         .map_err(|_| ToolError::Failed("文件写入结果待核对".into()))?
         .map_err(ToolError::Failed)
     }
+}
+
+fn remember_vision_description(
+    data_home: &Path,
+    session: &str,
+    user: &Value,
+    description: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut connection) = open_existing_for_write(data_home)? else {
+        return Err("会话库不存在".into());
+    };
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let checkpoint: String = tx.query_row(
+        "SELECT messages FROM sessions WHERE id=?",
+        [session],
+        |row| row.get(0),
+    )?;
+    let mut checkpoint: Vec<Value> = serde_json::from_str(&checkpoint)?;
+    let message_id = user["ID"].as_str().ok_or("图片消息 ID 缺失")?;
+    let message = checkpoint
+        .iter_mut()
+        .find(|message| message["ID"] == message_id)
+        .ok_or("图片消息未保存")?;
+    message["visionDescription"] = json!(description);
+    if tx.execute(
+        "UPDATE transcript SET body=? WHERE session_id=? AND message_id=?",
+        params![message.to_string(), session, message_id],
+    )? != 1
+    {
+        return Err("找不到图片消息历史".into());
+    }
+    tx.execute(
+        "UPDATE sessions SET messages=? WHERE id=?",
+        params![serde_json::to_string(&checkpoint)?, session],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn finish(

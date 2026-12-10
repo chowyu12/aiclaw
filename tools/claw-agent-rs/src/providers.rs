@@ -28,6 +28,33 @@ struct Provider {
     models: Vec<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct RoleModel {
+    pub(crate) model: String,
+    provider_id: i64,
+}
+
+impl RoleModel {
+    pub(crate) fn configured(role: &Value) -> Option<Self> {
+        let provider_id = role["providerId"].as_i64().filter(|id| *id > 0)?;
+        let model = role["model"].as_str()?.trim();
+        if model.is_empty() || model.len() > 512 {
+            return None;
+        }
+        Some(Self {
+            model: model.into(),
+            provider_id,
+        })
+    }
+
+    pub(crate) fn resolve(&self, database: &Path) -> Result<ResolvedModel, String> {
+        resolve(
+            Some(database),
+            &json!({"providerId":self.provider_id,"model":self.model}),
+        )
+    }
+}
+
 pub(crate) struct ResolvedModel {
     pub config: Value,
     pub credential: Option<String>,

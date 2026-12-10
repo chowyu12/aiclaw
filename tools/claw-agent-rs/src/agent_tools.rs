@@ -11,7 +11,10 @@ use cap_std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{attachments::Store, chat_model::ToolCall, image_generation, memory, search, skills};
+use crate::{
+    attachments::Store, chat_model::ToolCall, image_generation, memory, providers::RoleModel,
+    search, skills,
+};
 
 pub(crate) mod files;
 mod write;
@@ -27,7 +30,7 @@ pub(crate) struct Tools {
     search_db: Option<PathBuf>,
     skills: skills::Catalog,
     pub(crate) memory: memory::Access,
-    image: Option<(image_generation::Role, PathBuf)>,
+    image: Option<(RoleModel, PathBuf)>,
 }
 
 impl Tools {
@@ -38,7 +41,7 @@ impl Tools {
         app_db: Option<&Path>,
         attachments: Option<(Store, String)>,
         skills: skills::Catalog,
-        image_role: Option<image_generation::Role>,
+        image_role: Option<RoleModel>,
     ) -> Self {
         let workspace = Workspace::open(workdir, home, app_db);
         let image = image_role.zip(app_db.map(Path::to_owned));
@@ -143,7 +146,7 @@ impl Tools {
     pub(crate) fn image_generator(&self) -> Result<image_generation::Generator, String> {
         self.workspace()?.check_generated_dir()?;
         let (role, database) = self.image.as_ref().ok_or("未配置画图模型")?;
-        role.resolve(database)
+        image_generation::Generator::for_role(role, database)
     }
 
     pub(crate) fn memory_date(&self) -> String {

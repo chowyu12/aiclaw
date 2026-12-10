@@ -237,6 +237,12 @@ pub(crate) fn configure(
     if model_input.is_some() {
         // Context accounting belongs to the model that produced it.
         config.remove("contextUsage");
+        if ["providerId", "model", "baseUrl", "apiProtocol"]
+            .into_iter()
+            .any(|key| old_model[key] != next_model[key])
+        {
+            config.remove("modelSeesImages");
+        }
     }
     tx.execute(
         "UPDATE sessions SET config=?1, model=?2, workdir=?3,

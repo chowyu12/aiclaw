@@ -27,7 +27,7 @@ pub(super) fn encode(
                 if !pending.is_empty() {
                     return Err("会话缺少工具结果".into());
                 }
-                let mut blocks = text_parts(protocol, text);
+                let mut blocks = text_parts(protocol, &text);
                 blocks.extend(images.into_iter().map(|image| image.wire(protocol)));
                 (role, blocks)
             }

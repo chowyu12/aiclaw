@@ -809,3 +809,221 @@ async fn wait_for_partial(events: &mut tokio::sync::mpsc::UnboundedReceiver<Valu
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn desktop_vision_fallback_keeps_original_attachment_and_reuses_description() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Duration,
+    };
+
+    use aiclaw_app_server::runtime::Runtime;
+    use serde_json::{Value, json};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+s2ZsAAAAASUVORK5CYII=";
+    const DESCRIPTION: &str = "图中可见一张蓝色便签，上面写着「复核」";
+    fn http(stream: &TcpStream) -> (String, Value) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut header = String::new();
+        while !header.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+        }
+        let length = header
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|raw| raw.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        (header, serde_json::from_slice(&bytes).unwrap())
+    }
+    fn reply(stream: &mut TcpStream, content: &str) {
+        let delta = json!({"choices":[{"delta":{"content":content},"finish_reason":"stop"}]});
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("agent");
+    let app_db = temp.path().join("app").join("aiclaw.db");
+    let dialogue = TcpListener::bind("127.0.0.1:0").unwrap();
+    let visual = TcpListener::bind("127.0.0.1:0").unwrap();
+    let main_endpoint = format!("http://{}/v1", dialogue.local_addr().unwrap());
+    let vision_endpoint = format!("http://{}/v1", visual.local_addr().unwrap());
+    let (accepted, wait_for_vision) = std::sync::mpsc::channel();
+    let (release, after_stop) = std::sync::mpsc::channel();
+    let describe = thread::spawn(move || {
+        let (mut stream, _) = visual.accept().unwrap();
+        let (header, body) = http(&stream);
+        assert!(header.starts_with("POST /v1/chat/completions HTTP"));
+        assert!(header.lines().any(|line| {
+            line.eq_ignore_ascii_case("authorization: bearer temporary-vision-fixture-key")
+        }));
+        assert_eq!(body["model"], "vision-fixture");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+        assert!(body.get("tools").is_none());
+        assert!(!body.to_string().contains("What is in this photo?"));
+        reply(&mut stream, DESCRIPTION);
+        drop(stream);
+        let (mut stream, _) = visual.accept().unwrap();
+        let (_, body) = http(&stream);
+        assert_eq!(body["model"], "vision-fixture");
+        accepted.send(()).unwrap();
+        after_stop.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A late upstream response cannot become a description after Stop.
+        let _ =
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let answer = thread::spawn(move || {
+        for followup in [false, true] {
+            let (mut stream, _) = dialogue.accept().unwrap();
+            let (_, body) = http(&stream);
+            let wire = body.to_string();
+            assert!(!wire.contains(PNG));
+            assert!(!wire.contains("temporary-vision-fixture-key"));
+            let original = body["messages"][1]["content"].as_str().unwrap();
+            assert!(original.contains("What is in this photo?"));
+            assert!(original.contains(DESCRIPTION));
+            assert!(original.contains("separate vision model"));
+            if followup {
+                assert!(
+                    body["messages"].as_array().unwrap().last().unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Follow up")
+                );
+            }
+            reply(&mut stream, "Found the memo.");
+        }
+    });
+    let runtime = Runtime::new(home.clone(), Some(app_db.clone()));
+    let rpc = |runtime: &Runtime, method: &str, params: Value| {
+        let request = json!({"id":1, "method":method,"params":params});
+        runtime.dispatch(request.to_string().as_bytes())
+    };
+    let created = rpc(
+        &runtime,
+        "provider/create",
+        json!({
+            "name":"Vision fixture","type":"openai-compatible","baseUrl":vision_endpoint,
+            "apiKey":"temporary-vision-fixture-key","enabled":true
+        }),
+    )
+    .response
+    .unwrap();
+    let provider = created["result"]["id"].as_i64().expect("vision provider");
+    let session = rpc(&runtime, "session/start", json!({
+        "model":{"model":"text-fixture","baseUrl":main_endpoint,"apiProtocol":"chat-completions","capabilities":{"vision":"unsupported"}}
+    })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let input = json!({"sessionId":session,"text":"What is in this photo?","images":[PNG]});
+    let unavailable = rpc(&runtime, "turn/start", input.clone()).response.unwrap();
+    assert!(
+        unavailable["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("独立看图模型")
+    );
+    assert_eq!(
+        rpc(&runtime, "session/history", json!({"sessionId":session}))
+            .response
+            .unwrap()["result"]["items"],
+        Value::Null
+    );
+
+    runtime.set_desktop_roles(Some(
+        json!({"vision":{"providerId":provider,"model":"vision-fixture"}}),
+    ));
+    let turn = rpc(&runtime, "turn/start", input);
+    assert!(turn.response.unwrap()["error"].is_null());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        turn.pending.unwrap().run(std::sync::Arc::new(|_| {})),
+    )
+    .await
+    .unwrap();
+
+    let reopened = Runtime::new(home, Some(app_db));
+    let history = rpc(&reopened, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let items = history["result"]["items"].as_array().unwrap();
+    assert_eq!(items[0]["images"], json!([PNG]));
+    assert_eq!(items[0]["text"], "What is in this photo?");
+    assert!(!history.to_string().contains(DESCRIPTION));
+    assert_eq!(items.last().unwrap()["text"], "Found the memo.");
+
+    let followup = rpc(
+        &reopened,
+        "turn/start",
+        json!({"sessionId":session,"text":"Follow up"}),
+    );
+    assert!(followup.response.unwrap()["error"].is_null());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        followup.pending.unwrap().run(std::sync::Arc::new(|_| {})),
+    )
+    .await
+    .unwrap();
+    let canceled = rpc(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":session,"text":"Cancel this image","images":[PNG]
+        }),
+    );
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let capture = events.clone();
+    let task = tokio::spawn(
+        canceled
+            .pending
+            .unwrap()
+            .run(std::sync::Arc::new(move |event| {
+                capture.lock().unwrap().push(event);
+            })),
+    );
+    tokio::task::spawn_blocking(move || {
+        wait_for_vision
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stop = rpc(&runtime, "turn/interrupt", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert!(stop["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(
+        events.lock().unwrap().iter().any(
+            |event| event["method"] == "turn/completed" && event["params"]["error"] == "已中断"
+        )
+    );
+    let history = rpc(&reopened, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert_eq!(
+        history["result"]["items"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["text"],
+        "Cancel this image"
+    );
+    describe.join().unwrap();
+    answer.join().unwrap();
+}
