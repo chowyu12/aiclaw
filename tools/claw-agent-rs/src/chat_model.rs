@@ -7,11 +7,13 @@ use std::{
 use serde_json::{Value, json};
 use url::Url;
 
+mod error;
 mod image;
 mod native;
 mod tool_calls;
 mod usage;
 
+pub(crate) use error::ModelError;
 pub(crate) use image::{Image, image_mime, read_images};
 pub(crate) use tool_calls::{Round, ToolCall};
 pub(crate) use usage::{TokenUsage, Tokens};
@@ -50,7 +52,6 @@ impl Message<'_> {
 }
 
 const TOOLS_UNAVAILABLE: &str = "当前模型请求未启用这些工具";
-pub(crate) const CONTEXT_OVERFLOW: &str = "模型请求超出上下文窗口";
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct ChatModel {
@@ -290,7 +291,7 @@ impl ChatModel {
         usage: &mut TokenUsage,
         max_tokens: u64,
         excerpt: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ModelError> {
         let mut body = self.body.clone();
         body.as_object_mut().expect("model body").remove("tools");
         body.as_object_mut()
@@ -562,7 +563,7 @@ impl ChatModel {
         request
     }
 
-    async fn open_stream(&self, request: &Value) -> Result<reqwest::Response, String> {
+    async fn open_stream(&self, request: &Value) -> Result<reqwest::Response, ModelError> {
         let without_usage = || {
             let mut body = request.clone();
             body.as_object_mut()
@@ -577,23 +578,29 @@ impl ChatModel {
             } else {
                 self.stream_request(request).send().await
             }
-            .map_err(|_| "连接模型服务失败")?;
+            .map_err(|error| ModelError::transport(error, "连接模型服务失败"))?;
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
             }
-            if matches!(status.as_u16(), 400 | 413 | 422) {
-                let body = error_body(&mut response).await;
-                if serde_json::from_slice::<Value>(&body).is_ok_and(|event| context_error(&event)) {
-                    return Err(CONTEXT_OVERFLOW.into());
-                }
-                if include_usage && rejects_stream_options(&body) {
-                    include_usage = false;
-                    self.request_chat_usage.store(false, Ordering::Relaxed);
-                    continue;
-                }
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = error_body(&mut response).await;
+            let event = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+            let error = ModelError::provider(Some(status.as_u16()), &event, retry_after.as_deref());
+            if !error.is_context()
+                && include_usage
+                && matches!(status.as_u16(), 400 | 422)
+                && rejects_stream_options(&body)
+            {
+                include_usage = false;
+                self.request_chat_usage.store(false, Ordering::Relaxed);
+                continue;
             }
-            return Err(format!("模型服务返回 HTTP {}", status.as_u16()));
+            return Err(error);
         }
     }
 
@@ -601,7 +608,7 @@ impl ChatModel {
         &self,
         usage: &mut TokenUsage,
         delta: impl FnMut(&str),
-    ) -> Result<Round, String> {
+    ) -> Result<Round, ModelError> {
         self.stream_body(&self.body, usage, delta).await
     }
 
@@ -610,7 +617,7 @@ impl ChatModel {
         body: &Value,
         usage: &mut TokenUsage,
         mut delta: impl FnMut(&str),
-    ) -> Result<Round, String> {
+    ) -> Result<Round, ModelError> {
         let mut response = self.open_stream(body).await?;
         let mut pending = Vec::new();
         let mut data = Vec::new();
@@ -628,7 +635,10 @@ impl ChatModel {
                     _ => return Ok(round),
                 }
             } else {
-                let Some(chunk) = response.chunk().await.map_err(|_| "模型数据流读取失败")?
+                let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|error| ModelError::transport(error, "模型数据流读取失败"))?
                 else {
                     break;
                 };
@@ -651,7 +661,7 @@ impl ChatModel {
                             return if self.protocol == Protocol::ChatCompletions || finished {
                                 Self::finish_chat(calls, round, body)
                             } else {
-                                Err("模型数据流提前结束".into())
+                                Err(ModelError::transient("模型数据流提前结束"))
                             };
                         }
                         let had_text = streamed_text;
@@ -667,11 +677,10 @@ impl ChatModel {
                             Err(_) => return Err("模型返回无法解析的流式事件".into()),
                         };
                         usage.observe(self.protocol, &event);
-                        if (event.get("error").is_some()
-                            || matches!(event["type"].as_str(), Some("error" | "response.failed")))
-                            && context_error(&event)
+                        if event.get("error").is_some_and(|error| !error.is_null())
+                            || matches!(event["type"].as_str(), Some("error" | "response.failed"))
                         {
-                            return Err(CONTEXT_OVERFLOW.into());
+                            return Err(ModelError::provider(None, &event, None));
                         }
                         if gemini_usage_deadline.is_some() {
                             if event["usageMetadata"].is_object() {
@@ -730,7 +739,7 @@ impl ChatModel {
         if finished {
             Self::finish_chat(calls, round, body)
         } else {
-            Err("模型数据流提前结束".into())
+            Err(ModelError::transient("模型数据流提前结束"))
         }
     }
 
@@ -738,7 +747,7 @@ impl ChatModel {
         calls: tool_calls::ChatCalls,
         round: Round,
         body: &Value,
-    ) -> Result<Round, String> {
+    ) -> Result<Round, ModelError> {
         let round = calls.finish(round)?;
         if !round.calls.is_empty() && body["tools"].is_null() {
             return Err(TOOLS_UNAVAILABLE.into());
@@ -760,32 +769,6 @@ async fn error_body(response: &mut reqwest::Response) -> Vec<u8> {
     })
     .await;
     bytes
-}
-
-fn context_error(event: &Value) -> bool {
-    let error = event
-        .get("error")
-        .or_else(|| event["response"].get("error"))
-        .unwrap_or(event);
-    if matches!(
-        error["code"].as_str(),
-        Some("context_length_exceeded" | "context_window_exceeded" | "input_too_long")
-    ) {
-        return true;
-    }
-    let message = error["message"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    [
-        "maximum context length",
-        "exceeds the context window",
-        "exceeds the maximum input token",
-        "prompt is too long",
-        "input token count exceeds",
-    ]
-    .iter()
-    .any(|pattern| message.contains(pattern))
 }
 
 fn rejects_stream_options(bytes: &[u8]) -> bool {
@@ -812,12 +795,7 @@ fn handle_response(
 ) -> Result<bool, String> {
     let incomplete = || "Responses 返回不完整，已保留部分回答".to_owned();
     match event["type"].as_str().unwrap_or("") {
-        "error" | "response.failed" | "response.incomplete" => {
-            if context_error(event) {
-                return Err(CONTEXT_OVERFLOW.into());
-            }
-            return Err(incomplete());
-        }
+        "response.incomplete" => return Err(incomplete()),
         "response.output_text.delta" | "response.refusal.delta" => {
             if let Some(text) = event["delta"].as_str() {
                 delta(text);

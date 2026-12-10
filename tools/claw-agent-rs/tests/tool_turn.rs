@@ -4038,6 +4038,23 @@ async fn desktop_context_compacts_after_threshold_or_provider_rejection() {
                     );
                 }
             }
+            if reactive {
+                let (mut unavailable, _) = listener.accept().unwrap();
+                let body = request_body(&unavailable);
+                assert!(body.get("tools").is_none());
+                assert!(
+                    body["messages"]
+                        .to_string()
+                        .contains("Conversation excerpt")
+                );
+                return_http(
+                    &mut unavailable,
+                    "503 Service Unavailable",
+                    "application/json",
+                    &[],
+                    r#"{"error":{"type":"server_error"}}"#,
+                );
+            }
             let (mut summary, _) = listener.accept().unwrap();
             let request = request_body(&summary);
             assert!(request.get("tools").is_none());
@@ -4208,4 +4225,196 @@ async fn run_context_turn(runtime: &Runtime, session: &str, text: &str) -> Value
     .await
     .unwrap();
     wait_event(&mut incoming, "turn/completed").await
+}
+
+#[tokio::test]
+async fn desktop_model_retries_a_cut_stream_without_replaying_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let runtime = Runtime::new(temp.path().join("agent"), None);
+    runtime.set_desktop_policy("bypass").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let (mut initial, _) = listener.accept().unwrap();
+        let _ = request_body(&initial);
+        start_sse(&mut initial);
+        send_goal_call(
+            &mut initial,
+            "write_file",
+            json!({"path":"done.txt","content":"one write"}),
+        );
+
+        let (mut cut, _) = listener.accept().unwrap();
+        let before_retry = request_body(&cut);
+        let messages = before_retry["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["role"], "tool");
+        start_sse(&mut cut);
+        send_event(
+            &mut cut,
+            json!({"choices":[{"delta":{"content":"Interrupted reply"}}]}),
+        );
+        send_event(
+            &mut cut,
+            json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"never","type":"function","function":{
+                    "name":"write_file","arguments":"{\"path\":\"never.txt\",\"content\":\"no\"}"
+                }
+            }]}}]}),
+        );
+        send_event(
+            &mut cut,
+            json!({"usage":{"prompt_tokens":22,"completion_tokens":3}}),
+        );
+        cut.flush().unwrap();
+        drop(cut);
+
+        let (mut resumed, _) = listener.accept().unwrap();
+        let after_retry = request_body(&resumed);
+        assert_eq!(after_retry, before_retry);
+        context_reply(&mut resumed, "Final reply", 24);
+    });
+    let started = dispatch(
+        &runtime,
+        "session/start",
+        json!({"model":{
+        "model":"fixture","baseUrl":base_url,"apiProtocol":"chat-completions"
+    },"workdir":workspace}),
+    )
+    .response
+    .unwrap();
+    let session = started["result"]["sessionId"].as_str().unwrap();
+    let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    let pending = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Make a file"}),
+    )
+    .pending
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        pending.run(Arc::new(move |event| {
+            let _ = events.send(event);
+        })),
+    )
+    .await
+    .unwrap();
+    fixture.join().unwrap();
+    let mut partial = None;
+    let mut finished = None;
+    let mut writes = 0;
+    let mut failure_count = 0;
+    while let Ok(event) = incoming.try_recv() {
+        if event["method"] == "item/completed" {
+            let item = &event["params"]["item"];
+            if item["text"] == "Interrupted reply" {
+                partial = Some(item["id"].clone());
+            }
+            if item["text"] == "Final reply" {
+                finished = Some(item["id"].clone());
+            }
+            if item["kind"] == "llm" && item["toolFailed"] == true {
+                assert_eq!(item["usage"]["inputTokens"], 22);
+                failure_count += 1;
+            }
+            if item["kind"] == "toolCall" {
+                writes += 1;
+            }
+        }
+        if event["method"] == "turn/completed" {
+            assert!(event["params"]["error"].is_null(), "{event}");
+            assert_eq!(event["params"]["usage"]["totalTokens"], 69);
+        }
+    }
+    assert!(partial.is_some() && finished.is_some() && partial != finished);
+    assert_eq!((writes, failure_count), (1, 1));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("done.txt")).unwrap(),
+        "one write"
+    );
+    assert!(!workspace.join("never.txt").exists());
+    let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let transcript = history["result"]["items"].to_string();
+    assert!(transcript.contains("Final reply"));
+    assert!(!transcript.contains("Interrupted reply"));
+}
+
+#[tokio::test]
+async fn desktop_model_can_interrupt_retry_after_and_does_not_retry_quota_errors() {
+    for quota in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(temp.path().to_owned(), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let fixture = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = request_body(&stream);
+            let code = if quota {
+                "insufficient_quota"
+            } else {
+                "rate_limit_exceeded"
+            };
+            return_http(
+                &mut stream,
+                "429 Too Many Requests",
+                "application/json",
+                &[("Retry-After", "30")],
+                &json!({"error":{"code":code,"message":"fixture-only diagnostic"}}).to_string(),
+            );
+            listener
+        });
+        let session = start_goal_session(&runtime, &base_url);
+        let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let request = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"Hello"}),
+        );
+        let pending = request.pending.unwrap();
+        let turn = request.response.unwrap()["result"]["turnId"].clone();
+        let running = tokio::spawn(pending.run(Arc::new(move |event| {
+            let _ = events.send(event);
+        })));
+        let expected = if quota {
+            "模型渠道额度不足，请检查供应商的用量和账单。"
+        } else {
+            let notice = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let event = incoming.recv().await.unwrap();
+                    if event["params"]["item"]["kind"] == "notice" {
+                        break event;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                notice["params"]["item"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("30 秒")
+            );
+            let result = dispatch(
+                &runtime,
+                "turn/interrupt",
+                json!({"sessionId":session,"turnId":turn}),
+            )
+            .response
+            .unwrap();
+            assert_eq!(result["result"]["interrupted"], true);
+            "已中断"
+        };
+        let completed = wait_event(&mut incoming, "turn/completed").await;
+        assert_eq!(completed["params"]["error"], expected);
+        running.await.unwrap();
+        let listener = fixture.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }

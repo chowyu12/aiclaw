@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
@@ -19,7 +19,7 @@ use crate::{
     attachments::{Claim, Store},
     audio, changes,
     chat_model::{
-        CONTEXT_OVERFLOW, ChatModel, Image, Message, TokenUsage, Tokens, ToolCall, read_images,
+        ChatModel, Image, Message, ModelError, TokenUsage, Tokens, ToolCall, read_images,
     },
     context, goal,
     history::thread,
@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS transcript (session_id TEXT NOT NULL REFERENCES sessi
 ";
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SAMPLES: u64 = 8;
+const MAX_MODEL_RETRIES: u32 = 4;
 const GOAL_CHECKPOINT_SAMPLES: u64 = 64;
 
 #[derive(Deserialize)]
@@ -202,6 +203,7 @@ impl Checkpoint {
             (self.window / 8).clamp(128, 4096)
         };
         let mut excerpt = None;
+        let mut retries = 0;
         let summary = loop {
             let at = Utc::now().timestamp_millis();
             let started = Instant::now();
@@ -237,13 +239,24 @@ impl Checkpoint {
                 }
             }
             match summary {
-                Err(error) if error == CONTEXT_OVERFLOW && excerpt.is_none() => {
+                Err(error) if error.is_context() && excerpt.is_none() => {
                     let budget = if self.window > 0 {
                         (self.window / 3).clamp(256, 30_000)
                     } else {
                         4000
                     };
                     excerpt = Some(context::history_excerpt(&history, budget));
+                }
+                Err(error) if retries < MAX_MODEL_RETRIES && error.retry_after().is_some() => {
+                    retries += 1;
+                    let delay = retry_delay(&error, retries).expect("transient model failure");
+                    let item = retry_notice(delay, retries);
+                    (tools.notify)(json!({"jsonrpc":"2.0","method":"item/completed","params":{
+                        "sessionId":session,"turnId":turn,"item":item
+                    }}));
+                    if !wait_to_retry(stop, delay).await {
+                        return Err("已中断".into());
+                    }
                 }
                 result => break result?,
             }
@@ -1203,56 +1216,58 @@ impl Turn {
                 }
             }
             sequence += 1;
-            let id = format!("msg_{}", Uuid::new_v4().simple());
-            let sampling_id = format!("llm_{}", Uuid::new_v4().simple());
-            let at = Utc::now().timestamp_millis();
-            let mut started = Instant::now();
             let goal_was_active = goal_clock.active();
-            let mut model_usage = TokenUsage::default();
-            let mut sampling = json!({"id":sampling_id,"kind":"llm","model":model_name,"summary":model_name,"seq":sequence,"round":round_number,"startedAt":at});
-            emit("item/started", json!({"item":sampling}));
-            let mut output = String::new();
-            let mut oversized = false;
+            let mut retries = 0;
             let mut recovered_context = false;
-            let mut charged_rejection = false;
+            let mut attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
             let result = loop {
                 let result = tokio::select! {
                     biased;
-                    _ = &mut stop => Err("已中断".to_owned()),
-                    result = model.stream(&mut model_usage, |delta| {
-                        if reply_bytes + delta.len() > MAX_REPLY_BYTES { oversized = true; }
-                        if oversized { return; }
-                        if output.is_empty() {
-                            emit("item/started", json!({"item":{"id":id,"kind":"agentMessage","at":at}}));
+                    _ = &mut stop => Err("已中断".into()),
+                    result = model.stream(&mut attempt.usage, |delta| {
+                        if reply_bytes + delta.len() > MAX_REPLY_BYTES { attempt.oversized = true; }
+                        if attempt.oversized { return; }
+                        if attempt.output.is_empty() {
+                            emit("item/started", json!({"item":{"id":attempt.id,"kind":"agentMessage","at":attempt.at}}));
                         }
                         reply_bytes += delta.len();
-                        output.push_str(delta);
-                        emit("item/delta", json!({"itemId":id,"delta":delta}));
+                        attempt.output.push_str(delta);
+                        emit("item/delta", json!({"itemId":attempt.id,"delta":delta}));
                     }) => result
                 };
-                if output.is_empty()
-                    && !oversized
+                attempt.duration_ms = attempt.started.elapsed().as_millis() as i64;
+                let Err(error) = result else {
+                    break result;
+                };
+                if attempt.oversized {
+                    break Err(error);
+                }
+                let compact = attempt.output.is_empty()
                     && !recovered_context
                     && compactions < 2
-                    && result
-                        .as_ref()
-                        .is_err_and(|error| error == CONTEXT_OVERFLOW)
-                {
-                    if goal_was_active && let Some(tokens) = model_usage.budget_tokens() {
-                        charged_rejection = true;
-                        let accounted =
-                            goal_clock.account(&data_home, &session_id, Some(tokens), false, true);
-                        match accounted {
-                            Ok(goal) => {
-                                if let Some(reason) =
-                                    goal.as_ref().and_then(goal::Goal::limit_message)
-                                {
-                                    break Err(reason.into());
-                                }
+                    && error.is_context();
+                let delay = if retries < MAX_MODEL_RETRIES {
+                    retry_delay(&error, retries + 1)
+                } else {
+                    None
+                };
+                if !compact && delay.is_none() {
+                    break Err(error);
+                }
+                if goal_was_active && let Some(tokens) = attempt.usage.budget_tokens() {
+                    attempt.charged = true;
+                    match goal_clock.account(&data_home, &session_id, Some(tokens), false, true) {
+                        Ok(goal) => {
+                            if let Some(reason) = goal.as_ref().and_then(goal::Goal::limit_message)
+                            {
+                                break Err(reason.into());
                             }
-                            Err(error) => break Err(error.message),
                         }
+                        Err(error) => break Err(error.message.into()),
                     }
+                }
+
+                if compact {
                     match checkpoint
                         .compact(
                             &mut model,
@@ -1265,39 +1280,39 @@ impl Turn {
                         .await
                     {
                         Ok(Some(item)) => {
-                            let rejected = usage::Event {
-                                at,
-                                operation: usage::Operation::Model {
-                                    name: model_name.clone(),
-                                    tokens: model_usage.tokens(),
-                                },
-                                duration_ms: started.elapsed().as_millis() as i64,
-                                failed: true,
-                                detail: String::new(),
-                            };
-                            let _ = finish_accounted(
-                                &data_home,
-                                &session_id,
-                                &turn_id,
-                                &[],
-                                None,
-                                &[rejected],
-                            );
-                            turn_tokens.add(model_usage.tokens());
-                            model_usage = TokenUsage::default();
-                            charged_rejection = false;
-                            started = Instant::now();
                             recovered_context = true;
                             compactions += 1;
                             emit("item/completed", json!({"item":item}));
-                            continue;
                         }
-                        Ok(None) => {}
-                        Err(error) => break Err(error),
+                        Ok(None) => break Err(error),
+                        Err(error) => break Err(error.into()),
+                    }
+                } else if let Some(delay) = delay {
+                    retries += 1;
+                    attempt.complete(true, &emit);
+                    emit(
+                        "item/completed",
+                        json!({"item":retry_notice(delay, retries)}),
+                    );
+                    if !wait_to_retry(&mut stop, delay).await {
+                        break Err("已中断".into());
                     }
                 }
-                break result;
+
+                attempt.complete(true, &emit);
+                let failed = attempt.accounting(&model_name, true);
+                if let Err(error) =
+                    finish_accounted(&data_home, &session_id, &turn_id, &[], None, &[failed])
+                {
+                    break Err(format!("保存会话失败：{error}").into());
+                }
+                turn_tokens.add(attempt.usage.tokens());
+                sequence += 1;
+                attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
             };
+            let result = result.map_err(String::from);
+            let model_usage = attempt.usage;
+            let oversized = attempt.oversized;
             checkpoint.previous_input = if result.is_ok() && !oversized {
                 model_usage.tokens().input_tokens.max(0) as u64
             } else {
@@ -1321,7 +1336,7 @@ impl Turn {
                 goal_clock.account(
                     &data_home,
                     &session_id,
-                    if charged_rejection {
+                    if attempt.charged {
                         None
                     } else {
                         model_usage.budget_tokens()
@@ -1364,44 +1379,23 @@ impl Turn {
                 }
                 Ok(round)
             });
-            let duration_ms = started.elapsed().as_millis() as i64;
-            sampling["durationMs"] = json!(duration_ms);
-            let tokens = model_usage.tokens();
-            if model_usage.reported() {
-                sampling["usage"] = json!(tokens);
-                turn_tokens.add(tokens);
-            }
-            if result.is_err() {
-                sampling["toolFailed"] = json!(true);
-            }
-            let mut accounting = vec![usage::Event {
-                at,
-                operation: usage::Operation::Model {
-                    name: model_name.clone(),
-                    tokens,
-                },
-                duration_ms,
-                failed: result.is_err(),
-                detail: String::new(),
-            }];
-            let mut assistant = json!({"ID":id,"Role":"assistant","Content":output,"At":at});
+            turn_tokens.add(model_usage.tokens());
+            let mut accounting = vec![attempt.accounting(&model_name, result.is_err())];
+            let output = &attempt.output;
+            let mut assistant =
+                json!({"ID":attempt.id,"Role":"assistant","Content":output,"At":attempt.at});
             if let Ok(round) = &result {
                 if !round.calls.is_empty() {
-                    sampling["toolCalls"] = json!(round.calls.len());
+                    attempt.item["toolCalls"] = json!(round.calls.len());
                     assistant["ToolCalls"] = json!(round.calls);
                 }
                 if let Some(state) = model.state(round) {
                     assistant["providerState"] = state;
                 }
             }
-            assistant["sampling"] = sampling.clone();
-            emit("item/completed", json!({"item":sampling}));
-            if !output.is_empty() {
-                emit(
-                    "item/completed",
-                    json!({"item":{"id":id,"kind":"agentMessage","text":output,"at":at}}),
-                );
-            }
+            attempt.complete(result.is_err(), &emit);
+            assistant["sampling"] = attempt.item.clone();
+            let output = &attempt.output;
             let mut records = Vec::new();
             if !output.is_empty() || assistant.get("ToolCalls").is_some() {
                 records.push(assistant);
@@ -1448,7 +1442,7 @@ impl Turn {
                     final_result = Err("已中断".into());
                     break;
                 }
-                model.follow_tools(&output, round, &outputs);
+                model.follow_tools(output, round, &outputs);
                 for preview in previews {
                     model.attach_generated_preview(&preview);
                 }
@@ -1484,7 +1478,7 @@ impl Turn {
                     if final_result.is_err() {
                         break;
                     }
-                    model.follow_goal(&output, round, &goal.prompt());
+                    model.follow_goal(output, round, &goal.prompt());
                     continue;
                 }
             }
@@ -1511,6 +1505,97 @@ impl Turn {
             params["error"] = json!(error);
         }
         json!({"jsonrpc":"2.0","method":"turn/completed","params":params})
+    }
+}
+
+struct SamplingAttempt {
+    id: String,
+    at: i64,
+    started: Instant,
+    duration_ms: i64,
+    usage: TokenUsage,
+    output: String,
+    item: Value,
+    oversized: bool,
+    charged: bool,
+    closed: bool,
+}
+
+impl SamplingAttempt {
+    fn start(model: &str, sequence: u64, round: u64, emit: &impl Fn(&str, Value)) -> Self {
+        let at = Utc::now().timestamp_millis();
+        let item = json!({"id":format!("llm_{}", Uuid::new_v4().simple()),"kind":"llm","model":model,
+            "summary":model,"seq":sequence,"round":round,"startedAt":at});
+        emit("item/started", json!({"item":item}));
+        Self {
+            id: format!("msg_{}", Uuid::new_v4().simple()),
+            at,
+            started: Instant::now(),
+            duration_ms: 0,
+            usage: TokenUsage::default(),
+            output: String::new(),
+            item,
+            oversized: false,
+            charged: false,
+            closed: false,
+        }
+    }
+
+    fn complete(&mut self, failed: bool, emit: &impl Fn(&str, Value)) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.item["durationMs"] = json!(self.duration_ms);
+        if self.usage.reported() {
+            self.item["usage"] = json!(self.usage.tokens());
+        }
+        if failed {
+            self.item["toolFailed"] = json!(true);
+        }
+        emit("item/completed", json!({"item":self.item}));
+        if !self.output.is_empty() {
+            emit(
+                "item/completed",
+                json!({"item":{"id":self.id,"kind":"agentMessage","text":self.output,"at":self.at}}),
+            );
+        }
+    }
+
+    fn accounting(&self, model: &str, failed: bool) -> usage::Event {
+        usage::Event {
+            at: self.at,
+            operation: usage::Operation::Model {
+                name: model.into(),
+                tokens: self.usage.tokens(),
+            },
+            duration_ms: self.duration_ms,
+            failed,
+            detail: String::new(),
+        }
+    }
+}
+
+fn retry_delay(error: &ModelError, attempt: u32) -> Option<Duration> {
+    let requested = error.retry_after()?;
+    let base_ms = 1000u64 << (attempt - 1);
+    let random = u64::from(Uuid::new_v4().as_bytes()[0]);
+    let jitter = random * (base_ms / 4) / 256;
+    Some(requested.max(Duration::from_millis(base_ms - base_ms / 8 + jitter)))
+}
+
+fn retry_notice(delay: Duration, attempt: u32) -> Value {
+    let seconds = delay.as_millis().div_ceil(1000);
+    json!({"id":format!("notice_{}", Uuid::new_v4().simple()),"kind":"notice",
+        "text":format!("模型请求暂时失败，将在 {seconds} 秒后重试（{attempt}/{MAX_MODEL_RETRIES}）。"),
+        "at":Utc::now().timestamp_millis()})
+}
+
+async fn wait_to_retry(stop: &mut oneshot::Receiver<()>, delay: Duration) -> bool {
+    tokio::select! {
+        biased;
+        _ = stop => false,
+        _ = tokio::time::sleep(delay) => true,
     }
 }
 
