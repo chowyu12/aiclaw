@@ -107,6 +107,12 @@ async fn desktop_rpc(
             | "mcp/oauth/login"
             | "mcp/oauth/status"
             | "mcp/oauth/logout"
+            | "plugin/list"
+            | "plugin/contributions"
+            | "plugin/config"
+            | "plugin/saveEmail"
+            | "plugin/toggle"
+            | "plugin/emailTest"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
@@ -133,6 +139,9 @@ async fn desktop_rpc(
         return decode_rpc_response(search.await);
     }
     if let Some(probe) = runtime.search_probe_request(request.as_bytes()) {
+        return decode_rpc_response(probe.await);
+    }
+    if let Some(probe) = runtime.desktop_mail_probe(request.as_bytes()) {
         return decode_rpc_response(probe.await);
     }
     if let Some(probe) = runtime.mcp_probe_request(request.as_bytes()) {
@@ -651,6 +660,7 @@ fn main() {
             let app_db = app_dir.join("aiclaw.db");
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
                 .with_user_input()
+                .with_desktop_mail()
                 .with_schedules(legacy_dir.join("schedules.json"))
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))

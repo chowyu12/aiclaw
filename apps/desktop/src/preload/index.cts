@@ -98,6 +98,11 @@ const api = {
     /** 渠道插件的配置按连接存，给 connectionId。 */
     config: (uuid: string, connectionId = "") => ipcRenderer.invoke(IPC.pluginConfig, { uuid, connectionId }),
     setConfig: (input: unknown) => ipcRenderer.invoke(IPC.pluginSetConfig, input),
+    saveEmail: async (uuid: string, changes: Record<string, string>) => {
+      for (const [key, value] of Object.entries(changes)) {
+        await ipcRenderer.invoke(IPC.pluginSetConfig, { uuid, key, value, connectionId: "" });
+      }
+    },
     contributions: () => ipcRenderer.invoke(IPC.pluginContributions),
     /** 邮件插件：用已存的配置试着登录收信、发信服务器。 */
     testEmail: (uuid: string) => ipcRenderer.invoke(IPC.emailTest, uuid),

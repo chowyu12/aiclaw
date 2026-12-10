@@ -1129,9 +1129,7 @@ export const actions = {
    */
   async saveEmailConfig(uuid: string, changes: Record<string, string>): Promise<void> {
     try {
-      for (const [key, value] of Object.entries(changes)) {
-        await window.aiclaw.plugins.setConfig({ uuid, key, value, connectionId: "" });
-      }
+      await window.aiclaw.plugins.saveEmail(uuid, changes);
     } finally {
       await actions.loadPluginConfig(uuid);
       await actions.loadPlugins();

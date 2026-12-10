@@ -1,12 +1,16 @@
+mod desktop;
+mod discovery;
 mod message;
 mod settings;
 mod transport;
 
+pub(crate) use desktop::Desktop;
 pub(crate) use message::{Query, download, list, prepare, read, send};
 pub(crate) use settings::{Mailbox, Settings};
 
 use serde_json::{Value, json};
 
+use discovery::resolve as resolve_desktop_account;
 pub(crate) use transport::TIMEOUT;
 
 pub(crate) fn is_tool(name: &str) -> bool {

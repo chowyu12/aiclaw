@@ -4757,6 +4757,15 @@ async fn mobile_documents_and_workspace_audio_keep_session_scope_and_cancel_pend
 
 #[tokio::test]
 async fn mobile_mail_never_starts_smtp_before_external_approval() {
+    mail_never_starts_smtp_before_external_approval(false).await;
+}
+
+#[tokio::test]
+async fn desktop_mail_never_starts_smtp_before_external_approval() {
+    mail_never_starts_smtp_before_external_approval(true).await;
+}
+
+async fn mail_never_starts_smtp_before_external_approval(desktop: bool) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("private");
     let model = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4803,22 +4812,46 @@ async fn mobile_mail_never_starts_smtp_before_external_approval() {
             }
         }
     });
-    let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db"))).with_mobile_mail();
+    let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db")));
+    let runtime = if desktop {
+        runtime.with_desktop_mail()
+    } else {
+        runtime.with_mobile_mail()
+    };
     std::fs::create_dir(&home).unwrap();
-    let config = json!({"id":1,"method":"mobile/mail/save","params":{
-        "Address":"me@example.org","Password":"fixture-password","SMTPHost":"localhost",
-        "SMTPPort":smtp.local_addr().unwrap().port()
-    }});
-    let saved = runtime
-        .background_request(config.to_string().as_bytes(), Arc::new(|_| {}))
-        .unwrap()
-        .await;
-    assert_eq!(saved["result"]["selected"], "me@example.org", "{saved}");
+    let port = smtp.local_addr().unwrap().port();
+    if desktop {
+        let info = dispatch(&runtime, "plugin/list", json!({}))
+            .response
+            .unwrap();
+        let uuid = &info["result"]["plugins"][0]["uuid"];
+        let saved = dispatch(&runtime,"plugin/saveEmail",json!({"uuid":uuid,"changes":{
+            "address":"me@example.org","password":"fixture-password","smtp_host":"localhost","smtp_port":port.to_string()
+        }})).response.unwrap();
+        assert!(saved["error"].is_null(), "{saved}");
+        let toggled = dispatch(
+            &runtime,
+            "plugin/toggle",
+            json!({"uuid":uuid,"enabled":true}),
+        )
+        .response
+        .unwrap();
+        assert!(toggled["error"].is_null(), "{toggled}");
+    } else {
+        let config = json!({"id":1,"method":"mobile/mail/save","params":{
+            "Address":"me@example.org","Password":"fixture-password","SMTPHost":"localhost","SMTPPort":port
+        }});
+        let saved = runtime
+            .background_request(config.to_string().as_bytes(), Arc::new(|_| {}))
+            .unwrap()
+            .await;
+        assert_eq!(saved["result"]["selected"], "me@example.org", "{saved}");
+    }
     let response = dispatch(
         &runtime,
         "session/start",
         json!({
-            "workdir":temp.path(),"enableEmail":true,"approvalPolicy":"bypass",
+            "workdir":temp.path(),"enableEmail":!desktop,"approvalPolicy":"bypass",
             "model":{"model":"fixture","baseUrl":url,"apiProtocol":"chat-completions"}
         }),
     )

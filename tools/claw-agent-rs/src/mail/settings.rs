@@ -44,7 +44,7 @@ impl Account {
             .map_or("", |(_, domain)| domain)
     }
 
-    fn normalize(mut self) -> Result<Self, String> {
+    pub(super) fn normalize(mut self) -> Result<Self, String> {
         self.address = self.address.trim().to_owned();
         if self.address.len() > 320 || self.address.parse::<Address>().is_err() {
             return Err("邮箱地址无效".into());
@@ -138,8 +138,14 @@ pub(crate) struct Settings(PathBuf);
 
 #[derive(Clone)]
 pub(crate) struct Mailbox {
-    settings: Settings,
+    pub(super) source: MailboxSource,
     address: String,
+}
+
+#[derive(Clone)]
+pub(super) enum MailboxSource {
+    Mobile(Settings),
+    Desktop(super::desktop::Desktop, String),
 }
 
 impl Settings {
@@ -169,7 +175,7 @@ impl Settings {
             .into_iter()
             .find(|account| account.address == state.selected && !account.password.is_empty())
             .map(|account| Mailbox {
-                settings: self.clone(),
+                source: MailboxSource::Mobile(self.clone()),
                 address: account.address,
             })
     }
@@ -240,8 +246,25 @@ impl Settings {
 }
 
 impl Mailbox {
+    pub(super) fn desktop(
+        settings: super::desktop::Desktop,
+        uuid: String,
+        address: String,
+    ) -> Self {
+        Self {
+            source: MailboxSource::Desktop(settings, uuid),
+            address,
+        }
+    }
+
     pub(crate) fn account(&self) -> Result<Account, String> {
-        let state = self.settings.load()?;
+        let settings = match &self.source {
+            MailboxSource::Mobile(settings) => settings,
+            MailboxSource::Desktop(settings, uuid) => {
+                return settings.selected_account(uuid, &self.address);
+            }
+        };
+        let state = settings.load()?;
         if state.selected != self.address {
             return Err("对话使用的邮箱已变更，请重试".into());
         }
@@ -250,6 +273,13 @@ impl Mailbox {
             .into_iter()
             .find(|account| account.address == self.address && !account.password.is_empty())
             .ok_or_else(|| "请先选择用于对话的邮箱".into())
+    }
+
+    pub(crate) async fn resolve(&self, account: Account) -> Result<Account, String> {
+        match self.source {
+            MailboxSource::Mobile(_) => Ok(account),
+            MailboxSource::Desktop(..) => super::resolve_desktop_account(account).await,
+        }
     }
 }
 

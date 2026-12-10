@@ -120,6 +120,7 @@ function emailField(plugin: PluginRow, key: string) {
 
 /** 保存改过的几项、测一次连接；测通了且插件还没开就顺手启用。 */
 async function saveEmail(plugin: PluginRow): Promise<void> {
+  if (emailBusy.value) return;
   const changes: Record<string, string> = {};
   for (const { key } of EMAIL_FIELDS) {
     const field = emailField(plugin, key);
@@ -153,6 +154,9 @@ async function saveEmail(plugin: PluginRow): Promise<void> {
     let text = t("已连上（{servers}）", { servers });
     if (!plugin.enabled) {
       await actions.togglePlugin(plugin.uuid, true);
+      if (!store.plugins.find((item) => item.uuid === plugin.uuid)?.enabled) {
+        throw new Error(store.error || t("无法启用邮件插件"));
+      }
       text = t("已连上并启用（{servers}）。助手现在就能收发邮件了。", { servers });
     }
     // 重新从库里填一遍草稿：自动识别出来的服务器不回填，留空就是「自动」。

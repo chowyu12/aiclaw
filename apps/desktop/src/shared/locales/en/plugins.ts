@@ -1,5 +1,6 @@
 /** 英文词典：plugins 这一组界面（中文原文 → 英文）。 */
 export const plugins: Record<string, string> = {
+  "无法启用邮件插件": "Could not enable the email plugin",
   "AIClaw 正在前台操作": "AIClaw is working in the foreground",
   "使用 Cua Driver 优先在后台操作指定窗口。后台不支持时会自动临时切到前台执行，并在适合时恢复原窗口。独立 AIClaw 光标标记操作位置，可随时暂停或停止。macOS 使用 AIClaw 已有的辅助功能和屏幕录制权限。": "Cua Driver prefers background operation. If an action requires the foreground, AIClaw temporarily brings the target forward and restores the previous window when safe. An independent AIClaw cursor marks actions; pause or stop at any time. On macOS, the embedded driver uses AIClaw’s Accessibility and Screen Recording permissions.",
   "AIClaw 正在后台操作": "AIClaw is working in the background",

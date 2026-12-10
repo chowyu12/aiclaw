@@ -329,6 +329,7 @@ pub fn admit(
 pub(crate) struct Services<'a> {
     pub(crate) attachments: Option<&'a Store>,
     pub(crate) mail: Option<&'a mail::Settings>,
+    pub(crate) desktop_mail: Option<&'a mail::Desktop>,
     pub(crate) mobile_workspace_media: bool,
     pub(crate) skills: Option<&'a skills::Store>,
     pub(crate) desktop_roles: Option<Value>,
@@ -942,9 +943,14 @@ fn session_tools(
     )
     .with_mailbox(
         services
-            .mail
-            .filter(|_| config["enableEmail"] == true)
-            .and_then(mail::Settings::mailbox),
+            .desktop_mail
+            .and_then(mail::Desktop::mailbox)
+            .or_else(|| {
+                services
+                    .mail
+                    .filter(|_| config["enableEmail"] == true)
+                    .and_then(mail::Settings::mailbox)
+            }),
     )
     .with_host_attachments(services.mobile_workspace_media && config["enableAttachments"] == true)
     .with_protected_paths(services.protected_paths)
@@ -1992,8 +1998,12 @@ impl ToolContext<'_> {
             .mailbox
             .as_ref()
             .ok_or_else(|| ToolError::Failed("当前会话未配置邮箱".into()))?;
-        let account = mailbox.account().map_err(ToolError::Failed)?;
+        let configured = mailbox.account().map_err(ToolError::Failed)?;
         let args = mail::Query::parse(arguments).map_err(ToolError::Failed)?;
+        let account = wait_mail(mailbox.resolve(configured.clone()), stop).await?;
+        if mailbox.account().map_err(ToolError::Failed)? != configured {
+            return Err(ToolError::Failed("邮箱配置已更新，请重试".into()));
+        }
         if matches!(name, "email_list" | "email_read") {
             let read = async {
                 if name == "email_list" {
@@ -2070,7 +2080,8 @@ impl ToolContext<'_> {
         {
             return Err(ToolError::Declined);
         }
-        if policy() == Policy::Never || mailbox.account().map_err(ToolError::Failed)? != account {
+        if policy() == Policy::Never || mailbox.account().map_err(ToolError::Failed)? != configured
+        {
             return Err(ToolError::Failed(
                 "邮箱配置或审批策略已更新，请重新发起邮件发送".into(),
             ));

@@ -64,18 +64,32 @@ pub(crate) fn read(
 pub(crate) fn write(
     db: &Path,
     connection: &Connection,
-    Key(plugin, owner, key): Key<'_>,
+    key: Key<'_>,
     value: &str,
 ) -> Result<(), String> {
-    let create_key = !contains_encrypted_credentials(connection)?;
-    let stored = seal_credential(db, value, create_key)?;
+    write_field(db, connection, key, value, true)
+}
+
+pub(crate) fn write_field(
+    db: &Path,
+    connection: &Connection,
+    Key(plugin, owner, key): Key<'_>,
+    value: &str,
+    secret: bool,
+) -> Result<(), String> {
+    let stored = if secret {
+        let create_key = !contains_encrypted_credentials(connection)?;
+        seal_credential(db, value, create_key)?
+    } else {
+        value.to_owned()
+    };
     connection
         .execute(
             "INSERT INTO plugin_configs(plugin_uuid,connection_id,key,value,secret,updated_at)
-         VALUES(?1,?2,?3,?4,1,?5)
+         VALUES(?1,?2,?3,?4,?5,?6)
          ON CONFLICT(plugin_uuid,connection_id,key) DO UPDATE SET
          value=excluded.value,secret=excluded.secret,updated_at=excluded.updated_at",
-            params![plugin, owner, key, stored, Utc::now().to_rfc3339()],
+            params![plugin, owner, key, stored, secret, Utc::now().to_rfc3339()],
         )
         .map_err(|_| "无法保存插件配置")?;
     Ok(())
