@@ -274,7 +274,14 @@ impl ChatModel {
         self.tools_enabled
     }
 
-    pub(crate) fn extend_tools(&mut self, definitions: Vec<Value>) {
+    pub(crate) fn replace_tools(&mut self, definitions: Vec<Value>) {
+        if let Some(body) = self.body.as_object_mut() {
+            body.remove("tools");
+        }
+        self.extend_tools(definitions);
+    }
+
+    fn extend_tools(&mut self, definitions: Vec<Value>) {
         if !self.tools_enabled || definitions.is_empty() {
             return;
         }

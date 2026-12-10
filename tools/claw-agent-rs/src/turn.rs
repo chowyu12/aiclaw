@@ -601,7 +601,7 @@ impl Turn {
             tokio::select! {
                 biased;
                 _ = &mut stop => None,
-                mounted = config.mount() => Some(mounted),
+                mounted = config.mount(&session_id) => Some(mounted),
             }
         } else {
             Some(Mounted::default())
@@ -613,21 +613,26 @@ impl Turn {
                 .map_or_else(|| "已中断".into(), |error| format!("保存会话失败：{error}"));
             return json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":session_id,"turnId":turn_id,"error":error}});
         };
-        let definitions = mounted.definitions().collect::<Vec<_>>();
-        if mcp.is_some() {
-            let names = tools
+        let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools| {
+            let definitions = tools
                 .definitions()
+                .into_iter()
+                .chain(mounted.definitions())
+                .collect::<Vec<_>>();
+            let names = definitions
                 .iter()
-                .chain(&definitions)
                 .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
             emit(
                 "session/toolsUpdated",
                 json!({"tools":names,"mcpStatus":mounted.status,"foldedTools":[]}),
             );
+            model.replace_tools(definitions);
+        };
+        if mcp.is_some() {
+            update_mcp(&mounted, &mut model, &tools);
         }
-        model.extend_tools(definitions);
-        let tool_context = ToolContext {
+        let mut tool_context = ToolContext {
             tools,
             mcp: mounted,
             policy,
@@ -639,6 +644,21 @@ impl Turn {
         let mut reply_bytes = 0;
         let mut final_result = Ok(());
         for round_number in 1..=MAX_SAMPLES {
+            if round_number > 1 {
+                let refreshed = tokio::select! {
+                    biased;
+                    _ = &mut stop => {
+                        final_result = finish(&data_home, &session_id, &turn_id, &[], Some("uncertain"))
+                            .map_err(|error| format!("保存会话失败：{error}"))
+                            .and(Err("已中断".into()));
+                        break;
+                    }
+                    refreshed = tool_context.mcp.refresh() => refreshed,
+                };
+                if refreshed {
+                    update_mcp(&tool_context.mcp, &mut model, &tool_context.tools);
+                }
+            }
             sequence += 1;
             let id = format!("msg_{}", Uuid::new_v4().simple());
             let sampling_id = format!("llm_{}", Uuid::new_v4().simple());
@@ -859,6 +879,7 @@ impl ToolContext<'_> {
         input: &str,
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<String, ToolError> {
+        tool.check_available().map_err(ToolError::Failed)?;
         let arguments = serde_json::from_str(input)
             .map_err(|_| ToolError::Failed("MCP 工具参数应为 JSON 对象".into()))?;
         if !tool.read_only() {
@@ -892,7 +913,10 @@ impl ToolContext<'_> {
         }
         tokio::select! {
             biased;
-            _ = stop => Err(ToolError::Canceled),
+            _ = stop => {
+                tool.interrupt();
+                Err(ToolError::Canceled)
+            },
             result = tool.call(arguments) => result.map_err(ToolError::Failed),
         }
     }

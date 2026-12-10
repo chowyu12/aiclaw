@@ -57,6 +57,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
  "uuid",
  "zip",

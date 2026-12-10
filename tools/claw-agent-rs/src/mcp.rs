@@ -4,16 +4,19 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
-    ServiceExt,
+    ClientHandler, ServiceExt,
     model::{CallToolRequestParams, ClientConfig, PaginatedRequestParams, ProtocolVersion, Tool},
-    service::{RoleClient, RunningService},
+    service::{NotificationContext, RoleClient, RunningService, ServiceError},
     transport::{
         TokioChildProcess,
         streamable_http_client::{
@@ -26,6 +29,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
+mod reuse;
+use reuse::{Binding, Fingerprint, Pool, Slot};
+
 const MAX_CONFIG_BYTES: usize = 512 * 1024;
 const MAX_SERVERS: usize = 64;
 const MAX_TOOLS_PER_SERVER: usize = 128;
@@ -34,12 +40,38 @@ const MAX_OUTPUT: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
-type Client = RunningService<RoleClient, ClientConfig>;
+const TOOL_CATALOG_TTL: Duration = Duration::from_secs(120);
+const TOOL_REFRESH_BACKOFF: Duration = Duration::from_secs(10);
+
+type Client = RunningService<RoleClient, CatalogClient>;
+
+struct CatalogClient {
+    info: ClientConfig,
+    generation: AtomicU64,
+}
+
+impl ClientHandler for CatalogClient {
+    fn get_info(&self) -> ClientConfig {
+        self.info.clone()
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+struct Catalog {
+    tools: Vec<Tool>,
+    generation: u64,
+    fetched_at: Instant,
+    retry_after: Option<(u64, Instant)>,
+}
 
 #[derive(Clone)]
 pub(crate) struct Config {
     path: PathBuf,
     writer: Arc<Mutex<()>>,
+    pool: Arc<Mutex<Pool>>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +107,7 @@ impl Config {
         Self {
             path,
             writer: Arc::new(Mutex::new(())),
+            pool: Arc::new(Mutex::new(Pool::default())),
         }
     }
 
@@ -127,7 +160,17 @@ impl Config {
             .map_err(|_| "无法写入 MCP 服务配置")?;
         temp.persist(&self.path)
             .map_err(|_| "无法保存 MCP 服务配置")?;
+        let (configured, _) = enabled_servers(rows);
+        self.pool.lock().unwrap().reconcile(
+            configured
+                .iter()
+                .map(|(server, fingerprint)| (server.id.as_str(), *fingerprint)),
+        );
         Ok(json!(rows))
+    }
+
+    pub(crate) fn close(&self, session: Option<&str>) {
+        self.pool.lock().unwrap().close(session);
     }
 
     pub(crate) async fn probe(&self, id: &str) -> Value {
@@ -140,8 +183,8 @@ impl Config {
                 .ok_or("找不到 MCP 服务")?;
             let server = Server::parse(row)?;
             let redactor = server.redactor()?;
-            let (_, tools) = server.connect_and_list().await?;
-            Ok::<_, String>(tools.iter().map(|tool| json!({
+            let (_, catalog) = server.connect_and_list().await?;
+            Ok::<_, String>(catalog.tools.iter().map(|tool| json!({
                 "name":redactor.text(&tool.name),
                 "description":tool.description.as_deref().map(|text| redactor.text(text)),
                 "readOnly":read_only(tool)
@@ -155,74 +198,103 @@ impl Config {
         }
     }
 
-    pub(crate) async fn mount(&self) -> Mounted {
-        let mut mounted = Mounted::default();
-        let rows = match self.read() {
-            Ok(rows) => rows,
-            Err(error) => {
-                mounted.status.insert("MCP".into(), error);
-                return mounted;
-            }
+    pub(crate) async fn mount(&self, session: &str) -> Mounted {
+        let (slots, status) = {
+            // Serialize snapshot admission with config writes. No I/O to a server under this lock.
+            let _writer = self.writer.lock().unwrap();
+            let rows = match self.read() {
+                Ok(rows) => rows,
+                Err(error) => {
+                    self.close(None);
+                    return Mounted {
+                        status: BTreeMap::from([("MCP".into(), error)]),
+                        ..Mounted::default()
+                    };
+                }
+            };
+            let (configured, status) = enabled_servers(&rows);
+            let mut pool = self.pool.lock().unwrap();
+            pool.reconcile(
+                configured
+                    .iter()
+                    .map(|(server, fingerprint)| (server.id.as_str(), *fingerprint)),
+            );
+            (pool.slots(session, configured.into_iter()), status)
+        };
+        let mut mounted = Mounted {
+            status,
+            ..Mounted::default()
         };
         let mut tasks = tokio::task::JoinSet::new();
         let permit = Arc::new(tokio::sync::Semaphore::new(8));
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
-        let mut names = HashSet::new();
-        let mut conflicts = HashSet::new();
-        let mut servers = Vec::new();
-        for row in rows
-            .iter()
-            .filter(|row| row["enabled"] == true)
-            .take(MAX_SERVERS)
-        {
-            match Server::parse(row) {
-                Ok(server) if server.enabled => {
-                    if !names.insert(server.name().to_owned()) {
-                        conflicts.insert(server.name().to_owned());
-                    }
-                    servers.push(server);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    mounted
-                        .status
-                        .insert(row["label"].as_str().unwrap_or("MCP").into(), error);
-                }
-            }
-        }
-        for server in servers {
-            if conflicts.contains(server.name()) {
-                mounted
-                    .status
-                    .insert(server.name().into(), "MCP 服务名称重复".into());
-                continue;
-            }
+        for (server, slot) in slots {
             let permit = permit.clone();
             tasks.spawn(async move {
                 let result = tokio::time::timeout_at(deadline, async {
                     let _permit = permit.acquire().await.map_err(|_| "MCP 启动已取消")?;
-                    let redactor = server.redactor()?;
-                    let (client, tools) = server.connect_and_list().await?;
-                    Ok::<_, String>((client, tools, redactor))
+                    slot.acquire(&server).await
                 })
                 .await
                 .unwrap_or_else(|_| Err("MCP 启动超时".into()));
-                (server, result)
+                (server, slot, result)
             });
         }
         while let Some(result) = tasks.join_next().await {
-            let Ok((server, result)) = result else {
+            let Ok((server, slot, result)) = result else {
                 continue;
             };
             match result {
-                Ok((client, tools, redactor)) => mounted.add(server, client, tools, redactor),
+                Ok(connection) if !slot.is_retired() => mounted.add(server, slot, connection),
+                Ok(_) => {}
                 Err(error) => {
                     mounted.status.insert(server.name().into(), error);
                 }
             }
         }
+        mounted.refresh().await;
         mounted
     }
+}
+
+fn enabled_servers(rows: &[Value]) -> (Vec<(Server, Fingerprint)>, BTreeMap<String, String>) {
+    let mut status = BTreeMap::new();
+    let mut labels = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut duplicate_labels = HashSet::new();
+    let mut duplicate_ids = HashSet::new();
+    let mut configured = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|row| row["enabled"] == true)
+        .take(MAX_SERVERS)
+    {
+        match Server::parse(row) {
+            Ok(server) if server.enabled => {
+                if !labels.insert(server.name().to_owned()) {
+                    duplicate_labels.insert(server.name().to_owned());
+                }
+                if !ids.insert(server.id.clone()) {
+                    duplicate_ids.insert(server.id.clone());
+                }
+                let fingerprint = Sha256::digest(row.to_string().as_bytes()).into();
+                configured.push((server, fingerprint));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                status.insert(row["label"].as_str().unwrap_or("MCP").into(), error);
+            }
+        }
+    }
+    configured.retain(|(server, _)| {
+        if duplicate_labels.contains(server.name()) || duplicate_ids.contains(&server.id) {
+            status.insert(server.name().into(), "MCP 服务名称或 ID 重复".into());
+            false
+        } else {
+            true
+        }
+    });
+    (configured, status)
 }
 
 impl Server {
@@ -248,9 +320,10 @@ impl Server {
         }
     }
 
-    async fn connect_and_list(&self) -> Result<(Client, Vec<Tool>), String> {
+    async fn connect_and_list(&self) -> Result<(Client, Catalog), String> {
         timeout(CONNECT_TIMEOUT, async {
             let client = self.connect().await?;
+            let generation = client.service().generation.load(Ordering::Acquire);
             let tools = if client
                 .peer_info()
                 .is_some_and(|info| info.capabilities.tools.is_none())
@@ -259,7 +332,15 @@ impl Server {
             } else {
                 list_tools(&client).await?
             };
-            Ok((client, tools))
+            Ok((
+                client,
+                Catalog {
+                    tools,
+                    generation,
+                    fetched_at: Instant::now(),
+                    retry_after: None,
+                },
+            ))
         })
         .await
         .map_err(|_| "MCP 启动超时")?
@@ -269,6 +350,10 @@ impl Server {
         // This client uses initialize. The SDK's newer stateless protocol needs server/discover.
         let mut info = ClientConfig::default().with_protocol_version(ProtocolVersion::V_2025_11_25);
         info.client_info.name = "AIClaw".into();
+        let handler = CatalogClient {
+            info,
+            generation: AtomicU64::new(0),
+        };
         match self.transport {
             Transport::Stdio => {
                 if self.command.trim().is_empty() {
@@ -285,7 +370,8 @@ impl Server {
                         std::io::ErrorKind::PermissionDenied => "没有权限启动 MCP 进程",
                         _ => "无法启动 MCP 进程",
                     })?;
-                info.serve(transport)
+                handler
+                    .serve(transport)
                     .await
                     .map_err(|_| "MCP 进程握手失败".into())
             }
@@ -330,7 +416,7 @@ impl Server {
                     .max_error_response_size(0)
                     .reinit_on_expired_session(false);
                 let transport = StreamableHttpClientTransport::with_client(client, config);
-                info.serve(transport).await.map_err(|error| {
+                handler.serve(transport).await.map_err(|error| {
                     if error.is_authorization_required() {
                         "MCP 服务要求鉴权，请检查请求头或授权状态".into()
                     } else {
@@ -463,42 +549,86 @@ fn read_only(tool: &Tool) -> bool {
 #[derive(Default)]
 pub(crate) struct Mounted {
     tools: BTreeMap<String, MountedTool>,
+    bindings: BTreeMap<String, Binding>,
     pub(crate) status: BTreeMap<String, String>,
 }
 
 struct Connection {
     client: Client,
-    name: String,
     redactor: Redactor,
+    catalog: Mutex<Catalog>,
 }
 
 pub(crate) struct MountedTool {
     connection: Arc<Connection>,
+    slot: Arc<Slot>,
+    server_id: String,
+    label: String,
+    generation: u64,
     spec: Tool,
 }
 
 impl Mounted {
-    fn add(&mut self, server: Server, client: Client, tools: Vec<Tool>, redactor: Redactor) {
-        let connection = Arc::new(Connection {
-            client,
-            name: server.name().into(),
-            redactor,
-        });
-        self.status.insert(connection.name.clone(), String::new());
+    fn add(&mut self, server: Server, slot: Arc<Slot>, connection: Arc<Connection>) {
+        let binding = Binding {
+            name: server.name().to_owned(),
+            id: server.id,
+            slot,
+            connection,
+        };
+        self.add_tools(&binding);
+        self.status.insert(binding.name.clone(), String::new());
+        self.bindings.insert(binding.id.clone(), binding);
+    }
+
+    fn add_tools(&mut self, binding: &Binding) {
+        let (generation, tools) = binding.connection.catalog();
         for spec in tools {
             let name = function_name(
-                &server.id,
-                &connection.redactor.text(server.name()),
-                &connection.redactor.text(&spec.name),
+                &binding.id,
+                &binding.connection.redactor.text(&binding.name),
+                &binding.connection.redactor.text(&spec.name),
                 &spec.name,
             );
             self.tools.insert(
                 name,
                 MountedTool {
-                    connection: connection.clone(),
+                    connection: binding.connection.clone(),
+                    slot: binding.slot.clone(),
+                    server_id: binding.id.clone(),
+                    label: binding.name.clone(),
+                    generation,
                     spec,
                 },
             );
+        }
+    }
+
+    fn update_catalogs(&mut self, outcomes: BTreeMap<String, Result<(), String>>) {
+        for (id, result) in outcomes {
+            let Some(binding) = self.bindings.remove(&id) else {
+                continue;
+            };
+            if binding.slot.is_retired() || binding.connection.is_closed() || result.is_ok() {
+                self.tools.retain(|_, tool| tool.server_id != id);
+            }
+            if binding.slot.is_retired() || binding.connection.is_closed() {
+                self.status.insert(
+                    binding.name,
+                    result.err().unwrap_or_else(|| "MCP 连接已关闭".into()),
+                );
+                continue;
+            }
+            match result {
+                Ok(()) => {
+                    self.add_tools(&binding);
+                    self.status.insert(binding.name.clone(), String::new());
+                }
+                Err(error) => {
+                    self.status.insert(binding.name.clone(), error);
+                }
+            }
+            self.bindings.insert(id, binding);
         }
     }
 
@@ -516,6 +646,54 @@ impl Mounted {
     }
 }
 
+impl Connection {
+    fn generation(&self) -> u64 {
+        self.client.service().generation.load(Ordering::Acquire)
+    }
+
+    fn needs_refresh(&self) -> bool {
+        if self.is_closed() {
+            return true;
+        }
+        if self
+            .client
+            .peer_info()
+            .is_some_and(|info| info.capabilities.tools.is_none())
+        {
+            return false;
+        }
+        let catalog = self.catalog.lock().unwrap();
+        let generation = self.generation();
+        if catalog
+            .retry_after
+            .is_some_and(|(failed_generation, retry_at)| {
+                failed_generation == generation && Instant::now() < retry_at
+            })
+        {
+            return false;
+        }
+        catalog.generation != generation || catalog.fetched_at.elapsed() >= TOOL_CATALOG_TTL
+    }
+
+    async fn refresh(&self) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("MCP 连接已关闭".into());
+        }
+        let generation = self.generation();
+        // Leave the throttle in place when a stopped turn drops an in-progress list request.
+        self.catalog.lock().unwrap().retry_after =
+            Some((generation, Instant::now() + TOOL_REFRESH_BACKOFF));
+        let tools = list_tools(&self.client).await?;
+        *self.catalog.lock().unwrap() = Catalog {
+            tools,
+            generation,
+            fetched_at: Instant::now(),
+            retry_after: None,
+        };
+        Ok(())
+    }
+}
+
 impl MountedTool {
     pub(crate) fn read_only(&self) -> bool {
         read_only(&self.spec)
@@ -524,7 +702,7 @@ impl MountedTool {
     pub(crate) fn target(&self) -> String {
         format!(
             "{} · {}",
-            self.redact(&self.connection.name),
+            self.redact(&self.label),
             self.redact(&self.spec.name)
         )
     }
@@ -533,19 +711,44 @@ impl MountedTool {
         self.connection.redactor.text(data)
     }
 
+    pub(crate) fn interrupt(&self) {
+        self.connection.client.cancellation_token().cancel();
+    }
+
+    pub(crate) fn check_available(&self) -> Result<(), String> {
+        if self.slot.is_retired() || self.connection.is_closed() {
+            return Err("MCP 服务已停用、更新或断开连接".into());
+        }
+        if self.generation != self.connection.generation() {
+            return Err("MCP 工具清单已变化，请用更新后的清单重新选择工具".into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn call(
         &self,
         arguments: serde_json::Map<String, Value>,
     ) -> Result<String, String> {
+        self.check_available()?;
         let result = timeout(
             CALL_TIMEOUT,
             self.connection.client.call_tool(
                 CallToolRequestParams::new(self.spec.name.clone()).with_arguments(arguments),
             ),
         )
-        .await
-        .map_err(|_| "MCP 调用超时，结果待核对")?
-        .map_err(|_| "MCP 调用失败，结果待核对")?;
+        .await;
+        let result = match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(ServiceError::McpError(_))) => return Err("MCP 服务返回了工具错误".into()),
+            Ok(Err(_)) => {
+                self.interrupt();
+                return Err("MCP 调用失败，结果待核对".into());
+            }
+            Err(_) => {
+                self.interrupt();
+                return Err("MCP 调用超时，结果待核对".into());
+            }
+        };
         let failed = result.is_error == Some(true);
         let blocks = result
             .content

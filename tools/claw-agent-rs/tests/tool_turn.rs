@@ -893,9 +893,13 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
     mcp_listener.set_nonblocking(true).unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(Mutex::new(Vec::new()));
     let fixture = {
         let stopped = stopped.clone();
         let calls = calls.clone();
+        let handshakes = handshakes.clone();
+        let closed = closed.clone();
         thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 let (mut stream, _) = match mcp_listener.accept() {
@@ -918,13 +922,26 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
                     "{head}"
                 );
                 if head.starts_with("GET ") || head.starts_with("DELETE ") {
-                    assert!(head.contains("mcp-session-id: session-fixture"), "{head}");
-                    return_http(&mut stream, "405 Method Not Allowed", "", &[], "");
+                    let session = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("mcp-session-id: "))
+                        .unwrap();
+                    assert!(session.starts_with("session-fixture-"), "{head}");
+                    if head.starts_with("DELETE ") {
+                        closed.lock().unwrap().push(session.to_owned());
+                        return_http(&mut stream, "200 OK", "", &[], "");
+                    } else {
+                        return_http(&mut stream, "405 Method Not Allowed", "", &[], "");
+                    }
                     continue;
                 }
                 let response = match body["method"].as_str().unwrap() {
                     "initialize" => {
                         assert_eq!(body["params"]["protocolVersion"], "2025-11-25");
+                        let session = format!(
+                            "session-fixture-{}",
+                            handshakes.fetch_add(1, Ordering::Relaxed) + 1
+                        );
                         let result = json!({"jsonrpc":"2.0","id":body["id"],"result":{
                             "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
                             "serverInfo":{"name":"fixture","version":"1"}
@@ -933,18 +950,18 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
                             &mut stream,
                             "200 OK",
                             "application/json",
-                            &[("Mcp-Session-Id", "session-fixture")],
+                            &[("Mcp-Session-Id", &session)],
                             &result.to_string(),
                         );
                         continue;
                     }
                     "notifications/initialized" => {
-                        assert!(head.contains("mcp-session-id: session-fixture"), "{head}");
+                        assert!(head.contains("mcp-session-id: session-fixture-"), "{head}");
                         return_http(&mut stream, "202 Accepted", "", &[], "");
                         continue;
                     }
                     "tools/list" => {
-                        assert!(head.contains("mcp-session-id: session-fixture"), "{head}");
+                        assert!(head.contains("mcp-session-id: session-fixture-"), "{head}");
                         assert!(head.contains("mcp-protocol-version: 2025-11-25"), "{head}");
                         let schema = json!({"type":"object","properties":{}});
                         if body["params"]["cursor"] == "page-2" {
@@ -954,6 +971,7 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
                         }
                     }
                     "tools/call" => {
+                        assert!(head.contains("mcp-session-id: session-fixture-2"), "{head}");
                         calls.fetch_add(1, Ordering::Relaxed);
                         assert_eq!(body["params"]["name"], "change");
                         json!({"content":[{"type":"text","text":"updated fixture-private-token"}],"structuredContent":{"ok":true}})
@@ -975,12 +993,12 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", provider.local_addr().unwrap());
     let model_fixture = thread::spawn(move || {
-        for attempt in 0..3 {
+        for attempt in 0..5 {
             let (mut stream, _) = provider.accept().unwrap();
             let body = request_body(&stream);
             assert!(!body.to_string().contains("fixture-private-token"));
             let tools = body["tools"].as_array().unwrap();
-            if attempt == 2 {
+            if attempt == 4 {
                 assert!(!tools.iter().any(|tool| {
                     tool["function"]["name"]
                         .as_str()
@@ -1014,16 +1032,21 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
             );
             write!(stream, "data: [DONE]\n\n").unwrap();
             drop(stream);
-            if attempt == 0 {
+            if attempt == 0 || attempt == 3 {
                 let (mut stream, _) = provider.accept().unwrap();
                 let body = request_body(&stream);
                 let output = body["messages"].as_array().unwrap().last().unwrap()["content"]
                     .as_str()
                     .unwrap();
-                assert!(
-                    output.contains("updated [REDACTED]") && output.contains("\"ok\":true"),
-                    "{output}"
-                );
+                if attempt == 0 {
+                    assert!(
+                        output.contains("updated [REDACTED]") && output.contains("\"ok\":true"),
+                        "{output}"
+                    );
+                } else {
+                    assert!(output.contains("停用"), "{output}");
+                    assert!(!body["tools"].to_string().contains("mcp__"));
+                }
                 assert!(!output.contains("fixture-private-token"));
                 start_sse(&mut stream);
                 send_answer(&mut stream, Protocol::Chat);
@@ -1058,23 +1081,30 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
     assert_eq!(probe["result"]["tools"][0]["readOnly"], true);
     assert!(!probe.to_string().contains("fixture-private-token"));
 
-    let session = dispatch(
-        &runtime,
-        "session/start",
-        json!({
-            "model":{"model":"fixture","baseUrl":base_url}, "approvalPolicy":"always"
-        }),
-    )
-    .response
-    .unwrap()["result"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let new_session = || {
+        dispatch(
+            &runtime,
+            "session/start",
+            json!({
+                "model":{"model":"fixture","baseUrl":base_url}, "approvalPolicy":"always"
+            }),
+        )
+        .response
+        .unwrap()["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = new_session();
+    let second = new_session();
     let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
     let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
         let _ = send.send(event);
     });
-    for attempt in 0..2 {
+    let mut disabled = rows.clone();
+    disabled[0]["enabled"] = json!(false);
+    for attempt in 0..4 {
+        let session = if attempt < 2 { &first } else { &second };
         let turn = dispatch(
             &runtime,
             "turn/start",
@@ -1092,8 +1122,18 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
         );
         let approval = wait_event(&mut events, "approval/request").await;
         assert_eq!(approval["params"]["kind"], "tool");
-        assert_eq!(calls.load(Ordering::Relaxed), attempt);
-        if attempt == 0 {
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(attempt > 0));
+        assert_eq!(
+            handshakes.load(Ordering::Relaxed),
+            if attempt < 2 { 2 } else { 3 }
+        );
+        if attempt == 0 || attempt == 3 {
+            if attempt == 3 {
+                let saved = dispatch(&runtime, "mcp/write", json!({"servers":disabled}))
+                    .response
+                    .unwrap();
+                assert_eq!(saved["result"], disabled);
+            }
             let response = dispatch(
                 &runtime,
                 "approval/respond",
@@ -1114,14 +1154,20 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
             .await
             .unwrap()
             .unwrap();
+        if attempt == 2 {
+            let archived = dispatch(
+                &runtime,
+                "session/archive",
+                json!({"sessionId":first,"archived":true}),
+            )
+            .response
+            .unwrap();
+            assert_eq!(archived["result"]["sessions"], json!([first]));
+            wait_for_mcp_delete(&closed, "session-fixture-2").await;
+        }
     }
+    wait_for_mcp_delete(&closed, "session-fixture-3").await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    let mut disabled = rows.clone();
-    disabled[0]["enabled"] = json!(false);
-    let saved = dispatch(&runtime, "mcp/write", json!({"servers":disabled}))
-        .response
-        .unwrap();
-    assert_eq!(saved["result"], disabled);
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(settings).unwrap()).unwrap(),
         disabled
@@ -1129,7 +1175,7 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
     let turn = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"verify disabled service"}),
+        json!({"sessionId":second,"text":"verify disabled service"}),
     );
     let response = turn.response.unwrap();
     assert!(response["error"].is_null(), "{response}");
@@ -1137,9 +1183,28 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(handshakes.load(Ordering::Relaxed), 3);
     stopped.store(true, Ordering::Relaxed);
     fixture.join().unwrap();
     model_fixture.join().unwrap();
+}
+
+async fn wait_for_mcp_delete(closed: &Mutex<Vec<String>>, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if closed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|session| session == expected)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn http_fixture_request(stream: &TcpStream) -> Option<(String, Value)> {
@@ -1227,4 +1292,253 @@ done
         .await;
     assert_eq!(result["result"]["ok"], true, "{result}");
     assert_eq!(result["result"]["tools"][0]["name"], "read");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_tool_change_replaces_catalog_between_model_samples() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = temp.path().join("mcp-servers.json");
+    let script = r#"
+tool=read_before
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" "$tool"
+      ;;
+    *'"method":"tools/call"'*)
+      case "$line" in
+        *"\"name\":\"$tool\""*) ;;
+        *) exit 1 ;;
+      esac
+      if [ "$tool" = read_before ]; then
+        tool=read_after
+        printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
+        # Give the peer's notification handler a chance to run before sending the result.
+        sleep 0.1
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$tool"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&settings, json!([{
+        "id":"local","label":"fixture","enabled":true,"transport":"stdio","command":"/bin/sh","args":["-c",script]
+    }]).to_string()).unwrap();
+
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", provider.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for (index, expected) in ["read_before", "read_after", "read_after"]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut stream, _) = provider.accept().unwrap();
+            let request = request_body(&stream);
+            let names = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .filter(|name| name.starts_with("mcp__"))
+                .collect::<Vec<_>>();
+            assert_eq!(names.len(), 1, "{names:?}");
+            assert!(names[0].contains(expected), "{names:?}");
+            if index > 0 {
+                assert_eq!(
+                    request["messages"].as_array().unwrap().last().unwrap()["content"],
+                    "read_after"
+                );
+            }
+            start_sse(&mut stream);
+            if index < 2 {
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"type":"function","id":format!("catalog-{index}"),"function":{"name":names[0],"arguments":"{}"}}
+                ]},"finish_reason":"tool_calls"}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+
+    let runtime = Runtime::new(temp.path().join("agent-home"), None).with_mcp_config(settings);
+    let session = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "model":{"model":"fixture","baseUrl":base_url},"approvalPolicy":"always"
+        }),
+    )
+    .response
+    .unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Observe the tools"}),
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorder = events.clone();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        turn.pending.unwrap().run(Arc::new(move |event| {
+            recorder.lock().unwrap().push(event);
+        })),
+    )
+    .await
+    .unwrap();
+    fixture.join().unwrap();
+    let events = events.lock().unwrap();
+    assert!(events.last().unwrap()["params"]["error"].is_null());
+    let updates = events
+        .iter()
+        .filter(|event| event["method"] == "session/toolsUpdated")
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 2);
+    assert!(
+        updates[0]["params"]["tools"]
+            .to_string()
+            .contains("read_before")
+    );
+    assert!(
+        updates[1]["params"]["tools"]
+            .to_string()
+            .contains("read_after")
+    );
+    assert!(
+        !updates[1]["params"]["tools"]
+            .to_string()
+            .contains("read_before")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["method"] == "approval/request")
+    );
+    runtime.interrupt_all();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_an_inflight_mcp_call_reconnects_without_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = temp.path().join("mcp-servers.json");
+    let trace = temp.path().join("trace.log");
+    let script = r#"
+printf 'start\n' >> "$TRACE_FILE"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"hold","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf 'call\n' >> "$TRACE_FILE"
+      sleep 30
+      ;;
+  esac
+done
+"#;
+    std::fs::write(
+        &settings,
+        json!([{"id":"local","label":"fixture","enabled":true,"transport":"stdio","command":"/bin/sh",
+            "args":["-c",script],"env":{"TRACE_FILE":trace}}]).to_string(),
+    ).unwrap();
+
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", provider.local_addr().unwrap());
+    let model = thread::spawn(move || {
+        for index in 0..2 {
+            let (mut stream, _) = provider.accept().unwrap();
+            let request = request_body(&stream);
+            let name = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .filter(|name| name.contains("__hold_"))
+                })
+                .unwrap();
+            start_sse(&mut stream);
+            if index == 0 {
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"type":"function","id":"pending-remote","function":{"name":name,"arguments":"{}"}}
+                ]},"finish_reason":"tool_calls"}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                assert!(request["messages"].to_string().contains("结果待核对"));
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+
+    let runtime = Runtime::new(temp.path().join("agent-home"), None).with_mcp_config(settings);
+    let opened = dispatch(
+        &runtime,
+        "session/start",
+        json!({"model":{"model":"fixture","baseUrl":base_url}}),
+    )
+    .response
+    .unwrap();
+    let session = opened["result"]["sessionId"].as_str().unwrap();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(|_| {});
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Start a slow operation"}),
+    );
+    let running = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if std::fs::read_to_string(&trace)
+                .is_ok_and(|text| text.lines().any(|line| line == "call"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let response = dispatch(&runtime, "turn/interrupt", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert_eq!(response["result"]["interrupted"], true);
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let follow = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Continue without repeating the call"}),
+    );
+    tokio::time::timeout(Duration::from_secs(5), follow.pending.unwrap().run(notify))
+        .await
+        .unwrap();
+    model.join().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(trace).unwrap(),
+        "start\ncall\nstart\n"
+    );
+    runtime.interrupt_all();
 }

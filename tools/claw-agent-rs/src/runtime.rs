@@ -131,6 +131,9 @@ impl Runtime {
         for turn in self.active.lock().unwrap().values_mut() {
             turn.stop();
         }
+        if let Some(mcp) = &self.mcp {
+            mcp.close(None);
+        }
     }
 
     /// Catalog HTTP requests run separately from turn admission and interruption.
@@ -323,7 +326,19 @@ impl Runtime {
                         return answer(failure(id, -32602, "请先等待活动轮次结束"));
                     }
                     // Serialize archive with admission across all transports.
-                    return self.dispatch_base(line);
+                    let result = self.dispatch_base(line);
+                    if params["archived"] == true
+                        && let Some(mcp) = &self.mcp
+                        && let Some(sessions) = result
+                            .response
+                            .as_ref()
+                            .and_then(|frame| frame["result"]["sessions"].as_array())
+                    {
+                        for session in sessions.iter().filter_map(Value::as_str) {
+                            mcp.close(Some(session));
+                        }
+                    }
+                    return result;
                 }
                 "session/resume" => {
                     let turn_id = self
