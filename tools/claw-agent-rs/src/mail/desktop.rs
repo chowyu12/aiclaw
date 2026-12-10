@@ -213,11 +213,6 @@ impl Desktop {
     pub(crate) fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "plugin/list" => return Ok(json!({"plugins":[self.load()?.view()]})),
-            "plugin/contributions" => {
-                return Ok(json!({
-                    "mcpServers":{},"skills":[],"computerUse":false,"email":self.mailbox().is_some()
-                }));
-            }
             _ => {}
         }
         let input: Input = serde_json::from_value(params).map_err(|_| "邮箱参数无效")?;

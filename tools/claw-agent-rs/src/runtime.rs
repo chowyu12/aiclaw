@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, audio, changes, context, goal, mail, mcp, memory,
+    attachments, audio, changes, context, desktop_plugins, goal, mail, mcp, memory,
     providers::RoleModel,
     question::{Answer, Questions},
     queue, schedule, search,
@@ -284,7 +284,7 @@ impl Runtime {
     }
 
     pub fn with_skills(mut self, user_home: PathBuf, app_dir: PathBuf) -> Self {
-        self.skills = Some(skills::Store::new(user_home, app_dir));
+        self.skills = Some(skills::Store::new(user_home, app_dir, self.app_db.clone()));
         self
     }
 
@@ -310,7 +310,9 @@ impl Runtime {
             .as_deref()
             .and_then(std::path::Path::parent)
             .unwrap_or(&self.data_home);
-        self.mcp = Some(mcp::Config::new(path, dir.join("mcp-oauth.enc")));
+        self.mcp = Some(
+            mcp::Config::new(path, dir.join("mcp-oauth.enc")).with_plugins(self.app_db.clone()),
+        );
         self
     }
 
@@ -797,7 +799,41 @@ impl Runtime {
                 | "plugin/toggle"
                     if let Some(mail) = &self.desktop_mail =>
                 {
-                    return answer(match mail.request(method, params.clone()) {
+                    let result = (|| {
+                        let db = self.app_db.as_deref().ok_or("插件配置库未启用")?;
+                        match method {
+                            "plugin/list" => {
+                                let mut result = mail.request(method, params.clone())?;
+                                if let Some(plugins) = result["plugins"].as_array_mut() {
+                                    plugins.extend(desktop_plugins::Installed::read(db)?.list());
+                                }
+                                Ok(result)
+                            }
+                            "plugin/contributions" => Ok(desktop_plugins::Installed::read(db)?
+                                .contributions(mail.mailbox().is_some())),
+                            "plugin/toggle" => {
+                                let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
+                                let enabled =
+                                    params["enabled"].as_bool().ok_or("缺少插件启停状态")?;
+                                let changed = match &self.mcp {
+                                    Some(config) => config.toggle_plugin(db, uuid, enabled)?,
+                                    None => desktop_plugins::toggle(db, uuid, enabled)?,
+                                };
+                                if changed {
+                                    return Ok(json!({"ok":true}));
+                                }
+                                mail.request(method, params.clone())
+                            }
+                            "plugin/config"
+                                if desktop_plugins::Installed::read(db)?
+                                    .contains(params["uuid"].as_str().unwrap_or("")) =>
+                            {
+                                Ok(json!({"fields":[]}))
+                            }
+                            _ => mail.request(method, params.clone()),
+                        }
+                    })();
+                    return answer(match result {
                         Ok(result) => reply(id, result),
                         Err(error) => failure(id, -32602, &error),
                     });

@@ -10,6 +10,7 @@ mod code_mode;
 pub use code_mode::worker_command as code_mode_worker_command;
 mod context;
 mod credentials;
+mod desktop_plugins;
 mod goal;
 pub mod history;
 mod host_request;

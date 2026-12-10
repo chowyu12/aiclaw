@@ -25,6 +25,7 @@ pub(crate) struct Store {
     home: PathBuf,
     app_dir: PathBuf,
     writer: Arc<Mutex<()>>,
+    plugin_db: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -36,7 +37,7 @@ struct Skill {
     name: String,
     description: String,
     enabled: bool,
-    source: &'static str,
+    source: String,
     writable: bool,
     #[serde(skip)]
     location: PathBuf,
@@ -46,11 +47,12 @@ struct Skill {
 pub(crate) struct Catalog(Vec<Skill>);
 
 impl Store {
-    pub(crate) fn new(home: PathBuf, app_dir: PathBuf) -> Self {
+    pub(crate) fn new(home: PathBuf, app_dir: PathBuf, plugin_db: Option<PathBuf>) -> Self {
         Self {
             home,
             app_dir,
             writer: Arc::new(Mutex::new(())),
+            plugin_db,
         }
     }
 
@@ -75,10 +77,11 @@ impl Store {
     fn discover(&self, workspace: &str, disabled: &BTreeSet<PathBuf>) -> Vec<Skill> {
         let personal = self.personal_dir();
         let legacy = self.app_dir.join("skills");
-        let mut roots = vec![
+        let owned = [
             (personal, "通用", true, false),
             (legacy, "AIClaw", true, false),
         ];
+        let mut roots = Vec::new();
         if !workspace.trim().is_empty() {
             roots.push((
                 Path::new(workspace).join(".claude").join("skills"),
@@ -115,26 +118,46 @@ impl Store {
         let mut seen_names = HashSet::new();
         let mut skills = Vec::new();
         let mut owned_ids = HashSet::new();
-        for (root, label, managed, npm) in roots {
-            for (path, dir_name) in candidates(&root, npm) {
-                let Ok(location) = fs::canonicalize(&path) else {
-                    continue;
-                };
-                if !seen_paths.insert(location.clone()) {
-                    continue;
-                }
-                let Some(mut skill) = skill(&path, dir_name, location, label, managed, disabled)
-                else {
-                    continue;
-                };
-                if !seen_names.insert(skill.name.clone()) {
-                    continue;
-                }
-                if skill.writable && !owned_ids.insert(skill.id.clone()) {
-                    skill.id = path.to_string_lossy().into_owned();
-                }
-                skills.push(skill);
+        let directory_skills =
+            |(root, label, managed, npm): (PathBuf, &'static str, bool, bool)| {
+                candidates(&root, npm)
+                    .into_iter()
+                    .filter_map(move |(path, name)| {
+                        let location = fs::canonicalize(&path).ok()?;
+                        Some((path, name, label.to_owned(), managed, location))
+                    })
+            };
+        let plugin_skills = self
+            .plugin_db
+            .as_deref()
+            .and_then(|db| crate::desktop_plugins::Installed::read(db).ok())
+            .into_iter()
+            .flat_map(|plugins| plugins.skills)
+            .filter_map(|entry| {
+                let name = entry.path.file_name()?.to_string_lossy().into_owned();
+                let label = format!("插件 · {}", entry.plugin_name);
+                Some((entry.path, name, label, false, entry.location))
+            });
+        let sources = owned
+            .into_iter()
+            .flat_map(directory_skills)
+            .chain(plugin_skills)
+            .chain(roots.into_iter().flat_map(directory_skills));
+        for (path, dir_name, label, managed, location) in sources {
+            if !seen_paths.insert(location.clone()) {
+                continue;
             }
+            let Some(mut skill) = skill(&path, dir_name, location, &label, managed, disabled)
+            else {
+                continue;
+            };
+            if !seen_names.insert(skill.name.clone()) {
+                continue;
+            }
+            if skill.writable && !owned_ids.insert(skill.id.clone()) {
+                skill.id = path.to_string_lossy().into_owned();
+            }
+            skills.push(skill);
         }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
         skills
@@ -322,7 +345,7 @@ fn skill(
     path: &Path,
     dir_name: String,
     location: PathBuf,
-    source: &'static str,
+    source: &str,
     managed: bool,
     disabled: &BTreeSet<PathBuf>,
 ) -> Option<Skill> {
@@ -368,7 +391,7 @@ fn skill(
         name,
         description,
         enabled,
-        source,
+        source: source.into(),
         writable,
         location,
     })

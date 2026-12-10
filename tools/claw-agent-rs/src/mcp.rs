@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -73,6 +73,7 @@ pub(crate) struct Config {
     path: PathBuf,
     cli: bool,
     mobile: Option<mobile::Mobile>,
+    plugin_db: Option<PathBuf>,
     writer: Arc<Mutex<()>>,
     pool: Arc<Mutex<Pool>>,
     oauth: oauth::Manager,
@@ -114,10 +115,56 @@ impl Config {
             path,
             cli: false,
             mobile: None,
+            plugin_db: None,
             oauth: oauth::Manager::new(oauth_path),
             writer: Arc::new(Mutex::new(())),
             pool: Arc::new(Mutex::new(Pool::default())),
         }
+    }
+
+    pub(crate) fn with_plugins(mut self, db: Option<PathBuf>) -> Self {
+        self.plugin_db = db;
+        self
+    }
+
+    fn desktop_rows(&self) -> (Vec<Value>, BTreeMap<String, String>) {
+        let (mut rows, mut errors) = match self.read() {
+            Ok(rows) => (rows, BTreeMap::new()),
+            Err(error) => (Vec::new(), BTreeMap::from([("MCP".into(), error)])),
+        };
+        if let Some(db) = &self.plugin_db {
+            match crate::desktop_plugins::Installed::read(db) {
+                Ok(plugins) => rows.extend(plugins.mcp),
+                Err(error) => {
+                    errors.insert("插件 MCP".into(), error);
+                }
+            }
+        }
+        (rows, errors)
+    }
+
+    fn reconcile(&self) {
+        let (rows, _) = self.desktop_rows();
+        let (configured, _) = enabled_servers(&rows);
+        self.pool.lock().unwrap().reconcile(
+            configured
+                .iter()
+                .map(|(server, fingerprint)| (server.id.as_str(), *fingerprint)),
+        );
+    }
+
+    pub(crate) fn toggle_plugin(
+        &self,
+        db: &Path,
+        uuid: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let _writer = self.writer.lock().map_err(|_| "无法更新插件 MCP")?;
+        let changed = crate::desktop_plugins::toggle(db, uuid, enabled)?;
+        if changed {
+            self.reconcile();
+        }
+        Ok(changed)
     }
 
     pub(crate) fn cli(path: PathBuf, oauth_path: PathBuf) -> Self {
@@ -208,12 +255,16 @@ impl Config {
             .map_err(|_| "无法写入 MCP 服务配置")?;
         temp.persist(&self.path)
             .map_err(|_| "无法保存 MCP 服务配置")?;
-        let (configured, _) = enabled_servers(rows);
-        self.pool.lock().unwrap().reconcile(
-            configured
-                .iter()
-                .map(|(server, fingerprint)| (server.id.as_str(), *fingerprint)),
-        );
+        if self.mobile.is_none() {
+            self.reconcile();
+        } else {
+            let (configured, _) = enabled_servers(rows);
+            self.pool.lock().unwrap().reconcile(
+                configured
+                    .iter()
+                    .map(|(server, fingerprint)| (server.id.as_str(), *fingerprint)),
+            );
+        }
         Ok(json!(rows))
     }
 
@@ -289,16 +340,7 @@ impl Config {
             let (rows, mut errors) = if let Some(mobile) = &self.mobile {
                 mobile.rows(session_servers)
             } else {
-                match self.read() {
-                    Ok(rows) => (rows, BTreeMap::new()),
-                    Err(error) => {
-                        self.close(None);
-                        return Mounted {
-                            status: BTreeMap::from([("MCP".into(), error)]),
-                            ..Mounted::default()
-                        };
-                    }
-                }
+                self.desktop_rows()
             };
             let (configured, status) = enabled_servers(&rows);
             errors.extend(status);

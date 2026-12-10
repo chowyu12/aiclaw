@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import SettingsIcon from "./SettingsIcon.vue";
 import SettingsHeading from "./SettingsHeading.vue";
+import { isTauri } from "@tauri-apps/api/core";
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { actions, modelChoices, pluginConfigKey, store } from "../store";
 import { describeError } from "../errors";
@@ -22,6 +23,7 @@ type PluginRow = (typeof store.plugins)[number];
 type BindingRow = (typeof store.bindings)[number];
 type ConnectionRow = PluginRow["connections"][number];
 
+const canManageBundles = !isTauri();
 const props = defineProps<{ connectionsOnly?: boolean }>();
 const visiblePlugins = computed(() => store.plugins.filter(plugin => isChannel(plugin) === Boolean(props.connectionsOnly)));
 const CHANNEL_MARKS: Record<string, string> = {
@@ -456,7 +458,7 @@ async function pollWeChat(): Promise<void> {
         <template #actions>
           <button v-if="connectionsOnly" class="ghost refresh-connections" @click="actions.loadPlugins()">{{ t("刷新") }}</button>
           <template v-else>
-            <button class="ghost" @click="actions.installPluginFromDirectory()">{{ t("+ 从目录安装") }}</button>
+            <button v-if="canManageBundles" class="ghost" @click="actions.installPluginFromDirectory()">{{ t("+ 从目录安装") }}</button>
             <button class="ghost" @click="actions.loadPlugins()">{{ t("刷新") }}</button>
           </template>
         </template>
@@ -503,7 +505,7 @@ async function pollWeChat(): Promise<void> {
             <span>{{ t("启用") }}</span>
           </label>
           <!-- 内置的只能停用：删了下次启动又会回来。 -->
-          <button v-if="plugin.source !== 'builtin'" class="icon" :aria-label="t('删除')" :title="t(`删除`)" @click="remove(plugin)"><SettingsIcon name="trash" /></button>
+          <button v-if="canManageBundles && plugin.source !== 'builtin'" class="icon" :aria-label="t('删除')" :title="t(`删除`)" @click="remove(plugin)"><SettingsIcon name="trash" /></button>
         </div>
 
         <template v-if="expanded === plugin.uuid">

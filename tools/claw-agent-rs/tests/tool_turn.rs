@@ -1209,6 +1209,15 @@ async fn desktop_attachments_are_bound_to_a_chat_and_read_by_the_agent() {
 
 #[tokio::test]
 async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
+    check_desktop_mcp(false).await;
+}
+
+#[tokio::test]
+async fn installed_plugin_mcp_discovers_tools_and_retires_when_disabled() {
+    check_desktop_mcp(true).await;
+}
+
+async fn check_desktop_mcp(from_plugin: bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let temp = tempfile::tempdir().unwrap();
@@ -1296,7 +1305,11 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
                         }
                     }
                     "tools/call" => {
-                        assert!(head.contains("mcp-session-id: session-fixture-2"), "{head}");
+                        let session = if from_plugin { 1 } else { 2 };
+                        assert!(
+                            head.contains(&format!("mcp-session-id: session-fixture-{session}")),
+                            "{head}"
+                        );
                         calls.fetch_add(1, Ordering::Relaxed);
                         assert_eq!(body["params"]["name"], "change");
                         json!({"content":[{"type":"text","text":format!("updated fixture-private-token {} TAIL fixture-private-token", "x".repeat(280_000))}],"structuredContent":{"ok":true}})
@@ -1412,28 +1425,47 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
         "id":"saved-remote","label":"fixture","transport":"http","enabled":true,"url":url,
         "headers":{"Authorization":"Bearer fixture-private-token"},"futureField":{"preserve":true}
     }]);
-    std::fs::write(&settings, rows.to_string()).unwrap();
-    let runtime =
-        Runtime::new(temp.path().join("agent-home"), None).with_mcp_config(settings.clone());
-    let saved = dispatch(&runtime, "mcp/read", json!({})).response.unwrap();
-    assert_eq!(saved["result"], rows);
-    let rejected = dispatch(&runtime, "mcp/write", json!({"servers":[rows[0],rows[0]]}))
-        .response
-        .unwrap();
-    assert!(rejected["error"].is_object());
-    let probe = runtime
-        .mcp_probe_request(
-            br#"{"jsonrpc":"2.0","id":1,"method":"mcp/probe","params":{"id":"saved-remote"}}"#,
-        )
-        .unwrap()
-        .await;
-    assert_eq!(
-        probe["result"]["tools"].as_array().unwrap().len(),
-        2,
-        "{probe}"
-    );
-    assert_eq!(probe["result"]["tools"][0]["readOnly"], true);
-    assert!(!probe.to_string().contains("fixture-private-token"));
+    let database = from_plugin.then(|| legacy_plugin_db(temp.path()));
+    let runtime = Runtime::new(temp.path().join("agent-home"), database.clone())
+        .with_desktop_mail()
+        .with_mcp_config(settings.clone());
+    if let Some(path) = database {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO mcp_servers
+             (uuid, plugin_uuid, name, transport, endpoint, headers, enabled)
+             VALUES ('remote','example','fixture','streamable_http',?1,?2,1)",
+                rusqlite::params![url, rows[0]["headers"].to_string()],
+            )
+            .unwrap();
+        let result = dispatch(&runtime, "plugin/contributions", json!({}))
+            .response
+            .unwrap();
+        assert_eq!(result["result"]["mcpServers"]["fixture"], json!({}));
+        assert!(!result.to_string().contains("fixture-private-token"));
+    } else {
+        std::fs::write(&settings, rows.to_string()).unwrap();
+        let saved = dispatch(&runtime, "mcp/read", json!({})).response.unwrap();
+        assert_eq!(saved["result"], rows);
+        let rejected = dispatch(&runtime, "mcp/write", json!({"servers":[rows[0],rows[0]]}))
+            .response
+            .unwrap();
+        assert!(rejected["error"].is_object());
+        let probe = runtime
+            .mcp_probe_request(
+                br#"{"jsonrpc":"2.0","id":1,"method":"mcp/probe","params":{"id":"saved-remote"}}"#,
+            )
+            .unwrap()
+            .await;
+        assert_eq!(
+            probe["result"]["tools"].as_array().unwrap().len(),
+            2,
+            "{probe}"
+        );
+        assert_eq!(probe["result"]["tools"][0]["readOnly"], true);
+        assert!(!probe.to_string().contains("fixture-private-token"));
+    }
 
     let new_session = || {
         dispatch(
@@ -1479,14 +1511,25 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
         assert_eq!(calls.load(Ordering::Relaxed), usize::from(attempt > 0));
         assert_eq!(
             handshakes.load(Ordering::Relaxed),
-            if attempt < 2 { 2 } else { 3 }
+            if attempt < 2 { 2 } else { 3 } - usize::from(from_plugin)
         );
         if attempt == 0 || attempt == 3 {
             if attempt == 3 {
-                let saved = dispatch(&runtime, "mcp/write", json!({"servers":disabled}))
+                if from_plugin {
+                    let toggled = dispatch(
+                        &runtime,
+                        "plugin/toggle",
+                        json!({"uuid":"example","enabled":false}),
+                    )
                     .response
                     .unwrap();
-                assert_eq!(saved["result"], disabled);
+                    assert_eq!(toggled["result"]["ok"], true, "{toggled}");
+                } else {
+                    let saved = dispatch(&runtime, "mcp/write", json!({"servers":disabled}))
+                        .response
+                        .unwrap();
+                    assert_eq!(saved["result"], disabled);
+                }
             }
             let response = dispatch(
                 &runtime,
@@ -1517,15 +1560,27 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
             .response
             .unwrap();
             assert_eq!(archived["result"]["sessions"], json!([first]));
-            wait_for_mcp_delete(&closed, "session-fixture-2").await;
+            let retired = if from_plugin {
+                "session-fixture-1"
+            } else {
+                "session-fixture-2"
+            };
+            wait_for_mcp_delete(&closed, retired).await;
         }
     }
-    wait_for_mcp_delete(&closed, "session-fixture-3").await;
+    let retired = if from_plugin {
+        "session-fixture-2"
+    } else {
+        "session-fixture-3"
+    };
+    wait_for_mcp_delete(&closed, retired).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(settings).unwrap()).unwrap(),
-        disabled
-    );
+    if !from_plugin {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(settings).unwrap()).unwrap(),
+            disabled
+        );
+    }
     let turn = dispatch(
         &runtime,
         "turn/start",
@@ -1537,10 +1592,41 @@ async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(handshakes.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        handshakes.load(Ordering::Relaxed),
+        3 - usize::from(from_plugin)
+    );
     stopped.store(true, Ordering::Relaxed);
     fixture.join().unwrap();
     model_fixture.join().unwrap();
+}
+
+fn legacy_plugin_db(root: &std::path::Path) -> std::path::PathBuf {
+    let path = root.join("app.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE plugins (
+            id INTEGER PRIMARY KEY, uuid TEXT, plugin_id TEXT, source TEXT, name TEXT,
+            description TEXT, version TEXT, install_dir TEXT, manifest TEXT, enabled NUMERIC,
+            updated_at DATETIME
+        );
+        CREATE TABLE skills (
+            id INTEGER PRIMARY KEY, name TEXT, plugin_uuid TEXT, install_dir TEXT,
+            enabled NUMERIC, permissions TEXT, updated_at DATETIME
+        );
+        CREATE TABLE mcp_servers (
+            id INTEGER PRIMARY KEY, uuid TEXT, plugin_uuid TEXT, name TEXT, transport TEXT,
+            endpoint TEXT,args TEXT,env TEXT,headers TEXT,enabled NUMERIC,updated_at DATETIME
+        );",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO plugins(uuid, source, name, install_dir, manifest, enabled)
+         VALUES ('example','local','Fixture plugin',?1,'{}',1)",
+        [root.to_str().unwrap()],
+    )
+    .unwrap();
+    path
 }
 
 async fn wait_for_mcp_delete(closed: &Mutex<Vec<String>>, expected: &str) {
@@ -2394,6 +2480,24 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
     .unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(temp.path().join("outside.txt"), own.join("linked.txt")).unwrap();
+    let plugin_skill = temp.path().join("bundle/skills/plugin-report");
+    std::fs::create_dir_all(&plugin_skill).unwrap();
+    std::fs::write(plugin_skill.join("SKILL.md"),
+        "---\nname: plugin-report\ndescription: Fixture plugin skill\n---\nPlugin instruction fixture").unwrap();
+    let db_path = legacy_plugin_db(temp.path());
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute(
+        "UPDATE plugins SET install_dir=?1 WHERE uuid='example'",
+        [temp.path().join("bundle").to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO skills (name,plugin_uuid,install_dir,enabled) VALUES
+          ('plugin-report','example',?1,1),('outside-report','example',?2,1)",
+        [plugin_skill.to_str().unwrap(), external.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(db);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let fixture = thread::spawn(move || {
@@ -2413,6 +2517,7 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
                             .contains("Prepare the report")
                     );
                     assert!(messages[0]["content"].as_str().unwrap().contains("project"));
+                    assert!(messages[0].to_string().contains("Fixture plugin skill"));
                     assert!(
                         messages
                             .last()
@@ -2429,6 +2534,7 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
                     );
                     let mut calls = vec![
                         ("load_skill", json!({"name":"project"})),
+                        ("load_skill", json!({"name":"plugin-report"})),
                         (
                             "read_skill_file",
                             json!({"name":"report","path":"template.txt"}),
@@ -2468,10 +2574,11 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
                         .map(|message| message["content"].as_str().unwrap())
                         .collect();
                     assert!(results[0].contains("Project instruction fixture"));
-                    assert_eq!(results[1], "Fixture report template");
-                    assert!(results[2].starts_with("错误："));
+                    assert!(results[1].contains("Plugin instruction fixture"));
+                    assert_eq!(results[2], "Fixture report template");
+                    assert!(results[3].starts_with("错误："));
                     if cfg!(unix) {
-                        assert!(results[3].starts_with("错误："));
+                        assert!(results[4].starts_with("错误："));
                     }
                     assert!(!encoded.contains("Not an allowed skill resource"));
                     send_answer(&mut stream, Protocol::Chat);
@@ -2486,12 +2593,15 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
                             .contains("Report instruction fixture")
                     );
                     assert!(!messages[0].to_string().contains("Prepare the report"));
+                    assert!(!messages[0].to_string().contains("Fixture plugin skill"));
                     send_answer(&mut stream, Protocol::Chat);
                 }
             }
         }
     });
-    let runtime = Runtime::new(temp.path().join("agent"), None).with_skills(home, app.clone());
+    let runtime = Runtime::new(temp.path().join("agent"), Some(db_path))
+        .with_desktop_mail()
+        .with_skills(home, app.clone());
     let rpc = |method: &str, payload: Value| {
         let response = dispatch(&runtime, method, payload).response.unwrap();
         assert!(response["error"].is_null(), "{response}");
@@ -2520,6 +2630,22 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
             .iter()
             .any(|item| item["name"] == "report" && item["description"] == "Prepare the report")
     );
+    let plugin = listed
+        .iter()
+        .find(|item| item["name"] == "plugin-report")
+        .unwrap();
+    assert_eq!(plugin["source"], "插件 · Fixture plugin");
+    assert_eq!(plugin["writable"], false);
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|item| item["source"] == plugin["source"])
+            .count(),
+        1
+    );
+    let plugin_list = rpc("plugin/list", json!({}));
+    assert_eq!(plugin_list["plugins"][1]["uuid"], "example");
+    assert_eq!(plugin_list["plugins"][1]["skills"], 2);
     let removal = dispatch(
         &runtime,
         "skills/remove",
@@ -2532,6 +2658,9 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
 
     for index in 0..2 {
         if index == 1 {
+            rpc("plugin/toggle", json!({"uuid":"example","enabled":false}));
+            let contributions = rpc("plugin/contributions", json!({}));
+            assert_eq!(contributions["skills"], json!([]));
             rpc(
                 "skills/toggle",
                 json!({"id":"report","enabled":false,"sessionId":session}),
