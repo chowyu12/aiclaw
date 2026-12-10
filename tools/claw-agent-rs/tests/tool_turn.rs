@@ -76,6 +76,13 @@ async fn run_tool_turn(protocol: Protocol) {
     )
     .unwrap();
     std::fs::write(home.join("private.txt"), "private fixture value").unwrap();
+    std::fs::write(workspace.join("ignored.md"), "hello from markdown").unwrap();
+    std::fs::create_dir(workspace.join("node_modules")).unwrap();
+    std::fs::write(
+        workspace.join("node_modules/ignored.txt"),
+        "hello from dependencies",
+    )
+    .unwrap();
     let mut document = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     document
         .start_file(
@@ -180,9 +187,15 @@ async fn run_tool_turn(protocol: Protocol) {
     if matches!(protocol, Protocol::Chat) {
         assert_eq!(initial["stream_options"]["include_usage"], true);
     }
-    for (index, name) in ["current_time", "list_dir", "read_file", "read_office"]
-        .into_iter()
-        .enumerate()
+    for (index, name) in [
+        "current_time",
+        "list_dir",
+        "read_file",
+        "search_files",
+        "read_office",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let tool = &initial["tools"][index];
         let declared = match protocol {
@@ -205,10 +218,11 @@ async fn run_tool_turn(protocol: Protocol) {
         .iter()
         .filter(|item| item["kind"] == "toolCall")
         .collect();
-    assert_eq!(tool_items.len(), if cfg!(unix) { 7 } else { 6 });
+    assert_eq!(tool_items.len(), if cfg!(unix) { 8 } else { 7 });
     assert_eq!(tool_items[2]["toolName"], "read_file");
     assert_eq!(tool_items[3]["toolFailed"], true);
     assert_eq!(tool_items[tool_items.len() - 2]["toolName"], "read_office");
+    assert_eq!(tool_items[tool_items.len() - 3]["toolName"], "search_files");
     assert_eq!(tool_items.last().unwrap()["toolFailed"], true);
     assert_eq!(items.last().unwrap()["text"], "verified answer");
     if matches!(protocol, Protocol::Responses) {
@@ -446,6 +460,10 @@ fn assert_tool_outputs(elements: &Value, protocol: Protocol) {
     }
     let office: Value = serde_json::from_str(results[results.len() - 2]).unwrap();
     assert_eq!(office["text"], "## Workspace brief\n\n");
+    assert_eq!(
+        results[results.len() - 3],
+        "note.txt:2: hello from workspace"
+    );
     assert!(results.last().unwrap().starts_with("错误："));
     assert!(
         !results
@@ -525,6 +543,10 @@ fn send_tool_calls(stream: &mut TcpStream, protocol: Protocol) {
     if cfg!(unix) {
         calls.push(("read_file", r#"{"path":"alias.txt"}"#));
     }
+    calls.push((
+        "search_files",
+        r#"{"pattern":"(?:hello|private fixture)","glob":"*.txt"}"#,
+    ));
     calls.push(("read_office", r#"{"path":"brief.docx"}"#));
     calls.push(("read_office", r#"{"path":"internal-state/private.docx"}"#));
     match protocol {

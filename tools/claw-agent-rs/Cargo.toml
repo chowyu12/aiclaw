@@ -11,6 +11,7 @@ base64 = "0.23"
 ring = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = "1"
+globset = "0.4"
 rmcp = { version = "3.13", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
 subtle = "2"

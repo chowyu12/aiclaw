@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -1910,7 +1911,10 @@ async fn run_tool(
             arguments: call.arguments.clone(),
         };
         let tools = context.tools.clone();
-        let mut job = tokio::task::spawn_blocking(move || tools.execute(&input));
+        let cancellation = CancellationToken::new();
+        let worker_token = cancellation.clone();
+        let _cancel_on_drop = cancellation.drop_guard();
+        let mut job = tokio::task::spawn_blocking(move || tools.execute(&input, &worker_token));
         tokio::select! {
             biased;
             _ = &mut *stop => {

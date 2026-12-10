@@ -20,7 +20,7 @@ export function activitySummary(steps: readonly StepEntry[]): string {
     const computer = name.startsWith("computer_");
     if (action && !computer && !rawArguments && name !== "run_command") { actions.push(action); continue; }
     const type = computer ? "computer"
-      : /^(read_file|read_office|view_image|list_dir|grep)$/.test(name) ? "read"
+      : /^(read_file|read_office|view_image|list_dir|search_files|grep)$/.test(name) ? "read"
       : /^(run_command|exec|write_stdin)$/.test(name) ? "command"
       : /search/i.test(name) ? "search"
       : /^(write_|edit_|apply_patch)/.test(name) ? "write" : "tool";
