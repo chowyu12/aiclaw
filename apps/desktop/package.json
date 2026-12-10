@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "vite",
     "build:renderer": "vite build",
+    "build:renderer:tauri": "vite build --mode tauri",
     "build:main": "tsc -p tsconfig.main.json && esbuild src/main/document-worker.ts --bundle --platform=node --target=node22 --format=cjs --define:import.meta.filename=__filename --external:unpdf --external:7z-wasm --external:pdfjs-dist --outfile=dist/main/document-worker.cjs",
     "build": "npm run build:main && npm run build:preload && npm run build:renderer",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.preload.json && vue-tsc -p tsconfig.renderer.json --noEmit",
@@ -16,6 +17,7 @@
   },
   "dependencies": {
     "@aiclaw/agent-client": "*",
+    "@tauri-apps/api": "^2.13.0",
     "@trycua/cua-driver": "0.62.1",
     "7z-wasm": "1.2.0",
     "fflate": "0.8.2",

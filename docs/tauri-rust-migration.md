@@ -6,7 +6,7 @@
 
 | 范围 | 迁移状态 | 发布前验证 |
 |---|---|---|
-| 桌面宿主 | Tauri 工程已接入 Rust 会话列表与历史读取命令，Vue 宿主桥待迁移 | macOS、Windows、Linux 启动，验证窗口、菜单、文件选择和预览、更新、系统通知及权限 |
+| 桌面宿主 | Tauri 迁移构建复用现有 Vue，对接 Rust 会话列表、历史、文本发送和停止；其余宿主能力待迁移 | macOS、Windows、Linux 启动，验证窗口、菜单、文件选择和预览、更新、系统通知及权限 |
 | 会话与存储 | Rust 可读取现有 SQLite 库的普通和归档会话列表，并支持重命名、归档、恢复会话树、读取历史时间线、新建会话与恢复会话配置 | 比较旧库的普通、归档、派生会话及时间戳，验证更多旧版工具摘要、打开正文、续聊、编辑、恢复、删除、搜索及异常中断后重启 |
 | 模型与执行 | Rust stdio 已支持 Chat Completions 与 Responses 的文本流式对话、设备时间、请求去重和按轮次中断，可按供应商 ID 读取现有配置及加密凭据。模型服务写入、其他协议、推理状态、工具历史、排队转向和重启恢复待迁移 | 各供应商、流式回复、重试、取消、投递去重、上下文压缩、跨天时区和自动化任务 |
 | 工具与审批 | 待迁移 | 文件和文档、语音及多模态、浏览器及桌面控制、工作区权限和用户审批、子 Agent、技能及 Code Mode |
@@ -17,6 +17,6 @@
 ## 验证方式
 
 - Rust 内核用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml` 验证兼容性。
-- 桌面宿主用 `npm run build:renderer -w @aiclaw/desktop` 生成界面资源，再用 `cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 检查 Tauri 工程。
+- 桌面宿主用 `npm run build:renderer:tauri -w @aiclaw/desktop` 生成界面资源，再用 `cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 检查 Tauri 工程。
 - 迁移过程中用旧内核与 Rust 内核读取同一份测试库，比较 JSON-RPC 结果。添加写入后，用旧版应用产生的测试库副本验证读写、升级和回退。
 - 发布验收覆盖现有入口、自动化测试、真实安装包和升级。桌面、移动与 CLI 全部切换后，移除 Go 源码、构建任务及发布依赖。

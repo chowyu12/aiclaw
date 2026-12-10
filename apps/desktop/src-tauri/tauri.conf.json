@@ -2,8 +2,8 @@
   "productName": "AIClaw",
   "identifier": "com.aiclaw.desktop",
   "build": {
-    "beforeBuildCommand": "npm run build:renderer",
-    "frontendDist": "../dist/renderer"
+    "beforeBuildCommand": "npm run build:renderer:tauri",
+    "frontendDist": "../dist/renderer-tauri"
   },
   "app": {
     "windows": [{ "label": "main", "title": "AIClaw" }],

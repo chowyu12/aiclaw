@@ -310,6 +310,16 @@ fn wire_messages(
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 
 impl Turn {
+    pub(crate) fn abandon(self) {
+        let _ = finish(
+            &self.data_home,
+            &self.session_id,
+            &self.turn_id,
+            None,
+            "uncertain",
+        );
+    }
+
     pub async fn run(self, mut stop: oneshot::Receiver<()>, notify: Notify) {
         let Self {
             session_id,

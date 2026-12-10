@@ -1,58 +1,180 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
-
-use aiclaw_app_server::{
-    history::stored_history,
-    session_store::{SessionSummary, list_sessions},
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
-use serde_json::Value;
-use tauri::{AppHandle, Manager, WebviewWindow};
 
-#[tauri::command]
-async fn session_catalog(
-    app: AppHandle,
-    webview: WebviewWindow,
-    archived: bool,
-) -> Result<Vec<SessionSummary>, String> {
-    let data_home = desktop_data_home(&app, &webview)?;
-    tauri::async_runtime::spawn_blocking(move || list_sessions(&data_home, archived))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+use aiclaw_app_server::runtime::Runtime;
+use serde_json::{Value, json};
+use tauri::{Emitter, Manager, State, WebviewWindow};
+
+const CONFIG_FIELDS: &[&str] = &[
+    "providerId",
+    "model",
+    "contextWindow",
+    "reasoningEffort",
+    "reasoningSummary",
+    "theme",
+    "font",
+    "fontSize",
+    "language",
+];
+
+struct DesktopHost {
+    runtime: Runtime,
+    legacy_dir: PathBuf,
+    preferences: PathBuf,
+    config_write: Mutex<()>,
 }
 
 #[tauri::command]
-async fn session_history(
-    app: AppHandle,
-    webview: WebviewWindow,
-    session_id: String,
-) -> Result<Vec<Value>, String> {
-    let data_home = desktop_data_home(&app, &webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        stored_history(&data_home, &session_id)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "会话不存在".to_owned())
+async fn desktop_rpc(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    if !matches!(
+        method.as_str(),
+        "initialize"
+            | "provider/list"
+            | "session/start"
+            | "session/resume"
+            | "session/list"
+            | "session/listArchived"
+            | "session/history"
+            | "session/rename"
+            | "session/archive"
+            | "turn/start"
+            | "turn/interrupt"
+    ) {
+        return Err("此操作尚未迁移到 Tauri 桌面端".into());
+    }
+    let runtime = host.runtime.clone();
+    let dispatch = tauri::async_runtime::spawn_blocking(move || {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        runtime.dispatch(request.to_string().as_bytes())
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    let response = dispatch.response.ok_or("内核未返回响应")?;
+    if let Some(message) = response["error"]["message"].as_str() {
+        return Err(message.to_owned());
+    }
+    if let Some(pending) = dispatch.pending {
+        tauri::async_runtime::spawn(pending.run(Arc::new(move |event| {
+            let _ = window.emit_to(window.label(), "aiclaw://agent-event", &event);
+        })));
+    }
+    Ok(response["result"].clone())
 }
 
-fn desktop_data_home(app: &AppHandle, webview: &WebviewWindow) -> Result<PathBuf, String> {
-    if webview.label() != "main" {
-        return Err("Session data is limited to the main window".into());
+#[tauri::command]
+fn desktop_preferences(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    patch: Option<Value>,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    let _guard = host
+        .config_write
+        .lock()
+        .map_err(|error| error.to_string())?;
+    let mut legacy = read_object(&host.legacy_dir.join("config.json"))?;
+    legacy.retain(|key, _| CONFIG_FIELDS.contains(&key.as_str()));
+    let mut preferences = read_object(&host.preferences)?;
+    preferences.retain(|key, _| CONFIG_FIELDS.contains(&key.as_str()));
+    if let Some(patch) = patch {
+        let patch = patch.as_object().ok_or("无效的桌面配置")?;
+        for (key, value) in patch {
+            if !CONFIG_FIELDS.contains(&key.as_str()) {
+                return Err(format!("此设置尚未迁移到 Tauri 桌面端：{key}"));
+            }
+            let valid = match key.as_str() {
+                "providerId" | "contextWindow" | "fontSize" => value.is_u64(),
+                _ => value.is_string(),
+            };
+            if !valid {
+                return Err(format!("无效的桌面配置：{key}"));
+            }
+        }
+        preferences.extend(patch.clone());
+        let parent = host.preferences.parent().ok_or("无效的配置路径")?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        serde_json::to_writer_pretty(&mut temp, &preferences).map_err(|error| error.to_string())?;
+        temp.as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        temp.persist(&host.preferences)
+            .map_err(|error| error.to_string())?;
     }
-    // Electron uses the app name "aiclaw" under the OS configuration directory.
-    // Keep reading that location so installing the new desktop host retains existing sessions.
-    app.path()
-        .config_dir()
-        .map(|directory| directory.join("aiclaw").join("agent-home"))
-        .map_err(|error| error.to_string())
+    legacy.extend(preferences);
+    Ok(Value::Object(legacy))
+}
+
+#[tauri::command]
+fn desktop_groups(window: WebviewWindow, host: State<'_, DesktopHost>) -> Result<Value, String> {
+    verify_window(&window)?;
+    Ok(Value::Object(read_object(
+        &host.legacy_dir.join("session-groups.json"),
+    )?))
+}
+
+fn read_object(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    match std::fs::read(path) {
+        Ok(contents) => {
+            serde_json::from_slice(&contents).map_err(|_| "桌面配置文件格式不正确".into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn verify_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Desktop commands are limited to the main window".into());
+    }
+    let url = window.url().map_err(|error| error.to_string())?;
+    if !matches!(
+        (url.scheme(), url.host_str()),
+        ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+    ) {
+        return Err("Desktop commands are limited to bundled application pages".into());
+    }
+    Ok(())
 }
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![session_catalog, session_history])
-        .run(tauri::generate_context!())
-        .expect("failed to start AIClaw desktop host");
+        .setup(|app| {
+            let legacy_dir = app.path().config_dir()?.join("aiclaw");
+            let preferences = app
+                .path()
+                .app_config_dir()?
+                .join("desktop-preferences.json");
+            let app_db = app.path().home_dir()?.join(".aiclaw").join("aiclaw.db");
+            app.manage(DesktopHost {
+                runtime: Runtime::new(legacy_dir.join("agent-home"), Some(app_db)),
+                legacy_dir,
+                preferences,
+                config_write: Mutex::new(()),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            desktop_rpc,
+            desktop_preferences,
+            desktop_groups
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to start AIClaw desktop host")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                app.state::<DesktopHost>().runtime.interrupt_all();
+            }
+        });
 }
