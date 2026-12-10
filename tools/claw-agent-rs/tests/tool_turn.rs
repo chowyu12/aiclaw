@@ -3379,3 +3379,246 @@ async fn usage_preserves_chat_gateways_that_reject_stream_options() {
     assert_eq!(summary["result"]["totals"]["modelFailed"], 0);
     assert_eq!(summary["result"]["totals"]["total"], 19);
 }
+
+#[tokio::test]
+async fn desktop_fork_reads_a_transcript_prefix_and_keeps_originals_after_source_deletion() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("host/agent-home");
+    let workspace = temp.path().join("workspace");
+    let originals = temp.path().join("host/attachments/documents");
+    let runtime = Runtime::new(home.clone(), None).with_attachment_root(originals);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let model = json!({"model":"fixture","baseUrl":url,"apiProtocol":"chat-completions"});
+    let fixture = thread::spawn(move || {
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            if index == 2 {
+                let conversation = body["messages"].to_string();
+                assert!(conversation.contains("first question"));
+                assert!(conversation.contains("verified answer"));
+                assert!(conversation.contains("Do not automatically continue unfinished work"));
+                assert!(!conversation.contains("later question"));
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            send_answer(&mut stream, Protocol::Chat);
+        }
+    });
+
+    let rpc = |method, params| {
+        let frame = dispatch(&runtime, method, params).response.unwrap();
+        assert!(frame["error"].is_null(), "{frame}");
+        frame["result"].clone()
+    };
+    let root = rpc(
+        "session/start",
+        json!({"workdir":workspace,"title":"Root","model":model}),
+    )["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child = rpc(
+        "session/start",
+        json!({"workdir":workspace,"parentId":root,"model":model}),
+    )["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let attachment = runtime
+        .stage_attachment(&root, "Notes.txt", b"source document")
+        .unwrap();
+    let a_id = attachment["id"].as_str().unwrap();
+
+    let run = |payload| {
+        let dispatch = dispatch(&runtime, "turn/start", payload);
+        assert!(dispatch.response.unwrap()["error"].is_null());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dispatch.pending.unwrap().run(Arc::new(|_| {})),
+        )
+    };
+    run(
+        json!({"sessionId":root,"text":format!("first question\n[attachment:{a_id}]"),
+        "attachmentClaims":[{"id":a_id,"claimToken":attachment["claimToken"]}]}),
+    )
+    .await
+    .unwrap();
+    run(json!({"sessionId":root,"text":"later question"}))
+        .await
+        .unwrap();
+    let history = rpc("session/history", json!({"sessionId":root}));
+    let boundary = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "agentMessage")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    // Simulate an older kernel checkpoint after compaction, still with its complete transcript.
+    let db = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+    db.execute("UPDATE sessions SET messages='[]' WHERE id=?", [&root])
+        .unwrap();
+    db.execute(
+        "INSERT INTO work_state(session_id,kind,body) VALUES (?,'goal','{\"status\":\"active\"}')",
+        [&root],
+    )
+    .unwrap();
+    let fork = rpc("session/fork", json!({"sessionId":root,"itemId":boundary}))["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let work = rpc("session/work", json!({"sessionId":fork}));
+    assert_eq!(work["forkSourceId"], root);
+    assert_eq!(work["forkItemId"], boundary);
+    assert!(work["goal"].is_null());
+    assert_eq!(work["pending"], json!([]));
+    let copied = rpc("session/history", json!({"sessionId":fork}));
+    assert_eq!(
+        copied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "userMessage")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rpc("session/list", json!({}))["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["id"] == fork)
+            .unwrap()["workdir"],
+        workspace.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        runtime.attachment_original(&fork, a_id).unwrap().1,
+        b"source document"
+    );
+
+    assert_eq!(
+        rpc("session/delete", json!({"sessionId":root}))["deleted"],
+        json!([child, root])
+    );
+    assert!(runtime.attachment_original(&root, a_id).is_err());
+    assert_eq!(
+        runtime.attachment_original(&fork, a_id).unwrap().1,
+        b"source document"
+    );
+    for table in ["transcript", "work_state", "submissions"] {
+        let count: i64 = db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE session_id=?"),
+                [&root],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM usage_events WHERE session_id=?",
+            [&root],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+    run(json!({"sessionId":fork,"text":"continue the fork"}))
+        .await
+        .unwrap();
+    fixture.join().unwrap();
+}
+
+#[tokio::test]
+async fn deleting_an_active_session_cancels_its_pending_host_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None).with_user_input();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = request_body(&stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        send_event(
+            &mut stream,
+            json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"ask","type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"Proceed?\"}"}
+            }]}}]}),
+        );
+        send_event(
+            &mut stream,
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        );
+        writeln!(stream, "data: [DONE]\n").unwrap();
+    });
+    let rpc = |method, params| {
+        let response = dispatch(&runtime, method, params).response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let session = || {
+        rpc(
+            "session/start",
+            json!({"model":{"model":"fixture","baseUrl":url,"apiProtocol":"chat-completions"}}),
+        )["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let target = session();
+    let unrelated = session();
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":target,"text":"Ask"}),
+    );
+    let running = tokio::spawn(turn.pending.unwrap().run(Arc::new(move |event| {
+        let _ = send.send(event);
+    })));
+    let question = wait_event(&mut events, "userInput/request").await;
+    let fork = dispatch(&runtime, "session/fork", json!({"sessionId":target}))
+        .response
+        .unwrap();
+    assert_eq!(fork["error"]["code"], -32602);
+    assert_eq!(
+        rpc(
+            "session/archive",
+            json!({"sessionId":unrelated,"archived":true})
+        )["sessions"],
+        json!([unrelated])
+    );
+    assert_eq!(
+        rpc("question/pending", json!({}))["questions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        rpc("session/delete", json!({"sessionId":target}))["deleted"],
+        json!([target])
+    );
+    let cancelled = wait_event(&mut events, "host/requestCancelled").await;
+    assert_eq!(cancelled["params"]["id"], question["id"]);
+    tokio::time::timeout(Duration::from_secs(4), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rpc("question/pending", json!({}))["questions"], json!([]));
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event["method"], "turn/completed");
+    }
+    assert_eq!(rpc("session/list", json!({}))["sessions"], json!([]));
+    fixture.join().unwrap();
+}

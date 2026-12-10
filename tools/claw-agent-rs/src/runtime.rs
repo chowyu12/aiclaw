@@ -50,6 +50,7 @@ struct ActiveTurn {
     scheduled: VecDeque<String>,
     steering: Option<String>,
     stopped: Arc<AtomicBool>,
+    retired: Arc<AtomicBool>,
 }
 
 impl ActiveTurn {
@@ -233,10 +234,20 @@ impl Runtime {
         session: &str,
         id: &str,
     ) -> Result<(String, Vec<u8>), String> {
+        self.require_attachment_session(session)?;
         self.attachments
             .as_ref()
             .ok_or("此客户端未配置附件目录")?
             .original(session, id)
+    }
+
+    fn require_attachment_session(&self, session: &str) -> Result<(), String> {
+        if crate::session_store::exists(&self.data_home, session).map_err(|_| "无法读取会话")?
+        {
+            Ok(())
+        } else {
+            Err("附件所属会话不存在".into())
+        }
     }
 
     pub fn set_desktop_roles(&self, roles: Option<Value>) {
@@ -603,6 +614,7 @@ impl Runtime {
                         .as_ref()
                         .ok_or("此客户端未配置附件目录".into())
                         .and_then(|store| {
+                            self.require_attachment_session(session)?;
                             let offset = params["offset"]
                                 .as_u64()
                                 .and_then(|value| usize::try_from(value).ok())
@@ -725,25 +737,65 @@ impl Runtime {
                     );
                 }
                 "session/recover" => return self.recover(id, session, params),
-                "session/archive" => {
+                "session/fork" => {
                     let _admission = self.admission.lock().unwrap();
-                    if !self.active.lock().unwrap().is_empty() {
-                        return answer(failure(id, -32602, "请先等待活动轮次结束"));
+                    if self.active.lock().unwrap().contains_key(session) {
+                        return answer(failure(id, -32602, "请先等待当前轮次结束"));
                     }
-                    // Serialize archive with admission across all transports.
-                    let result = self.dispatch_base(line);
-                    if params["archived"] == true
-                        && let Some(mcp) = &self.mcp
-                        && let Some(sessions) = result
-                            .response
-                            .as_ref()
-                            .and_then(|frame| frame["result"]["sessions"].as_array())
+                    use crate::session::SessionError;
+                    return answer(
+                        match crate::session::fork(
+                            &self.data_home,
+                            params,
+                            self.attachments.as_ref(),
+                        ) {
+                            Ok(result) => reply(id, result),
+                            Err(SessionError::Invalid(message)) => failure(id, -32602, message),
+                            Err(SessionError::InvalidDetail(message)) => {
+                                failure(id, -32602, &message)
+                            }
+                            Err(SessionError::Internal(message)) => failure(id, -32603, &message),
+                        },
+                    );
+                }
+                "session/archive" | "session/delete" => {
+                    if session.is_empty() {
+                        return answer(failure(id, -32602, "需要会话 ID"));
+                    }
+                    let _admission = self.admission.lock().unwrap();
+                    let deleting = method == "session/delete";
+                    if !deleting
+                        && !params["archived"].is_null()
+                        && !params["archived"].is_boolean()
                     {
-                        for session in sessions.iter().filter_map(Value::as_str) {
-                            mcp.close(Some(session));
-                        }
+                        return answer(failure(id, -32602, "归档参数无效"));
                     }
-                    return result;
+                    let archived = params["archived"].as_bool().unwrap_or(false);
+                    let changed = if deleting {
+                        crate::session_store::delete(&self.data_home, session, |ids| {
+                            self.retire_tree(ids)
+                        })
+                    } else {
+                        crate::session_store::archive_with(
+                            &self.data_home,
+                            session,
+                            archived,
+                            |ids| self.retire_tree(ids),
+                        )
+                    };
+                    let ids = match changed {
+                        Ok(ids) => ids,
+                        Err(error) => return answer(failure(id, -32603, &error.to_string())),
+                    };
+                    if deleting {
+                        if let Some(store) = &self.attachments
+                            && let Err(error) = store.revoke_sessions(&ids)
+                        {
+                            eprintln!("Failed to clean up ownership for deleted sessions: {error}");
+                        }
+                        return answer(reply(id, json!({"deleted":ids})));
+                    }
+                    return answer(reply(id, json!({"sessions":ids})));
                 }
                 "session/resume" => {
                     let turn_id = self
@@ -751,6 +803,7 @@ impl Runtime {
                         .lock()
                         .unwrap()
                         .get(session)
+                        .filter(|turn| !turn.retired.load(Ordering::Acquire))
                         .map(|turn| turn.turn_id.clone());
                     if let Some(turn_id) = turn_id {
                         if !params["refresh"]["recoveryModel"].is_null() {
@@ -824,6 +877,23 @@ impl Runtime {
         }
     }
 
+    fn retire_tree(&self, sessions: &[String]) {
+        {
+            let mut active = self.active.lock().unwrap();
+            for session in sessions {
+                if let Some(turn) = active.get_mut(session) {
+                    turn.retired.store(true, Ordering::Release);
+                    turn.stop();
+                }
+            }
+        }
+        if let Some(mcp) = &self.mcp {
+            for session in sessions {
+                mcp.close(Some(session));
+            }
+        }
+    }
+
     fn reserve(&self, turn: &Turn, scheduled: VecDeque<String>) -> oneshot::Receiver<()> {
         let (cancel, stop) = oneshot::channel();
         self.active.lock().unwrap().insert(
@@ -834,6 +904,7 @@ impl Runtime {
                 scheduled,
                 steering: None,
                 stopped: Arc::new(AtomicBool::new(false)),
+                retired: Arc::new(AtomicBool::new(false)),
             },
         );
         stop
@@ -966,15 +1037,11 @@ impl PendingTurn {
         let mut turn = self.turn.take().expect("unstarted turn");
         let mut stop = self.stop.take().expect("unstarted turn cancellation");
         loop {
-            let stopped = self
-                .runtime
-                .active
-                .lock()
-                .unwrap()
-                .get(&self.session_id)
-                .expect("active turn")
-                .stopped
-                .clone();
+            let (stopped, retired) = {
+                let active = self.runtime.active.lock().unwrap();
+                let current = active.get(&self.session_id).expect("active turn");
+                (current.stopped.clone(), current.retired.clone())
+            };
             let approval = Arc::new(TurnApproval::new(
                 self.runtime.approvals.clone(),
                 stopped,
@@ -982,13 +1049,25 @@ impl PendingTurn {
                 turn.turn_id.clone(),
             ));
             let active = self.runtime.active.clone();
+            let relay = notify.clone();
+            let live_events: Notify = Arc::new(move |event| {
+                if !retired.load(Ordering::Acquire) || event["method"] == "host/requestCancelled" {
+                    relay(event);
+                }
+            });
             let completed = turn
                 .run(
                     stop,
-                    notify.clone(),
+                    live_events,
                     approval,
                     self.runtime.mcp.as_ref(),
-                    Arc::new(move |id| active.lock().unwrap().contains_key(id)),
+                    Arc::new(move |id| {
+                        active
+                            .lock()
+                            .unwrap()
+                            .get(id)
+                            .is_some_and(|turn| !turn.retired.load(Ordering::Acquire))
+                    }),
                     &self.runtime.questions,
                 )
                 .await;
@@ -1018,6 +1097,9 @@ impl PendingTurn {
                         Err(error) => eprintln!("Failed to store scheduled turn completion: {error}"),
                         Ok(None) => {}
                     }
+                }
+                if active.retired.load(Ordering::Acquire) {
+                    return None;
                 }
                 notify(completed);
                 let had_scheduled = !active.scheduled.is_empty() || active.steering.is_some();

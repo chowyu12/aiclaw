@@ -23,6 +23,28 @@ const MAX_CLAIMS: usize = 32;
 #[derive(Clone)]
 pub(crate) struct Store(PathBuf);
 
+pub(crate) struct ForkGrant {
+    target: String,
+    changed: Vec<(Dir, Record)>,
+}
+
+impl ForkGrant {
+    pub(crate) fn keep(mut self) {
+        self.changed.clear();
+    }
+}
+
+impl Drop for ForkGrant {
+    fn drop(&mut self) {
+        for (directory, mut record) in self.changed.drain(..) {
+            record.owners.retain(|owner| owner != &self.target);
+            if let Err(error) = save(&directory, &record) {
+                eprintln!("Failed to roll back attachment ownership: {error}");
+            }
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
@@ -181,6 +203,55 @@ impl Store {
             result["nextOffset"] = json!(offset + attachments.len());
         }
         Ok(result)
+    }
+
+    pub(crate) fn grant_fork(&self, source: &str, target: &str) -> Result<ForkGrant, String> {
+        let mut grant = ForkGrant {
+            target: target.into(),
+            changed: Vec::new(),
+        };
+        self.visit_records(|directory, mut record| {
+            if record.owns(source) && !record.owns(target) {
+                record.owners.push(target.into());
+                save(&directory, &record)?;
+                grant.changed.push((directory, record));
+            }
+            Ok(())
+        })?;
+        Ok(grant)
+    }
+
+    pub(crate) fn revoke_sessions(&self, sessions: &[String]) -> Result<(), String> {
+        let sessions: std::collections::HashSet<_> = sessions.iter().map(String::as_str).collect();
+        self.visit_records(|directory, mut record| {
+            let count = record.owners.len();
+            record
+                .owners
+                .retain(|owner| !sessions.contains(owner.as_str()));
+            if record.owners.len() != count {
+                save(&directory, &record)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn visit_records(
+        &self,
+        mut visit: impl FnMut(Dir, Record) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(root) = self.open(false)? else {
+            return Ok(());
+        };
+        for entry in root.entries().map_err(display)? {
+            let name = entry.map_err(display)?.file_name();
+            let Some(id) = name.to_str().filter(|id| valid_id(id)) else {
+                continue;
+            };
+            if let Ok((directory, record)) = read_record(&root, id) {
+                visit(directory, record)?;
+            }
+        }
+        Ok(())
     }
 
     fn original_record(&self, session: &str, id: &str) -> Result<(Record, Vec<u8>), String> {

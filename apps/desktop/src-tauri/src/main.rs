@@ -65,6 +65,8 @@ async fn desktop_rpc(
             | "session/configure"
             | "session/rename"
             | "session/archive"
+            | "session/fork"
+            | "session/delete"
             | "session/work"
             | "session/queueEdit"
             | "session/recover"
@@ -149,8 +151,23 @@ async fn desktop_rpc(
         return Ok(result);
     }
     let events = window.clone();
+    let lifecycle_source = params["sessionId"].as_str().unwrap_or_default().to_owned();
     let dispatch = tauri::async_runtime::spawn_blocking(move || {
         let dispatch = runtime.dispatch(request.as_bytes());
+        if matches!(method.as_str(), "session/fork" | "session/delete")
+            && let Some(result) = dispatch
+                .response
+                .as_ref()
+                .and_then(|frame| frame.get("result"))
+            && let Err(error) = update_session_groups(
+                &events.state::<DesktopHost>(),
+                &method,
+                &lifecycle_source,
+                result,
+            )
+        {
+            eprintln!("Failed to update desktop groups: {error}");
+        }
         if let Some(session) = &dispatch.queue_changed {
             runtime.notify_queue(session, &|event| {
                 let _ = events.emit_to(events.label(), "aiclaw://agent-event", &event);
@@ -387,6 +404,51 @@ fn desktop_groups(window: WebviewWindow, host: State<'_, DesktopHost>) -> Result
     Ok(Value::Object(read_object(
         &host.legacy_dir.join("session-groups.json"),
     )?))
+}
+
+fn update_session_groups(
+    host: &DesktopHost,
+    method: &str,
+    source: &str,
+    result: &Value,
+) -> Result<(), String> {
+    let _guard = host.config_write.lock().map_err(|_| "无法读取会话分组")?;
+    let path = host.legacy_dir.join("session-groups.json");
+    let mut groups = read_object(&path)?;
+    let inherited = groups
+        .get("assignments")
+        .and_then(|assignments| assignments[source].as_str())
+        .filter(|id| {
+            groups
+                .get("groups")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|group| group["id"] == *id))
+        })
+        .map(str::to_owned);
+    let Some(assignments) = groups.get_mut("assignments").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    if method == "session/fork" {
+        if let (Some(group), Some(target)) = (inherited, result["sessionId"].as_str()) {
+            assignments.insert(target.into(), json!(group));
+            changed = true;
+        }
+    } else if let Some(deleted) = result["deleted"].as_array() {
+        for id in deleted.iter().filter_map(Value::as_str) {
+            changed |= assignments.remove(id).is_some();
+        }
+    }
+    if changed {
+        let mut temp =
+            tempfile::NamedTempFile::new_in(&host.legacy_dir).map_err(|error| error.to_string())?;
+        serde_json::to_writer_pretty(&mut temp, &groups).map_err(|error| error.to_string())?;
+        temp.as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        temp.persist(path).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

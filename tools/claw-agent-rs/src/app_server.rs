@@ -83,10 +83,11 @@ fn dispatch(
                 Err(message) => return (error(id, -32602, &message), false),
             }
         }
-        "session/start" | "session/resume" | "session/configure" => {
+        "session/start" | "session/resume" | "session/configure" | "session/fork" => {
             let outcome = match method {
                 "session/start" => session::start(data_home, params),
                 "session/configure" => session::configure(data_home, app_db, params),
+                "session/fork" => session::fork(data_home, &params, None),
                 _ => session::resume(data_home, params),
             };
             match outcome {
@@ -150,6 +151,15 @@ fn dispatch(
                 params.archived.unwrap_or(false),
             ) {
                 Ok(sessions) => json!({"sessions": sessions}),
+                Err(err) => return (error(id, -32603, &err.to_string()), false),
+            }
+        }
+        "session/delete" => {
+            let Some(session) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+                return (error(id, -32602, "需要会话 ID"), false);
+            };
+            match session_store::delete(data_home, session, |_| {}) {
+                Ok(deleted) => json!({"deleted":deleted}),
                 Err(err) => return (error(id, -32603, &err.to_string()), false),
             }
         }

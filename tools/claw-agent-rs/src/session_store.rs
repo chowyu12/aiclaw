@@ -148,6 +148,17 @@ pub(crate) fn is_active_root(data_home: &Path, session: &str) -> rusqlite::Resul
     ), [session], |row| row.get(0))
 }
 
+pub(crate) fn exists(data_home: &Path, session: &str) -> rusqlite::Result<bool> {
+    let Some(connection) = open_read(data_home)? else {
+        return Ok(false);
+    };
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",
+        [session],
+        |row| row.get(0),
+    )
+}
+
 pub(crate) fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?)",
@@ -204,6 +215,15 @@ pub fn rename(data_home: &Path, session_id: &str, title: &str) -> rusqlite::Resu
 }
 
 pub fn archive(data_home: &Path, root_id: &str, archived: bool) -> rusqlite::Result<Vec<String>> {
+    archive_with(data_home, root_id, archived, |_| {})
+}
+
+pub(crate) fn archive_with(
+    data_home: &Path,
+    root_id: &str,
+    archived: bool,
+    retire: impl FnOnce(&[String]),
+) -> rusqlite::Result<Vec<String>> {
     let Some(mut connection) = open_existing_for_write(data_home)? else {
         return Ok(vec![root_id.to_owned()]);
     };
@@ -226,7 +246,32 @@ pub fn archive(data_home: &Path, root_id: &str, archived: bool) -> rusqlite::Res
             update.execute(params![archived_at, id])?;
         }
     }
+    if archived {
+        retire(&order);
+    }
     transaction.commit()?;
+    Ok(order)
+}
+
+pub(crate) fn delete(
+    data_home: &Path,
+    root_id: &str,
+    retire: impl FnOnce(&[String]),
+) -> rusqlite::Result<Vec<String>> {
+    let Some(mut connection) = open_existing_for_write(data_home)? else {
+        return Ok(vec![root_id.into()]);
+    };
+    connection.pragma_update(None, "foreign_keys", true)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let order = session_tree(&tx, root_id)?;
+    {
+        let mut delete = tx.prepare("DELETE FROM sessions WHERE id=?")?;
+        for id in &order {
+            delete.execute([id])?;
+        }
+    }
+    retire(&order);
+    tx.commit()?;
     Ok(order)
 }
 

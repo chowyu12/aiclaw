@@ -6,7 +6,7 @@ use std::{
 
 use regex::Regex;
 use rusqlite::{Connection, params};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -82,11 +82,11 @@ pub fn stored_history(data_home: &Path, session_id: &str) -> HistoryResult<Optio
     Ok(Some(items))
 }
 
-fn read_messages(
+pub(crate) fn read_messages<T: DeserializeOwned>(
     connection: &Connection,
     session_id: &str,
     checkpoint: &str,
-) -> HistoryResult<Vec<Message>> {
+) -> HistoryResult<Vec<T>> {
     let mut messages = Vec::new();
     if has_table(connection, "transcript")? {
         let mut statement = connection
@@ -96,7 +96,7 @@ fn read_messages(
         }
     }
     if messages.is_empty() && !checkpoint.is_empty() {
-        messages = serde_json::from_str::<Option<Vec<Message>>>(checkpoint)?.unwrap_or_default();
+        messages = serde_json::from_str::<Option<Vec<T>>>(checkpoint)?.unwrap_or_default();
     }
     Ok(messages)
 }
