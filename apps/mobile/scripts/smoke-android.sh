@@ -27,7 +27,9 @@ test -s "$apk"
 adb install -r "$apk"
 if [[ "$kernel" == rust ]]; then
   adb shell run-as com.aiclaw.mobile mkdir -p private
-  adb exec-in run-as com.aiclaw.mobile sh -c "'set -C; cat > private/sessions.db'" < "$fixture/sessions.db"
+  adb shell -T "run-as com.aiclaw.mobile sh -c 'set -C; cat > private/sessions.db'" < "$fixture/sessions.db"
+  adb exec-out run-as com.aiclaw.mobile cat private/sessions.db > "$fixture/installed.db"
+  cmp "$fixture/sessions.db" "$fixture/installed.db"
 fi
 adb shell monkey -p com.aiclaw.mobile -c android.intent.category.LAUNCHER 1
 kernel_ready() {
@@ -80,6 +82,7 @@ for _ in {1..60}; do
   sleep 1
 done
 adb shell run-as com.aiclaw.mobile pwd
+adb shell run-as com.aiclaw.mobile ls -l private workspace || true
 adb shell run-as com.aiclaw.mobile find . -maxdepth 5 | head -80 || true
 adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' || true
 adb shell uiautomator dump /sdcard/window.xml && adb shell cat /sdcard/window.xml | head -c 6000 || true
