@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DEFAULT_CONFIG, normalizeConfig } from "../main/config-defaults";
 import { fileLanguage, type TextFilePreview } from "../shared/file-preview";
-import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, QuestionAnswer, QuestionPayload, SessionGroupsView, SessionStartView } from "../shared/types";
+import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, QuestionAnswer, QuestionPayload, SessionGroupsView, SessionStartView, UsageSummaryView } from "../shared/types";
 import type { AiclawApi } from "../preload/index.cts";
 import { describeRule, type ScheduledTaskInput, type ScheduledTaskView } from "../shared/schedule";
 import { t } from "./i18n";
@@ -246,6 +246,9 @@ export async function installTauriBridge(): Promise<void> {
       remove: (id: string) => rpc<boolean>("schedule/delete", { id }),
       toggle: (id: string, enabled: boolean) => rpc<boolean>("schedule/toggle", { id, enabled }),
       runNow: (id: string) => invoke<string>("desktop_run_schedule", { id }),
+    },
+    usage: {
+      summary: (days: number) => rpc<UsageSummaryView>("usage/summary", { days }),
     },
     clipboard: {
       write: async (text: string) => { await navigator.clipboard.writeText(text); return true; },

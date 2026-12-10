@@ -10,7 +10,7 @@ import { formatCount, formatDuration, sourceLabel } from "../usage-format";
 /**
  * 设置 → 用量：花了多少 token、调了多少次模型和工具、哪些技能真在用。
  *
- * 数字来自内核的用量记录（每次打模型、每次调工具一行，见 store/usage.go），
+ * 数字来自内核的用量记录，每次模型请求和工具调用各记一行。
  * 不是从会话存档里现算的：存档里没有 token 数，删了会话也不该让「这个月花了
  * 多少」变少。记录从 3.6 开始，更早的没有。
  */

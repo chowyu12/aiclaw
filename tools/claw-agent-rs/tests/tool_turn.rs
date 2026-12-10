@@ -120,6 +120,9 @@ async fn run_tool_turn(protocol: Protocol) {
     .unwrap();
 
     let initial = bodies_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    if matches!(protocol, Protocol::Chat) {
+        assert_eq!(initial["stream_options"]["include_usage"], true);
+    }
     for (index, name) in ["current_time", "list_dir", "read_file"]
         .into_iter()
         .enumerate()
@@ -149,6 +152,15 @@ async fn run_tool_turn(protocol: Protocol) {
     assert_eq!(tool_items[2]["toolName"], "read_file");
     assert_eq!(tool_items[3]["toolFailed"], true);
     assert_eq!(items.last().unwrap()["text"], "verified answer");
+    let usage_bits = json!({"inputTokens":12,"outputTokens":7,"totalTokens":19});
+    assert_eq!(
+        items
+            .iter()
+            .rev()
+            .find(|item| item["kind"] == "llm")
+            .unwrap()["usage"],
+        usage_bits
+    );
     {
         let events = events.lock().unwrap();
         assert_eq!(
@@ -160,6 +172,7 @@ async fn run_tool_turn(protocol: Protocol) {
             tool_items.len()
         );
         assert!(events.last().unwrap()["params"]["error"].is_null());
+        assert_eq!(events.last().unwrap()["params"]["usage"], usage_bits);
         let events = serde_json::to_string(&*events).unwrap();
         assert!(!events.contains("hidden fixture thought"));
         assert!(
@@ -213,6 +226,29 @@ async fn run_tool_turn(protocol: Protocol) {
         assert!(!body.to_string().contains(signature));
     }
     assert!(!body.to_string().contains("hidden fixture thought"));
+    let summary = dispatch(&reopened, "usage/summary", json!({"days":7}))
+        .response
+        .unwrap();
+    let summary = &summary["result"];
+    assert_eq!(
+        summary["totals"],
+        json!({
+            "input":36,"output":21,"total":57,"modelCalls":4,"modelFailed":0,
+            "toolCalls":tool_items.len(),"toolFailed":if cfg!(unix) { 2 } else { 1 },"sessions":1
+        })
+    );
+    assert_eq!(summary["days"].as_array().unwrap().len(), 7);
+    assert_eq!(summary["models"][0]["model"], "fixture");
+    assert_eq!(summary["models"][0]["calls"], 3);
+    assert_eq!(summary["models"][1]["model"], "replacement");
+    assert_eq!(summary["sessions"][0]["sessionId"], session);
+    assert!(
+        summary["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["tool"] == "read_file" && row["source"] == "builtin")
+    );
     fixture.join().unwrap();
 }
 
@@ -352,20 +388,23 @@ fn send_answer(stream: &mut TcpStream, protocol: Protocol) {
     let events = match protocol {
         Protocol::Chat => vec![
             json!({"choices":[{"delta":{"content":"verified answer"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}),
         ],
         Protocol::Responses => vec![
             json!({"type":"response.completed","response":{"status":"completed",
-            "output":[{"type":"message","content":[{"type":"output_text","text":"verified answer"}]}]}}),
+            "output":[{"type":"message","content":[{"type":"output_text","text":"verified answer"}]}],
+            "usage":{"input_tokens":12,"output_tokens":7,"total_tokens":19}}}),
         ],
         Protocol::Anthropic => vec![
-            json!({"type":"message_start"}),
+            json!({"type":"message_start","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":5,"cache_creation_input_tokens":3,"output_tokens":1}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"verified answer"}}),
             json!({"type":"content_block_stop","index":0}),
-            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
             json!({"type":"message_stop"}),
         ],
         Protocol::Gemini => vec![
             json!({"candidates":[{"index":0,"content":{"parts":[{"text":"verified answer"}]},"finishReason":"STOP"}]}),
+            json!({"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":4,"totalTokenCount":19}}),
         ],
     };
     for event in events {
@@ -3281,4 +3320,62 @@ async fn desktop_schedules_run_in_background_reuse_sessions_and_finish_followups
     assert_eq!(task["stoppedReason"], "文件已处理");
     assert_eq!(task["lastResultKey"], "processed");
     fixture.join().unwrap();
+}
+
+#[tokio::test]
+async fn usage_preserves_chat_gateways_that_reject_stream_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        assert_eq!(
+            request_body(&first)["stream_options"]["include_usage"],
+            true
+        );
+        return_http(
+            &mut first,
+            "400 Bad Request",
+            "application/json",
+            &[],
+            "{\"error\":{\"message\":\"Unrecognized request argument: stream_options\"}}",
+        );
+        let (mut second, _) = listener.accept().unwrap();
+        assert!(request_body(&second).get("stream_options").is_none());
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        send_answer(&mut second, Protocol::Chat);
+    });
+    let started = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "model":{"model":"fixture","baseUrl":base_url,"apiProtocol":"chat-completions"}
+        }),
+    )
+    .response
+    .unwrap();
+    let session = started["result"]["sessionId"].as_str().unwrap();
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Hello"}),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        turn.pending.unwrap().run(Arc::new(|_| {})),
+    )
+    .await
+    .unwrap();
+    fixture.join().unwrap();
+    let summary = dispatch(&runtime, "usage/summary", json!({"days":1}))
+        .response
+        .unwrap();
+    assert_eq!(summary["result"]["totals"]["modelCalls"], 1);
+    assert_eq!(summary["result"]["totals"]["modelFailed"], 0);
+    assert_eq!(summary["result"]["totals"]["total"], 19);
 }

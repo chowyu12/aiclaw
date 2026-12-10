@@ -1,4 +1,8 @@
-use std::{borrow::Cow, time::Duration};
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use url::Url;
@@ -6,9 +10,11 @@ use url::Url;
 mod image;
 mod native;
 mod tool_calls;
+mod usage;
 
 pub(crate) use image::{Image, image_mime, read_images};
 pub(crate) use tool_calls::{Round, ToolCall};
+pub(crate) use usage::{TokenUsage, Tokens};
 
 pub(crate) enum Message<'a> {
     Text {
@@ -55,6 +61,7 @@ pub(crate) struct ChatModel {
     tools_enabled: bool,
     generated_preview_bytes: Option<usize>,
     provider_scope: Value,
+    request_chat_usage: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -193,7 +200,8 @@ impl ChatModel {
             let mut body = if protocol == Protocol::Responses {
                 json!({"model":model["model"],"input":input,"stream":true,"store":false})
             } else {
-                json!({"model":model["model"],"messages":input,"stream":true})
+                json!({"model":model["model"],"messages":input,"stream":true,
+                    "stream_options":{"include_usage":true}})
             };
             if let Some(temperature) = model["temperature"].as_f64().filter(|value| *value != 0.0) {
                 body["temperature"] = json!(temperature);
@@ -229,6 +237,7 @@ impl ChatModel {
             tools_enabled: model["capabilities"]["tools"] != "unsupported",
             generated_preview_bytes: (model["capabilities"]["vision"] == "supported").then_some(0),
             provider_scope,
+            request_chat_usage: AtomicBool::new(protocol == Protocol::ChatCompletions),
         };
         prepared.extend_tools(tools);
         Ok(prepared)
@@ -379,12 +388,12 @@ impl ChatModel {
         );
     }
 
-    pub(crate) async fn stream(&self, mut delta: impl FnMut(&str)) -> Result<Round, String> {
+    fn stream_request(&self, body: &Value) -> reqwest::RequestBuilder {
         let mut request = self
             .client
             .post(self.endpoint.clone())
             .header("Accept", "text/event-stream")
-            .json(&self.body);
+            .json(body);
         if self.protocol == Protocol::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
@@ -395,10 +404,48 @@ impl ChatModel {
                 _ => request.bearer_auth(key),
             };
         }
-        let mut response = request.send().await.map_err(|_| "连接模型服务失败")?;
+        request
+    }
+
+    async fn open_stream(&self) -> Result<reqwest::Response, String> {
+        let without_usage = || {
+            let mut body = self.body.clone();
+            body.as_object_mut()
+                .expect("model request object")
+                .remove("stream_options");
+            body
+        };
+        let include_usage = self.request_chat_usage.load(Ordering::Relaxed);
+        let mut response = if self.protocol == Protocol::ChatCompletions && !include_usage {
+            self.stream_request(&without_usage()).send().await
+        } else {
+            self.stream_request(&self.body).send().await
+        }
+        .map_err(|_| "连接模型服务失败")?;
+        if include_usage
+            && matches!(response.status().as_u16(), 400 | 422)
+            && rejects_stream_options(&mut response).await
+        {
+            // The first request was rejected before receiving a completion.
+            self.request_chat_usage.store(false, Ordering::Relaxed);
+            response = self
+                .stream_request(&without_usage())
+                .send()
+                .await
+                .map_err(|_| "连接模型服务失败")?;
+        }
         if !response.status().is_success() {
             return Err(format!("模型服务返回 HTTP {}", response.status().as_u16()));
         }
+        Ok(response)
+    }
+
+    pub(crate) async fn stream(
+        &self,
+        usage: &mut TokenUsage,
+        mut delta: impl FnMut(&str),
+    ) -> Result<Round, String> {
+        let mut response = self.open_stream().await?;
         let mut pending = Vec::new();
         let mut data = Vec::new();
         let mut finished = false;
@@ -407,7 +454,20 @@ impl ChatModel {
         let mut gemini_stream = native::GeminiStream::default();
         let mut calls = tool_calls::ChatCalls::default();
         let mut round = Round::default();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "模型数据流读取失败")? {
+        let mut gemini_usage_deadline = None;
+        loop {
+            let chunk = if let Some(deadline) = gemini_usage_deadline {
+                match tokio::time::timeout_at(deadline, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    _ => return Ok(round),
+                }
+            } else {
+                let Some(chunk) = response.chunk().await.map_err(|_| "模型数据流读取失败")?
+                else {
+                    break;
+                };
+                chunk
+            };
             pending.extend_from_slice(&chunk);
             let mut consumed = 0;
             while let Some(offset) = pending[consumed..].iter().position(|byte| *byte == b'\n') {
@@ -419,6 +479,9 @@ impl ChatModel {
                 if line.is_empty() {
                     if !data.is_empty() {
                         if data == b"[DONE]" {
+                            if gemini_usage_deadline.is_some() {
+                                return Ok(round);
+                            }
                             return if self.protocol == Protocol::ChatCompletions || finished {
                                 self.finish_chat(calls, round)
                             } else {
@@ -432,8 +495,19 @@ impl ChatModel {
                                 delta(text);
                             }
                         };
-                        let event = serde_json::from_slice::<Value>(&data)
-                            .map_err(|_| "模型返回无法解析的流式事件")?;
+                        let event = match serde_json::from_slice::<Value>(&data) {
+                            Ok(event) => event,
+                            Err(_) if gemini_usage_deadline.is_some() => return Ok(round),
+                            Err(_) => return Err("模型返回无法解析的流式事件".into()),
+                        };
+                        usage.observe(self.protocol, &event);
+                        if gemini_usage_deadline.is_some() {
+                            if event["usageMetadata"].is_object() {
+                                return Ok(round);
+                            }
+                            data.clear();
+                            continue;
+                        }
                         let complete = match self.protocol {
                             Protocol::ChatCompletions => {
                                 finished |= calls.apply(&event, emit)?;
@@ -449,7 +523,14 @@ impl ChatModel {
                             if !round.calls.is_empty() && self.body["tools"].is_null() {
                                 return Err(TOOLS_UNAVAILABLE.into());
                             }
-                            return Ok(round);
+                            if self.protocol != Protocol::Gemini
+                                || event["usageMetadata"].is_object()
+                            {
+                                return Ok(round);
+                            }
+                            // Some gateways send usage in a separate event after STOP.
+                            gemini_usage_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(250));
                         }
                         data.clear();
                     }
@@ -460,11 +541,17 @@ impl ChatModel {
                     data.extend_from_slice(part.strip_prefix(b" ").unwrap_or(part));
                 }
                 if data.len() > MAX_EVENT_BYTES {
+                    if gemini_usage_deadline.is_some() {
+                        return Ok(round);
+                    }
                     return Err("模型事件超过大小限制".into());
                 }
             }
             pending.drain(..consumed);
             if pending.len() > MAX_EVENT_BYTES {
+                if gemini_usage_deadline.is_some() {
+                    return Ok(round);
+                }
                 return Err("模型事件超过大小限制".into());
             }
         }
@@ -482,6 +569,34 @@ impl ChatModel {
         }
         Ok(round)
     }
+}
+
+async fn rejects_stream_options(response: &mut reqwest::Response) -> bool {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut bytes = Vec::new();
+        while bytes.len() < 8192 {
+            let Ok(Some(chunk)) = response.chunk().await else {
+                break;
+            };
+            let remaining = 8192 - bytes.len();
+            bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+        }
+        let message = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        (message.contains("stream_options") || message.contains("include_usage"))
+            && [
+                "unsupported",
+                "not supported",
+                "unexpected",
+                "unrecognized",
+                "unknown",
+                "not permitted",
+                "extra_forbidden",
+            ]
+            .iter()
+            .any(|marker| message.contains(marker))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn handle_response(

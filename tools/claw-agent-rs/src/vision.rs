@@ -3,7 +3,7 @@ use std::{path::PathBuf, time::Duration};
 use serde_json::Value;
 
 use crate::{
-    chat_model::{ChatModel, Message, read_images},
+    chat_model::{ChatModel, Message, TokenUsage, read_images},
     providers::RoleModel,
 };
 
@@ -27,7 +27,11 @@ impl Fallback {
         &self.role.model
     }
 
-    pub(crate) async fn describe(&self, images: &[Value]) -> Result<String, String> {
+    pub(crate) async fn describe(
+        &self,
+        images: &[Value],
+        usage: &mut TokenUsage,
+    ) -> Result<String, String> {
         let role = self.role.clone();
         let database = self.database.clone();
         let routing = tokio::task::spawn_blocking(move || role.resolve(&database))
@@ -53,7 +57,7 @@ impl Fallback {
         let mut text = String::new();
         let round = tokio::time::timeout(
             Duration::from_secs(120),
-            model.stream(|delta| {
+            model.stream(usage, |delta| {
                 let available = MAX_DESCRIPTION_BYTES.saturating_sub(text.len());
                 text.push_str(&delta[..delta.floor_char_boundary(available.min(delta.len()))]);
             }),

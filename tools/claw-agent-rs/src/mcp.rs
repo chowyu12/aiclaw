@@ -769,6 +769,10 @@ impl Connection {
 }
 
 impl MountedTool {
+    pub(crate) fn usage_source(&self) -> String {
+        format!("mcp:{}", self.redact(&self.label))
+    }
+
     pub(crate) fn read_only(&self) -> bool {
         read_only(&self.spec)
     }

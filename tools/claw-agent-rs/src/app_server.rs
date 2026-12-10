@@ -57,6 +57,17 @@ fn dispatch(
         "initialize" => {
             json!({"version": env!("CARGO_PKG_VERSION"), "dataHome": data_home, "tools": []})
         }
+        "usage/summary" => {
+            let days = match params.get("days") {
+                None | Some(Value::Null) if params.is_object() || params.is_null() => 30,
+                Some(value) if value.is_i64() => value.as_i64().unwrap(),
+                _ => return (error(id, -32602, "用量查询参数无效"), false),
+            };
+            match crate::usage::query(data_home, days) {
+                Ok(summary) => summary,
+                Err(message) => return (error(id, -32603, &message), false),
+            }
+        }
         "provider/list" => match crate::providers::list(app_db) {
             Ok(providers) => json!({"providers":providers}),
             Err(message) => return (error(id, -32603, &message), false),

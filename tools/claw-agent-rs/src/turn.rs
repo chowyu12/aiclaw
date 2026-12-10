@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use chrono::Utc;
@@ -17,7 +18,7 @@ use crate::{
     approval::{Policy, TurnApproval},
     attachments::{Claim, Store},
     audio, changes,
-    chat_model::{ChatModel, Image, Message, ToolCall, read_images},
+    chat_model::{ChatModel, Image, Message, TokenUsage, Tokens, ToolCall, read_images},
     history::thread,
     host_request::WaitError,
     image_generation,
@@ -26,7 +27,7 @@ use crate::{
     question::{Question, Questions},
     schedule,
     session_store::{has_column, open_existing_for_write},
-    skills, vision,
+    skills, usage, vision,
 };
 
 const WORK_SCHEMA: &str = "
@@ -740,6 +741,7 @@ impl Turn {
             notify(json!({"jsonrpc":"2.0","method":method,"params":params}));
         };
         emit("turn/started", json!({}));
+        let mut turn_tokens = Tokens::default();
         let text = user["Shown"]["Text"]
             .as_str()
             .or_else(|| user["Content"].as_str());
@@ -795,6 +797,8 @@ impl Turn {
         if let Some(vision) = vision {
             let stage_id = format!("vision_{}", Uuid::new_v4().simple());
             let at = Utc::now().timestamp_millis();
+            let started = Instant::now();
+            let mut tokens = TokenUsage::default();
             let mut item =
                 json!({"id":stage_id,"kind":"notice","text":"正在理解图片","startedAt":at});
             emit("item/started", json!({"item":item}));
@@ -804,9 +808,29 @@ impl Turn {
             let result = tokio::select! {
                 biased;
                 _ = &mut stop => Err("已中断".into()),
-                result = vision.describe(images) => result,
+                result = vision.describe(images, &mut tokens) => result,
             };
-            item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
+            let duration_ms = started.elapsed().as_millis() as i64;
+            item["durationMs"] = json!(duration_ms);
+            if tokens.reported() {
+                item["usage"] = json!(tokens.tokens());
+                turn_tokens.add(tokens.tokens());
+            }
+            let usage_event = usage::Event {
+                at,
+                operation: usage::Operation::Model {
+                    name: vision.model().into(),
+                    tokens: tokens.tokens(),
+                },
+                duration_ms,
+                failed: result.is_err(),
+                detail: "vision".into(),
+            };
+            if let Err(error) =
+                finish_accounted(&data_home, &session_id, &turn_id, &[], None, &[usage_event])
+            {
+                eprintln!("Failed to persist vision usage: {error}");
+            }
             match result.and_then(|description| {
                 remember_media_context(
                     &data_home,
@@ -912,6 +936,8 @@ impl Turn {
             let id = format!("msg_{}", Uuid::new_v4().simple());
             let sampling_id = format!("llm_{}", Uuid::new_v4().simple());
             let at = Utc::now().timestamp_millis();
+            let started = Instant::now();
+            let mut model_usage = TokenUsage::default();
             let mut sampling = json!({"id":sampling_id,"kind":"llm","model":model_name,"summary":model_name,"seq":sequence,"round":round_number,"startedAt":at});
             emit("item/started", json!({"item":sampling}));
             let mut output = String::new();
@@ -919,7 +945,7 @@ impl Turn {
             let result = tokio::select! {
                 biased;
                 _ = &mut stop => Err("已中断".to_owned()),
-                result = model.stream(|delta| {
+                result = model.stream(&mut model_usage, |delta| {
                     if reply_bytes + delta.len() > MAX_REPLY_BYTES { oversized = true; }
                     if oversized { return; }
                     if output.is_empty() {
@@ -941,7 +967,26 @@ impl Turn {
                 }
                 Ok(round)
             });
-            sampling["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
+            let duration_ms = started.elapsed().as_millis() as i64;
+            sampling["durationMs"] = json!(duration_ms);
+            let tokens = model_usage.tokens();
+            if model_usage.reported() {
+                sampling["usage"] = json!(tokens);
+                turn_tokens.add(tokens);
+            }
+            if result.is_err() {
+                sampling["toolFailed"] = json!(true);
+            }
+            let mut accounting = vec![usage::Event {
+                at,
+                operation: usage::Operation::Model {
+                    name: model_name.clone(),
+                    tokens,
+                },
+                duration_ms,
+                failed: result.is_err(),
+                detail: String::new(),
+            }];
             let mut assistant = json!({"ID":id,"Role":"assistant","Content":output,"At":at});
             if let Ok(round) = &result {
                 if !round.calls.is_empty() {
@@ -973,7 +1018,7 @@ impl Turn {
                 let mut interrupted = false;
                 for call in &round.calls {
                     sequence += 1;
-                    let (record, text, preview) = run_tool(
+                    let tool = run_tool(
                         call,
                         &tool_context,
                         &mut stop,
@@ -982,15 +1027,23 @@ impl Turn {
                         &emit,
                     )
                     .await;
-                    records.push(record);
-                    outputs.push(text);
+                    records.push(tool.record);
+                    outputs.push(tool.output);
+                    accounting.extend(tool.usage);
                     if previews.len() < 2 {
-                        previews.extend(preview);
+                        previews.extend(tool.preview);
                     }
                 }
                 let state = interrupted.then_some("uncertain");
-                final_result = finish(&data_home, &session_id, &turn_id, &records, state)
-                    .map_err(|error| format!("保存会话失败：{error}"));
+                final_result = finish_accounted(
+                    &data_home,
+                    &session_id,
+                    &turn_id,
+                    &records,
+                    state,
+                    &accounting,
+                )
+                .map_err(|error| format!("保存会话失败：{error}"));
                 if final_result.is_err() {
                     break;
                 }
@@ -1010,17 +1063,31 @@ impl Turn {
             } else {
                 "uncertain"
             };
-            final_result = finish(&data_home, &session_id, &turn_id, &records, Some(state))
-                .map_err(|error| format!("保存会话失败：{error}"))
-                .and(result.map(|_| ()));
+            final_result = finish_accounted(
+                &data_home,
+                &session_id,
+                &turn_id,
+                &records,
+                Some(state),
+                &accounting,
+            )
+            .map_err(|error| format!("保存会话失败：{error}"))
+            .and(result.map(|_| ()));
             break;
         }
-        let mut params = json!({"sessionId":session_id,"turnId":turn_id});
+        let mut params = json!({"sessionId":session_id,"turnId":turn_id,"usage":turn_tokens});
         if let Err(error) = final_result {
             params["error"] = json!(error);
         }
         json!({"jsonrpc":"2.0","method":"turn/completed","params":params})
     }
+}
+
+struct ToolResult {
+    record: Value,
+    output: String,
+    preview: Option<String>,
+    usage: Option<usage::Event>,
 }
 
 async fn run_tool(
@@ -1030,14 +1097,16 @@ async fn run_tool(
     interrupted: &mut bool,
     seq: u64,
     emit: &impl Fn(&str, Value),
-) -> (Value, String, Option<String>) {
+) -> ToolResult {
     let id = format!("tool_{}", Uuid::new_v4().simple());
     let started_at = Utc::now().timestamp_millis();
+    let clock = Instant::now();
     let mut item = json!({"id":id,"kind":"toolCall","callId":call.id,"toolName":call.name,"toolArgs":call.arguments,"seq":seq,"startedAt":started_at});
     emit("item/started", json!({"item":item}));
     if !*interrupted && !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         *interrupted = true;
     }
+    let attempted = !*interrupted;
     let mut outcome = None;
     let mut artifact = None;
     let mut preview = None;
@@ -1208,7 +1277,8 @@ async fn run_tool(
     if let Some(outcome) = outcome {
         item["approvalOutcome"] = json!(outcome);
     }
-    item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(started_at));
+    let elapsed = clock.elapsed().as_millis() as i64;
+    item["durationMs"] = json!(elapsed);
     let mut record =
         json!({"ID":id,"Role":"tool","Content":output,"ToolCallID":call.id,"At":started_at});
     if let Some(path) = artifact {
@@ -1224,7 +1294,32 @@ async fn run_tool(
     }
     emit("item/completed", json!({"item":item}));
     record["sampling"] = item;
-    (record, output, preview)
+    let usage = attempted.then(|| usage::Event {
+        at: started_at,
+        operation: usage::Operation::Tool {
+            name: call.name.clone(),
+            source: context
+                .mcp
+                .get(&call.name)
+                .map_or_else(|| "builtin".into(), MountedTool::usage_source),
+        },
+        detail: if call.name == "load_skill" {
+            serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .and_then(|args| args["name"].as_str().map(|name| name.trim().to_owned()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        failed,
+        duration_ms: elapsed,
+    });
+    ToolResult {
+        record,
+        output,
+        preview,
+        usage,
+    }
 }
 
 struct ToolContext<'a> {
@@ -1784,10 +1879,21 @@ fn finish(
     records: &[Value],
     state: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    finish_accounted(data_home, session, turn, records, state, &[])
+}
+
+fn finish_accounted(
+    data_home: &Path,
+    session: &str,
+    turn: &str,
+    records: &[Value],
+    state: Option<&str>,
+    usage: &[usage::Event],
+) -> Result<(), Box<dyn std::error::Error>> {
     let Some(mut connection) = open_existing_for_write(data_home)? else {
         return Err("会话库不存在".into());
     };
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !records.is_empty() {
         let checkpoint: String = tx.query_row(
             "SELECT messages FROM sessions WHERE id=?",
@@ -1816,6 +1922,9 @@ fn finish(
             "UPDATE submissions SET state=? WHERE session_id=? AND turn_id=? AND state='running'",
             params![state, session, turn],
         )?;
+    }
+    if let Err(error) = usage::append(&mut tx, session, usage) {
+        eprintln!("Failed to persist usage: {error}");
     }
     tx.commit()?;
     Ok(())

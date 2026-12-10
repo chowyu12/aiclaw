@@ -78,6 +78,7 @@ async fn desktop_rpc(
             | "schedule/save"
             | "schedule/toggle"
             | "schedule/delete"
+            | "usage/summary"
             | "changes/list"
             | "changes/undo"
             | "files/browse"
