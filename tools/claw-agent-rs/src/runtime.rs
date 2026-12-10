@@ -795,6 +795,7 @@ impl Runtime {
                 "plugin/list"
                 | "plugin/contributions"
                 | "plugin/config"
+                | "plugin/setConfig"
                 | "plugin/saveEmail"
                 | "plugin/install"
                 | "plugin/delete"
@@ -838,11 +839,21 @@ impl Runtime {
                                 }
                                 mail.request(method, params.clone())
                             }
-                            "plugin/config"
-                                if desktop_plugins::Installed::read(db)?
-                                    .contains(params["uuid"].as_str().unwrap_or("")) =>
-                            {
-                                Ok(json!({"fields":[]}))
+                            "plugin/config" => {
+                                let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
+                                let connection = params["connectionId"].as_str().unwrap_or("");
+                                match desktop_plugins::settings::read(db, uuid, connection)? {
+                                    Some(fields) => Ok(fields),
+                                    None => mail.request(method, params.clone()),
+                                }
+                            }
+                            "plugin/setConfig" => {
+                                let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
+                                let connection = params["connectionId"].as_str().unwrap_or("");
+                                let key = params["key"].as_str().ok_or("缺少插件配置项")?;
+                                let value = params["value"].as_str().ok_or("缺少插件配置值")?;
+                                desktop_plugins::settings::set(db, uuid, connection, key, value)?;
+                                Ok(json!({}))
                             }
                             _ => mail.request(method, params.clone()),
                         }

@@ -1,7 +1,7 @@
 use std::{path::Path, time::Duration};
 
 use chrono::Utc;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::credentials::{contains_encrypted_credentials, open_credential, seal_credential};
 
@@ -10,9 +10,7 @@ CREATE TABLE IF NOT EXISTS plugin_configs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     plugin_uuid TEXT NOT NULL, connection_id TEXT NOT NULL DEFAULT '',
     key TEXT NOT NULL, value TEXT, secret NUMERIC NOT NULL, updated_at DATETIME
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_config_conn_key
-    ON plugin_configs(plugin_uuid, connection_id, key);";
+);";
 
 pub(crate) struct Key<'a>(pub &'a str, pub &'a str, pub &'a str);
 
@@ -25,14 +23,17 @@ pub(crate) fn open(db: &Path, write: bool) -> Result<Option<Connection>, String>
         }
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
-    let connection = Connection::open_with_flags(db, flags).map_err(|_| "无法打开插件配置库")?;
+    let mut connection =
+        Connection::open_with_flags(db, flags).map_err(|_| "无法打开插件配置库")?;
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|_| "无法打开插件配置库")?;
     if write {
-        connection
-            .execute_batch(SCHEMA)
-            .map_err(|_| "无法初始化插件配置库")?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "无法打开插件配置库")?;
+        ensure_schema(&tx)?;
+        tx.commit().map_err(|_| "无法初始化插件配置库")?;
     } else {
         let exists = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plugin_configs')",
@@ -45,14 +46,43 @@ pub(crate) fn open(db: &Path, write: bool) -> Result<Option<Connection>, String>
     Ok(Some(connection))
 }
 
+pub(crate) fn connection_column(db: &Connection) -> rusqlite::Result<&'static str> {
+    let present = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plugin_configs') WHERE name='connection_id')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    Ok(if present { "connection_id" } else { "''" })
+}
+
+pub(crate) fn ensure_schema(db: &Connection) -> Result<(), String> {
+    let error = |_| "无法初始化插件配置库";
+    db.execute_batch(SCHEMA).map_err(error)?;
+    if connection_column(db).map_err(error)? == "''" {
+        db.execute_batch(
+            "ALTER TABLE plugin_configs ADD COLUMN connection_id TEXT NOT NULL DEFAULT ''",
+        )
+        .map_err(error)?;
+    }
+    db.execute_batch(
+        "DROP INDEX IF EXISTS idx_plugin_config_key;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_config_conn_key
+            ON plugin_configs(plugin_uuid, connection_id, key);",
+    )
+    .map_err(error)?;
+    Ok(())
+}
+
 pub(crate) fn read(
     db: &Path,
     connection: &Connection,
     Key(plugin, owner, key): Key<'_>,
 ) -> Result<Option<String>, String> {
+    let scope = connection_column(connection).map_err(|_| "无法读取插件配置")?;
     let raw: Option<String> = connection
         .query_row(
-            "SELECT value FROM plugin_configs WHERE plugin_uuid=?1 AND connection_id=?2 AND key=?3",
+            &format!(
+                "SELECT value FROM plugin_configs WHERE plugin_uuid=?1 AND {scope}=?2 AND key=?3"
+            ),
             params![plugin, owner, key],
             |row| row.get(0),
         )

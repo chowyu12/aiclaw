@@ -252,6 +252,7 @@ export async function installTauriBridge(): Promise<void> {
       remove: (uuid: string) => rpc("plugin/delete", { uuid }),
       config: async (uuid: string, connectionId = "") =>
         (await rpc<{ fields: unknown[] }>("plugin/config", { uuid, connectionId })).fields,
+      setConfig: (input: unknown) => rpc("plugin/setConfig", input),
       saveEmail: (uuid: string, changes: Record<string, string>) => rpc("plugin/saveEmail", { uuid, changes }),
       toggle: (input: unknown) => rpc("plugin/toggle", input),
       testEmail: (uuid: string) => rpc("plugin/emailTest", { uuid }),

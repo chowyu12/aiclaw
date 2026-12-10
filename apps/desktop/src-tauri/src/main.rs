@@ -113,6 +113,7 @@ async fn desktop_rpc(
             | "plugin/list"
             | "plugin/contributions"
             | "plugin/config"
+            | "plugin/setConfig"
             | "plugin/saveEmail"
             | "plugin/install"
             | "plugin/delete"

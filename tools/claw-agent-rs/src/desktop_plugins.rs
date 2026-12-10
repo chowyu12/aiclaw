@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 mod bundle;
+pub(crate) mod settings;
 
 pub(crate) use bundle::{install, remove};
 
@@ -64,7 +65,6 @@ impl Plugin {
             && ["tools", "channels"]
                 .iter()
                 .all(|key| empty(&self.manifest["contributes"][key]))
-            && empty(&self.manifest["config"])
     }
 }
 
@@ -130,10 +130,10 @@ impl Installed {
             return Ok(Self::default());
         };
         let snapshot = db.unchecked_transaction().map_err(|_| ERROR)?;
-        Self::from_db(&snapshot).map_err(|_| ERROR.into())
+        Self::from_db(path, &snapshot).map_err(|_| ERROR.into())
     }
 
-    fn from_db(db: &Connection) -> rusqlite::Result<Self> {
+    fn from_db(db_path: &Path, db: &Connection) -> rusqlite::Result<Self> {
         let mut result = Self::default();
         let mut skills = if has_table(db, "skills")? {
             Some(db.prepare(
@@ -151,6 +151,12 @@ impl Installed {
             None
         };
         for plugin in plugins(db)?.into_iter().filter(Plugin::supported) {
+            let Ok(fields) = settings::definitions(&plugin.manifest) else {
+                continue;
+            };
+            let values = settings::Values::read(db, &plugin.uuid, &fields)?;
+            let missing = values.missing(db_path, &fields);
+            let ready = plugin.enabled && missing.is_empty();
             let mut permissions = strings(&plugin.manifest["permissions"])
                 .into_iter()
                 .collect::<BTreeSet<_>>();
@@ -165,7 +171,7 @@ impl Installed {
                 while let Some(row) = rows.next()? {
                     skill_count += 1;
                     permissions.extend(strings(&stored_json(row.get(2)?)));
-                    if !plugin.enabled || !row.get::<_, bool>(1)? {
+                    if !ready || !row.get::<_, bool>(1)? {
                         continue;
                     }
                     let path = PathBuf::from(row.get::<_, String>(0)?);
@@ -195,7 +201,7 @@ impl Installed {
                     };
                     mcp_count += 1;
                     permissions.insert(permission.into());
-                    if plugin.enabled && row.get::<_, bool>(7)? {
+                    if ready && row.get::<_, bool>(7)? {
                         let id: String = row.get(0)?;
                         let mut server = json!({
                             "id": format!("plugin:{id}"), "label": row.get::<_, String>(1)?,
@@ -217,15 +223,11 @@ impl Installed {
                     "uuid":plugin.uuid,"pluginId":plugin.id,"name":plugin.name,
                     "description":plugin.description,"version":plugin.version,"source":"local",
                     "enabled":plugin.enabled,"permissions":permissions,"skills":skill_count,"mcp":mcp_count,
-                    "tools":0,"channels":0,"connections":[],"missingConfig":[]
+                    "tools":0,"channels":0,"connections":[],"missingConfig":missing
                 }));
             }
         }
         Ok(result)
-    }
-
-    pub(crate) fn contains(&self, uuid: &str) -> bool {
-        self.views.iter().any(|plugin| plugin["uuid"] == uuid)
     }
 
     pub(crate) fn list(self) -> Vec<Value> {
@@ -278,9 +280,21 @@ pub(crate) fn toggle(path: &Path, uuid: &str, enabled: bool) -> Result<bool, Str
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| ERROR)?;
-    let installed = Installed::from_db(&tx).map_err(|_| ERROR)?;
-    if !installed.contains(uuid) {
+    let installed = Installed::from_db(path, &tx).map_err(|_| ERROR)?;
+    let Some(view) = installed.views.iter().find(|plugin| plugin["uuid"] == uuid) else {
         return Ok(false);
+    };
+    if enabled
+        && let Some(missing) = view["missingConfig"]
+            .as_array()
+            .filter(|values| !values.is_empty())
+    {
+        let names = missing
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(format!("请填写插件的必填配置：{names}"));
     }
     let now = chrono::Utc::now().to_rfc3339();
     tx.execute(

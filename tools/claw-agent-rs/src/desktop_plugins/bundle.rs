@@ -103,8 +103,10 @@ impl Bundle {
         if !plugin.supported() {
             return Err("此插件的版本、平台或扩展类型暂不受支持".into());
         }
+        super::settings::definitions(&plugin.manifest)?;
+        let declared = permissions(&plugin.manifest["permissions"])?;
         if !plugin.manifest["permissions"].is_null() {
-            plugin.manifest["permissions"] = json!(permissions(&plugin.manifest["permissions"])?);
+            plugin.manifest["permissions"] = json!(declared);
         }
         let mut contributions: Contributions = if empty(&plugin.manifest["contributes"]) {
             Contributions::default()
@@ -174,6 +176,19 @@ impl Bundle {
         if skills.is_empty() && servers.is_empty() {
             return Err("插件目录内没有可加载的技能或 MCP 服务".into());
         }
+        if plugin.manifest["schema_version"].as_i64() == Some(1) {
+            let required = skills
+                .iter()
+                .flat_map(|skill| skill.permissions.iter().map(String::as_str))
+                .chain(servers.values().map(|server| server.permission()));
+            let missing: BTreeSet<_> = required
+                .filter(|name| !declared.iter().any(|entry| entry == name))
+                .collect();
+            if !missing.is_empty() {
+                let names = missing.into_iter().collect::<Vec<_>>().join("、");
+                return Err(format!("插件清单缺少所需权限：{names}"));
+            }
+        }
         Ok(Self {
             plugin,
             skills,
@@ -181,7 +196,7 @@ impl Bundle {
         })
     }
 
-    fn persist(&self, db: &Connection) -> Result<Value, String> {
+    fn persist(&self, db_path: &Path, db: &Connection) -> Result<Value, String> {
         let plugin = &self.plugin;
         let root = plugin.root.to_str().ok_or("插件安装路径无效")?;
         let now = chrono::Utc::now().to_rfc3339();
@@ -213,7 +228,7 @@ impl Bundle {
                         json!(server.args).to_string(),json!(server.env).to_string(),json!(server.headers).to_string(),now],
             ).map_err(|_| ERROR)?;
         }
-        Installed::from_db(db)
+        Installed::from_db(db_path, db)
             .map_err(|_| ERROR)?
             .list()
             .into_iter()
@@ -228,6 +243,13 @@ impl Mcp {
             ("stdio", self.command.trim())
         } else {
             ("streamable_http", self.url.trim())
+        }
+    }
+
+    fn permission(&self) -> &'static str {
+        match self.endpoint().0 {
+            "stdio" => "process.execute",
+            _ => "network.access",
         }
     }
 
@@ -423,7 +445,7 @@ pub(crate) fn install(db_path: &Path, source: &Path) -> Result<Value, String> {
     tx.execute_batch(PLUGINS)
         .and_then(|_| tx.execute_batch(SCHEMA))
         .map_err(|_| ERROR)?;
-    let result = bundle.persist(&tx)?;
+    let result = bundle.persist(db_path, &tx)?;
     tx.commit().map_err(|_| ERROR)?;
     let _installed_path = dest.keep();
     Ok(result)

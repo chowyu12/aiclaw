@@ -1652,7 +1652,7 @@ fn desktop_installs_disabled_bundles_and_removes_only_managed_files() {
     std::fs::write(
         &manifest,
         r#"{"id":"test.report","name":"Research kit","schema_version":1,
-            "permissions":["filesystem:read"]}"#,
+            "permissions":["filesystem:read","network.access"]}"#,
     )
     .unwrap();
     let mcp = source.join(".mcp.json");
@@ -1673,6 +1673,17 @@ fn desktop_installs_disabled_bundles_and_removes_only_managed_files() {
         assert!(response["error"].is_null(), "{response}");
         response["result"].clone()
     };
+    let valid_manifest = std::fs::read(&manifest).unwrap();
+    std::fs::write(&manifest, r#"{"schema_version":1}"#).unwrap();
+    let permissions = call("plugin/install", json!({"path":source}));
+    assert!(
+        permissions["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("network.access")
+    );
+    assert_eq!(std::fs::read_dir(app.join("plugins")).unwrap().count(), 0);
+    std::fs::write(&manifest, valid_manifest).unwrap();
     let view = rpc("plugin/install", json!({"path":source}));
     let uuid = view["uuid"].as_str().unwrap();
     assert_eq!(view["skills"], 1);
@@ -1796,6 +1807,121 @@ fn desktop_installs_disabled_bundles_and_removes_only_managed_files() {
             .unwrap(),
         "keep"
     );
+}
+
+#[test]
+fn desktop_plugin_settings_preserve_legacy_credentials_and_gate_mcp() {
+    const LEGACY_CIPHERTEXT: &str =
+        "enc:v1:l/pUnXZ61BNy/aULFowx7hlya3bq6ZtNQbPO1WBHFv0CXoUSHtWOQ6TGcZW5Cmo=";
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = legacy_plugin_db(temp.path());
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE plugin_configs (
+            id INTEGER PRIMARY KEY, plugin_uuid TEXT NOT NULL, key TEXT NOT NULL,
+            value TEXT, secret NUMERIC NOT NULL, updated_at DATETIME
+         );
+         CREATE UNIQUE INDEX idx_plugin_config_key ON plugin_configs(plugin_uuid,key);
+         UPDATE plugins SET enabled=0, manifest='{
+            "config":{"token":{"type":"string","secret":true,"required":true},
+                       "region":{"type":"string","required":true},
+                       "legacy":{"type":"string"}}
+         }' WHERE uuid='example';
+         INSERT INTO mcp_servers(uuid,plugin_uuid,name,transport,endpoint,enabled)
+         VALUES ('config-server','example','reports','streamable_http','https://example.invalid/mcp',0);"#,
+    ).unwrap();
+    for (key, value, secret) in [
+        ("token", LEGACY_CIPHERTEXT, true),
+        ("legacy", "legacy-secret-from-older-manifest", true),
+    ] {
+        db.execute(
+            "INSERT INTO plugin_configs(plugin_uuid,key,value,secret) VALUES('example',?1,?2,?3)",
+            rusqlite::params![key, value, secret],
+        )
+        .unwrap();
+    }
+    let master_key = temp.path().join("secret.key");
+    std::fs::write(&master_key, "00".repeat(32)).unwrap();
+
+    let runtime = Runtime::new(temp.path().join("agent"), Some(db_path))
+        .with_desktop_mail()
+        .with_mcp_config(temp.path().join("mcp-servers.json"));
+    let call = |method, input| dispatch(&runtime, method, input).response.unwrap();
+    let rpc = |method, input| {
+        let response = call(method, input);
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let fields = || rpc("plugin/config", json!({"uuid":"example"}))["fields"].clone();
+    let set = |key: &str, value: &str| {
+        call(
+            "plugin/setConfig",
+            json!({"uuid":"example","key":key,"value":value}),
+        )
+    };
+    let toggle = |enabled| call("plugin/toggle", json!({"uuid":"example","enabled":enabled}));
+    let list = || rpc("plugin/list", json!({}))["plugins"][1].clone();
+    let contributions = || rpc("plugin/contributions", json!({}))["mcpServers"].clone();
+    let first = fields();
+    assert_eq!(first[2]["key"], "token");
+    assert_eq!(first[2]["isSet"], true);
+    assert!(first[2].get("value").is_none());
+    assert_eq!(first[0]["key"], "legacy");
+    assert_eq!(first[0]["secret"], true);
+    assert!(first[0].get("value").is_none());
+    assert!(!first.to_string().contains("desktop-fixture-key"));
+    assert!(
+        !first
+            .to_string()
+            .contains("legacy-secret-from-older-manifest")
+    );
+    assert_eq!(list()["missingConfig"], json!(["region"]));
+    assert!(toggle(true)["error"].is_object());
+    assert_eq!(contributions(), json!({}));
+    assert!(set("undeclared", "not saved")["error"].is_object());
+    assert!(
+        call(
+            "plugin/setConfig",
+            json!({
+                "uuid":"example","key":"region","value":"invalid","connectionId":"another"
+            })
+        )["error"]
+            .is_object()
+    );
+
+    assert!(set("region", " cn-east ")["error"].is_null());
+    assert_eq!(fields()[1]["value"], "cn-east");
+    assert_eq!(list()["missingConfig"], json!([]));
+    assert!(toggle(true)["error"].is_null());
+    assert_eq!(contributions()["reports"], json!({}));
+    assert!(set("token", "")["error"].is_object());
+    assert!(set("token", "rotated-secret-fixture")["error"].is_null());
+    let saved = db.query_row(
+        "SELECT value, secret FROM plugin_configs WHERE plugin_uuid='example' AND connection_id='' AND key='token'",
+        [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+    ).unwrap();
+    assert!(saved.1 && saved.0.starts_with("enc:v1:") && saved.0 != LEGACY_CIPHERTEXT);
+    assert!(!saved.0.contains("rotated-secret-fixture"));
+    assert!(!fields().to_string().contains("rotated-secret-fixture"));
+    assert!(
+        db.execute(
+            "INSERT INTO plugin_configs(plugin_uuid,connection_id,key,value,secret)
+         VALUES('example','isolated','token','other-connection-secret',1)",
+            [],
+        )
+        .is_ok()
+    );
+
+    std::fs::rename(&master_key, master_key.with_extension("backup")).unwrap();
+    assert_eq!(list()["missingConfig"], json!(["token"]));
+    assert_eq!(contributions(), json!({}));
+    assert_eq!(fields()[2]["isSet"], false);
+    std::fs::rename(master_key.with_extension("backup"), &master_key).unwrap();
+    assert_eq!(contributions()["reports"], json!({}));
+    assert!(toggle(false)["error"].is_null());
+    assert!(set("token", "")["error"].is_null());
+    assert_eq!(list()["missingConfig"], json!(["token"]));
+    assert!(toggle(true)["error"].is_object());
 }
 
 async fn wait_for_mcp_delete(closed: &Mutex<Vec<String>>, expected: &str) {
