@@ -5,13 +5,16 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+mod catalog;
 mod mutations;
+pub(crate) use catalog::fetch;
 pub(crate) use mutations::{create, delete, update};
 
 use crate::credentials::open_credential;
 
 struct Provider {
     id: i64,
+    revision: i64,
     name: String,
     kind: String,
     base_url: String,
@@ -152,6 +155,12 @@ fn read_provider(row: &Row<'_>) -> rusqlite::Result<Provider> {
     };
     Ok(Provider {
         id: row.get("id")?,
+        revision: row
+            .as_ref()
+            .column_index("revision")
+            .ok()
+            .and_then(|index| row.get::<_, Option<i64>>(index).ok().flatten())
+            .unwrap_or(1),
         name: row.get("name")?,
         kind,
         base_url: field(row, "base_url")?,
@@ -232,14 +241,7 @@ impl Provider {
         };
         let identity_matches = match self.metadata["identity"].as_str().unwrap_or("") {
             "" => true,
-            identity => credential.is_some_and(|key| {
-                let digest = Sha256::digest(format!("{}\0{}\0{}", self.kind, self.base_url, key));
-                identity
-                    == digest
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>()
-            }),
+            identity => credential.is_some_and(|key| identity == self.catalog_identity(key)),
         };
         let metadata_matches = identity_matches
             && self.metadata["profile"] == profile
@@ -345,6 +347,13 @@ impl Provider {
         }
         evidence.insert("apiProtocol".into(), json!({"source":source}));
         json!({"apiProtocol":protocol,"source":source,"capabilities":capabilities,"evidence":evidence})
+    }
+
+    fn catalog_identity(&self, key: &str) -> String {
+        Sha256::digest(format!("{}\0{}\0{}", self.kind, self.base_url, key))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn public_view(&self, path: &Path) -> Value {

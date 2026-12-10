@@ -41,6 +41,7 @@ async fn desktop_rpc(
         method.as_str(),
         "initialize"
             | "provider/list"
+            | "provider/models"
             | "provider/create"
             | "provider/update"
             | "provider/delete"
@@ -58,20 +59,26 @@ async fn desktop_rpc(
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
     let runtime = host.runtime.clone();
-    let dispatch = tauri::async_runtime::spawn_blocking(move || {
-        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-        runtime.dispatch(request.to_string().as_bytes())
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    let response = dispatch.response.ok_or("内核未返回响应")?;
-    if let Some(message) = response["error"]["message"].as_str() {
-        return Err(message.to_owned());
+    let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+    if let Some(catalog) = runtime.model_catalog_request(request.as_bytes()) {
+        return decode_rpc_response(catalog.await);
     }
+    let dispatch =
+        tauri::async_runtime::spawn_blocking(move || runtime.dispatch(request.as_bytes()))
+            .await
+            .map_err(|error| error.to_string())?;
+    let response = decode_rpc_response(dispatch.response.ok_or("内核未返回响应")?)?;
     if let Some(pending) = dispatch.pending {
         tauri::async_runtime::spawn(pending.run(Arc::new(move |event| {
             let _ = window.emit_to(window.label(), "aiclaw://agent-event", &event);
         })));
+    }
+    Ok(response)
+}
+
+fn decode_rpc_response(response: Value) -> Result<Value, String> {
+    if let Some(message) = response["error"]["message"].as_str() {
+        return Err(message.to_owned());
     }
     Ok(response["result"].clone())
 }

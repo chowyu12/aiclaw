@@ -53,6 +53,7 @@ fn serve(
     let runtime = Runtime::new(data_home.to_owned(), app_db.map(Path::to_owned));
     let writer = Arc::new(Mutex::new(writer));
     let mut tasks = Vec::new();
+    let mut catalogs = Vec::new();
     let outcome = (|| -> io::Result<()> {
         let mut reader = reader;
         let mut line = Vec::new();
@@ -75,6 +76,14 @@ fn serve(
                 continue;
             }
             tasks.retain(|task: &tokio::task::JoinHandle<()>| !task.is_finished());
+            catalogs.retain(|task: &tokio::task::JoinHandle<()>| !task.is_finished());
+            if let Some(catalog) = runtime.model_catalog_request(&line) {
+                let output = Arc::clone(&writer);
+                catalogs.push(executor.spawn(async move {
+                    let _ = write_frame(&output, &catalog.await);
+                }));
+                continue;
+            }
             let dispatch = executor.block_on(async { runtime.dispatch(&line) });
             if let Some(response) = dispatch.response {
                 write_frame(&writer, &response)?;
@@ -91,6 +100,9 @@ fn serve(
         }
     })();
     runtime.interrupt_all();
+    for catalog in catalogs {
+        catalog.abort();
+    }
     executor.block_on(async {
         for task in tasks {
             let _ = task.await;

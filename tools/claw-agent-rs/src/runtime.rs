@@ -58,6 +58,32 @@ impl Runtime {
         }
     }
 
+    /// Catalog HTTP requests run separately from turn admission and interruption.
+    pub fn model_catalog_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static> {
+        let frame = serde_json::from_slice::<Value>(line).ok()?;
+        if frame["method"] != "provider/models" {
+            return None;
+        }
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let provider_id = frame["params"]["id"].as_i64().filter(|id| *id > 0);
+        let app_db = self.app_db.clone();
+        Some(async move {
+            let Some(provider) = provider_id else {
+                return failure(&id, -32602, "无效的模型服务 ID");
+            };
+            match crate::providers::fetch(app_db, provider).await {
+                Ok(result) => reply(&id, result),
+                Err(message) => failure(&id, -32603, &message),
+            }
+        })
+    }
+
     pub fn dispatch(&self, line: &[u8]) -> Dispatch {
         if let Ok(frame) = serde_json::from_slice::<Value>(line)
             && let Some(method) = frame["method"].as_str()

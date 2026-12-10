@@ -189,32 +189,7 @@ fn save(app_db: Option<&Path>, input: Value, updating: bool) -> Result<Value, St
             .unwrap_or_default(),
     };
 
-    let mut migrate_legacy_routing = false;
-    for &(column, definition) in ADD_COLUMNS {
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('providers') WHERE name=?)",
-                [column],
-                |row| row.get(0),
-            )
-            .map_err(sql_error)?;
-        if !exists {
-            migrate_legacy_routing |= column == "routing_mode";
-            tx.execute(
-                &format!("ALTER TABLE providers ADD COLUMN {column} {definition}"),
-                [],
-            )
-            .map_err(sql_error)?;
-        }
-    }
-    if migrate_legacy_routing {
-        tx.execute(
-            "UPDATE providers SET routing_mode='manual'
-             WHERE api_protocol <> 'chat-completions' OR type IN ('claude','gemini')",
-            [],
-        )
-        .map_err(sql_error)?;
-    }
+    ensure_columns(&tx)?;
     let now = Utc::now().to_rfc3339();
     let id = if updating {
         tx.execute(
@@ -280,7 +255,39 @@ pub(crate) fn delete(app_db: Option<&Path>, params: &Value) -> Result<(), String
     Ok(())
 }
 
-fn open_write(path: &Path, create: bool) -> Result<Connection, String> {
+pub(super) fn ensure_columns(connection: &Connection) -> Result<(), String> {
+    let mut migrate_legacy_routing = false;
+    for &(column, definition) in ADD_COLUMNS {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('providers') WHERE name=?)",
+                [column],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !exists {
+            migrate_legacy_routing |= column == "routing_mode";
+            connection
+                .execute(
+                    &format!("ALTER TABLE providers ADD COLUMN {column} {definition}"),
+                    [],
+                )
+                .map_err(sql_error)?;
+        }
+    }
+    if migrate_legacy_routing {
+        connection
+            .execute(
+                "UPDATE providers SET routing_mode='manual'
+             WHERE api_protocol <> 'chat-completions' OR type IN ('claude','gemini')",
+                [],
+            )
+            .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+pub(super) fn open_write(path: &Path, create: bool) -> Result<Connection, String> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
@@ -334,7 +341,7 @@ fn local(kind: &str) -> bool {
     matches!(kind, "ollama" | "lm-studio" | "local")
 }
 
-fn validate_endpoint(base: &str, local: bool) -> Result<(), String> {
+pub(super) fn validate_endpoint(base: &str, local: bool) -> Result<(), String> {
     let url = Url::parse(base).map_err(|_| "无效的模型服务地址")?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.has_host()
