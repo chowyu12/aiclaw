@@ -11,7 +11,7 @@ use cap_std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{attachments::Store, chat_model::ToolCall, memory, search, skills};
+use crate::{attachments::Store, chat_model::ToolCall, image_generation, memory, search, skills};
 
 pub(crate) mod files;
 mod write;
@@ -27,6 +27,7 @@ pub(crate) struct Tools {
     search_db: Option<PathBuf>,
     skills: skills::Catalog,
     pub(crate) memory: memory::Access,
+    image: Option<(image_generation::Role, PathBuf)>,
 }
 
 impl Tools {
@@ -37,14 +38,17 @@ impl Tools {
         app_db: Option<&Path>,
         attachments: Option<(Store, String)>,
         skills: skills::Catalog,
+        image_role: Option<image_generation::Role>,
     ) -> Self {
         let workspace = Workspace::open(workdir, home, app_db);
+        let image = image_role.zip(app_db.map(Path::to_owned));
         Self {
             timezone,
             workspace,
             attachments,
             skills,
             memory: memory::Access::new(home, app_db, workdir),
+            image,
             search_db: app_db
                 .filter(|path| search::is_enabled(path))
                 .map(Path::to_owned),
@@ -107,6 +111,12 @@ impl Tools {
             tools.push(definition("edit_file", "Replace one exact occurrence of old_text in a UTF-8 workspace file. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
         }
+        if self.image.is_some() && self.workspace.is_some() {
+            tools.push(definition(
+                "generate_image", "Generate an image with the configured image model and save it to the workspace. Use a detailed prompt, and omit size to use the service default.",
+                json!({"prompt":{"type":"string"},"size":{"type":"string"}}), &["prompt"],
+            ));
+        }
         if self.memory.available() {
             tools.push(definition(
                 "remember", "Save one fact that should persist across chats. Use workspace for project conventions and global for preferences independent of a project.",
@@ -120,6 +130,20 @@ impl Tools {
     pub(crate) async fn search_web(&self, arguments: &str) -> Result<String, String> {
         let path = self.search_db.as_deref().ok_or("此会话未启用联网搜索")?;
         search::execute(path, arguments).await
+    }
+
+    pub(crate) fn image_model(&self) -> Result<&str, String> {
+        self.workspace()?;
+        self.image
+            .as_ref()
+            .map(|(role, _)| role.model.as_str())
+            .ok_or_else(|| "未配置画图模型".into())
+    }
+
+    pub(crate) fn image_generator(&self) -> Result<image_generation::Generator, String> {
+        self.workspace()?.check_generated_dir()?;
+        let (role, database) = self.image.as_ref().ok_or("未配置画图模型")?;
+        role.resolve(database)
     }
 
     pub(crate) fn memory_date(&self) -> String {

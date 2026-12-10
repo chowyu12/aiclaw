@@ -6,6 +6,7 @@ mod changes;
 mod chat_model;
 mod credentials;
 pub mod history;
+mod image_generation;
 mod mcp;
 mod memory;
 mod providers;

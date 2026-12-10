@@ -118,7 +118,7 @@ pub(super) fn encode(
     }
 }
 
-fn text_parts(protocol: Protocol, text: &str) -> Vec<Value> {
+pub(super) fn text_parts(protocol: Protocol, text: &str) -> Vec<Value> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -129,7 +129,12 @@ fn text_parts(protocol: Protocol, text: &str) -> Vec<Value> {
     }]
 }
 
-fn merge_parts(protocol: Protocol, turns: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
+pub(super) fn merge_parts(
+    protocol: Protocol,
+    turns: &mut Vec<Value>,
+    role: &str,
+    parts: Vec<Value>,
+) {
     if parts.is_empty() {
         return;
     }

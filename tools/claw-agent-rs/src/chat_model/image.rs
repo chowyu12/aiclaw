@@ -31,27 +31,7 @@ pub(crate) fn read_images<'a>(
         if total > MAX_TOTAL_BYTES {
             return Err("每条消息的图片合计最大为 8 MiB");
         }
-        let mime = match bytes.as_slice() {
-            [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => "image/png",
-            [0xff, 0xd8, 0xff, ..] => "image/jpeg",
-            [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
-            [
-                b'R',
-                b'I',
-                b'F',
-                b'F',
-                _,
-                _,
-                _,
-                _,
-                b'W',
-                b'E',
-                b'B',
-                b'P',
-                ..,
-            ] => "image/webp",
-            _ => return Err("图片格式需为 PNG、JPEG、GIF 或 WebP"),
-        };
+        let mime = image_mime(&bytes).ok_or("图片格式需为 PNG、JPEG、GIF 或 WebP")?;
         Ok(Image { data, mime })
     })
     .collect()
@@ -80,4 +60,28 @@ impl Image<'_> {
             Protocol::Gemini => json!({"inlineData":{"mimeType":mime,"data":data}}),
         }
     }
+}
+
+pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    Some(match bytes {
+        [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "image/webp",
+        _ => return None,
+    })
 }

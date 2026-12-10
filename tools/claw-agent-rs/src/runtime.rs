@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -34,6 +34,7 @@ pub struct Runtime {
     approvals: Approvals,
     searches: Searches,
     skills: Option<skills::Store>,
+    desktop_roles: Arc<RwLock<Option<Value>>>,
 }
 
 struct ActiveTurn {
@@ -83,6 +84,7 @@ impl Runtime {
             approvals: Approvals::default(),
             searches: Searches::default(),
             skills: None,
+            desktop_roles: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -133,6 +135,18 @@ impl Runtime {
             .as_ref()
             .ok_or("此客户端未配置附件目录")?
             .original(session, id)
+    }
+
+    pub fn set_desktop_roles(&self, roles: Option<Value>) {
+        *self.desktop_roles.write().unwrap() = roles.filter(Value::is_object);
+    }
+
+    fn turn_services(&self) -> turn::Services<'_> {
+        turn::Services {
+            attachments: self.attachments.as_ref(),
+            skills: self.skills.as_ref(),
+            desktop_roles: self.desktop_roles.read().unwrap().clone(),
+        }
     }
 
     pub fn set_desktop_policy(&self, value: &str) -> Result<(), String> {
@@ -689,8 +703,7 @@ impl Runtime {
                 match turn::claim(
                     &self.data_home,
                     self.app_db.as_deref(),
-                    self.attachments.as_ref(),
-                    self.skills.as_ref(),
+                    self.turn_services(),
                     session,
                     request,
                 ) {
@@ -729,11 +742,10 @@ impl Runtime {
     fn start_turn(&self, id: &Value, params: Value, session: &str) -> Dispatch {
         let _admission = self.admission.lock().unwrap();
         let busy = self.active.lock().unwrap().contains_key(session);
-        match turn::admit_with_attachments(
+        match turn::admit_with_services(
             &self.data_home,
             self.app_db.as_deref(),
-            self.attachments.as_ref(),
-            self.skills.as_ref(),
+            self.turn_services(),
             params,
             busy,
         ) {
@@ -813,8 +825,7 @@ impl PendingTurn {
                     let turn = turn::claim(
                         &runtime.data_home,
                         runtime.app_db.as_deref(),
-                        runtime.attachments.as_ref(),
-                        runtime.skills.as_ref(),
+                        runtime.turn_services(),
                         &session,
                         &request,
                     )

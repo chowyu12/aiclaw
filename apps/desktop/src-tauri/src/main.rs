@@ -22,6 +22,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "fontSize",
     "language",
     "profile",
+    "roles",
 ];
 
 struct DesktopHost {
@@ -29,6 +30,7 @@ struct DesktopHost {
     legacy_dir: PathBuf,
     preferences: PathBuf,
     config_write: Mutex<()>,
+    default_workspace: PathBuf,
 }
 
 #[tauri::command]
@@ -36,7 +38,7 @@ async fn desktop_rpc(
     window: WebviewWindow,
     host: State<'_, DesktopHost>,
     method: String,
-    params: Value,
+    mut params: Value,
 ) -> Result<Value, String> {
     verify_window(&window)?;
     if !matches!(
@@ -89,6 +91,14 @@ async fn desktop_rpc(
             | "mcp/oauth/logout"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
+    }
+    if method == "session/start"
+        && let Some(input) = params.as_object_mut()
+        && input.get("workdir").is_none_or(|value| {
+            value.is_null() || value.as_str().is_some_and(|path| path.trim().is_empty())
+        })
+    {
+        input.insert("workdir".into(), json!(host.default_workspace));
     }
     let runtime = host.runtime.clone();
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
@@ -276,6 +286,7 @@ fn desktop_preferences(
             }
             let valid = match key.as_str() {
                 "providerId" | "contextWindow" | "fontSize" => value.is_u64(),
+                "roles" => valid_roles(value),
                 "profile" => matches!(value.as_str(), Some("auto" | "always" | "bypass")),
                 _ => value.is_string(),
             };
@@ -298,7 +309,26 @@ fn desktop_preferences(
     legacy.extend(preferences);
     host.runtime
         .set_desktop_policy(desktop_policy(legacy.get("profile")))?;
+    host.runtime.set_desktop_roles(
+        legacy
+            .get("roles")
+            .filter(|roles| valid_roles(roles))
+            .cloned(),
+    );
     Ok(Value::Object(legacy))
+}
+
+fn valid_roles(value: &Value) -> bool {
+    value.as_object().is_some_and(|roles| {
+        roles.iter().all(|(role, model)| {
+            matches!(role.as_str(), "image" | "vision" | "stt" | "tts")
+                && model.as_object().is_some_and(|fields| fields.len() == 2)
+                && model["providerId"].as_u64().is_some()
+                && model["model"]
+                    .as_str()
+                    .is_some_and(|name| name.len() <= 512)
+        })
+    })
 }
 
 fn desktop_policy(value: Option<&Value>) -> &str {
@@ -405,6 +435,7 @@ fn main() {
                 .join("desktop-preferences.json");
             let home = app.path().home_dir()?;
             let app_dir = home.join(".aiclaw");
+            let default_workspace = home.join("aiclaw");
             let app_db = app_dir.join("aiclaw.db");
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
                 .with_skills(home, app_dir)
@@ -419,11 +450,23 @@ fn main() {
                 _ => "always",
             };
             runtime.set_desktop_policy(policy)?;
+            let roles = preferences_config
+                .as_ref()
+                .ok()
+                .and_then(|config| config.get("roles"))
+                .or_else(|| {
+                    legacy_config
+                        .as_ref()
+                        .ok()
+                        .and_then(|config| config.get("roles"))
+                });
+            runtime.set_desktop_roles(roles.filter(|roles| valid_roles(roles)).cloned());
             app.manage(DesktopHost {
                 runtime,
                 legacy_dir,
                 preferences,
                 config_write: Mutex::new(()),
+                default_workspace,
             });
             Ok(())
         })

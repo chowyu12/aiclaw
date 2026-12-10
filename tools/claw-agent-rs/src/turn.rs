@@ -17,6 +17,7 @@ use crate::{
     attachments::{Claim, Store},
     changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
+    image_generation,
     mcp::{self, Mounted, MountedTool},
     memory::{self, Scope},
     session_store::{has_column, open_existing_for_write},
@@ -120,17 +121,24 @@ pub fn admit(
     payload: Value,
     busy: bool,
 ) -> Result<Admission, TurnError> {
-    admit_with_attachments(data_home, app_db, None, None, payload, busy)
+    admit_with_services(data_home, app_db, Services::default(), payload, busy)
 }
 
-pub(crate) fn admit_with_attachments(
+#[derive(Default)]
+pub(crate) struct Services<'a> {
+    pub(crate) attachments: Option<&'a Store>,
+    pub(crate) skills: Option<&'a skills::Store>,
+    pub(crate) desktop_roles: Option<Value>,
+}
+
+pub(crate) fn admit_with_services(
     data_home: &Path,
     app_db: Option<&Path>,
-    attachments: Option<&Store>,
-    skills: Option<&skills::Store>,
+    services: Services<'_>,
     mut payload: Value,
     busy: bool,
 ) -> Result<Admission, TurnError> {
+    let attachments = services.attachments;
     let mut input = Input::parse(payload.clone())?;
     let claims = input.attachment_claims.take().unwrap_or_default();
     let images = input.images();
@@ -231,8 +239,7 @@ pub(crate) fn admit_with_attachments(
             &transaction,
             data_home,
             app_db,
-            attachments,
-            skills,
+            services,
             input,
             &request_id,
             turn_id,
@@ -293,8 +300,7 @@ fn active_session(
 pub(crate) fn claim(
     data_home: &Path,
     app_db: Option<&Path>,
-    attachments: Option<&Store>,
-    skills: Option<&skills::Store>,
+    services: Services<'_>,
     session: &str,
     request_id: &str,
 ) -> Result<Box<Turn>, TurnError> {
@@ -315,8 +321,7 @@ pub(crate) fn claim(
         &transaction,
         data_home,
         app_db,
-        attachments,
-        skills,
+        services,
         input,
         request_id,
         turn_id,
@@ -333,8 +338,7 @@ fn prepare_turn(
     transaction: &Transaction<'_>,
     data_home: &Path,
     app_db: Option<&Path>,
-    attachments: Option<&Store>,
-    skills: Option<&skills::Store>,
+    services: Services<'_>,
     input: Input,
     request_id: &str,
     turn_id: String,
@@ -359,11 +363,16 @@ fn prepare_turn(
         &workdir,
         data_home,
         app_db,
-        attachments.map(|store| (store.clone(), input.session_id.clone())),
-        match skills {
+        services
+            .attachments
+            .map(|store| (store.clone(), input.session_id.clone())),
+        match services.skills {
             Some(store) => store.catalog(&workdir, &config["skillDirs"]),
             None => skills::Catalog::configured(&config["skillDirs"]),
         },
+        image_generation::Role::configured(
+            &services.desktop_roles.as_ref().unwrap_or(&config["roles"])["image"],
+        ),
     ));
     let clock = tools.clock();
     let message_id = format!("user_{}", Uuid::new_v4().simple());
@@ -739,10 +748,11 @@ impl Turn {
                 && !round.calls.is_empty()
             {
                 let mut outputs = Vec::with_capacity(round.calls.len());
+                let mut previews = Vec::new();
                 let mut interrupted = false;
                 for call in &round.calls {
                     sequence += 1;
-                    let (record, text) = run_tool(
+                    let (record, text, preview) = run_tool(
                         call,
                         &tool_context,
                         &mut stop,
@@ -753,6 +763,9 @@ impl Turn {
                     .await;
                     records.push(record);
                     outputs.push(text);
+                    if previews.len() < 2 {
+                        previews.extend(preview);
+                    }
                 }
                 let state = interrupted.then_some("uncertain");
                 final_result = finish(&data_home, &session_id, &turn_id, &records, state)
@@ -765,6 +778,9 @@ impl Turn {
                     break;
                 }
                 model.follow_tools(&output, round, &outputs);
+                for preview in previews {
+                    model.attach_generated_preview(&preview);
+                }
                 continue;
             }
 
@@ -793,7 +809,7 @@ async fn run_tool(
     interrupted: &mut bool,
     seq: u64,
     emit: &impl Fn(&str, Value),
-) -> (Value, String) {
+) -> (Value, String, Option<String>) {
     let id = format!("tool_{}", Uuid::new_v4().simple());
     let started_at = Utc::now().timestamp_millis();
     let mut item = json!({"id":id,"kind":"toolCall","callId":call.id,"toolName":call.name,"toolArgs":call.arguments,"seq":seq,"startedAt":started_at});
@@ -803,6 +819,7 @@ async fn run_tool(
     }
     let mut outcome = None;
     let mut artifact = None;
+    let mut preview = None;
     let result = if *interrupted {
         Err("已中断".into())
     } else if matches!(call.name.as_str(), "write_file" | "edit_file") {
@@ -819,6 +836,25 @@ async fn run_tool(
                 outcome = Some("canceled");
                 *interrupted = true;
                 Err("已中断".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
+    } else if call.name == "generate_image" {
+        match context.generate_image(&call.arguments, stop).await {
+            Ok((path, image)) => {
+                let text = format!("已生成并保存到 {path}。");
+                artifact = Some(path);
+                preview = image;
+                Ok(text)
+            }
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断，已发出的画图请求可能已经产生费用".into())
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
@@ -904,7 +940,7 @@ async fn run_tool(
     }
     emit("item/completed", json!({"item":item}));
     record["sampling"] = item;
-    (record, output)
+    (record, output, preview)
 }
 
 struct ToolContext<'a> {
@@ -969,6 +1005,77 @@ impl ToolContext<'_> {
             },
             result = tool.call(arguments) => result.map_err(ToolError::Failed),
         }
+    }
+
+    async fn generate_image(
+        &self,
+        raw: &str,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<(String, Option<String>), ToolError> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let input = image_generation::Input::parse(raw).map_err(ToolError::Failed)?;
+        let role_name = self.tools.image_model().map_err(ToolError::Failed)?;
+        let policy = self.approval.with_policy(self.policy, |policy| policy);
+        if policy == Policy::Never {
+            return Err(ToolError::Failed("无人值守模式无法批准画图请求".into()));
+        }
+        let confirmed = policy != Policy::Bypass;
+        if confirmed {
+            let title = format!("用 {role_name} 生成图片");
+            let detail = format!("{}\n\n会调用画图模型服务并可能产生费用。", input.prompt);
+            if !self
+                .approval
+                .confirm_tool(&title, &detail, stop, &*self.notify)
+                .await
+                .map_err(|()| ToolError::Canceled)?
+            {
+                return Err(ToolError::Declined);
+            }
+        }
+        let tools = self.tools.clone();
+        let mut resolve = tokio::task::spawn_blocking(move || tools.image_generator());
+        let generator = tokio::select! {
+            biased;
+            _ = &mut *stop => { resolve.abort(); return Err(ToolError::Canceled); },
+            resolved = &mut resolve => resolved.map_err(|_| ToolError::Failed("画图渠道不可用".into()))?.map_err(ToolError::Failed)?,
+        };
+        generator.validate(&input).map_err(ToolError::Failed)?;
+        if self.approval.with_policy(self.policy, |current| {
+            current == Policy::Never || current != Policy::Bypass && !confirmed
+        }) {
+            return Err(ToolError::Failed("审批策略已更新，请重新发起画图".into()));
+        }
+        let image = tokio::select! {
+            biased;
+            _ = &mut *stop => return Err(ToolError::Canceled),
+            result = generator.generate(input) => result.map_err(ToolError::Failed)?,
+        };
+        let tools = self.tools.clone();
+        let approval = self.approval.clone();
+        let fallback = self.policy;
+        let result = tokio::task::spawn_blocking(move || {
+            let path = approval.with_policy(fallback, |current| {
+                if current == Policy::Never || current != Policy::Bypass && !confirmed {
+                    return Err("审批策略已更新，生成图片未保存".into());
+                }
+                tools
+                    .workspace()?
+                    .save_generated_image(&image, || approval.stopped())
+            })?;
+            let preview =
+                (image.bytes.len() <= 4 * 1024 * 1024).then(|| STANDARD.encode(image.bytes));
+            Ok::<_, String>((path, preview))
+        })
+        .await
+        .map_err(|_| ToolError::Failed("生成图片保存结果待核对".into()))?;
+        result.map_err(|error| {
+            if self.approval.stopped() {
+                ToolError::Canceled
+            } else {
+                ToolError::Failed(error)
+            }
+        })
     }
 
     async fn remember(

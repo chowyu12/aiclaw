@@ -2415,3 +2415,215 @@ async fn desktop_memory_updates_prompt_and_protects_global_writes() {
     }
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_image_generation_uses_separate_role_and_persists_preview() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+s2ZsAAAAASUVORK5CYII=";
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("app/aiclaw.db");
+    let workspace = temp.path().join("workspace");
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let image = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model_url = format!("http://{}/v1", model.local_addr().unwrap());
+    let image_url = format!("http://{}/v1", image.local_addr().unwrap());
+    let (sent_tx, sent_rx) = mpsc::channel();
+    let (release_late, wait_for_stop) = mpsc::channel();
+    let picture = thread::spawn(move || {
+        let (mut stream, _) = image.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let (header, body) = http_fixture_request(&stream).unwrap();
+        assert!(header.starts_with("POST /v1/images/generations HTTP"));
+        assert!(header.lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture-image-secret")));
+        assert_eq!(
+            body,
+            json!({"model":"image-fixture","prompt":"Approved picture","size":"1024x1024","n":1})
+        );
+        sent_tx.send(()).unwrap();
+        let reply = json!({"data":[{"b64_json":PNG}]});
+        return_http(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            &[],
+            &reply.to_string(),
+        );
+        let (mut stream, _) = image.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let (_, body) = http_fixture_request(&stream).unwrap();
+        assert_eq!(body["prompt"], "Stopped picture");
+        sent_tx.send(()).unwrap();
+        wait_for_stop.recv_timeout(Duration::from_secs(4)).unwrap();
+        // Upstream may finish after Stop. That must not produce another local file.
+        let _ = write!(
+            &mut stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.to_string().len()
+        );
+    });
+    let dialogue = thread::spawn(move || {
+        for index in 0..5 {
+            let (mut stream, _) = model.accept().unwrap();
+            let request = request_body(&stream);
+            assert!(!request.to_string().contains("fixture-image-secret"));
+            assert!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "generate_image")
+            );
+            start_sse(&mut stream);
+            if index % 2 == 0 {
+                let prompt = match index {
+                    0 => "Declined picture",
+                    2 => "Approved picture",
+                    _ => "Stopped picture",
+                };
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                        "index":0,"id":format!("image_{index}"),"type":"function",
+                        "function":{"name":"generate_image","arguments":json!({"prompt":prompt,"size":"1024x1024"}).to_string()}
+                    }]}}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                let messages = request["messages"].as_array().unwrap();
+                if index == 1 {
+                    assert!(
+                        messages.last().unwrap()["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("用户拒绝")
+                    );
+                } else {
+                    assert_eq!(
+                        messages.last().unwrap()["content"][1]["image_url"]["url"],
+                        format!("data:image/png;base64,{PNG}")
+                    );
+                    assert!(
+                        messages[messages.len() - 2]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("generated/image-")
+                    );
+                }
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+    let runtime = Runtime::new(temp.path().join("host/agent-home"), Some(db));
+    runtime.set_desktop_policy("auto").unwrap();
+    let rpc = |method: &str, params: Value| {
+        let reply = dispatch(&runtime, method, params).response.unwrap();
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["result"].clone()
+    };
+    let provider = rpc(
+        "provider/create",
+        json!({
+            "name":"Separate image role","type":"openai-compatible","baseUrl":image_url,
+            "apiKey":"fixture-image-secret","enabled":true
+        }),
+    );
+    runtime.set_desktop_roles(Some(
+        json!({"image":{"providerId":provider["id"],"model":"image-fixture"}}),
+    ));
+    let session = rpc(
+        "session/start",
+        json!({
+            "workdir":workspace,"model":{"model":"dialogue","baseUrl":model_url,
+            "apiProtocol":"chat-completions","capabilities":{"vision":"supported"}}
+        }),
+    )["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |value| {
+        let _ = events_tx.send(value);
+    });
+    for approve in [false, true] {
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"Draw an image"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        let task = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+        let request = wait_event(&mut events, "approval/request").await;
+        assert_eq!(request["params"]["title"], "用 image-fixture 生成图片");
+        assert!(!workspace.join("generated").exists());
+        assert!(sent_rx.try_recv().is_err());
+        let reply = json!({"id":request["id"],"result":{"approved":approve}});
+        assert!(
+            runtime
+                .dispatch(reply.to_string().as_bytes())
+                .response
+                .is_none()
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(sent_rx.try_recv().is_ok());
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Draw another image"}),
+    );
+    let running = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+    let request = wait_event(&mut events, "approval/request").await;
+    let reply = json!({"id":request["id"],"result":{"approved":true}});
+    assert!(
+        runtime
+            .dispatch(reply.to_string().as_bytes())
+            .response
+            .is_none()
+    );
+    tokio::task::spawn_blocking(move || sent_rx.recv_timeout(Duration::from_secs(4)).unwrap())
+        .await
+        .unwrap();
+    rpc("turn/interrupt", json!({"sessionId":session}));
+    tokio::time::timeout(Duration::from_secs(4), running)
+        .await
+        .unwrap()
+        .unwrap();
+    release_late.send(()).unwrap();
+    assert_eq!(
+        std::fs::read_dir(workspace.join("generated"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let history = rpc("session/history", json!({"sessionId":session}));
+    let artifact = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["toolName"] == "generate_image")
+        .find_map(|item| item["artifacts"][0].as_str())
+        .unwrap();
+    assert!(artifact.starts_with("generated/image-"));
+    assert_eq!(
+        std::fs::read(workspace.join(artifact)).unwrap(),
+        STANDARD.decode(PNG).unwrap()
+    );
+    let media = rpc("files/media", json!({"sessionId":session,"path":artifact}));
+    assert!(
+        media
+            .to_string()
+            .contains(&format!("data:image/png;base64,{PNG}"))
+    );
+    assert!(!history.to_string().contains(PNG));
+    picture.join().unwrap();
+    dialogue.join().unwrap();
+}

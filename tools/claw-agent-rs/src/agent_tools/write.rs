@@ -167,6 +167,58 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn check_generated_dir(&self) -> Result<(), String> {
+        let parent = self.relative("generated")?;
+        self.write_parent(parent, false, || false).map(|_| ())
+    }
+
+    pub(crate) fn save_generated_image(
+        &self,
+        image: &crate::image_generation::Generated,
+        stopped: impl Fn() -> bool,
+    ) -> Result<String, String> {
+        if stopped() {
+            return Err("已中断".into());
+        }
+        let name = format!(
+            "image-{}-{}.{}",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+            uuid::Uuid::new_v4().simple(),
+            image.extension
+        );
+        let relative = format!("generated/{name}");
+        let (parent, name) = path_parts(self.relative(&relative)?)?;
+        let directory = self
+            .write_parent(parent, true, &stopped)?
+            .ok_or("无法打开生成目录")?;
+        let temporary = format!(".aiclaw-image-{}.tmp", uuid::Uuid::new_v4().simple());
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.mode(0o644);
+        let mut file = directory
+            .open_with(&temporary, &options)
+            .map_err(|_| "无法创建图片暂存文件")?;
+        let result = (|| {
+            file.write_all(&image.bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| "无法保存生成图片")?;
+            drop(file);
+            if stopped() {
+                return Err("已中断".into());
+            }
+            directory
+                .hard_link(&temporary, &directory, name)
+                .map_err(|_| "无法写入生成图片")?;
+            Ok::<(), String>(())
+        })();
+        let _ = directory.remove_file(&temporary);
+        result.map(|()| relative)
+    }
+
     fn write_parent(
         &self,
         path: &Path,
