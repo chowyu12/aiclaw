@@ -254,6 +254,7 @@ async function refreshTimeline(id = current.value, selecting = false) {
     const lastReply = liveItems.filter(item => item.kind === 'agentMessage').at(-1)
     latestReply = active.value && lastReply ? {turnId:snapshot.turnId,id:lastReply.id} : null
     approvals.value = snapshot.approvals || []
+    for (const request of snapshot.attachmentRequests || []) answerAttachment(request)
     if (stopping.value) void sendStop()
   })
 }
@@ -612,15 +613,30 @@ async function sendStop() {
 async function refresh() {
   sessions.value = (await rpc('session/list')).sessions || []
 }
+const attachmentReads = new Map()
+function answerAttachment(request) {
+  if (attachmentReads.has(request.id)) return
+  const controller = new AbortController()
+  const { signal } = controller
+  attachmentReads.set(request.id, controller)
+  readAttachment(request.params, { signal }).then(
+    result => !signal.aborted && send({id:request.id,result}),
+    reason => !signal.aborted && send({id:request.id,error:{code:-32602,message:String(reason.message || reason)}}),
+  ).catch(reason => {
+    if (!signal.aborted) error.value = String(reason)
+  }).finally(() => attachmentReads.delete(request.id))
+}
+
 function event(f) {
   const p = f.params || {}
   if (f.method === 'host/requestCancelled') {
     approvals.value = approvals.value.filter((x) => x.id !== p.id)
+    attachmentReads.get(p.id)?.abort()
     return
   }
   if (f.id != null) {
     if (f.method === 'attachment/request') {
-      readAttachment(p).then(result => send({id:f.id,result}), e => send({id:f.id,error:{code:-32602,message:String(e.message||e)}})).catch(e=>{error.value=String(e)})
+      answerAttachment(f)
     } else if (f.method === 'approval/request') {
       if (p.sessionId === current.value && !approvals.value.some(request => request.id === f.id))
         approvals.value.push(f)

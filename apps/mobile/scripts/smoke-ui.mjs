@@ -137,6 +137,7 @@ let interruptedFixture
 let inboxFixture, finishListing
 let finishCatalog, delayCatalog = false, catalogPulls = 0, stoppedTurn
 const approvalResponses = []
+const attachmentResponses = new Map()
 const exports = [], mediaLoads = []
 const callbacks = []
 let testId = 1000000
@@ -230,6 +231,10 @@ window.__TAURI_INTERNALS__ = {
       }
       if (String(frame.id).startsWith('approval-fixture-') && !frame.method) {
         approvalResponses.push(frame.result)
+        return
+      }
+      if (String(frame.id).startsWith('attachment-fixture-') && !frame.method) {
+        attachmentResponses.set(frame.id, frame)
         return
       }
       if(frame.method==='session/snapshot') sessionId = frame.params.sessionId
@@ -920,6 +925,51 @@ try {
   await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
   doc.querySelector('[aria-label="发送"]').click()
   await until(()=>doc.querySelector('.message-markdown')?.textContent.includes('Verified keyless local reply'))
+  const attachmentDb = await new Promise((resolve, reject) => {
+    const req = window.indexedDB.open('aiclaw-attachments', 1)
+    req.onupgradeneeded = () => req.result.createObjectStore('files', {keyPath:['session','id']})
+      .createIndex('session','session')
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+  await new Promise((resolve, reject) => {
+    const tx = attachmentDb.transaction('files','readwrite')
+    tx.oncomplete = resolve
+    tx.onabort = () => reject(tx.error)
+    for (const [owner,id,name] of [[sessionId,'old-1','first.pdf'],[sessionId,'old-2','second.docx'],
+      ['other-chat','other','other.pdf']]) {
+      tx.objectStore('files').put({session:owner,id,name,file:{name,size:512}})
+    }
+  })
+  attachmentDb.close()
+  const askAttachment = (id, params) => receive({payload:JSON.stringify({
+    id,method:'attachment/request',params:{sessionId,...params},
+  })})
+  askAttachment('attachment-fixture-list',{limit:1})
+  await until(()=>attachmentResponses.get('attachment-fixture-list'))
+  const firstPage = JSON.parse(attachmentResponses.get('attachment-fixture-list').result.text)
+  assert.deepEqual(firstPage,{attachments:[{id:'old-1',name:'first.pdf',size:512}],nextOffset:1})
+  askAttachment('attachment-fixture-next',{limit:1,offset:firstPage.nextOffset})
+  await until(()=>attachmentResponses.get('attachment-fixture-next'))
+  assert.deepEqual(JSON.parse(attachmentResponses.get('attachment-fixture-next').result.text),
+    {attachments:[{id:'old-2',name:'second.docx',size:512}]})
+  askAttachment('attachment-fixture-hidden',{attachmentId:'other'})
+  await until(()=>attachmentResponses.get('attachment-fixture-hidden')?.error)
+  const workerRequests = []
+  let closedWorkers = 0
+  window.Worker = class {
+    postMessage(request) { workerRequests.push(request) }
+    terminate() { closedWorkers++ }
+  }
+  const restoredRequest = 'attachment-fixture-canceled'
+  askAttachment(restoredRequest,{attachmentId:'old-1',mode:'read',section:2})
+  askAttachment(restoredRequest,{attachmentId:'old-1',mode:'read',section:2})
+  await until(()=>workerRequests.length === 1)
+  assert.equal(workerRequests[0].file.name,'first.pdf')
+  assert.equal(workerRequests[0].query.section,2)
+  emit('host/requestCancelled',{id:restoredRequest,method:'attachment/request'})
+  await until(()=>closedWorkers === 1)
+  assert.equal(attachmentResponses.has(restoredRequest),false)
   console.log('Mobile UI passed conversation, model selection, voice, sidebar navigation and generated media checks')
 } finally {
   kernel.stdin.end()

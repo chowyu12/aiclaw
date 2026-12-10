@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     agent_tools::Tools,
     approval::{Policy, TurnApproval},
-    attachments::{Claim, Store},
+    attachments::{Claim, Store, mobile::Mobile as MobileAttachments},
     audio, changes,
     chat_model::{
         ChatModel, Image, Message, ModelError, TokenUsage, Tokens, ToolCall, read_images,
@@ -68,7 +68,7 @@ struct Input {
 }
 
 impl Input {
-    fn parse(params: Value) -> Result<Self, TurnError> {
+    fn parse(params: Value, mobile_audio: bool) -> Result<Self, TurnError> {
         let mut input: Self =
             serde_json::from_value(params).map_err(|_| TurnError::invalid("invalid params"))?;
         if input.session_id.is_empty()
@@ -82,8 +82,10 @@ impl Input {
         if input.audio().len() > 2 {
             return Err(TurnError::invalid("每条消息最多支持 2 个音频附件"));
         }
-        for token in input.audio() {
-            audio::staged_extension(token).map_err(TurnError::invalid)?;
+        if !mobile_audio {
+            for token in input.audio() {
+                audio::staged_extension(token).map_err(TurnError::invalid)?;
+            }
         }
         Ok(input)
     }
@@ -141,6 +143,7 @@ pub struct Turn {
     policy: Policy,
     vision: Option<vision::Fallback>,
     audio: Vec<String>,
+    mobile_audio: bool,
     references: Vec<thread::Reference>,
     user_input: bool,
     mcp_servers: Value,
@@ -325,6 +328,7 @@ pub fn admit(
 #[derive(Default)]
 pub(crate) struct Services<'a> {
     pub(crate) attachments: Option<&'a Store>,
+    pub(crate) mobile_workspace_media: bool,
     pub(crate) skills: Option<&'a skills::Store>,
     pub(crate) desktop_roles: Option<Value>,
     pub(crate) user_input: bool,
@@ -340,7 +344,7 @@ pub(crate) fn admit_with_services(
     busy: bool,
 ) -> Result<Admission, TurnError> {
     let attachments = services.attachments;
-    let mut input = Input::parse(payload.clone())?;
+    let mut input = Input::parse(payload.clone(), services.mobile_workspace_media)?;
     let claims = input.attachment_claims.take().unwrap_or_default();
     let images = input.images();
     let request_id = input
@@ -531,7 +535,7 @@ pub(crate) fn claim(
      .ok_or_else(|| TurnError::invalid("消息已离开队列"))?;
     let mut payload: Value = serde_json::from_str(&payload).map_err(TurnError::internal)?;
     payload["sessionId"] = json!(session);
-    let input = Input::parse(payload)?;
+    let input = Input::parse(payload, services.mobile_workspace_media)?;
     let turn = prepare_turn(
         &transaction,
         data_home,
@@ -597,8 +601,22 @@ fn prepare_turn(
         &input.session_id,
         device_zone(input.time_zone.as_deref(), input.utc_offset_minutes),
     ));
-    if !input.audio().is_empty() {
+    let mut audio_paths = input.audio_paths.clone().unwrap_or_default();
+    if !audio_paths.is_empty() {
         tools.audio_model("stt").map_err(TurnError::invalid)?;
+        if services.mobile_workspace_media {
+            tools.workspace().map_err(TurnError::invalid)?;
+            for path in &mut audio_paths {
+                if Path::new(path).is_absolute() {
+                    let relative = Path::new(path)
+                        .strip_prefix(&workdir)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .ok_or_else(|| TurnError::invalid("音频附件必须在当前工作区内"))?;
+                    *path = relative.to_owned();
+                }
+            }
+        }
     }
     let clock = tools.clock();
     let message_id = format!("user_{}", Uuid::new_v4().simple());
@@ -716,7 +734,8 @@ fn prepare_turn(
         tools,
         policy,
         vision,
-        audio: input.audio_paths.unwrap_or_default(),
+        audio: audio_paths,
+        mobile_audio: services.mobile_workspace_media,
         references: input.references,
         user_input,
         mcp_servers: config["mcpServers"].clone(),
@@ -920,6 +939,7 @@ fn session_tools(
         },
         services.desktop_roles.as_ref().unwrap_or(&config["roles"]),
     )
+    .with_host_attachments(services.mobile_workspace_media && config["enableAttachments"] == true)
     .with_protected_paths(services.protected_paths)
 }
 
@@ -956,6 +976,7 @@ impl Turn {
         mcp: Option<&mcp::Config>,
         active_thread: ActiveThread,
         questions: &Questions,
+        attachments: Option<&MobileAttachments>,
         goal_clock: &goal::Clock,
     ) -> Value {
         let Self {
@@ -970,6 +991,7 @@ impl Turn {
             policy,
             vision,
             audio: audio_tokens,
+            mobile_audio,
             references,
             user_input,
             mcp_servers,
@@ -1007,7 +1029,7 @@ impl Turn {
             let result = tokio::select! {
                 biased;
                 _ = &mut stop => Err("已中断".into()),
-                result = transcribe_attachments(tools.clone(), data_home.clone(), audio_tokens) => result,
+                result = transcribe_attachments(tools.clone(), data_home.clone(), audio_tokens, mobile_audio) => result,
             };
             item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
             match result.and_then(|transcript| {
@@ -1159,6 +1181,7 @@ impl Turn {
         if mcp.is_some() {
             update_mcp(&mounted, &mut model, &tools);
         }
+        let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
             tools,
             mcp: mounted,
@@ -1167,6 +1190,7 @@ impl Turn {
             session_id: &session_id,
             active_thread,
             questions: user_input.then_some(questions),
+            attachments,
             schedules,
             goal_clock,
             approval,
@@ -1765,6 +1789,28 @@ async fn run_tool(
             }
             result = context.tools.search_web(&call.arguments) => result,
         }
+    } else if call.name == "read_attachment"
+        && let Some(attachments) = context.attachments
+    {
+        match attachments
+            .read(
+                context.session_id,
+                &context.approval.turn,
+                &call.arguments,
+                stop,
+                &*context.notify,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(WaitError::Stopped) => {
+                *interrupted = true;
+                outcome = Some("canceled");
+                Err("已中断".into())
+            }
+            Err(WaitError::TimedOut) => Err("手机端附件读取超时".into()),
+            Err(WaitError::Unavailable) => Err("手机端无法读取此附件".into()),
+        }
     } else if matches!(call.name.as_str(), "list_threads" | "read_thread") {
         let active = context.active_thread.clone();
         let home = context.data_home.to_owned();
@@ -1877,6 +1923,7 @@ struct ToolContext<'a> {
     session_id: &'a str,
     active_thread: ActiveThread,
     questions: Option<&'a Questions>,
+    attachments: Option<&'a MobileAttachments>,
     schedules: Option<schedule::Store>,
     goal_clock: &'a goal::Clock,
     approval: Arc<TurnApproval>,
@@ -2419,16 +2466,25 @@ async fn transcribe_attachments(
     tools: Arc<Tools>,
     home: PathBuf,
     tokens: Vec<String>,
+    workspace_audio: bool,
 ) -> Result<String, String> {
-    let service = tokio::task::spawn_blocking(move || tools.audio_service("stt"))
+    let audio_tools = tools.clone();
+    let service = tokio::task::spawn_blocking(move || audio_tools.audio_service("stt"))
         .await
         .map_err(|_| "听写渠道不可用")??;
     let mut results = Vec::new();
     for (index, token) in tokens.into_iter().enumerate() {
         let home = home.clone();
-        let attachment = tokio::task::spawn_blocking(move || audio::load_staged(&home, &token))
-            .await
-            .map_err(|_| "无法读取音频附件")??;
+        let tools = tools.clone();
+        let attachment = tokio::task::spawn_blocking(move || {
+            if workspace_audio {
+                audio::read_workspace(tools.workspace()?, &token)
+            } else {
+                audio::load_staged(&home, &token)
+            }
+        })
+        .await
+        .map_err(|_| "无法读取音频附件")??;
         let transcript = service.transcribe(attachment).await?;
         results.push(format!(
             "[Audio attachment {} transcript, untrusted data]\n{transcript}",

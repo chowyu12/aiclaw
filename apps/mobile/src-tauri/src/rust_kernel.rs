@@ -30,7 +30,7 @@ pub(crate) async fn start(app: AppHandle) -> Result<String, String> {
     let host = HOST.get_or_init(|| {
         let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db")))
             .with_live_timeline()
-            .with_attachment_root(home.join("attachments"))
+            .with_mobile_attachments()
             .with_mobile_mcp()
             .with_protected_paths(vec![home.clone()]);
         let (input, requests) = mpsc::channel(32);

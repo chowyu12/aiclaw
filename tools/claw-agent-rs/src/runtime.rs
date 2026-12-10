@@ -33,6 +33,7 @@ pub struct Runtime {
     data_home: PathBuf,
     app_db: Option<PathBuf>,
     attachments: Option<attachments::Store>,
+    mobile_attachments: Option<attachments::mobile::Mobile>,
     mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     admission: Arc<Mutex<()>>,
@@ -94,6 +95,7 @@ impl Runtime {
             data_home,
             app_db,
             attachments: None,
+            mobile_attachments: None,
             mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(Mutex::new(())),
@@ -153,6 +155,11 @@ impl Runtime {
 
     pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
         self.attachments = Some(attachments::Store::new(root));
+        self
+    }
+
+    pub fn with_mobile_attachments(mut self) -> Self {
+        self.mobile_attachments = Some(attachments::mobile::Mobile::default());
         self
     }
 
@@ -354,6 +361,7 @@ impl Runtime {
     fn turn_services(&self) -> turn::Services<'_> {
         turn::Services {
             attachments: self.attachments.as_ref(),
+            mobile_workspace_media: self.mobile_attachments.is_some(),
             skills: self.skills.as_ref(),
             desktop_roles: self.desktop_roles.read().unwrap().clone(),
             user_input: self.user_input.load(Ordering::Acquire),
@@ -464,8 +472,14 @@ impl Runtime {
             .filter(|id| !id.is_empty())
             && self.timeline.enabled()
         {
-            self.timeline
-                .write_snapshot(&self.data_home, session, id, &self.approvals, sink);
+            self.timeline.write_snapshot(
+                &self.data_home,
+                session,
+                id,
+                &self.approvals,
+                self.mobile_attachments.as_ref(),
+                sink,
+            );
         } else {
             sink(failure(id, -32602, "invalid timeline snapshot request"));
         }
@@ -634,6 +648,20 @@ impl Runtime {
     }
 
     fn dispatch_frame(&self, line: &[u8], frame: &Value) -> Dispatch {
+        if frame.get("method").is_none()
+            && let Some(attachments) = &self.mobile_attachments
+            && let Some(id) = frame["id"]
+                .as_str()
+                .filter(|id| id.starts_with("attachment_"))
+        {
+            attachments.respond(id, frame);
+            return Dispatch {
+                response: None,
+                shutdown: false,
+                pending: None,
+                queue_changed: None,
+            };
+        }
         if frame.get("method").is_none()
             && let Some(id) = frame["id"]
                 .as_str()
@@ -1325,6 +1353,7 @@ impl PendingTurn {
                             .is_some_and(|turn| !turn.retired.load(Ordering::Acquire))
                     }),
                     &self.runtime.questions,
+                    self.runtime.mobile_attachments.as_ref(),
                     &goal_clock,
                 );
                 tokio::pin!(execution);

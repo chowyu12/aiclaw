@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{approval::Approvals, history};
+use crate::{approval::Approvals, attachments::mobile::Mobile, history};
 
 #[derive(Clone, Default)]
 pub(crate) struct Timeline {
@@ -76,6 +76,7 @@ impl Timeline {
         session: &str,
         id: &Value,
         approvals: &Approvals,
+        attachments: Option<&Mobile>,
         sink: &dyn Fn(Value),
     ) {
         loop {
@@ -92,8 +93,20 @@ impl Timeline {
                         turn.remove_duplicates(&mut items);
                         result["turnId"] = json!(turn.id);
                         result["liveItems"] = json!(turn.items);
-                        result["approvals"] =
-                            json!(pending_approvals(approvals, session, &turn.id));
+                        result["approvals"] = json!(pending_requests(
+                            approvals.pending(),
+                            "approval/request",
+                            session,
+                            &turn.id,
+                        ));
+                        if let Some(attachments) = attachments {
+                            result["attachmentRequests"] = json!(pending_requests(
+                                attachments.pending(),
+                                "attachment/request",
+                                session,
+                                &turn.id,
+                            ));
+                        }
                     }
                     result["items"] = json!(items);
                     json!({"jsonrpc":"2.0","id":id,"result":result})
@@ -207,14 +220,13 @@ impl LiveTurn {
     }
 }
 
-fn pending_approvals(approvals: &Approvals, session: &str, turn: &str) -> Vec<Value> {
-    let mut results = approvals
-        .pending()
+fn pending_requests(pending: Vec<Value>, method: &str, session: &str, turn: &str) -> Vec<Value> {
+    let mut results = pending
         .into_iter()
         .filter(|entry| entry["sessionId"] == session && entry["turnId"] == turn)
         .filter_map(|mut params| {
             let id = params.as_object_mut()?.remove("id")?;
-            Some(json!({"jsonrpc":"2.0","id":id,"method":"approval/request","params":params}))
+            Some(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
         })
         .collect::<Vec<_>>();
     results.sort_by_key(|request| request["id"].as_str().unwrap_or_default().to_owned());

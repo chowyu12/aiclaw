@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod document;
+pub(crate) mod mobile;
 
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 128 * 1024;

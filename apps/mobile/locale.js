@@ -15,6 +15,7 @@ export function setPreference(value) {
 }
 
 const english = {
+  "无效的附件分页位置": "Invalid attachment page offset",
   "手动连接": "Manual connection",
   "连接 MCP": "Connect MCP",
   "已保存连接配置": "Connection settings saved",

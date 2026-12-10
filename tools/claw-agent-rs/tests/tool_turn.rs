@@ -4550,3 +4550,207 @@ async fn live_snapshot_recovers_pending_approval_and_partial_answer_without_repl
         "approved"
     );
 }
+
+#[tokio::test]
+async fn mobile_documents_and_workspace_audio_keep_session_scope_and_cancel_pending_reads() {
+    const WAV: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("private");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let audio = workspace.join("notes.wav");
+    std::fs::write(&audio, WAV).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for index in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let (header, bytes) = http_fixture_raw_request(&stream).unwrap();
+            if index == 0 {
+                assert!(header.starts_with("POST /v1/audio/transcriptions HTTP"));
+                assert!(bytes.windows(WAV.len()).any(|window| window == WAV));
+                return_http(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    &[],
+                    r#"{"text":"fixture voice transcription"}"#,
+                );
+                continue;
+            }
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "read_attachment")
+            );
+            let messages = body["messages"].to_string();
+            assert!(messages.contains("fixture voice transcription"));
+            if index == 2 {
+                assert!(messages.contains("document fixture on page 2"));
+                assert!(!messages.contains("unexpected stale document reply"));
+                start_sse(&mut stream);
+                send_answer(&mut stream, Protocol::Chat);
+            } else {
+                start_sse(&mut stream);
+                let arguments = json!({
+                    "sessionId":"forged","attachmentId":"document-from-old-storage",
+                    "mode":"read","section":2,"offset":4,"limit":128
+                })
+                .to_string();
+                writeln!(
+                    stream,
+                    "data: {}\n",
+                    json!({"choices":[{"delta":{"tool_calls":[{
+                        "index":0,"id":format!("read-{index}"),"type":"function",
+                        "function":{"name":"read_attachment","arguments":arguments}
+                    }]}}]})
+                )
+                .unwrap();
+                writeln!(
+                    stream,
+                    "data: {}\n",
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{}}]})
+                )
+                .unwrap();
+                writeln!(stream, "data: [DONE]\n").unwrap();
+            }
+        }
+    });
+    let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db")))
+        .with_live_timeline()
+        .with_mobile_attachments()
+        .with_protected_paths(vec![home.clone()]);
+    let provider = dispatch(
+        &runtime,
+        "provider/create",
+        json!({
+            "name":"Audio fixture","type":"openai-compatible","baseUrl":url,
+            "apiKey":"fixture-mobile-audio","enabled":true
+        }),
+    )
+    .response
+    .unwrap();
+    assert!(provider["error"].is_null(), "{provider}");
+    let result = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":workspace, "enableAttachments":true, "approvalPolicy":"on-write",
+            "model":{"model":"fixture","baseUrl":url,"apiProtocol":"chat-completions"},
+            "roles":{"stt":{"providerId":provider["result"]["id"],"model":"stt-fixture"}}
+        }),
+    )
+    .response
+    .unwrap();
+    let session = result["result"]["sessionId"].as_str().unwrap();
+    let outside = dispatch(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":session,"text":"Outside", "audioPaths":[home.join("secret.wav")]
+        }),
+    )
+    .response
+    .unwrap();
+    assert!(
+        outside["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("工作区")
+    );
+
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let first = dispatch(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":session,"text":"Read the attached notes and voice file","audioPaths":[audio]
+        }),
+    );
+    assert!(first.response.unwrap()["error"].is_null());
+    let running = tokio::spawn(first.pending.unwrap().run(notify.clone()));
+    let request = wait_event(&mut events, "attachment/request").await;
+    assert_eq!(request["params"]["sessionId"], session);
+    assert_eq!(
+        request["params"]["attachmentId"],
+        "document-from-old-storage"
+    );
+    assert_eq!(request["params"]["section"], 2);
+    assert_eq!(request["params"]["limit"], 128);
+    let snapshot = Mutex::new(Value::Null);
+    let input = json!({"jsonrpc":"2.0","id":711,"method":"session/snapshot","params":{"sessionId":session}});
+    assert!(
+        runtime.write_timeline_snapshot(input.to_string().as_bytes(), &|frame| {
+            *snapshot.lock().unwrap() = frame;
+        })
+    );
+    assert_eq!(
+        snapshot.into_inner().unwrap()["result"]["attachmentRequests"],
+        json!([request])
+    );
+    let reply =
+        json!({"id":request["id"],"result":{"text":r#"{"text":"document fixture on page 2"}"#}});
+    assert!(
+        runtime
+            .dispatch(reply.to_string().as_bytes())
+            .response
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wait_event(&mut events, "turn/completed").await["params"]["error"],
+        Value::Null
+    );
+    let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert!(
+        history["result"]["items"]
+            .to_string()
+            .contains("document fixture on page 2")
+    );
+
+    let second = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Read it again"}),
+    );
+    let running = tokio::spawn(second.pending.unwrap().run(notify));
+    let pending = wait_event(&mut events, "attachment/request").await;
+    let stopped = dispatch(
+        &runtime,
+        "turn/interrupt",
+        json!({
+            "sessionId":session,"turnId":pending["params"]["turnId"]
+        }),
+    )
+    .response
+    .unwrap();
+    assert_eq!(stopped["result"]["interrupted"], true);
+    let cancel = wait_event(&mut events, "host/requestCancelled").await;
+    assert_eq!(cancel["params"]["id"], pending["id"]);
+    let stale = json!({"id":pending["id"],"result":{"text":"unexpected stale document reply"}});
+    assert!(
+        runtime
+            .dispatch(stale.to_string().as_bytes())
+            .response
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.join().unwrap();
+}
