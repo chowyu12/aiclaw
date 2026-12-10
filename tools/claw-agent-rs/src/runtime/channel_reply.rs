@@ -39,7 +39,8 @@ impl Runtime {
         let mut scoped = self.clone();
         scoped.external_text = true;
         scoped.approvals = Approvals::default();
-        if route.channel != "wechat" {
+        let media_channel = matches!(route.channel.as_str(), "wechat" | "wecom");
+        if !media_channel {
             scoped.attachments = None;
         }
         scoped.mobile_attachments = None;
@@ -49,7 +50,7 @@ impl Runtime {
         scoped.schedules = None;
         scoped.skills = None;
         scoped.desktop_roles = Default::default();
-        if route.channel == "wechat"
+        if media_channel
             && let Some(roles) = self.desktop_roles.read().unwrap().as_ref()
             && let Some(vision) = roles.get("vision")
         {
@@ -174,7 +175,7 @@ impl Runtime {
                 break;
             }
             if let Some(files) = &self.attachments
-                && let Ok(file) = files.stage(&session, &name, &bytes)
+                && let Ok(file) = files.stage_channel_original(&session, &name, &bytes)
                 && let Some(id) = file["id"].as_str()
             {
                 text.push_str(&format!(
@@ -184,7 +185,7 @@ impl Runtime {
                 claims.push(json!({"id":id,"claimToken":file["claimToken"]}));
                 staged.push(id.to_owned());
             } else {
-                text.push_str(&format!("\n[无法附加微信文件 {name}]"));
+                text.push_str(&format!("\n[无法附加收到的文件 {name}]"));
             }
         }
         if claims.is_empty()

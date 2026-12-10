@@ -1,5 +1,10 @@
 use std::sync::{Arc, Mutex};
 
+use aes::{
+    Aes256,
+    cipher::{Array, BlockCipherEncrypt, KeyInit},
+};
+use base64::prelude::*;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -14,13 +19,16 @@ struct Observed {
     model: Vec<Value>,
     replies: Vec<Value>,
     heartbeats: usize,
+    downloads: Vec<String>,
 }
 
 #[tokio::test]
-async fn subscribes_and_streams_cumulative_text_only_to_authorized_conversations() {
+async fn streams_text_and_downloads_media_only_for_authorized_conversations() {
     let temp = tempfile::tempdir().unwrap();
     let db_path = temp.path().join("app.db");
+    let attachment_root = temp.path().join("attachments");
     let runtime = Runtime::new(temp.path().join("agent"), Some(db_path.clone()))
+        .with_attachment_root(attachment_root.clone())
         .with_desktop_mail()
         .with_desktop_channels()
         .unwrap();
@@ -38,7 +46,8 @@ async fn subscribes_and_streams_cumulative_text_only_to_authorized_conversations
     let (push, events) = mpsc::channel(16);
 
     let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let model_url = format!("http://{}/v1", model.local_addr().unwrap());
+    let media_base = format!("http://{}", model.local_addr().unwrap());
+    let model_url = format!("{media_base}/v1");
     let samples = observed.clone();
     let output = finish.clone();
     let model_task = tokio::spawn(async move {
@@ -84,6 +93,7 @@ async fn subscribes_and_streams_cumulative_text_only_to_authorized_conversations
             Arc::new(|_| {}),
             &endpoint,
             Duration::from_millis(250),
+            Some(&media_base),
         )
         .await;
     });
@@ -98,13 +108,29 @@ async fn subscribes_and_streams_cumulative_text_only_to_authorized_conversations
         }
         json!({"cmd":CALLBACK,"headers":{"req_id":req},"body":body})
     };
+    let media_callback = |req, id, text| {
+        let mut frame = callback(req, id, true, text);
+        let body = &mut frame["body"];
+        let key = BASE64_STANDARD_NO_PAD.encode([7; 32]);
+        body["msgtype"] = json!("mixed");
+        body["mixed"] = json!({"msg_item":[
+            {"msgtype":"text","text":{"content":text}},
+            {"msgtype":"image","image":{
+                "url":"https://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/image?ticket=img",
+                "aeskey":key
+            }}
+        ]});
+        body["quote"] = json!({"msgtype":"file","file":{
+            "url":"https://work.weixin.qq.com/file?ticket=doc","aeskey":key
+        }});
+        frame
+    };
     push.send(callback("req-register", "register", false, "hello"))
         .await
         .unwrap();
-    push.send(callback(
+    push.send(media_callback(
         "req-register-group",
         "register-group",
-        true,
         "hello room",
     ))
     .await
@@ -120,6 +146,7 @@ async fn subscribes_and_streams_cumulative_text_only_to_authorized_conversations
     );
     assert!(observed.lock().unwrap().model.is_empty());
     assert!(observed.lock().unwrap().replies.is_empty());
+    assert!(observed.lock().unwrap().downloads.is_empty());
 
     let credentials = |external| {
         json!({"pluginUuid":owner,"connectionId":connection,"channelId":"wecom",
@@ -160,13 +187,26 @@ async fn subscribes_and_streams_cumulative_text_only_to_authorized_conversations
         .await
         .unwrap();
     rpc("channel/authorize", credentials("fixture-room"));
-    push.send(callback("req-room", "allowed-room", true, "group reply"))
+    push.send(media_callback("req-room", "allowed-room", "group reply"))
         .await
         .unwrap();
-    eventually(|| observed.lock().unwrap().replies.len() == 3).await;
+    eventually(|| {
+        let state = observed.lock().unwrap();
+        state.replies.len() == 3 && state.model.len() == 2
+    })
+    .await;
     {
         let state = observed.lock().unwrap();
-        assert_eq!(state.model.len(), 2);
+        assert_eq!(state.downloads, ["/image?ticket=img", "/file?ticket=doc"]);
+        let request = state.model[1].to_string();
+        assert!(request.contains("data:image/jpeg;base64,"));
+        assert!(request.contains("（引用）[收到企业微信文件]"));
+        assert!(request.contains("问候.txt"));
+        assert!(!request.contains("ticket="));
+        assert!(!request.contains(&BASE64_STANDARD_NO_PAD.encode([7; 32])));
+        let tools = state.model[1]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "read_attachment");
         assert_eq!(state.replies[2]["headers"]["req_id"], "req-room");
         assert_eq!(
             state.replies[2]["body"]["stream"],
@@ -183,6 +223,29 @@ async fn subscribes_and_streams_cumulative_text_only_to_authorized_conversations
             "id":"allowed-room","content":"room answer","finish":true
         })
     );
+    let sessions = bindings();
+    let session = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["externalKey"] == "fixture-room")
+        .unwrap()["sessionId"]
+        .as_str()
+        .unwrap();
+    let files = crate::attachments::Store::new(attachment_root);
+    let request = observed.lock().unwrap().model[1].to_string();
+    let id = request
+        .split_once("[attachment:")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    assert_eq!(
+        files.original(session, id).unwrap(),
+        ("问候.txt".into(), FILE_FIXTURE.to_vec())
+    );
+    assert!(files.original("unrelated-session", id).is_err());
     rpc("plugin/toggle", json!({"uuid":owner,"enabled":false}));
     eventually(|| store.request("channel/status", &json!({})).unwrap()["channels"] == json!([]))
         .await;
@@ -245,7 +308,11 @@ async fn model_request(stream: TcpStream, observed: Arc<Mutex<Observed>>, finish
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     stream.read_line(&mut line).await.unwrap();
-    assert!(line.starts_with("POST /v1/chat/completions "));
+    let path = line
+        .strip_prefix("GET ")
+        .and_then(|request| request.split_whitespace().next())
+        .map(str::to_owned);
+    assert!(path.is_some() || line.starts_with("POST /v1/chat/completions "));
     let mut length = 0usize;
     loop {
         line.clear();
@@ -255,6 +322,14 @@ async fn model_request(stream: TcpStream, observed: Arc<Mutex<Observed>>, finish
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             length = value.trim().parse().unwrap();
         }
+        if path.is_some() {
+            assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+        }
+    }
+    if let Some(path) = path {
+        observed.lock().unwrap().downloads.push(path.clone());
+        send_media(&mut stream, &path).await;
+        return;
     }
     let mut buffer = vec![0; length];
     stream.read_exact(&mut buffer).await.unwrap();
@@ -292,4 +367,49 @@ async fn model_request(stream: TcpStream, observed: Arc<Mutex<Observed>>, finish
         finish.notified().await;
     }
     let _ = stream.get_mut().write_all(remaining.as_bytes()).await;
+}
+
+const FILE_FIXTURE: &[u8] = b"enterprise confidential fixture";
+
+pub(super) fn encrypt_fixture(bytes: &[u8]) -> Vec<u8> {
+    let key = [7; 32];
+    let mut previous = [7; 16];
+    let cipher = Aes256::new(&Array::from(key));
+    let mut bytes = bytes.to_vec();
+    let padding = 32 - bytes.len() % 32;
+    bytes.resize(bytes.len() + padding, padding as u8);
+    for chunk in bytes.chunks_exact_mut(16) {
+        let mut block = Array::try_from(&*chunk).unwrap();
+        for (byte, previous) in block.iter_mut().zip(previous) {
+            *byte ^= previous;
+        }
+        cipher.encrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+        previous.copy_from_slice(&block);
+    }
+    bytes
+}
+
+async fn send_media(stream: &mut BufReader<TcpStream>, path: &str) {
+    let (bytes, disposition) = match path {
+        "/image?ticket=img" => {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(1, 1)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            (png.into_inner(), "")
+        }
+        "/file?ticket=doc" => (
+            FILE_FIXTURE.to_vec(),
+            "Content-Disposition: attachment; filename*=UTF-8''%E9%97%AE%E5%80%99.txt\r\n",
+        ),
+        _ => panic!("unexpected media path {path}"),
+    };
+    let encrypted = encrypt_fixture(&bytes);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{disposition}Connection: close\r\n\r\n",
+        encrypted.len()
+    );
+    stream.get_mut().write_all(head.as_bytes()).await.unwrap();
+    stream.get_mut().write_all(&encrypted).await.unwrap();
 }

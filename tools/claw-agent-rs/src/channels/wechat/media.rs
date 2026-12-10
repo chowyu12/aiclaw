@@ -10,11 +10,13 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{agent_tools::view_image, attachments::MAX_BYTES, channels::InboundMedia};
+use crate::{
+    attachments::MAX_BYTES,
+    channels::{InboundMedia, media::image_preview},
+};
 
 pub(super) const CDN: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
-pub(super) const MAX_ITEMS: usize = 4;
-const MAX_PREVIEW: usize = 2 * 1024 * 1024;
+pub(super) use crate::channels::media::MAX_ITEMS;
 
 #[derive(Deserialize)]
 struct Resource {
@@ -139,15 +141,7 @@ impl MediaItem {
             return Err("微信附件大小无效".into());
         }
         match &self.kind {
-            Kind::Image => {
-                let (preview, _) = tokio::task::spawn_blocking(move || view_image::preview(&data))
-                    .await
-                    .map_err(|_| "微信图片处理失败")??;
-                if preview.len() > MAX_PREVIEW {
-                    return Err("微信图片预览超过大小限制".into());
-                }
-                media.images.push(BASE64_STANDARD.encode(preview));
-            }
+            Kind::Image => media.images.push(image_preview(data).await?),
             Kind::File(name) => media.files.push((name.clone(), data)),
         }
         Ok(())

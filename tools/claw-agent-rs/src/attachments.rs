@@ -101,11 +101,23 @@ impl Store {
     }
 
     pub fn stage(&self, session: &str, file_name: &str, bytes: &[u8]) -> Result<Value, String> {
+        if !document::can_store(file_name.rsplit(['/', '\\']).next().unwrap_or_default()) {
+            return Err("附件格式无效或文件超过 25 MiB".into());
+        }
+        self.stage_channel_original(session, file_name, bytes)
+    }
+
+    pub(crate) fn stage_channel_original(
+        &self,
+        session: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<Value, String> {
         let name = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
         if name.trim().is_empty()
             || name.len() > 512
+            || matches!(name, "." | "..")
             || name.chars().any(char::is_control)
-            || !document::can_store(name)
             || bytes.is_empty()
             || bytes.len() > MAX_BYTES
         {

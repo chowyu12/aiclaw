@@ -19,6 +19,8 @@ use super::{
 };
 use crate::runtime::{Notify, Runtime};
 
+mod media;
+
 const ENDPOINT: &str = "wss://openws.work.weixin.qq.com";
 const SUBSCRIBE: &str = "aibot_subscribe";
 const CALLBACK: &str = "aibot_msg_callback";
@@ -124,6 +126,7 @@ struct Inbound {
     id: String,
     request: String,
     text: String,
+    media: Vec<media::Media>,
 }
 
 impl Inbound {
@@ -144,10 +147,11 @@ impl Inbound {
             return None;
         }
         let mut parts = Vec::new();
-        collect_text(&body, &mut parts, false);
-        collect_text(&body["quote"], &mut parts, true);
+        let mut media = Vec::new();
+        collect_content(&body, &mut parts, &mut media, false);
+        collect_content(&body["quote"], &mut parts, &mut media, true);
         let text: String = parts.join("\n").chars().take(20_000).collect();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && media.is_empty() {
             return None;
         }
         let display = if let Some(chat) = chat {
@@ -161,6 +165,7 @@ impl Inbound {
             id,
             request: frame.headers.req_id,
             text,
+            media,
         })
     }
 }
@@ -176,20 +181,39 @@ fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
 
-fn collect_text(body: &Value, parts: &mut Vec<String>, quoted: bool) {
+fn collect_content(
+    body: &Value,
+    parts: &mut Vec<String>,
+    media: &mut Vec<media::Media>,
+    quoted: bool,
+) {
     let text = match body["msgtype"].as_str() {
         Some("text") => body["text"]["content"].as_str().unwrap_or_default(),
         Some("voice") => body["voice"]["content"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
             .unwrap_or("[企业微信未提供语音转写]"),
-        Some("image") => "[收到图片，当前连接暂时无法读取]",
-        Some("file") => "[收到文件，当前连接暂时无法读取]",
+        Some(kind @ ("image" | "file")) => {
+            if media.len() == super::media::MAX_ITEMS {
+                "[超过企业微信单条消息的附件数量上限]"
+            } else {
+                match media::Media::read(&body[kind], kind == "image") {
+                    Ok(item) => {
+                        media.push(item);
+                        match kind {
+                            "image" => "[收到企业微信图片]",
+                            _ => "[收到企业微信文件]",
+                        }
+                    }
+                    Err(error) => error,
+                }
+            }
+        }
         Some("video") => "[收到视频，暂时无法查看]",
         Some("mixed") => {
             for item in body["mixed"]["msg_item"].as_array().into_iter().flatten() {
                 if matches!(item["msgtype"].as_str(), Some("text" | "image")) {
-                    collect_text(item, parts, quoted);
+                    collect_content(item, parts, media, quoted);
                 }
             }
             ""
@@ -214,7 +238,7 @@ struct Outgoing {
 
 impl Store {
     pub(crate) async fn run_wecom(&self, runtime: Runtime, notify: Notify) {
-        self.run_wecom_at(runtime, notify, ENDPOINT, HEARTBEAT)
+        self.run_wecom_at(runtime, notify, ENDPOINT, HEARTBEAT, None)
             .await;
     }
 
@@ -224,6 +248,7 @@ impl Store {
         notify: Notify,
         endpoint: &str,
         heartbeat: Duration,
+        media_fixture: Option<&str>,
     ) {
         let Ok(client) = socket::client().build() else {
             return;
@@ -236,6 +261,7 @@ impl Store {
                 client: client.clone(),
                 endpoint: endpoint.into(),
                 heartbeat,
+                media_fixture: media_fixture.map(str::to_owned),
                 stop,
             };
             async move { transport.run(&bot).await }
@@ -251,6 +277,7 @@ struct Transport {
     client: reqwest::Client,
     endpoint: String,
     heartbeat: Duration,
+    media_fixture: Option<String>,
     stop: CancellationToken,
 }
 
@@ -433,6 +460,29 @@ impl Transport {
         };
         let provider = route.provider;
         let model = route.model.clone();
+        let mut text = message.text.clone();
+        let mut last = String::new();
+        let input_media = if message.media.is_empty() {
+            Default::default()
+        } else {
+            respond(stop, outbound, message, STREAM_PLACEHOLDER, false).await?;
+            last = STREAM_PLACEHOLDER.into();
+            let media = media::receive(
+                &self.client,
+                &message.media,
+                self.media_fixture.as_deref(),
+                stop,
+                &mut text,
+            )
+            .await;
+            if stop.is_cancelled()
+                || stream_inbox::route(&self.store, bot, &message.external)?.as_ref()
+                    != Some(&route)
+            {
+                return Ok(());
+            }
+            media
+        };
         let (updates, current) = watch::channel(String::new());
         let agent_item = std::sync::Mutex::new(String::new());
         let publish = self.notify.clone();
@@ -459,15 +509,14 @@ impl Transport {
             }
             publish(event);
         });
-        let mut last = String::new();
         let reply = {
             let event = digest(&message.id);
             let turn = self.runtime.channel_reply(
                 &self.store,
                 &mut route,
-                &message.text,
+                &text,
                 &event,
-                Default::default(),
+                input_media,
                 stop,
                 notify,
             );

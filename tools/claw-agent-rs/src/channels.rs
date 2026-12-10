@@ -18,6 +18,7 @@ use crate::{
 mod bindings;
 mod dingtalk;
 mod feishu;
+mod media;
 mod schema;
 mod socket;
 mod stream_inbox;
