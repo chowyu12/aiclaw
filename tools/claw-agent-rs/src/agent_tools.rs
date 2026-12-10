@@ -11,7 +11,7 @@ use cap_std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{attachments::Store, chat_model::ToolCall, search, skills};
+use crate::{attachments::Store, chat_model::ToolCall, memory, search, skills};
 
 pub(crate) mod files;
 mod write;
@@ -26,6 +26,7 @@ pub(crate) struct Tools {
     attachments: Option<(Store, String)>,
     search_db: Option<PathBuf>,
     skills: skills::Catalog,
+    pub(crate) memory: memory::Access,
 }
 
 impl Tools {
@@ -43,6 +44,7 @@ impl Tools {
             workspace,
             attachments,
             skills,
+            memory: memory::Access::new(home, app_db, workdir),
             search_db: app_db
                 .filter(|path| search::is_enabled(path))
                 .map(Path::to_owned),
@@ -105,12 +107,26 @@ impl Tools {
             tools.push(definition("edit_file", "Replace one exact occurrence of old_text in a UTF-8 workspace file. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
         }
+        if self.memory.available() {
+            tools.push(definition(
+                "remember", "Save one fact that should persist across chats. Use workspace for project conventions and global for preferences independent of a project.",
+                json!({"text":{"type":"string"},"scope":{"type":"string","enum":["workspace","global"]}}),
+                &["text"],
+            ));
+        }
         tools
     }
 
     pub(crate) async fn search_web(&self, arguments: &str) -> Result<String, String> {
         let path = self.search_db.as_deref().ok_or("此会话未启用联网搜索")?;
         search::execute(path, arguments).await
+    }
+
+    pub(crate) fn memory_date(&self) -> String {
+        jiff::Timestamp::now()
+            .to_zoned(self.timezone.clone())
+            .strftime("%F")
+            .to_string()
     }
 
     pub(crate) fn skill_instructions(&self, context_window: u64) -> String {
@@ -199,7 +215,38 @@ pub(crate) struct Workspace {
     protected: Vec<PathBuf>,
 }
 
+pub(crate) fn open_canonical_dir(path: &Path) -> Result<Dir, String> {
+    let mut base = PathBuf::new();
+    let mut parts = path.components().peekable();
+    while let Some(part @ (Component::Prefix(_) | Component::RootDir)) = parts.peek().copied() {
+        base.push(part.as_os_str());
+        parts.next();
+    }
+    if !base.has_root() {
+        return Err("目录必须使用绝对路径".into());
+    }
+    let mut dir = Dir::open_ambient_dir(base, ambient_authority()).map_err(|_| "无法打开目录")?;
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err("无效的目录".into());
+        };
+        dir = dir.open_dir_nofollow(name).map_err(|_| "无法打开目录")?;
+    }
+    Ok(dir)
+}
+
 impl Workspace {
+    // The caller owns the fixed application path. This handle must never be used
+    // by generic model workspace tools.
+    pub(crate) fn open_memory_directory(root: &Path) -> Result<Self, String> {
+        let directory = open_canonical_dir(root)?;
+        Ok(Self {
+            directory,
+            root: root.to_owned(),
+            protected: Vec::new(),
+        })
+    }
+
     pub(crate) fn open(workdir: &str, data_home: &Path, app_db: Option<&Path>) -> Option<Self> {
         if workdir.trim().is_empty() {
             return None;

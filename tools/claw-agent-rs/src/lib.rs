@@ -7,6 +7,7 @@ mod chat_model;
 mod credentials;
 pub mod history;
 mod mcp;
+mod memory;
 mod providers;
 mod queue;
 mod reasoning;

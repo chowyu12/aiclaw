@@ -2204,3 +2204,214 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
     assert!(external.exists());
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_memory_updates_prompt_and_protects_global_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("old-desktop/agent-home");
+    let app_dir = temp.path().join("user/.aiclaw");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.parent().unwrap().join("memory.md"),
+        "Legacy global fixture\n",
+    )
+    .unwrap();
+    let global = app_dir.join("memory.md");
+    let project = workspace.join(".aiclaw/memory.md");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for phase in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            let prompt = messages[0]["content"].as_str().unwrap();
+            assert!(!prompt.contains("Legacy global fixture"));
+            assert!(!prompt.contains("Stale saved system memory"));
+            assert!(prompt.contains("Original system preamble"));
+            assert!(prompt.contains("Keep the user instruction"));
+            if phase < 2 {
+                assert!(prompt.contains("Edited global fixture"));
+                assert!(prompt.contains("Project memory fixture"));
+            }
+            start_sse(&mut stream);
+            let calls = match phase {
+                0 => Some(vec![
+                    ("workspace_auto", json!({"text":"Remembered project fact"})),
+                    (
+                        "global_declined",
+                        json!({"scope":"global","text":"Declined global fact"}),
+                    ),
+                ]),
+                1 => {
+                    let tools: Vec<_> = messages
+                        .iter()
+                        .filter(|message| message["role"] == "tool")
+                        .collect();
+                    assert!(tools[0]["content"].as_str().unwrap().contains("已记进"));
+                    assert!(tools[1]["content"].as_str().unwrap().contains("用户拒绝"));
+                    None
+                }
+                2 => {
+                    assert!(prompt.contains("Refreshed global fixture"));
+                    assert!(prompt.contains("Remembered project fact"));
+                    Some(vec![(
+                        "global_approved",
+                        json!({"scope":"global","text":"Approved global fact"}),
+                    )])
+                }
+                _ => {
+                    assert!(
+                        messages.last().unwrap()["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("已记住")
+                    );
+                    None
+                }
+            };
+            if let Some(calls) = calls {
+                let calls: Vec<_> = calls.into_iter().enumerate().map(|(index, (id,args))| json!({
+                    "index":index,"id":id,"type":"function","function":{"name":"remember","arguments":args.to_string()}
+                })).collect();
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":calls}}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+    let runtime = Runtime::new(home.clone(), Some(app_dir.join("aiclaw.db")));
+    let rpc = |method: &str, params: Value| dispatch(&runtime, method, params).response.unwrap();
+    let session = rpc("session/start", json!({
+        "workdir":workspace,"approvalPolicy":"on-write","instructions":"Keep the user instruction","model":{"model":"fixture","baseUrl":base_url}
+    }))["result"]["sessionId"].as_str().unwrap().to_owned();
+    rusqlite::Connection::open(home.join("sessions.db")).unwrap().execute(
+        "UPDATE sessions SET messages=? WHERE id=?",
+        rusqlite::params![json!([{
+            "ID":"legacy-system","Role":"system",
+            "Content":"Original system preamble\nLong-term memory about the user and the current work (saved in earlier chats):\nStale saved system memory\nKeep the user instruction"
+        }]).to_string(), session],
+    ).unwrap();
+    let read =
+        |scope: &str| rpc("memory/read", json!({"sessionId":session}))["result"][scope].clone();
+    let save = |scope: &str, prior: &Value, replacement: &str| {
+        rpc(
+            "memory/save",
+            json!({
+                "sessionId":session,"scope":scope,"content":replacement,"expectedContent":prior["content"],"expectedExists":prior["exists"]
+            }),
+        )
+    };
+    let legacy = read("global");
+    assert_eq!(legacy["content"], "Legacy global fixture\n");
+    assert_eq!(legacy["exists"], true);
+    assert_eq!(
+        save("global", &legacy, "Edited global fixture\n")["result"]["exists"],
+        true
+    );
+    assert!(save("global", &legacy, "stale")["error"].is_object());
+    assert_eq!(read("workspace")["exists"], false);
+    assert_eq!(
+        save("workspace", &read("workspace"), "Project memory fixture\n")["result"]["exists"],
+        true
+    );
+    assert!(save("workspace", &read("workspace"), &"z".repeat(32 * 1024 + 1))["error"].is_object());
+
+    let source = temp.path().join("selected.md");
+    std::fs::write(&source, "Imported example").unwrap();
+    assert_eq!(
+        runtime.memory_import(&source).unwrap()["content"],
+        "Imported example"
+    );
+    assert!(runtime.memory_import(&app_dir.join("aiclaw.db")).is_err());
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = sender.send(event);
+    });
+    for approve in [false, true] {
+        if approve {
+            assert!(
+                !std::fs::read_to_string(&global)
+                    .unwrap()
+                    .contains("Declined global fact")
+            );
+            let prior = read("global");
+            assert_eq!(
+                save("global", &prior, "Refreshed global fixture\n")["result"]["exists"],
+                true
+            );
+        }
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"Remember this"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        let task = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+        let confirmation = wait_event(&mut events, "approval/request").await;
+        assert_eq!(confirmation["params"]["title"], "写入全局记忆");
+        assert_eq!(
+            confirmation["params"]["detail"],
+            if approve {
+                "Approved global fact"
+            } else {
+                "Declined global fact"
+            }
+        );
+        if !approve {
+            assert!(
+                std::fs::read_to_string(&project)
+                    .unwrap()
+                    .contains("Remembered project fact")
+            );
+        }
+        let reply = json!({"id":confirmation["id"],"result":{"approved":approve}});
+        assert!(
+            runtime
+                .dispatch(reply.to_string().as_bytes())
+                .response
+                .is_none()
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(&global)
+            .unwrap()
+            .contains("Approved global fact")
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.parent().unwrap().join("memory.md")).unwrap(),
+        "Legacy global fixture\n"
+    );
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&project).unwrap();
+        std::os::unix::fs::symlink(&source, &project).unwrap();
+        assert!(
+            read("workspace")["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+        assert!(
+            save(
+                "workspace",
+                &json!({"content":"Imported example","exists":true}),
+                "escape"
+            )["error"]
+                .is_object()
+        );
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "Imported example");
+    }
+    fixture.join().unwrap();
+}

@@ -76,6 +76,8 @@ async fn desktop_rpc(
             | "search/update"
             | "search/delete"
             | "search/test"
+            | "memory/read"
+            | "memory/save"
             | "skills/list"
             | "skills/toggle"
             | "skills/remove"
@@ -358,6 +360,29 @@ fn verify_window(window: &WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn desktop_memory_import(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    let runtime = host.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = window
+            .dialog()
+            .file()
+            .add_filter("Markdown / Text", &["md", "markdown", "txt"])
+            .blocking_pick_file()
+        else {
+            return Ok(Value::Null);
+        };
+        let path = selected.into_path().map_err(|_| "无法读取所选文件路径")?;
+        runtime.memory_import(&path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn desktop_open_skills(
     window: WebviewWindow,
     host: State<'_, DesktopHost>,
@@ -410,6 +435,7 @@ fn main() {
             desktop_workspace_open,
             desktop_stage_attachment,
             desktop_open_skills,
+            desktop_memory_import,
             desktop_save_attachment
         ])
         .build(tauri::generate_context!())

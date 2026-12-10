@@ -7,12 +7,11 @@ use std::{
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
+use cap_std::fs::OpenOptions;
 use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::agent_tools::open_canonical_dir;
 
 mod frontmatter;
 
@@ -389,29 +388,6 @@ fn read_disabled(path: &Path) -> Result<BTreeSet<PathBuf>, String> {
         return Err("技能启停配置过大".into());
     }
     serde_json::from_slice(&contents).map_err(|_| "技能启停配置格式无效".into())
-}
-
-fn open_canonical_dir(path: &Path) -> Result<Dir, String> {
-    let mut base = PathBuf::new();
-    let mut parts = path.components().peekable();
-    while let Some(part @ (Component::Prefix(_) | Component::RootDir)) = parts.peek().copied() {
-        base.push(part.as_os_str());
-        parts.next();
-    }
-    if !base.has_root() {
-        return Err("技能目录必须使用绝对路径".into());
-    }
-    let mut dir =
-        Dir::open_ambient_dir(base, ambient_authority()).map_err(|_| "无法打开技能目录")?;
-    for part in parts {
-        let Component::Normal(name) = part else {
-            return Err("无效的技能目录".into());
-        };
-        dir = dir
-            .open_dir_nofollow(name)
-            .map_err(|_| "无法打开技能目录")?;
-    }
-    Ok(dir)
 }
 
 fn text_file(root: &Path, path: &Path) -> Result<String, String> {

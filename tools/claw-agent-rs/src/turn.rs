@@ -18,6 +18,7 @@ use crate::{
     changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
     mcp::{self, Mounted, MountedTool},
+    memory::{self, Scope},
     session_store::{has_column, open_existing_for_write},
     skills,
 };
@@ -384,6 +385,7 @@ fn prepare_turn(
     let current =
         format!("[Current local time for this request: {clock}]\n\n{content}{selected_skills}");
     let mut instructions = session_instructions(&history, &config, &clock);
+    instructions.push_str(&tools.memory.instructions());
     instructions.push_str(
         &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
     );
@@ -474,9 +476,11 @@ fn session_instructions(history: &[Value], config: &Value, clock: &str) -> Strin
         .first()
         .filter(|entry| entry["Role"] == "system")
         .and_then(|entry| entry["Content"].as_str());
-    let instructions = saved.or(config["instructions"].as_str()).unwrap_or("");
+    let configured = config["instructions"].as_str().unwrap_or("");
+    let (instructions, custom) =
+        memory::without_legacy_memory(saved.unwrap_or(configured), configured);
     format!(
-        "{instructions}\nCurrent local time for this request: {clock}. Use this date for today, relative dates and scheduled events. Earlier dates in the conversation are historical."
+        "{instructions}\n{custom}\nCurrent local time for this request: {clock}. Use this date for today, relative dates and scheduled events. Earlier dates in the conversation are historical."
     )
 }
 
@@ -818,6 +822,20 @@ async fn run_tool(
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
+    } else if call.name == "remember" {
+        match context.remember(&call.arguments, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "web_search" {
         tokio::select! {
             biased;
@@ -951,6 +969,57 @@ impl ToolContext<'_> {
             },
             result = tool.call(arguments) => result.map_err(ToolError::Failed),
         }
+    }
+
+    async fn remember(
+        &self,
+        arguments: &str,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let (scope, text) = self
+            .tools
+            .memory
+            .prepare(arguments)
+            .map_err(ToolError::Failed)?;
+        let needs_approval = move |policy| {
+            policy == Policy::Always || scope == Scope::Global && policy != Policy::Bypass
+        };
+        let policy = self.approval.with_policy(self.policy, |policy| policy);
+        if policy == Policy::Never {
+            return Err(ToolError::Failed("无人值守模式无法写入长期记忆".into()));
+        }
+        let confirmed = needs_approval(policy);
+        if confirmed {
+            let title = if scope == Scope::Global {
+                "写入全局记忆"
+            } else {
+                "写入工作区记忆"
+            };
+            if !self
+                .approval
+                .confirm_tool(title, &text, stop, &*self.notify)
+                .await
+                .map_err(|()| ToolError::Canceled)?
+            {
+                return Err(ToolError::Declined);
+            }
+        }
+        let approval = self.approval.clone();
+        let tools = self.tools.clone();
+        let fallback = self.policy;
+        tokio::task::spawn_blocking(move || {
+            approval.with_policy(fallback, |current| {
+                if current == Policy::Never || needs_approval(current) && !confirmed {
+                    return Err("审批策略已更新，请重新发起记忆写入".into());
+                }
+                tools
+                    .memory
+                    .remember(scope, &text, &tools.memory_date(), || approval.stopped())
+            })
+        })
+        .await
+        .map_err(|_| ToolError::Failed("记忆写入结果待核对".into()))?
+        .map_err(ToolError::Failed)
     }
 
     async fn write(

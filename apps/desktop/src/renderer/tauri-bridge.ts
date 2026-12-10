@@ -193,6 +193,11 @@ export async function installTauriBridge(): Promise<void> {
       { id: "always", label: t("严格"), description: t("所有有副作用的操作（含写文件）都先请你确认。") },
       { id: "bypass", label: t("全部放行"), description: t("直接写入所选工作区，无需确认。") },
     ] },
+    memory: {
+      read: (sessionId = "") => rpc("memory/read", { sessionId }),
+      save: (input: unknown) => rpc("memory/save", input),
+      importRead: () => invoke("desktop_memory_import"),
+    },
     skills: {
       list: (sessionId = "") => rpc("skills/list", { sessionId }),
       toggle: (input: unknown) => rpc("skills/toggle", input),

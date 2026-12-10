@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, changes, mcp, queue, search,
+    attachments, changes, mcp, memory, queue, search,
     session_search::Searches,
     skills,
     turn::{self, Admission, Turn, TurnError},
@@ -138,6 +138,10 @@ impl Runtime {
     pub fn set_desktop_policy(&self, value: &str) -> Result<(), String> {
         self.approvals.desktop_policy(Policy::parse(value)?);
         Ok(())
+    }
+
+    pub fn memory_import(&self, selected: &std::path::Path) -> Result<Value, String> {
+        memory::import(&self.data_home, self.app_db.as_deref(), selected)
     }
 
     pub fn workspace_open_target(
@@ -337,6 +341,35 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "memory/read" | "memory/save" => {
+                    let result = (|| {
+                        let needs_workspace = !session.is_empty()
+                            && (method == "memory/read" || params["scope"] == "workspace");
+                        let workspace = if needs_workspace {
+                            crate::session_store::active_workdir(&self.data_home, session)
+                                .map_err(|_| "无法读取会话工作区")?
+                                .ok_or("找不到记忆所属的会话")?
+                        } else {
+                            String::new()
+                        };
+                        let memory = memory::Access::new(
+                            &self.data_home,
+                            self.app_db.as_deref(),
+                            &workspace,
+                        );
+                        if method == "memory/read" {
+                            memory.documents()
+                        } else {
+                            let input = serde_json::from_value(params.clone())
+                                .map_err(|_| "记忆保存参数无效")?;
+                            memory.save(input).map(|document| json!(document))
+                        }
+                    })();
+                    return answer(match result {
+                        Ok(value) => reply(id, value),
+                        Err(error) => failure(id, -32602, &error),
+                    });
+                }
                 "skills/list" | "skills/toggle" | "skills/remove" => {
                     let result = (|| {
                         let store = self.skills.as_ref().ok_or("技能目录未启用")?;

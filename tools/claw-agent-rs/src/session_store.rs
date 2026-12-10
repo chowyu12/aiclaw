@@ -120,6 +120,20 @@ pub(crate) fn workdir(data_home: &Path, session: &str) -> rusqlite::Result<Optio
         .optional()
 }
 
+pub(crate) fn active_workdir(data_home: &Path, session: &str) -> rusqlite::Result<Option<String>> {
+    let Some(connection) = open_read(data_home)? else {
+        return Ok(None);
+    };
+    let query = if has_column(&connection, "archived_at")? {
+        "SELECT workdir FROM sessions WHERE id=? AND archived_at=0"
+    } else {
+        "SELECT workdir FROM sessions WHERE id=?"
+    };
+    connection
+        .query_row(query, [session], |row| row.get(0))
+        .optional()
+}
+
 pub(crate) fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?)",
