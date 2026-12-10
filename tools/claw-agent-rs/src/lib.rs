@@ -3,6 +3,7 @@ pub mod app_server;
 mod approval;
 mod attachments;
 mod audio;
+pub mod browser;
 mod changes;
 mod channels;
 mod chat_model;

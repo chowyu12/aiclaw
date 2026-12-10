@@ -15,6 +15,7 @@ use tauri::{Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
+mod browser;
 mod updater;
 
 const CONFIG_FIELDS: &[&str] = &[
@@ -29,11 +30,14 @@ const CONFIG_FIELDS: &[&str] = &[
     "language",
     "profile",
     "roles",
+    "browser",
+    "browserBackend",
 ];
 const AGENT_EVENT: &str = "aiclaw://agent-event";
 
 struct DesktopHost {
     runtime: Runtime,
+    browser: Arc<browser::DesktopBrowser>,
     legacy_dir: PathBuf,
     preferences: PathBuf,
     config_write: Mutex<()>,
@@ -378,6 +382,8 @@ fn desktop_preferences(
                 "providerId" | "contextWindow" | "fontSize" => value.is_u64(),
                 "roles" => valid_roles(value),
                 "profile" => matches!(value.as_str(), Some("auto" | "always" | "bypass")),
+                "browser" => value.is_boolean(),
+                "browserBackend" => matches!(value.as_str(), Some("builtin")),
                 _ => value.is_string(),
             };
             if !valid {
@@ -404,6 +410,10 @@ fn desktop_preferences(
             .get("roles")
             .filter(|roles| valid_roles(roles))
             .cloned(),
+    );
+    host.browser.configure(
+        legacy.get("browser").and_then(Value::as_bool) == Some(true)
+            && legacy.get("browserBackend").and_then(Value::as_str) != Some("extension"),
     );
     Ok(Value::Object(legacy))
 }
@@ -684,9 +694,11 @@ fn main() {
             let app_dir = home.join(".aiclaw");
             let default_workspace = home.join("aiclaw");
             let app_db = app_dir.join("aiclaw.db");
+            let browser = Arc::new(browser::DesktopBrowser::new(app.handle().clone()));
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
                 .with_code_worker(std::env::current_exe()?)
                 .with_user_input()
+                .with_browser(browser.clone())
                 .with_desktop_mail()
                 .with_desktop_channels()?
                 .with_schedules(legacy_dir.join("schedules.json"))
@@ -695,6 +707,16 @@ fn main() {
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
             let preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
+            if let (Ok(preferences), Ok(legacy)) = (&preferences_config, &legacy_config) {
+                let browser_enabled = preferences.get("browser").or_else(|| legacy.get("browser"));
+                let backend = preferences
+                    .get("browserBackend")
+                    .or_else(|| legacy.get("browserBackend"));
+                browser.configure(
+                    browser_enabled.and_then(Value::as_bool) == Some(true)
+                        && backend.and_then(Value::as_str) != Some("extension"),
+                );
+            }
             let policy = match (&preferences_config, &legacy_config) {
                 (Ok(preferences), Ok(legacy)) => {
                     desktop_policy(preferences.get("profile").or_else(|| legacy.get("profile")))
@@ -716,12 +738,15 @@ fn main() {
             let channel_runtime = runtime.clone();
             let channel_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                channel_runtime.run_desktop_channels(Arc::new(move |event| {
-                    let _ = channel_app.emit("aiclaw://agent-event", &event);
-                })).await;
+                channel_runtime
+                    .run_desktop_channels(Arc::new(move |event| {
+                        let _ = channel_app.emit("aiclaw://agent-event", &event);
+                    }))
+                    .await;
             });
             app.manage(DesktopHost {
                 runtime,
+                browser,
                 legacy_dir,
                 preferences,
                 config_write: Mutex::new(()),
@@ -753,6 +778,7 @@ fn main() {
                 let host = app.state::<DesktopHost>();
                 host.exiting.store(true, Ordering::Release);
                 host.runtime.interrupt_all();
+                host.browser.configure(false);
             }
         });
 }

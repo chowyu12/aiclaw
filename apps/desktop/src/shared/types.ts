@@ -424,6 +424,7 @@ export interface UsageSummaryView {
 
 /** 浏览器扩展的连接状态，设置页显示。 */
 export interface BrowserBridgeView {
+  builtinOnly?: boolean;
   listening: boolean;
   port: number;
   error?: string;

@@ -7145,3 +7145,95 @@ async fn code_mode_runs_independent_reads_concurrently_but_waits_for_write_appro
             .all(|pair| pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64())
     );
 }
+
+#[tokio::test]
+async fn desktop_browser_navigates_after_approval_and_closes_on_interrupt() {
+    use aiclaw_app_server::browser::{Action, BrowserHost, BrowserResult};
+
+    struct Browser {
+        calls: Mutex<Vec<String>>,
+        opened: tokio::sync::Notify,
+        closed: Mutex<Vec<String>>,
+    }
+
+    impl BrowserHost for Browser {
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn action<'a>(&'a self, session: &'a str, action: Action) -> BrowserResult<'a> {
+            Box::pin(async move {
+                let Action::Navigate(url) = action else { panic!("unexpected action {action:?}") };
+                self.calls.lock().unwrap().push(format!("{session} {url}"));
+                self.opened.notify_one();
+                if url.path() == "/wait" {
+                    std::future::pending::<()>().await;
+                }
+                Ok("fixture visible page".into())
+            })
+        }
+
+        fn close(&self, session: &str) {
+            self.closed.lock().unwrap().push(session.into());
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", server.local_addr().unwrap());
+    let model = thread::spawn(move || {
+        for index in 0..3 {
+            let (mut stream, _) = server.accept().unwrap();
+            let body = request_body(&stream);
+            assert!(body["tools"].as_array().unwrap().iter()
+                .any(|tool| tool["function"]["name"] == "browser_navigate"));
+            start_sse(&mut stream);
+            if index == 1 {
+                assert!(body.to_string().contains("fixture visible page"));
+                send_answer(&mut stream, Protocol::Chat);
+                continue;
+            }
+            let path = if index == 0 { "page" } else { "wait" };
+            let arguments = json!({"url":format!("https://example.com/{path}")}).to_string();
+            send_event(&mut stream, json!({"choices":[{"delta":{"tool_calls":[{"index":0,
+                "id":format!("browse-{index}"),"type":"function",
+                "function":{"name":"browser_navigate","arguments":arguments}
+            }]},"finish_reason":"tool_calls"}]}));
+            write!(stream, "data: [DONE]\n\n").unwrap();
+        }
+    });
+    let browser = Arc::new(Browser {
+        calls: Mutex::default(),
+        opened: tokio::sync::Notify::new(),
+        closed: Mutex::default(),
+    });
+    let runtime = Runtime::new(home.path().join("agent"), None).with_browser(browser.clone());
+    let session = dispatch(&runtime, "session/start", json!({
+        "approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+    })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+    let start = |text: &str| dispatch(&runtime, "turn/start", json!({"sessionId":session,"text":text})).pending.unwrap();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| { let _ = sender.send(event); });
+    let first = tokio::spawn(start("read a public page").run(notify.clone()));
+    let approval = wait_event(&mut events, "approval/request").await;
+    assert!(browser.calls.lock().unwrap().is_empty());
+    let approve = |id: &Value| {
+        assert_eq!(dispatch(&runtime, "approval/respond", json!({"id":id,"approved":true}))
+            .response.unwrap()["result"]["accepted"], true);
+    };
+    approve(&approval["id"]);
+    tokio::time::timeout(Duration::from_secs(5), first).await.unwrap().unwrap();
+    browser.opened.notified().await;
+    assert_eq!(*browser.calls.lock().unwrap(), [format!("{session} https://example.com/page")]);
+
+    let second = tokio::spawn(start("open a delayed page").run(notify));
+    let approval = wait_event(&mut events, "approval/request").await;
+    approve(&approval["id"]);
+    tokio::time::timeout(Duration::from_secs(5), browser.opened.notified()).await.unwrap();
+    assert_eq!(dispatch(&runtime, "turn/interrupt", json!({
+        "sessionId":session,"turnId":approval["params"]["turnId"]
+    })).response.unwrap()["result"]["interrupted"], true);
+    tokio::time::timeout(Duration::from_secs(5), second).await.unwrap().unwrap();
+    assert_eq!(*browser.closed.lock().unwrap(), [session]);
+    model.join().unwrap();
+}

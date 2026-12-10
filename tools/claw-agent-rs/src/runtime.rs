@@ -38,6 +38,7 @@ pub struct Runtime {
     mobile_attachments: Option<attachments::mobile::Mobile>,
     mail: Option<mail::Settings>,
     desktop_mail: Option<mail::Desktop>,
+    browser: Option<Arc<dyn crate::browser::BrowserHost>>,
     channels: Option<channels::Store>,
     external_text: bool,
     mcp: Option<mcp::Config>,
@@ -106,6 +107,7 @@ impl Runtime {
             mobile_attachments: None,
             mail: None,
             desktop_mail: None,
+            browser: None,
             channels: None,
             external_text: false,
             mcp: None,
@@ -175,6 +177,11 @@ impl Runtime {
 
     pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
         self.attachments = Some(attachments::Store::new(root));
+        self
+    }
+
+    pub fn with_browser(mut self, host: Arc<dyn crate::browser::BrowserHost>) -> Self {
+        self.browser = Some(host);
         self
     }
 
@@ -271,7 +278,9 @@ impl Runtime {
                 }
             };
             store.bind(&run, &session, "")?;
-            let mut dispatch = self.dispatch_schedule_request(
+            let mut scheduled_runtime = self.clone();
+            scheduled_runtime.browser = None;
+            let mut dispatch = scheduled_runtime.dispatch_schedule_request(
                 "turn/start",
                 json!({
                     "sessionId":session,"text":run.prompt(),"requestId":run.id,"idleOnly":true
@@ -411,6 +420,7 @@ impl Runtime {
             schedules: self.schedules.as_ref(),
             protected_paths: &self.protected_paths,
             external_text: self.external_text,
+            browser: self.browser.as_ref(),
         }
     }
 
@@ -1293,6 +1303,13 @@ impl Runtime {
                         Ok(ids) => ids,
                         Err(error) => return answer(failure(id, -32603, &error.to_string())),
                     };
+                    if (deleting || archived)
+                        && let Some(browser) = &self.browser
+                    {
+                        for id in &ids {
+                            browser.close(id);
+                        }
+                    }
                     if deleting {
                         self.code_states
                             .lock()

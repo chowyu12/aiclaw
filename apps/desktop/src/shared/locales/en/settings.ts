@@ -232,6 +232,9 @@ export const settings: Record<string, string> = {
     "Once on, the “Tools” menu at the top of the chat shows how much it actually saves.",
 
   // ---------- 配置页：浏览器 ----------
+  "浏览器：在 AIClaw 窗口打开和读取网页": "Browser: open and read pages in an AIClaw window",
+  "浏览器扩展接入仍在迁移。": "The browser extension is still being migrated.",
+  "网页在独立窗口打开。切换到关闭后会关闭这些窗口。": "Pages open in separate windows. Turning this off closes those windows.",
   "浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）":
     "Browser: the model opens pages and clicks, fills, and reads by element number (once on, you can use your own Chrome / Edge)",
   "在你的 {browser} 里操作：后台标签页、用你已有的登录、不抢鼠标":

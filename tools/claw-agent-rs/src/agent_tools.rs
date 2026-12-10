@@ -1,6 +1,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
@@ -36,6 +37,7 @@ pub(crate) struct Tools {
     workspace: Option<Workspace>,
     attachments: Option<(Store, String)>,
     host_attachments: bool,
+    pub(crate) browser: Option<Arc<dyn crate::browser::BrowserHost>>,
     search_db: Option<PathBuf>,
     skills: skills::Catalog,
     pub(crate) skill_tools: skills::executable::Tools,
@@ -64,6 +66,7 @@ impl Tools {
             workspace,
             attachments,
             host_attachments: false,
+            browser: None,
             skill_tools: app_db
                 .map(|db| skills::executable::Tools::discover(db, &skills))
                 .unwrap_or_default(),

@@ -18,7 +18,7 @@ use crate::{
     agent_tools::Tools,
     approval::{Policy, TurnApproval},
     attachments::{Claim, Store, mobile::Mobile as MobileAttachments},
-    audio, changes,
+    audio, browser, changes,
     chat_model::{
         ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
         ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
@@ -346,6 +346,7 @@ pub(crate) struct Services<'a> {
     pub(crate) schedules: Option<&'a schedule::Store>,
     pub(crate) protected_paths: &'a [PathBuf],
     pub(crate) external_text: bool,
+    pub(crate) browser: Option<&'a Arc<dyn browser::BrowserHost>>,
 }
 
 pub(crate) fn admit_with_services(
@@ -1025,7 +1026,7 @@ fn session_tools(
     session: &str,
     zone: jiff::tz::TimeZone,
 ) -> Tools {
-    Tools::new(
+    let mut tools = Tools::new(
         zone,
         workdir,
         data_home,
@@ -1051,7 +1052,11 @@ fn session_tools(
             }),
     )
     .with_host_attachments(services.mobile_workspace_media && config["enableAttachments"] == true)
-    .with_protected_paths(services.protected_paths)
+    .with_protected_paths(services.protected_paths);
+    if !services.external_text && !session.starts_with("c_") {
+        tools.browser = services.browser.filter(|host| host.enabled()).cloned();
+    }
+    tools
 }
 
 fn tool_definitions(
@@ -1061,6 +1066,9 @@ fn tool_definitions(
     policy: Policy,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
+    if tools.browser.as_ref().is_some_and(|host| host.enabled()) {
+        definitions.extend(browser::definitions(policy != Policy::Never));
+    }
     definitions.push(tool_output::definition());
     if policy != Policy::Never {
         definitions.extend(tools.skill_tools.definitions());
@@ -2033,6 +2041,22 @@ async fn run_tool(
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
+    } else if let Some(action) = browser::parse(&call.name, &call.arguments)
+        && context.tools.browser.is_some()
+    {
+        match context.run_browser(action, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了浏览器操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断浏览器操作".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "web_search" {
         tokio::select! {
             biased;
@@ -2666,6 +2690,61 @@ async fn collect_code_media(
 }
 
 impl ToolContext<'_> {
+    async fn run_browser(
+        &self,
+        action: Result<browser::Action, String>,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let action = action.map_err(ToolError::Failed)?;
+        let host = self
+            .tools
+            .browser
+            .as_ref()
+            .filter(|host| host.enabled())
+            .ok_or_else(|| ToolError::Failed("当前会话的浏览器已停用".into()))?;
+        if let Some(detail) = action.change() {
+            let policy = self.approval.with_policy(self.policy, |policy| policy);
+            if policy == Policy::Never {
+                return Err(ToolError::Declined);
+            }
+            let requires_approval = |policy| {
+                policy == Policy::Always
+                    || policy != Policy::Bypass && matches!(action, browser::Action::Navigate(_))
+            };
+            let confirmed = requires_approval(policy);
+            if confirmed
+                && !self
+                    .approval
+                    .confirm_tool("浏览器操作", &detail, stop, &*self.notify)
+                    .await
+                    .map_err(|()| ToolError::Canceled)?
+            {
+                return Err(ToolError::Declined);
+            }
+            if self.approval.with_policy(self.policy, |policy| {
+                policy == Policy::Never || requires_approval(policy) && !confirmed
+            }) {
+                return Err(ToolError::Failed(
+                    "审批策略已更新，请重新发起浏览器操作".into(),
+                ));
+            }
+        }
+        if self.approval.stopped() {
+            return Err(ToolError::Canceled);
+        }
+        if !host.enabled() {
+            return Err(ToolError::Failed("当前会话的浏览器已停用".into()));
+        }
+        tokio::select! {
+            biased;
+            _ = stop => {
+                host.close(self.session_id);
+                Err(ToolError::Canceled)
+            }
+            result = host.action(self.session_id, action) => result.map_err(ToolError::Failed),
+        }
+    }
+
     async fn view_workspace_image(
         &self,
         arguments: &str,

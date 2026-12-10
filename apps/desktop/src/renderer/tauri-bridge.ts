@@ -118,6 +118,10 @@ export async function installTauriBridge(): Promise<void> {
       remove: (id: number) => rpc("search/delete", { id }),
       test: (params: unknown) => rpc("search/test", params),
     },
+    browserBridge: {
+      status: async () => ({ builtinOnly: true, listening: false, port: 0,
+        browser: "", extensionVersion: "", extensionDir: "", pairingCode: "", browsers: [] }),
+    },
     groups: {
       read: readGroups,
     },
@@ -302,6 +306,7 @@ export async function installTauriBridge(): Promise<void> {
       prepare: () => invoke("desktop_update", { action: "prepare" }),
     },
     on: {
+      browserBridge: noopSubscription,
       agentEvent: (handler: EventHandler) => {
         handlers.add(handler);
         return () => handlers.delete(handler);
