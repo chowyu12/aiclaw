@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -17,6 +17,8 @@ use crate::{
 
 mod bindings;
 mod schema;
+pub(crate) mod telegram;
+pub(crate) use bindings::Route;
 
 const ERROR: &str = "无法读取或保存消息渠道";
 const NOT_FOUND: &str = "找不到渠道插件或连接";
@@ -81,7 +83,11 @@ struct Plugin {
 }
 
 #[derive(Clone)]
-pub(crate) struct Store(PathBuf);
+pub(crate) struct Store(
+    PathBuf,
+    Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
+    tokio_util::sync::CancellationToken,
+);
 
 struct Account {
     uuid: String,
@@ -91,7 +97,7 @@ struct Account {
 
 impl Store {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self(path, Default::default(), Default::default())
     }
 
     pub(crate) fn migrate_existing(&self) -> Result<(), String> {
@@ -162,7 +168,7 @@ impl Store {
                 "uuid":plugin.uuid,"pluginId":bundle.id(),"name":bundle.name(),
                 "description":bundle.manifest["description"],"version":bundle.manifest["version"],
                 "source":"builtin","enabled":plugin.enabled,"permissions":bundle.manifest["permissions"],
-                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":false
+                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":bundle.channel()=="telegram","textOnly":bundle.channel()=="telegram"
             }))
         }).collect()
     }
@@ -258,12 +264,13 @@ impl Store {
                 if !ready {
                     return Err("请先添加并配置渠道连接".into());
                 }
-                // Switch on only for a channel whose transport is available in this host.
-                return Err("此渠道的消息收发正在迁移".into());
+                if plugin.bundle.channel() != "telegram" {
+                    return Err("此渠道的消息收发正在迁移".into());
+                }
             }
             db.execute(
-                "UPDATE plugins SET enabled=0, updated_at=?2 WHERE uuid=?1",
-                params![plugin.uuid, now()],
+                "UPDATE plugins SET enabled=?2, updated_at=?3 WHERE uuid=?1",
+                params![plugin.uuid, enabled, now()],
             )
             .map_err(|_| ERROR)?;
             Ok(true)
@@ -278,7 +285,9 @@ impl Store {
                 .ok_or("缺少渠道请求参数")
         };
         match method {
-            "channel/status" => Ok(json!({"channels":[]})),
+            "channel/status" => {
+                Ok(json!({"channels":self.1.lock().unwrap().values().cloned().collect::<Vec<_>>()}))
+            }
             "channel/bindings" => bindings::view(self),
             "channel/authorize" | "channel/revoke" => {
                 bindings::update(self, params, method == "channel/authorize")
@@ -325,6 +334,11 @@ impl Store {
                     db.execute(
                         "DELETE FROM channel_bindings WHERE plugin_uuid=?1 AND connection_id=?2",
                         params![account.owner, id],
+                    )
+                    .map_err(|_| ERROR)?;
+                    db.execute(
+                        "DELETE FROM rust_telegram_offsets WHERE connection_id=?1",
+                        [id],
                     )
                     .map_err(|_| ERROR)?;
                     db.execute("DELETE FROM channel_connections WHERE uuid=?1", [id])

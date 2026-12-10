@@ -79,6 +79,7 @@ const renaming = reactive<Record<string, string>>({});
 /** 展开了凭据表单的连接（企微机器人刚加上时自动展开）。 */
 const editing = reactive<Record<string, boolean>>({});
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let channelTimer: ReturnType<typeof setInterval> | undefined;
 
 // ---------- 邮件插件 ----------
 //
@@ -187,12 +188,18 @@ function onToggle(plugin: PluginRow, event: Event): void {
 const needsSetup = ref("");
 
 onMounted(async () => {
+  if (props.connectionsOnly) {
+    channelTimer = setInterval(() => void actions.refreshChannels(), 3000);
+  }
   await actions.loadPlugins();
   // 邮件插件收起时那一行显示邮箱地址，要先把它的配置读进来。
   const email = store.plugins.find((plugin) => isEmail(plugin));
   if (email) void actions.loadPluginConfig(email.uuid);
 });
-onUnmounted(() => clearTimeout(pollTimer));
+onUnmounted(() => {
+  clearTimeout(pollTimer);
+  clearInterval(channelTimer);
+});
 
 const choices = computed(() => modelChoices(store.providers));
 
@@ -361,7 +368,7 @@ function authDraft(binding: BindingRow) {
   return authDrafts[key];
 }
 
-async function authorize(binding: BindingRow): Promise<void> {
+async function authorize(plugin: PluginRow, binding: BindingRow): Promise<void> {
   const draft = authDraft(binding);
   const [providerId, ...rest] = draft.choice.split("/");
   const model = rest.join("/");
@@ -369,7 +376,8 @@ async function authorize(binding: BindingRow): Promise<void> {
     actions.showError(t("放行前先给这个会话选一个模型。"));
     return;
   }
-  if (draft.policy === "bypass" && (!binding.allowed || binding.approvalPolicy !== "bypass") && !confirm(t("开启全部放行后，此外部会话可直接写文件、执行命令，无需逐次确认。确认仅向你信任的会话开放这些能力？"))) return;
+  const policy = plugin.textOnly ? "never" : draft.policy;
+  if (policy === "bypass" && (!binding.allowed || binding.approvalPolicy !== "bypass") && !confirm(t("开启全部放行后，此外部会话可直接写文件、执行命令，无需逐次确认。确认仅向你信任的会话开放这些能力？"))) return;
   await run(() =>
     actions.authorizeBinding({
       pluginUuid: binding.pluginUuid,
@@ -378,7 +386,7 @@ async function authorize(binding: BindingRow): Promise<void> {
       externalKey: binding.externalKey,
       providerId: Number(providerId),
       model,
-      approvalPolicy: draft.policy,
+      approvalPolicy: policy,
     }),
   );
 }
@@ -706,13 +714,13 @@ async function pollWeChat(): Promise<void> {
                         {{ c.model }} · {{ c.providerName }}
                       </option>
                     </select>
-                    <select v-model="authDraft(binding).policy" class="approval-mode" :aria-label="t('审批模式')">
+                    <select v-if="!plugin.textOnly" v-model="authDraft(binding).policy" class="approval-mode" :aria-label="t('审批模式')">
                       <option value="never">{{ t("无人值守（默认）") }}</option>
                       <option value="bypass">{{ t("全部放行") }}</option>
                     </select>
-                    <p class="policy-hint hint">{{ authDraft(binding).policy === "bypass" ? t("此会话可直接写文件、执行命令；危险命令与凭据保护仍生效。") : t("不弹确认；需要确认的操作不执行。已配置的内置搜索可直接使用。") }}</p>
+                    <p v-if="!plugin.textOnly" class="policy-hint hint">{{ authDraft(binding).policy === "bypass" ? t("此会话可直接写文件、执行命令；危险命令与凭据保护仍生效。") : t("不弹确认；需要确认的操作不执行。已配置的内置搜索可直接使用。") }}</p>
                     <span class="hint">{{ t("更新后从下一条消息生效。") }}</span>
-                    <button class="primary small" @click="authorize(binding)">
+                    <button class="primary small" @click="authorize(plugin, binding)">
                       {{ binding.allowed ? t("更新") : t("放行") }}
                     </button>
                     <button v-if="binding.allowed" class="ghost small" @click="revoke(binding)">{{ t("收回") }}</button>
@@ -720,7 +728,8 @@ async function pollWeChat(): Promise<void> {
                 </div>
               </div>
             </div>
-            <p class="hint">
+            <p v-if="plugin.textOnly" class="hint">{{ t("首次来信会登记为待放行。选择模型并放行后，机器人会回复后续文本消息。") }}</p>
+            <p v-else class="hint">
               {{ t("外部会话（群或单聊）第一次发消息只会被记下，") }}<strong>{{ t("不会") }}</strong>{{ t("触发回答；你放行之后它才能用。放行时选择模型与审批模式，默认无人值守；全部放行仅对当前外部会话生效。") }}
             </p>
           </div>

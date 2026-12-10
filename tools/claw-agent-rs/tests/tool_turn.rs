@@ -2190,7 +2190,7 @@ fn desktop_channels_migrate_legacy_bindings_and_keep_account_settings_isolated()
         .find(|plugin| plugin["uuid"] == TELEGRAM)
         .unwrap();
     assert_eq!(telegram["enabled"], true);
-    assert_eq!(telegram["transportAvailable"], false);
+    assert_eq!(telegram["transportAvailable"], true);
     let migrated = telegram["connections"].as_array().unwrap();
     assert_eq!(migrated.len(), 1);
     assert_eq!(migrated[0]["missingConfig"], json!([]));

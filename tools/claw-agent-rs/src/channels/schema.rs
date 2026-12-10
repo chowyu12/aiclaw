@@ -15,6 +15,9 @@ CREATE TABLE IF NOT EXISTS channel_bindings (
     thread_uuid TEXT, provider_id INTEGER, model_name TEXT, allowed NUMERIC NOT NULL,
     approval_policy TEXT NOT NULL DEFAULT 'never', allowed_tools TEXT, last_message DATETIME,
     created_at DATETIME, updated_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS rust_telegram_offsets (
+    connection_id TEXT PRIMARY KEY, bot_key TEXT NOT NULL, next_offset INTEGER NOT NULL
 );";
 
 pub(super) fn ensure(db: &Connection) -> Result<(), String> {

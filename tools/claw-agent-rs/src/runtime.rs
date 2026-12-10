@@ -24,9 +24,11 @@ use crate::{
     turn::{self, Admission, Turn, TurnError},
 };
 
-type Notify = Arc<dyn Fn(Value) + Send + Sync>;
+pub(crate) type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 pub const MAX_ATTACHMENT_BYTES: usize = attachments::MAX_BYTES;
 pub const MAX_AUDIO_BYTES: usize = audio::MAX_AUDIO_BYTES;
+
+mod channel_reply;
 
 #[derive(Clone)]
 pub struct Runtime {
@@ -37,6 +39,7 @@ pub struct Runtime {
     mail: Option<mail::Settings>,
     desktop_mail: Option<mail::Desktop>,
     channels: Option<channels::Store>,
+    external_text: bool,
     mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     code_worker: Option<PathBuf>,
@@ -104,6 +107,7 @@ impl Runtime {
             mail: None,
             desktop_mail: None,
             channels: None,
+            external_text: false,
             mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             code_worker: None,
@@ -406,6 +410,7 @@ impl Runtime {
             user_input: self.user_input.load(Ordering::Acquire),
             schedules: self.schedules.as_ref(),
             protected_paths: &self.protected_paths,
+            external_text: self.external_text,
         }
     }
 
@@ -428,6 +433,9 @@ impl Runtime {
 
     pub fn interrupt_all(&self) {
         self.searches.shutdown();
+        if let Some(channels) = &self.channels {
+            channels.stop();
+        }
         let _admission = self.admission.lock().unwrap();
         for turn in self.active.lock().unwrap().values_mut() {
             turn.stop();
@@ -1641,10 +1649,14 @@ impl PendingTurn {
                 }
                 runtime.timeline.publish(completed, &*notify, None);
                 let had_scheduled = !active.scheduled.is_empty() || active.steering.is_some();
-                let candidate = match active.steering.take() {
-                    Some(request) if successful || interrupted => Some(request),
-                    None if successful => active.scheduled.pop_front(),
-                    _ => None,
+                let candidate = if runtime.external_text {
+                    None
+                } else {
+                    match active.steering.take() {
+                        Some(request) if successful || interrupted => Some(request),
+                        None if successful => active.scheduled.pop_front(),
+                        _ => None,
+                    }
                 };
                 let next = candidate.and_then(|request| {
                     let turn = turn::claim(

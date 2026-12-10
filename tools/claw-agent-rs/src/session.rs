@@ -50,6 +50,14 @@ impl From<std::io::Error> for SessionError {
 type SessionResult<T> = Result<T, SessionError>;
 
 pub(crate) fn start(data_home: &Path, input: Value) -> SessionResult<Value> {
+    start_with_prefix(data_home, input, "s_")
+}
+
+pub(crate) fn start_channel(data_home: &Path, input: Value) -> SessionResult<Value> {
+    start_with_prefix(data_home, input, "c_")
+}
+
+fn start_with_prefix(data_home: &Path, input: Value, prefix: &str) -> SessionResult<Value> {
     // Store only the configuration fields understood by the public API. In
     // particular, model credentials are resolved separately by the runtime.
     let Some(mut config) = input.as_object().cloned() else {
@@ -73,7 +81,7 @@ pub(crate) fn start(data_home: &Path, input: Value) -> SessionResult<Value> {
     connection.execute_batch(SESSION_SCHEMA)?;
 
     // Unlike a timestamp, this does not collide when multiple hosts share a DB.
-    let id = format!("s_{}", Uuid::new_v4().simple());
+    let id = format!("{prefix}{}", Uuid::new_v4().simple());
     let now = Utc::now().timestamp_millis();
     let model = config["model"]["model"].as_str().unwrap_or("");
     connection.execute(

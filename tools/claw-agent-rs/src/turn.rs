@@ -154,6 +154,7 @@ pub struct Turn {
     mcp_servers: Value,
     schedules: Option<schedule::Store>,
     code_mode: bool,
+    external_text: bool,
 }
 
 struct Checkpoint {
@@ -343,6 +344,7 @@ pub(crate) struct Services<'a> {
     pub(crate) user_input: bool,
     pub(crate) schedules: Option<&'a schedule::Store>,
     pub(crate) protected_paths: &'a [PathBuf],
+    pub(crate) external_text: bool,
 }
 
 pub(crate) fn admit_with_services(
@@ -424,10 +426,14 @@ pub(crate) fn admit_with_services(
         });
     }
     if input.idle_only {
-        let unfinished: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM submissions WHERE session_id=? AND state IN ('queued','running','uncertain'))",
-            [&input.session_id], |row| row.get(0),
-        ).map_err(TurnError::internal)?;
+        let unfinished: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM submissions WHERE session_id=?1
+                AND (state IN ('queued','running') OR (NOT ?2 AND state='uncertain')))",
+                params![input.session_id, services.external_text],
+                |row| row.get(0),
+            )
+            .map_err(TurnError::internal)?;
         if busy || unfinished {
             return Err(TurnError::invalid("请先处理运行中、待发送或待核对的消息"));
         }
@@ -576,7 +582,8 @@ fn prepare_turn(
     let config: Value = serde_json::from_str(&config).map_err(TurnError::internal)?;
     let policy = Policy::parse(config["approvalPolicy"].as_str().unwrap_or_default())
         .map_err(TurnError::invalid)?;
-    let user_input = services.user_input && policy != Policy::Never;
+    let text_only = services.external_text || input.session_id.starts_with("c_");
+    let user_input = !text_only && services.user_input && policy != Policy::Never;
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
         .unwrap_or_default();
@@ -588,8 +595,14 @@ fn prepare_turn(
         )
         .map_err(TurnError::internal)?;
     let roles = services.desktop_roles.as_ref().unwrap_or(&config["roles"]);
-    let resolved =
+    let mut resolved =
         crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
+    if text_only {
+        if !resolved.config["capabilities"].is_object() {
+            resolved.config["capabilities"] = json!({});
+        }
+        resolved.config["capabilities"]["tools"] = json!("unsupported");
+    }
     let direct_images = vision::use_direct_images(&resolved.config, &config["modelSeesImages"]);
     let vision = if !direct_images && !images.is_empty() {
         read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
@@ -651,16 +664,43 @@ fn prepare_turn(
     if !input.references.is_empty() {
         user["Shown"]["References"] = json!(thread::stored_references(&input.references));
     }
-    let selected_skills = tools.skill_selection(&input.text);
-    let current =
-        format!("[Current local time for this request: {clock}]\n\n{content}{selected_skills}");
-    let mut instructions = session_instructions(&history, &config, &clock);
-    instructions.push_str(&tools.memory.instructions());
-    instructions.push_str(
-        &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
-    );
+    let current = if text_only {
+        format!("[Current local time for this request: {clock}]\n\n{content}")
+    } else {
+        let selected_skills = tools.skill_selection(&input.text);
+        format!("[Current local time for this request: {clock}]\n\n{content}{selected_skills}")
+    };
+    let mut instructions = if text_only {
+        format!(
+            "You are replying in an external chat. Use only this conversation. Current local time: {clock}."
+        )
+    } else {
+        session_instructions(&history, &config, &clock)
+    };
+    if !text_only {
+        instructions.push_str(&tools.memory.instructions());
+        instructions.push_str(
+            &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
+        );
+    }
+    let channel_history: Vec<_> = if text_only {
+        history
+            .iter()
+            .filter(|message| matches!(message["Role"].as_str(), Some("user" | "assistant")))
+            .filter_map(|message| {
+                let text = message["Content"].as_str()?;
+                (!text.trim().is_empty()).then(|| json!({"Role":message["Role"],"Content":text}))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let wire = wire_messages(
-        &history,
+        if text_only {
+            &channel_history
+        } else {
+            &history
+        },
         &instructions,
         &current,
         images,
@@ -685,7 +725,11 @@ fn prepare_turn(
         wire,
         resolved.credential,
         resolved.allow_keyless,
-        tool_definitions(&tools, user_input, services.schedules.is_some(), policy),
+        if text_only {
+            Vec::new()
+        } else {
+            tool_definitions(&tools, user_input, services.schedules.is_some(), policy)
+        },
     )
     .map_err(TurnError::invalid)?;
     model.set_tool_previews(direct_images);
@@ -758,7 +802,8 @@ fn prepare_turn(
         user_input,
         mcp_servers: config["mcpServers"].clone(),
         schedules: services.schedules.cloned(),
-        code_mode: config["codeMode"] == true,
+        code_mode: !text_only && config["codeMode"] == true,
+        external_text: text_only,
     }))
 }
 
@@ -1058,6 +1103,7 @@ impl Turn {
             mcp_servers,
             schedules,
             code_mode: _,
+            external_text,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -1303,7 +1349,7 @@ impl Turn {
                     }
                 }
             }
-            if compactions < 2 && checkpoint.due(&model) {
+            if !external_text && compactions < 2 && checkpoint.due(&model) {
                 match checkpoint
                     .compact(
                         &mut model,
@@ -1368,7 +1414,8 @@ impl Turn {
                 if attempt.oversized {
                     break Err(error);
                 }
-                let compact = attempt.output.is_empty()
+                let compact = !external_text
+                    && attempt.output.is_empty()
                     && !recovered_context
                     && compactions < 2
                     && error.is_context();
@@ -1490,6 +1537,9 @@ impl Turn {
                 goal.as_ref().map_err(|error| error.message.clone())?;
                 if let Some(reason) = limit {
                     return Err(reason.into());
+                }
+                if external_text && !round.calls.is_empty() {
+                    return Err("外部文本会话无法执行工具调用".into());
                 }
                 let active_goal = goal
                     .as_ref()

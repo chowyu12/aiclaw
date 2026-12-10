@@ -708,6 +708,13 @@ fn main() {
                         .and_then(|config| config.get("roles"))
                 });
             runtime.set_desktop_roles(roles.filter(|roles| valid_roles(roles)).cloned());
+            let channel_runtime = runtime.clone();
+            let channel_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                channel_runtime.run_desktop_channels(Arc::new(move |event| {
+                    let _ = channel_app.emit("aiclaw://agent-event", &event);
+                })).await;
+            });
             app.manage(DesktopHost {
                 runtime,
                 legacy_dir,

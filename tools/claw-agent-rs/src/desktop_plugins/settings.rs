@@ -100,7 +100,7 @@ impl Values {
             .collect()
     }
 
-    fn value(&self, db: &Path, key: &str) -> Option<String> {
+    pub(crate) fn value(&self, db: &Path, key: &str) -> Option<String> {
         self.0
             .get(key)?
             .value(db)

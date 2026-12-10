@@ -164,6 +164,7 @@ export interface PluginView {
   /** builtin 随应用分发，只能停用不能删；local 是用户从目录装的。 */
   source: string;
   transportAvailable?: boolean;
+  textOnly?: boolean;
   enabled: boolean;
   skills: number;
   mcp: number;
