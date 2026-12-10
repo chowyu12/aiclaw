@@ -114,6 +114,8 @@ async fn desktop_rpc(
             | "plugin/contributions"
             | "plugin/config"
             | "plugin/saveEmail"
+            | "plugin/install"
+            | "plugin/delete"
             | "plugin/toggle"
             | "plugin/emailTest"
     ) {

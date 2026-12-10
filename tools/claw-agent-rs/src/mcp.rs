@@ -167,6 +167,13 @@ impl Config {
         Ok(changed)
     }
 
+    pub(crate) fn remove_plugin(&self, db: &Path, uuid: &str) -> Result<(), String> {
+        let _writer = self.writer.lock().map_err(|_| "无法更新插件 MCP")?;
+        let result = crate::desktop_plugins::remove(db, uuid);
+        self.reconcile();
+        result
+    }
+
     pub(crate) fn cli(path: PathBuf, oauth_path: PathBuf) -> Self {
         Self {
             cli: true,

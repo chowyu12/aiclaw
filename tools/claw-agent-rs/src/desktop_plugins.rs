@@ -8,6 +8,20 @@ use std::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
+mod bundle;
+
+pub(crate) use bundle::{install, remove};
+
+pub(crate) const PLUGINS: &str = "
+CREATE TABLE IF NOT EXISTS plugins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL, plugin_id TEXT,
+    source TEXT NOT NULL DEFAULT 'local', name TEXT NOT NULL, description TEXT,
+    version TEXT, install_dir TEXT NOT NULL, manifest TEXT, enabled NUMERIC NOT NULL,
+    created_at DATETIME, updated_at DATETIME
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_plugins_uuid ON plugins(uuid);
+CREATE INDEX IF NOT EXISTS idx_plugins_plugin_id ON plugins(plugin_id);";
+
 const ERROR: &str = "无法读取或更新已安装的桌面插件";
 
 pub(crate) struct Skill {
@@ -36,6 +50,9 @@ impl Plugin {
         };
         let hosts = &self.manifest["runtime"]["os"];
         self.manifest.is_object()
+            && self.manifest["schema_version"]
+                .as_i64()
+                .is_none_or(|version| version <= 1)
             && (empty(hosts)
                 || hosts.as_array().is_some_and(|values| {
                     values.iter().any(|value| {

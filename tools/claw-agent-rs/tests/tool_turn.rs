@@ -1629,6 +1629,175 @@ fn legacy_plugin_db(root: &std::path::Path) -> std::path::PathBuf {
     path
 }
 
+#[test]
+fn desktop_installs_disabled_bundles_and_removes_only_managed_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    let db_path = app.join("aiclaw.db");
+    let source = temp.path().join("Research kit");
+    let skill = source.join("skills/report");
+    let outside = temp.path().join("outside.txt");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::create_dir_all(source.join(".codex-plugin")).unwrap();
+    std::fs::write(&outside, "Keep this file").unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: report\ndescription: Build a report\n---\nUse the report template.\n",
+    )
+    .unwrap();
+    std::fs::write(skill.join("template.txt"), "Source template").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, skill.join("linked.txt")).unwrap();
+    let manifest = source.join(".codex-plugin/plugin.json");
+    std::fs::write(
+        &manifest,
+        r#"{"id":"test.report","name":"Research kit","schema_version":1,
+            "permissions":["filesystem:read"]}"#,
+    )
+    .unwrap();
+    let mcp = source.join(".mcp.json");
+    std::fs::write(
+        &mcp,
+        r#"{"mcpServers":{"reports":{"url":"https://example.invalid/mcp",
+            "headers":{"Authorization":"Bearer hidden-fixture"}}}}"#,
+    )
+    .unwrap();
+
+    let runtime = Runtime::new(app.join("agent"), Some(db_path.clone()))
+        .with_desktop_mail()
+        .with_skills(temp.path().join("user"), app.clone())
+        .with_mcp_config(app.join("mcp-servers.json"));
+    let call = |method, input| dispatch(&runtime, method, input).response.unwrap();
+    let rpc = |method, input| {
+        let response = call(method, input);
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let view = rpc("plugin/install", json!({"path":source}));
+    let uuid = view["uuid"].as_str().unwrap();
+    assert_eq!(view["skills"], 1);
+    assert_eq!(view["mcp"], 1);
+    assert_eq!(view["enabled"], false);
+    assert_eq!(
+        view["permissions"],
+        json!(["filesystem.read", "network.access"])
+    );
+    assert!(!view.to_string().contains("hidden-fixture"));
+    assert_eq!(rpc("skills/list", json!({})), json!([]));
+    assert_eq!(
+        rpc("plugin/contributions", json!({}))["mcpServers"],
+        json!({})
+    );
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let saved: String = db
+        .query_row(
+            "SELECT install_dir FROM plugins WHERE uuid=?1",
+            [uuid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let installed = std::path::Path::new(&saved);
+    assert!(installed.starts_with(std::fs::canonicalize(&app).unwrap().join("plugins")));
+    assert_eq!(
+        std::fs::read_to_string(installed.join("skills/report/template.txt")).unwrap(),
+        "Source template"
+    );
+    assert!(!installed.join("skills/report/linked.txt").exists());
+
+    rpc("plugin/toggle", json!({"uuid":uuid,"enabled":true}));
+    let skills = rpc("skills/list", json!({}));
+    assert_eq!(skills[0]["name"], "report");
+    let contributions = rpc("plugin/contributions", json!({}));
+    assert_eq!(contributions["mcpServers"]["reports"], json!({}));
+    assert!(!contributions.to_string().contains("hidden-fixture"));
+
+    db.execute_batch(
+        "CREATE TRIGGER fail_install BEFORE INSERT ON mcp_servers
+         BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;
+         CREATE TABLE plugin_configs (plugin_uuid TEXT, value TEXT);
+         CREATE TABLE channel_bindings (plugin_uuid TEXT);
+         CREATE TABLE channel_connections (plugin_uuid TEXT);",
+    )
+    .unwrap();
+    let rejected = call("plugin/install", json!({"path":source}));
+    assert!(rejected["error"].is_object());
+    assert_eq!(std::fs::read_dir(app.join("plugins")).unwrap().count(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM plugins", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    db.execute_batch("DROP TRIGGER fail_install").unwrap();
+    std::fs::write(
+        &manifest,
+        r#"{"contributes":{"skills":[{"dir":"../outside"}]}}"#,
+    )
+    .unwrap();
+    let rejected = call("plugin/install", json!({"path":source}));
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("插件目录内")
+    );
+    assert_eq!(std::fs::read_dir(app.join("plugins")).unwrap().count(), 1);
+
+    db.execute(
+        "INSERT INTO plugin_configs VALUES (?1, 'credential'), ('unrelated', 'keep')",
+        [uuid],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO channel_bindings VALUES (?1), ('unrelated')",
+        [uuid],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO channel_connections VALUES (?1), ('unrelated')",
+        [uuid],
+    )
+    .unwrap();
+    rpc("plugin/delete", json!({"uuid":uuid}));
+    assert!(!installed.exists());
+    assert!(source.is_dir());
+    assert!(outside.is_file());
+    assert_eq!(rpc("skills/list", json!({})), json!([]));
+    assert_eq!(
+        rpc("plugin/contributions", json!({}))["mcpServers"],
+        json!({})
+    );
+    for table in [
+        "plugins",
+        "skills",
+        "mcp_servers",
+        "plugin_configs",
+        "channel_bindings",
+        "channel_connections",
+    ] {
+        let owner = if table == "plugins" {
+            "uuid"
+        } else {
+            "plugin_uuid"
+        };
+        let count = db
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {owner}=?1"),
+                [uuid],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    assert_eq!(
+        db.query_row("SELECT value FROM plugin_configs", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "keep"
+    );
+}
+
 async fn wait_for_mcp_delete(closed: &Mutex<Vec<String>>, expected: &str) {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {

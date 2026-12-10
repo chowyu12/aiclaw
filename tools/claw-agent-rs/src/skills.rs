@@ -397,6 +397,25 @@ fn skill(
     })
 }
 
+pub(crate) fn bundle_metadata(path: &Path) -> Result<(String, String, String), String> {
+    let dir_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("技能目录名无效")?;
+    let skill = skill(
+        path,
+        dir_name.into(),
+        path.to_owned(),
+        "",
+        false,
+        &BTreeSet::new(),
+    )
+    .ok_or("插件技能需要有效的 SKILL.md")?;
+    let instruction = text_file(path, Path::new("SKILL.md"))?;
+    let (_, body) = frontmatter::split(&instruction);
+    Ok((skill.name, skill.description, body.into()))
+}
+
 fn read_disabled(path: &Path) -> Result<BTreeSet<PathBuf>, String> {
     let file = match fs::File::open(path) {
         Ok(file) => file,

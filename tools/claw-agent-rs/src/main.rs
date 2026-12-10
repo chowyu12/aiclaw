@@ -55,6 +55,7 @@ fn serve(
 ) -> io::Result<()> {
     let executor = tokio::runtime::Runtime::new()?;
     let runtime = Runtime::new(data_home.to_owned(), app_db.map(Path::to_owned))
+        .with_desktop_mail()
         .with_mcp_config(data_home.join("mcp-servers.json"));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let runtime = runtime.with_code_worker(env::current_exe()?);

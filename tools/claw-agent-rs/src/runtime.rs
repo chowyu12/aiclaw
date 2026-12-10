@@ -796,6 +796,8 @@ impl Runtime {
                 | "plugin/contributions"
                 | "plugin/config"
                 | "plugin/saveEmail"
+                | "plugin/install"
+                | "plugin/delete"
                 | "plugin/toggle"
                     if let Some(mail) = &self.desktop_mail =>
                 {
@@ -811,6 +813,18 @@ impl Runtime {
                             }
                             "plugin/contributions" => Ok(desktop_plugins::Installed::read(db)?
                                 .contributions(mail.mailbox().is_some())),
+                            "plugin/install" => {
+                                let path = params["path"].as_str().ok_or("缺少插件目录")?;
+                                desktop_plugins::install(db, Path::new(path))
+                            }
+                            "plugin/delete" => {
+                                let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
+                                match &self.mcp {
+                                    Some(config) => config.remove_plugin(db, uuid)?,
+                                    None => desktop_plugins::remove(db, uuid)?,
+                                }
+                                Ok(json!({"ok":true}))
+                            }
                             "plugin/toggle" => {
                                 let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
                                 let enabled =

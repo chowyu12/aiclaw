@@ -1101,6 +1101,8 @@ export const actions = {
       state.error = describeError(error);
     }
     await actions.loadPlugins();
+    await actions.refreshSkills();
+    await actions.remountCurrentSession();
   },
 
   /** 插件（或它的某个连接）的配置。缓存键见 pluginConfigKey。 */

@@ -5,7 +5,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::plugin_configs::{self, Key};
+use crate::{
+    desktop_plugins::PLUGINS,
+    plugin_configs::{self, Key},
+};
 
 use super::{
     settings::{Account, Mailbox},
@@ -19,15 +22,6 @@ const MANIFEST: &str = include_str!("../../../../internal/plugins/bundled/email/
 static BUNDLE: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(MANIFEST).expect("valid bundled email manifest"));
 const ERROR: &str = "无法读取或保存桌面邮箱配置";
-const PLUGINS: &str = "
-CREATE TABLE IF NOT EXISTS plugins (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL, plugin_id TEXT,
-    source TEXT NOT NULL DEFAULT 'local', name TEXT NOT NULL, description TEXT,
-    version TEXT, install_dir TEXT NOT NULL, manifest TEXT, enabled NUMERIC NOT NULL,
-    created_at DATETIME, updated_at DATETIME
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_plugins_uuid ON plugins(uuid);
-CREATE INDEX IF NOT EXISTS idx_plugins_plugin_id ON plugins(plugin_id);";
 
 type Fields = BTreeMap<String, String>;
 
