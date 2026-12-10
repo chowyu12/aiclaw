@@ -848,6 +848,16 @@ impl MountedTool {
         read_only(&self.spec)
     }
 
+    pub(crate) fn parallel_read(&self) -> bool {
+        self.read_only()
+            && self
+                .spec
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.destructive_hint)
+                != Some(true)
+    }
+
     pub(crate) fn target(&self) -> String {
         format!(
             "{} · {}",

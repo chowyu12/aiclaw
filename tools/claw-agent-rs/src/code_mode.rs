@@ -1,6 +1,6 @@
 use std::{
     cell::Cell as LocalCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -26,6 +26,7 @@ const STORE_BYTES: usize = 8 * VALUE_BYTES;
 const STORE_KEYS: usize = 256;
 const OUTPUT_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_CALLS: usize = 200;
+const MAX_PARALLEL_READS: usize = 4;
 const MAX_CELLS: usize = 8;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod process;
@@ -73,10 +74,11 @@ pub(crate) struct Catalog(Arc<Vec<Entry>>);
 struct Entry {
     ident: String,
     definition: Value,
+    parallel_read: bool,
 }
 
 impl Catalog {
-    pub(crate) fn new(definitions: Vec<Value>) -> Self {
+    pub(crate) fn new(definitions: Vec<Value>, parallel_read: impl Fn(&str) -> bool) -> Self {
         let mut used = HashSet::from(["tool_search".to_owned(), "tool_describe".to_owned()]);
         let mut entries = Vec::new();
         for definition in definitions {
@@ -95,7 +97,11 @@ impl Catalog {
                 ident = format!("{stem}_{suffix}");
                 suffix += 1;
             }
-            entries.push(Entry { ident, definition });
+            entries.push(Entry {
+                ident,
+                parallel_read: parallel_read(name),
+                definition,
+            });
         }
         Self(Arc::new(entries))
     }
@@ -109,7 +115,7 @@ impl Catalog {
             .collect::<Vec<_>>()
             .join(", ");
         let description = format!(
-            "Run JavaScript with top-level await and return. Call await tools.NAME({{...}}); inspect complete input schemas using tools.tool_describe({{name:'NAME'}}) or tools.tool_search({{query:'...'}}). Results are parsed JSON or text. Each call uses the session's usual approval policy. Helpers: text(value), image(dataUrlOrBlock), generatedImage(dataUrlOrBlock), audio(dataUrlOrBlockOrLocalFile), store(key,value), load(key), notify(value), yield_control(), exit(), setTimeout(), clearTimeout(), ALL_TOOLS. On a running cell use wait with its cell_id. Use read_tool_output for retained output references; do not repeat actions to recreate output. Tools include {names}."
+            "Run JavaScript with top-level await and return. Call await tools.NAME({{...}}); inspect complete input schemas using tools.tool_describe({{name:'NAME'}}) or tools.tool_search({{query:'...'}}). Results are parsed JSON or text. Use Promise.all for independent read-only calls. Other calls run in submission order under the usual approval policy. Helpers: text(value), image(dataUrlOrBlock), generatedImage(dataUrlOrBlock), audio(dataUrlOrBlockOrLocalFile), store(key,value), load(key), notify(value), yield_control(), exit(), setTimeout(), clearTimeout(), ALL_TOOLS. On a running cell use wait with its cell_id. Use read_tool_output for retained output references; do not repeat actions to recreate output. Tools include {names}."
         );
         vec![
             json!({"name":"exec","description":description,"parameters":{"type":"object","properties":{
@@ -135,8 +141,17 @@ impl Catalog {
         self.0.iter().any(|entry| entry.definition["name"] == name)
     }
 
+    pub(crate) fn parallel_read(&self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|entry| entry.parallel_read && entry.definition["name"] == name)
+    }
+
     fn summary(&self) -> Value {
-        Value::Array(self.0.iter().map(|entry| json!({"name":entry.ident,"description":limit_text(entry.definition["description"].as_str().unwrap_or_default(), 1024)})).collect())
+        Value::Array(self.0.iter().map(|entry| json!({
+            "name":entry.ident, "parallelRead":entry.parallel_read,
+            "description":limit_text(entry.definition["description"].as_str().unwrap_or_default(), 1024)
+        })).collect())
     }
 
     fn discover(&self, name: &str, input: &Value) -> Option<Result<String, String>> {
@@ -157,7 +172,7 @@ impl Catalog {
             }
         }).take(limit).map(|entry| json!({
             "name":entry.ident,"rawName":entry.definition["name"],"description":entry.definition["description"],
-            "inputSchema":entry.definition["parameters"]
+            "inputSchema":entry.definition["parameters"], "parallelRead":entry.parallel_read
         })).collect::<Vec<_>>();
         let output = json!({"tools":tools}).to_string();
         Some(if output.len() > VALUE_BYTES {
@@ -284,6 +299,10 @@ pub(crate) enum Event {
         name: String,
         arguments: String,
         reply: oneshot::Sender<Result<String, String>>,
+    },
+    InvokeBatch {
+        calls: Vec<Invocation>,
+        reply: oneshot::Sender<Vec<Result<String, String>>>,
     },
     Finished(Result<(), String>),
 }
@@ -419,11 +438,22 @@ fn is_false(value: &bool) -> bool {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Invocation {
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 enum Request {
     Invoke {
         name: String,
         arguments: String,
     },
+    InvokeBatch {
+        calls: Vec<Invocation>,
+    },
+    NextBatchResult,
     Output {
         text: String,
         request_yield: bool,
@@ -449,6 +479,7 @@ struct Host {
     events: mpsc::Sender<Event>,
     calls: usize,
     messages: usize,
+    batch_results: VecDeque<Result<String, String>>,
     media_items: Arc<Semaphore>,
     media_bytes: Arc<Semaphore>,
 }
@@ -461,6 +492,7 @@ impl Host {
             events,
             calls: 0,
             messages: 0,
+            batch_results: VecDeque::new(),
             media_items: Arc::new(Semaphore::new(media::MAX_ITEMS)),
             media_bytes: Arc::new(Semaphore::new(MAX_OBSERVATION_BYTES)),
         }
@@ -472,7 +504,14 @@ impl Host {
             return Err("Code Mode 主机请求超过上限".into());
         }
         match request {
-            Request::Invoke { name, arguments } => self.invoke(name, arguments).await,
+            Request::Invoke { name, arguments } => {
+                self.invoke(Invocation { name, arguments }).await
+            }
+            Request::InvokeBatch { calls } => self.invoke_batch(calls).await,
+            Request::NextBatchResult => self
+                .batch_results
+                .pop_front()
+                .ok_or("Code Mode 没有待收集的并行结果")?,
             Request::Media { kind, value } => {
                 let media = Media::parse(kind, &value)?;
                 let item = self
@@ -537,44 +576,116 @@ impl Host {
         }
     }
 
-    async fn invoke(&mut self, name: String, arguments: String) -> Result<String, String> {
+    fn prepare(&mut self, mut call: Invocation) -> Result<Prepared, String> {
         self.calls += 1;
-        if self.calls > MAX_CALLS || arguments.len() > VALUE_BYTES {
+        if self.calls > MAX_CALLS || call.arguments.len() > VALUE_BYTES {
             return Err("Code Mode 工具调用超过上限".into());
         }
-        let args: Value = serde_json::from_str(&arguments).map_err(display)?;
+        let args: Value = serde_json::from_str(&call.arguments).map_err(display)?;
         if !args.is_object() {
             return Err("工具参数必须是 JSON 对象".into());
         }
-        if let Some(result) = self.catalog.discover(&name, &args) {
-            return result;
+        if let Some(result) = self.catalog.discover(&call.name, &args) {
+            return result.map(Prepared::Immediate);
         }
-        let name = self
+        let entry = self
             .catalog
             .0
             .iter()
-            .find(|entry| entry.ident == name)
-            .and_then(|entry| entry.definition["name"].as_str())
-            .ok_or("此脚本没有该工具")?
+            .find(|entry| entry.ident == call.name)
+            .ok_or("此脚本没有该工具")?;
+        call.name = entry.definition["name"]
+            .as_str()
+            .expect("tool name")
             .to_owned();
-        let (reply, result) = oneshot::channel();
-        self.events
-            .send(Event::Invoke {
-                name,
-                arguments,
-                reply,
-            })
-            .await
-            .map_err(|_| "Code Mode 已停止")?;
-        let result = result.await.map_err(|_| "Code Mode 已停止")?;
-        match result {
-            Ok(value) if value.len() > TOOL_RESULT_BYTES => {
-                Err("工具结果超过 Code Mode 单次读取上限，请分页读取".into())
+        Ok(Prepared::Tool(call, entry.parallel_read))
+    }
+
+    async fn invoke(&mut self, call: Invocation) -> Result<String, String> {
+        match self.prepare(call)? {
+            Prepared::Immediate(value) => Ok(value),
+            Prepared::Tool(call, _) => {
+                let (reply, result) = oneshot::channel();
+                self.events
+                    .send(Event::Invoke {
+                        name: call.name,
+                        arguments: call.arguments,
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| "Code Mode 已停止")?;
+                bounded_tool_result(result.await.map_err(|_| "Code Mode 已停止")?)
             }
-            Err(error) => Err(limit_text(&error, VALUE_BYTES).to_owned()),
-            other => other,
         }
     }
+
+    async fn invoke_batch(&mut self, inputs: Vec<Invocation>) -> Result<String, String> {
+        if !(2..=MAX_PARALLEL_READS).contains(&inputs.len()) || !self.batch_results.is_empty() {
+            return Err("Code Mode 并行批次无效".into());
+        }
+        let mut results = Vec::with_capacity(inputs.len());
+        let mut calls = Vec::new();
+        for input in inputs {
+            match self.prepare(input) {
+                Ok(Prepared::Tool(call, true)) => {
+                    calls.push(call);
+                    results.push(None);
+                }
+                Ok(Prepared::Tool(_, false)) => {
+                    results.push(Some(Err("此工具需要单独调用".into())));
+                }
+                Ok(Prepared::Immediate(value)) => results.push(Some(Ok(value))),
+                Err(error) => results.push(Some(Err(error))),
+            }
+        }
+        if !calls.is_empty() {
+            let count = calls.len();
+            let (reply, result) = oneshot::channel();
+            self.events
+                .send(Event::InvokeBatch { calls, reply })
+                .await
+                .map_err(|_| "Code Mode 已停止")?;
+            let outcomes = result.await.map_err(|_| "Code Mode 已停止")?;
+            if outcomes.len() != count {
+                return Err("Code Mode 并行结果数量不匹配".into());
+            }
+            for (slot, outcome) in results
+                .iter_mut()
+                .filter(|slot| slot.is_none())
+                .zip(outcomes)
+            {
+                *slot = Some(bounded_tool_result(outcome));
+            }
+        }
+        self.batch_results = results
+            .into_iter()
+            .map(|slot| slot.expect("resolved batch result"))
+            .collect();
+        Ok(String::new())
+    }
+}
+
+enum Prepared {
+    Immediate(String),
+    Tool(Invocation, bool),
+}
+
+fn bounded_tool_result(result: Result<String, String>) -> Result<String, String> {
+    match result {
+        Ok(value) if value.len() > TOOL_RESULT_BYTES => {
+            Err("工具结果超过 Code Mode 单次读取上限，请分页读取".into())
+        }
+        Err(error) => Err(limit_text(&error, VALUE_BYTES).to_owned()),
+        other => other,
+    }
+}
+
+fn tool_reply(result: Result<String, String>) -> String {
+    match result {
+        Ok(value) => json!({"ok":true,"value":value}),
+        Err(error) => json!({"ok":false,"error":error}),
+    }
+    .to_string()
 }
 
 fn send_output(
@@ -623,22 +734,36 @@ fn execute(
         let bridge = Rc::new(exchange);
         let tools = Rc::clone(&bridge);
         let tool_deadline = deadline.clone();
-        let invoke = Function::new(
-            ctx.clone(),
-            move |name: String, arguments: String| -> String {
-                if arguments.len() > VALUE_BYTES {
-                    return json!({"ok":false,"error":"Code Mode 工具参数超过上限"}).to_string();
-                }
-                let waiting = Instant::now();
-                let result = tools(Request::Invoke { name, arguments });
-                tool_deadline.set(tool_deadline.get() + waiting.elapsed());
-                match result {
-                    Ok(value) => json!({"ok":true,"value":value}),
-                    Err(error) => json!({"ok":false,"error":error}),
-                }
-                .to_string()
-            },
-        )
+        let invoke = Function::new(ctx.clone(), move |name: String, arguments: String| {
+            if arguments.len() > VALUE_BYTES {
+                return tool_reply(Err("Code Mode 工具参数超过上限".into()));
+            }
+            let waiting = Instant::now();
+            let result = tools(Request::Invoke { name, arguments });
+            tool_deadline.set(tool_deadline.get() + waiting.elapsed());
+            tool_reply(result)
+        })
+        .map_err(display)?;
+        let batch_bridge = Rc::clone(&bridge);
+        let batch_deadline = deadline.clone();
+        let start_batch = Function::new(ctx.clone(), move |encoded: String| {
+            // Arguments have already been serialized individually, so allow escaping again.
+            if encoded.len() > MAX_PARALLEL_READS * (2 * VALUE_BYTES + 4096) {
+                return "Code Mode 并行工具参数超过上限".into();
+            }
+            let Ok(calls) = serde_json::from_str::<Vec<Invocation>>(&encoded) else {
+                return "Code Mode 并行调用参数无效".into();
+            };
+            let waiting = Instant::now();
+            let result = batch_bridge(Request::InvokeBatch { calls });
+            batch_deadline.set(batch_deadline.get() + waiting.elapsed());
+            result.err().unwrap_or_default()
+        })
+        .map_err(display)?;
+        let result_bridge = Rc::clone(&bridge);
+        let next_batch = Function::new(ctx.clone(), move || {
+            tool_reply(result_bridge(Request::NextBatchResult))
+        })
         .map_err(display)?;
         let output_bridge = Rc::clone(&bridge);
         let output = Function::new(ctx.clone(), move |text: String, request_yield: bool| {
@@ -692,11 +817,21 @@ fn execute(
             .catch(&ctx)
             .map_err(display)?;
         let summary = ctx.json_parse(summary.to_string()).map_err(display)?;
+        let host = Object::new(ctx.clone()).map_err(display)?;
+        host.set("invoke", invoke).map_err(display)?;
+        host.set("startBatch", start_batch).map_err(display)?;
+        host.set("nextBatch", next_batch).map_err(display)?;
+        host.set("output", output).map_err(display)?;
+        host.set("emitMedia", media).map_err(display)?;
+        host.set("save", store).map_err(display)?;
+        host.set("read", load).map_err(display)?;
+        host.set("now", now).map_err(display)?;
         let helpers: Object = install
-            .call((invoke, output, media, store, load, now, summary))
+            .call((host, summary, MAX_PARALLEL_READS))
             .catch(&ctx)
             .map_err(display)?;
         let timer: Function = helpers.get("timer").map_err(display)?;
+        let flush: Function = helpers.get("flush").map_err(display)?;
         let early_exit: JsValue = helpers.get("earlyExit").map_err(display)?;
         let promise: Promise = ctx
             .eval(format!(
@@ -712,7 +847,10 @@ fn execute(
             if cancel.is_cancelled() || now >= deadline.get() {
                 return Err("Code Mode 已停止或执行超时".into());
             }
-            if let Some(result) = promise.result::<JsValue>() {
+            if promise.state() != rquickjs::promise::PromiseState::Pending {
+                // Calls already issued by a script still belong to this observation.
+                flush.call::<_, ()>(()).catch(&ctx).map_err(display)?;
+                let result = promise.result::<JsValue>().expect("settled script");
                 let value = match result {
                     Ok(value) => value,
                     Err(rquickjs::Error::Exception) => {
@@ -769,7 +907,7 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_cannot_open_host_modules_and_interrupts_unbounded_code() {
-        let catalog = Catalog::new(Vec::new());
+        let catalog = Catalog::new(Vec::new(), |_| false);
         let mut cell = Cell::launch(
             "return [typeof require, typeof process, typeof fetch, typeof std, typeof os, typeof Atomics, typeof SharedArrayBuffer];".into(),
             catalog.clone(),
@@ -809,7 +947,7 @@ mod tests {
     async fn wall_deadline_expires_while_waiting_for_the_host() {
         let mut cell = Cell::launch(
             "return await tools.pending({});".into(),
-            Catalog::new(vec![json!({"name":"pending"})]),
+            Catalog::new(vec![json!({"name":"pending"})], |_| false),
             State::default(),
             Duration::from_secs(30),
             Duration::from_millis(150),
@@ -831,7 +969,7 @@ mod tests {
     async fn finish_cancels_and_joins_cells_waiting_for_host_replies() {
         let mut cell = Cell::launch(
             "return await tools.pending({});".into(),
-            Catalog::new(vec![json!({"name":"pending"})]),
+            Catalog::new(vec![json!({"name":"pending"})], |_| false),
             State::default(),
             CPU_BUDGET,
             CELL_LIFETIME,
@@ -848,5 +986,92 @@ mod tests {
             1
         );
         assert!(reply.send(Ok("too late".into())).is_err());
+    }
+    #[tokio::test]
+    async fn batch_cannot_dispatch_a_mutating_tool() {
+        let catalog = Catalog::new(
+            vec![json!({"name":"read_file"}), json!({"name":"write_file"})],
+            |name| name == "read_file",
+        );
+        let (sender, mut events) = mpsc::channel(4);
+        let mut host = Host::new(catalog, State::default(), sender);
+        let mut batch = Box::pin(host.invoke_batch(vec![
+            Invocation {
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            Invocation {
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            },
+        ]));
+        let event = tokio::select! {
+            unexpected = &mut batch => panic!("batch finished before dispatch: {unexpected:?}"),
+            event = events.recv() => event,
+        };
+        let Some(Event::InvokeBatch { calls, reply }) = event else {
+            panic!("missing batch dispatch");
+        };
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>(),
+            ["read_file"]
+        );
+        reply.send(vec![Ok("read result".into())]).unwrap();
+        batch.await.unwrap();
+        assert_eq!(
+            host.handle(Request::NextBatchResult).await.unwrap(),
+            "read result"
+        );
+        assert!(
+            host.handle(Request::NextBatchResult)
+                .await
+                .unwrap_err()
+                .contains("单独调用")
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_an_embedded_cell_discards_the_pending_read_batch() {
+        let mut cell = Cell::launch(
+            "return await Promise.all([tools.read_fixture({}), tools.read_fixture({})]);".into(),
+            Catalog::new(vec![json!({"name":"read_fixture"})], |_| true),
+            State::default(),
+            CPU_BUDGET,
+            CELL_LIFETIME,
+        );
+        let Some(Event::InvokeBatch { calls, reply }) = cell.events.recv().await else {
+            panic!("missing read batch");
+        };
+        assert_eq!(calls.len(), 2);
+        tokio::time::timeout(Duration::from_secs(2), cell.stop())
+            .await
+            .unwrap();
+        assert!(reply.send(vec![Ok("too late".into()); 2]).is_err());
+    }
+    #[tokio::test]
+    async fn a_settled_script_drains_reads_it_has_already_issued() {
+        let mut cell = Cell::launch(
+            "tools.read_fixture({}); tools.read_fixture({}); return 'done';".into(),
+            Catalog::new(vec![json!({"name":"read_fixture"})], |_| true),
+            State::default(),
+            CPU_BUDGET,
+            CELL_LIFETIME,
+        );
+        let Some(Event::InvokeBatch { calls, reply }) = cell.events.recv().await else {
+            panic!("finished before dispatching the read batch");
+        };
+        assert_eq!(calls.len(), 2);
+        reply.send(vec![Ok("result".into()); 2]).unwrap();
+        assert!(
+            matches!(cell.events.recv().await, Some(Event::Output { text, .. }) if text == "done")
+        );
+        assert!(matches!(
+            cell.events.recv().await,
+            Some(Event::Finished(Ok(())))
+        ));
+        cell.join().await;
     }
 }

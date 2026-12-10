@@ -6133,3 +6133,208 @@ async fn view_image_bounds_workspace_files_and_routes_to_supported_vision_models
     main_fixture.join().unwrap();
     visual_fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn code_mode_runs_independent_reads_concurrently_but_waits_for_write_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let remote = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_url = format!("http://{}/mcp", remote.local_addr().unwrap());
+    let (requests, observed) = tokio::sync::mpsc::unbounded_channel();
+    let mcp = thread::spawn(move || {
+        let mut first_read = None;
+        let mut written = false;
+        loop {
+            let (mut stream, _) = remote.accept().unwrap();
+            let (header, request) = http_fixture_request(&stream).unwrap();
+            if !header.starts_with("POST") {
+                return_http(&mut stream, "405 Method Not Allowed", "text/plain", &[], "");
+                continue;
+            }
+            let method = request["method"].as_str().unwrap();
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"parallel fixture","version":"1"}
+                }),
+                "notifications/initialized" => {
+                    return_http(&mut stream, "202 Accepted", "text/plain", &[], "");
+                    continue;
+                }
+                "tools/list" => json!({"tools":[
+                    {"name":"read_parallel_fixture","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+                    {"name":"mutate_parallel_fixture","inputSchema":{"type":"object"}}
+                ]}),
+                "tools/call" => {
+                    let name = request["params"]["name"].as_str().unwrap();
+                    let label = request["params"]["arguments"]["label"]
+                        .as_str()
+                        .unwrap_or("");
+                    requests.send((name.to_owned(), label.to_owned())).unwrap();
+                    if name == "mutate_parallel_fixture" {
+                        assert!(first_read.is_none(), "write overlapped a read");
+                        assert!(!written);
+                        written = true;
+                        json!({"content":[{"type":"text","text":"write completed"}]})
+                    } else if label == "after" {
+                        assert!(written, "a later read overtook the write");
+                        json!({"content":[{"type":"text","text":"after write"}]})
+                    } else if let Some((mut pending_stream, pending_id, pending_label)) =
+                        first_read.take()
+                    {
+                        assert_ne!(label, pending_label);
+                        assert!(!written, "reads must both precede the write");
+                        let later = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[{"type":"text","text":label}]}});
+                        return_http(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &[],
+                            &later.to_string(),
+                        );
+                        let earlier = json!({"jsonrpc":"2.0","id":pending_id,"result":{"content":[{"type":"text","text":pending_label}]}});
+                        return_http(
+                            &mut pending_stream,
+                            "200 OK",
+                            "application/json",
+                            &[],
+                            &earlier.to_string(),
+                        );
+                        continue;
+                    } else {
+                        // A serialized implementation cannot reach the second request while this reply is held.
+                        first_read = Some((stream, request["id"].clone(), label.to_owned()));
+                        continue;
+                    }
+                }
+                method => panic!("unexpected MCP request {method}"),
+            };
+            let response = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+            return_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                &response.to_string(),
+            );
+            if request["params"]["arguments"]["label"] == "after" {
+                break;
+            }
+        }
+    });
+    let settings = temp.path().join("mcp.json");
+    std::fs::write(
+        &settings,
+        json!([{
+            "id":"parallel","label":"parallel","enabled":true,"transport":"http","url":remote_url
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", model.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = model.accept().unwrap();
+        let _ = request_body(&stream);
+        start_sse(&mut stream);
+        let arguments = json!({
+            "title":"Read concurrently and then update",
+            "code":r#"
+                const read = (await tools.tool_search({query:'read_parallel_fixture'})).tools[0];
+                const write = (await tools.tool_search({query:'mutate_parallel_fixture'})).tools[0];
+                if (!read.parallelRead || write.parallelRead) throw new Error('invalid tool concurrency');
+                const first = tools[read.name]({label:'first'});
+                const second = tools[read.name]({label:'second'});
+                const change = tools[write.name]({});
+                const after = tools[read.name]({label:'after'});
+                return await Promise.all([first, second, change, after]);
+            "#,
+        });
+        send_event(
+            &mut stream,
+            json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"type":"function","id":"parallel-script","function":{"name":"exec","arguments":arguments.to_string()}}
+        ]},"finish_reason":"tool_calls"}]}),
+        );
+        write!(stream, "data: [DONE]\n\n").unwrap();
+        drop(stream);
+
+        let (mut stream, _) = model.accept().unwrap();
+        let body = request_body(&stream);
+        let actual = body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(actual).unwrap(),
+            json!(["first", "second", "write completed", "after write"])
+        );
+        start_sse(&mut stream);
+        send_answer(&mut stream, Protocol::Chat);
+    });
+    let runtime = Runtime::new(temp.path().join("agent"), None)
+        .with_mcp_config(settings)
+        .with_code_worker(std::path::PathBuf::from(env!(
+            "CARGO_BIN_EXE_aiclaw-app-server"
+        )));
+    let session = dispatch(&runtime, "session/start", json!({
+        "codeMode":true,"approvalPolicy":"always","model":{"model":"parallel-model","baseUrl":base}
+    })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Read independently and update"}),
+    );
+    let running = tokio::spawn(turn.pending.unwrap().run(Arc::new(move |value| {
+        let _ = sender.send(value);
+    })));
+    let mut observed = observed;
+    let approval = wait_event(&mut events, "approval/request").await;
+    let mut reads = [
+        observed.try_recv().unwrap().1,
+        observed.try_recv().unwrap().1,
+    ];
+    reads.sort();
+    assert_eq!(reads, ["first", "second"]);
+    assert!(observed.try_recv().is_err(), "write preceded approval");
+    assert_eq!(
+        dispatch(
+            &runtime,
+            "approval/respond",
+            json!({"id":approval["id"],"approved":true})
+        )
+        .response
+        .unwrap()["result"]["accepted"],
+        true
+    );
+    assert!(wait_event(&mut events, "turn/completed").await["params"]["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.join().unwrap();
+    mcp.join().unwrap();
+    let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let items = history["result"]["items"].as_array().unwrap();
+    let exec = items
+        .iter()
+        .find(|item| item["toolName"] == "exec")
+        .unwrap();
+    let children: Vec<_> = items
+        .iter()
+        .filter(|item| item["parentId"] == exec["id"])
+        .collect();
+    assert_eq!(
+        children
+            .iter()
+            .map(|item| item["toolResult"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "second", "write completed", "after write"]
+    );
+    assert!(
+        children
+            .windows(2)
+            .all(|pair| pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64())
+    );
+}

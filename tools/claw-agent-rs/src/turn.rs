@@ -1222,6 +1222,7 @@ impl Turn {
             return json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":session_id,"turnId":turn_id,"error":error}});
         };
         let has_schedules = schedules.is_some();
+        let direct_images = checkpoint.direct_images;
         let code_enabled = code_state.is_some();
         let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools| {
             let definitions = tool_definitions(tools, user_input, has_schedules, policy)
@@ -1229,7 +1230,9 @@ impl Turn {
                 .chain(mounted.definitions())
                 .collect::<Vec<_>>();
             let (definitions, folded, catalog) = if code_enabled {
-                let catalog = code_mode::Catalog::new(definitions);
+                let catalog = code_mode::Catalog::new(definitions, |name| {
+                    parallel_code_read(name, mounted, direct_images)
+                });
                 (catalog.definitions(), catalog.names(), Some(catalog))
             } else {
                 (definitions, Vec::new(), None)
@@ -1259,7 +1262,7 @@ impl Turn {
             session_id: &session_id,
             active_thread,
             questions: user_input.then_some(questions),
-            direct_images: checkpoint.direct_images,
+            direct_images,
             attachments,
             schedules,
             goal_clock,
@@ -2195,6 +2198,109 @@ struct CodeEvidence {
     content: Vec<Value>,
 }
 
+fn parallel_code_read(name: &str, mounted: &Mounted, direct_images: bool) -> bool {
+    match name {
+        "current_time" | "list_dir" | "read_file" | "search_files" | "read_office"
+        | "read_tool_output" | "web_search" | "list_threads" | "read_thread" | "load_skill"
+        | "read_skill_file" | "read_attachment" | "get_goal" | "schedule_list" => true,
+        // A text-only session may call a separately billed vision model.
+        "view_image" => direct_images,
+        _ => mounted.get(name).is_some_and(MountedTool::parallel_read),
+    }
+}
+
+impl CodeEvidence {
+    fn record_child(&mut self, tool: ToolResult) -> Result<String, String> {
+        let mut child = tool.record["sampling"].clone();
+        for field in ["toolArgs", "toolResult"] {
+            if let Some(text) = child[field].as_str().filter(|text| text.len() > 8192) {
+                child[field] = json!(format!("{}…", &text[..text.floor_char_boundary(8192)]));
+            }
+        }
+        if let Some(content) = tool.record.get("outputContent") {
+            child["content"] = content.clone();
+        }
+        let failed = child["toolFailed"] == true;
+        self.children.push(child);
+        self.accounting.extend(tool.usage);
+        self.accounting.extend(tool.child_usage);
+        self.extra_tokens.add(tool.extra_tokens);
+        self.previews.extend(
+            tool.previews
+                .into_iter()
+                .take(2_usize.saturating_sub(self.previews.len())),
+        );
+        if failed {
+            Err(tool.output)
+        } else {
+            Ok(tool.output)
+        }
+    }
+}
+
+async fn run_parallel_code_reads(
+    calls: Vec<code_mode::Invocation>,
+    context: &ToolContext<'_>,
+    cell_deadline: tokio::time::Instant,
+    stop: &mut oneshot::Receiver<()>,
+    interrupted: &mut bool,
+    sequence: &mut u64,
+    emit: &(dyn Fn(&str, Value) + Sync),
+    evidence: &mut CodeEvidence,
+) -> (Vec<Result<String, String>>, bool) {
+    let mut cancel = Vec::with_capacity(calls.len());
+    let pending = calls
+        .into_iter()
+        .map(|invocation| {
+            let (sender, mut child_stop) = oneshot::channel();
+            cancel.push(sender);
+            let mut child_sequence = *sequence;
+            *sequence += 1;
+            async move {
+                let child = ToolCall {
+                    id: format!("code_{}", Uuid::new_v4().simple()),
+                    name: invocation.name,
+                    arguments: invocation.arguments,
+                };
+                let mut child_interrupted = false;
+                Box::pin(run_tool(
+                    &child,
+                    context,
+                    &mut child_stop,
+                    &mut child_interrupted,
+                    &mut child_sequence,
+                    emit,
+                    true,
+                ))
+                .await
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut pending = Box::pin(futures_util::future::join_all(pending));
+    let mut expired = false;
+    let completed = tokio::select! {
+        biased;
+        _ = &mut *stop => {
+            *interrupted = true;
+            for sender in cancel { let _ = sender.send(()); }
+            pending.await
+        }
+        _ = tokio::time::sleep_until(cell_deadline) => {
+            expired = true;
+            for sender in cancel { let _ = sender.send(()); }
+            pending.await
+        }
+        result = &mut pending => result,
+    };
+    (
+        completed
+            .into_iter()
+            .map(|tool| evidence.record_child(tool))
+            .collect(),
+        expired,
+    )
+}
+
 fn code_title(call: &ToolCall) -> Option<String> {
     if call.name != "exec" {
         return None;
@@ -2321,28 +2427,7 @@ async fn run_code(
                         tool = &mut pending => tool,
                     }
                 };
-                let mut child_evidence = tool.record["sampling"].clone();
-                for field in ["toolArgs", "toolResult"] {
-                    if let Some(text) = child_evidence[field]
-                        .as_str()
-                        .filter(|text| text.len() > 8192)
-                    {
-                        child_evidence[field] =
-                            json!(format!("{}…", &text[..text.floor_char_boundary(8192)]));
-                    }
-                }
-                if let Some(content) = tool.record.get("outputContent") {
-                    child_evidence["content"] = content.clone();
-                }
-                evidence.children.push(child_evidence);
-                evidence.accounting.extend(tool.usage);
-                evidence.accounting.extend(tool.child_usage);
-                evidence.extra_tokens.add(tool.extra_tokens);
-                if evidence.previews.len() < 2 {
-                    evidence
-                        .previews
-                        .extend(tool.previews.into_iter().take(2 - evidence.previews.len()));
-                }
+                let outcome = evidence.record_child(tool);
                 if *interrupted {
                     cell.stop().await;
                     return Err("已中断".into());
@@ -2351,12 +2436,39 @@ async fn run_code(
                     cell.stop().await;
                     break Some(Err("Code Mode 脚本达到运行时限".into()));
                 }
-                let outcome = if tool.record["sampling"]["toolFailed"] == true {
-                    Err(tool.output)
-                } else {
-                    Ok(tool.output)
-                };
                 let _ = reply.send(outcome);
+            }
+            Some(code_mode::Event::InvokeBatch { calls, reply }) => {
+                if calls
+                    .iter()
+                    .any(|call| !code.catalog.parallel_read(&call.name))
+                {
+                    let _ = reply.send(vec![
+                        Err("并行工具已停用或需要单独调用".into());
+                        calls.len()
+                    ]);
+                    continue;
+                }
+                let (results, expired) = run_parallel_code_reads(
+                    calls,
+                    context,
+                    cell.deadline(),
+                    stop,
+                    interrupted,
+                    sequence,
+                    emit,
+                    evidence,
+                )
+                .await;
+                if *interrupted {
+                    cell.stop().await;
+                    return Err("已中断".into());
+                }
+                if expired {
+                    cell.stop().await;
+                    break Some(Err("Code Mode 脚本达到运行时限".into()));
+                }
+                let _ = reply.send(results);
             }
             None => {
                 cell.join().await;
