@@ -571,7 +571,7 @@ async function purge(): Promise<void> {
           :checked="store.config.browser"
           @change="saveField({ browser: ($event.target as HTMLInputElement).checked })"
         />
-        <span>{{ bridge?.builtinOnly ? t("浏览器：在 AIClaw 窗口打开和读取网页") : t("浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）") }}</span>
+        <span>{{ bridge?.builtinOnly ? t("浏览器：在 AIClaw 窗口打开网页、点击和填写") : t("浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）") }}</span>
       </label>
       <div v-if="store.config.browser && bridge?.builtinOnly" class="field backend">
         <p v-if="store.config.browserBackend === 'extension'" class="guide-lead">{{ t("浏览器扩展接入仍在迁移。") }}</p>

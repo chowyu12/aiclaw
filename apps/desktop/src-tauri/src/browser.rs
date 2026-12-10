@@ -1,14 +1,14 @@
 use std::{
     collections::HashMap,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use aiclaw_app_server::browser::{Action, BrowserHost, BrowserResult, web_address};
-use serde_json::Value;
+use aiclaw_app_server::browser::{Action, BrowserHost, BrowserResult, ElementAction, web_address};
+use serde_json::{Value, json};
 use tauri::{
     AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     webview::{NewWindowResponse, PageLoadEvent, PermissionResponse},
@@ -18,6 +18,9 @@ use tokio::sync::{oneshot, watch};
 const PAGE_TIMEOUT: Duration = Duration::from_secs(22);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_WINDOWS: usize = 16;
+const MAX_CONTROLS: u64 = 64;
+const NAVIGATION_START_TIMEOUT: Duration = Duration::from_millis(300);
+const DOM_SCRIPT: &str = include_str!("browser_dom.js");
 
 #[derive(Clone, Copy, Default)]
 struct Load {
@@ -29,6 +32,7 @@ struct Load {
 struct Page {
     window: WebviewWindow,
     load: watch::Receiver<Load>,
+    next_control: Arc<AtomicU64>,
 }
 
 pub(crate) struct DesktopBrowser {
@@ -36,6 +40,7 @@ pub(crate) struct DesktopBrowser {
     enabled: AtomicBool,
     pages: Mutex<HashMap<String, Page>>,
     next: AtomicU64,
+    next_control: Arc<AtomicU64>,
 }
 
 impl DesktopBrowser {
@@ -45,6 +50,7 @@ impl DesktopBrowser {
             enabled: AtomicBool::new(false),
             pages: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
+            next_control: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -102,6 +108,7 @@ impl DesktopBrowser {
         let page = Page {
             window,
             load: receiver,
+            next_control: self.next_control.clone(),
         };
         let mut pages = self.pages.lock().unwrap();
         if !self.enabled() || pages.len() >= MAX_WINDOWS {
@@ -159,6 +166,7 @@ impl BrowserHost for DesktopBrowser {
                     .await?;
                     page.read(false).await
                 }
+                Action::Element { index, operation } => page.control(index, operation).await,
                 Action::Navigate(_) => unreachable!(),
             }
         })
@@ -173,6 +181,38 @@ impl BrowserHost for DesktopBrowser {
 }
 
 impl Page {
+    async fn control(mut self, index: u64, operation: ElementAction) -> Result<String, String> {
+        let request = match operation {
+            ElementAction::Click => json!({"kind":"click","index":index}),
+            ElementAction::Type { text, submit } => {
+                json!({"kind":"type","index":index,"text":text,"submit":submit})
+            }
+            ElementAction::Select(value) => json!({"kind":"select","index":index,"value":value}),
+            ElementAction::Scroll => json!({"kind":"scroll","index":index}),
+        };
+        let prior = self.load.borrow().started;
+        let value = self.evaluate(&format!("({DOM_SCRIPT})({request})")).await?;
+        if let Some(error) = value["error"].as_str() {
+            return Err(error.into());
+        }
+        if value["ok"] != true {
+            return Err("操作结果待核对，请先重新读取页面".into());
+        }
+        let started = tokio::time::timeout(NAVIGATION_START_TIMEOUT, async {
+            self.load
+                .wait_for(|load| load.started > prior)
+                .await
+                .map(|_| ())
+        })
+        .await;
+        match started {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Err("浏览器窗口已关闭".into()),
+            Err(_) => return self.read(false).await,
+        }
+        self.after_navigation(prior).await
+    }
+
     async fn after_navigation(mut self, prior: u64) -> Result<String, String> {
         tokio::time::timeout(
             PAGE_TIMEOUT,
@@ -209,29 +249,42 @@ impl Page {
     }
 
     async fn read(&self, main: bool) -> Result<String, String> {
-        let source = if main {
-            "document.querySelector('main, [role=main], article') || document.body"
+        let request = if main {
+            json!({"kind":"extract"})
         } else {
-            "document.body"
+            let start = self.next_control.fetch_add(MAX_CONTROLS, Ordering::Relaxed);
+            json!({"kind":"snapshot","first":start,"limit":MAX_CONTROLS})
         };
-        let value = self
-            .evaluate(&format!(
-                r#"(() => {{
-            const element = {source};
-            return {{
-                title: document.title.slice(0, 250),
-                url: location.href,
-                text: (element?.innerText || "").trim().slice(0, 12000)
-            }};
-        }})()"#
-            ))
-            .await?;
+        let value = self.evaluate(&format!("({DOM_SCRIPT})({request})")).await?;
         let url = self.window.url().map_err(|_| "当前页面地址不可用")?;
         if !web_address(&url) || value["url"].as_str() != Some(url.as_str()) {
             return Err("页面已变化，请重新读取当前网页".into());
         }
         let text = value["text"].as_str().ok_or("浏览器未返回页面内容")?;
         let title = value["title"].as_str().unwrap_or_default();
-        Ok(format!("{title}\n{url}\n\n{text}"))
+        let mut snapshot = format!("{title}\n{url}");
+        if let Some(controls) = value["controls"].as_array()
+            && !controls.is_empty()
+        {
+            use std::fmt::Write;
+            snapshot.push_str("\n\n可操作元素\n");
+            for control in controls {
+                let Some(index) = control["index"].as_u64() else {
+                    continue;
+                };
+                let label = control["label"].as_str().unwrap_or_default();
+                let kind = control["kind"].as_str().unwrap_or_default();
+                let _ = write!(snapshot, "[{index}] {kind} {label}");
+                if let Some(options) = control["options"].as_array() {
+                    let options = options.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                    let selected = control["selected"].as_str().unwrap_or_default();
+                    let _ = write!(snapshot, "（已选 {selected}，选项 {}）", options.join("、"));
+                }
+                snapshot.push('\n');
+            }
+        }
+        snapshot.push_str("\n\n");
+        snapshot.push_str(text);
+        Ok(snapshot)
     }
 }

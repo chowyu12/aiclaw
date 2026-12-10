@@ -2707,10 +2707,8 @@ impl ToolContext<'_> {
             if policy == Policy::Never {
                 return Err(ToolError::Declined);
             }
-            let requires_approval = |policy| {
-                policy == Policy::Always
-                    || policy != Policy::Bypass && matches!(action, browser::Action::Navigate(_))
-            };
+            let requires_approval =
+                |policy| policy == Policy::Always || policy != Policy::Bypass && action.external();
             let confirmed = requires_approval(policy);
             if confirmed
                 && !self
