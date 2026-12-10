@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::read_provider;
-use crate::credentials::seal_credential;
+use crate::credentials::{contains_encrypted_credentials, seal_credential};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS providers (
@@ -307,34 +307,6 @@ pub(super) fn open_write(path: &Path, create: bool) -> Result<Connection, String
 
 fn sql_error(_: rusqlite::Error) -> String {
     "写入模型服务配置库失败".into()
-}
-
-fn contains_encrypted_credentials(connection: &Connection) -> Result<bool, String> {
-    for (table, column) in [
-        ("providers", "api_key"),
-        ("search_engine_configs", "api_key"),
-        ("plugin_configs", "value"),
-    ] {
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-                params![table, column],
-                |row| row.get(0),
-            )
-            .map_err(sql_error)?;
-        if exists
-            && connection
-                .query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE CAST({column} AS TEXT) LIKE 'enc:%')"),
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sql_error)?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn local(kind: &str) -> bool {

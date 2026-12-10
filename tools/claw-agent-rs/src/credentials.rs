@@ -3,6 +3,8 @@ use std::{
     path::Path,
 };
 
+use rusqlite::{Connection, params};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -116,4 +118,32 @@ fn parse_key(raw: &str) -> Result<[u8; 32], String> {
             .ok_or_else(invalid)?;
     }
     Ok(key)
+}
+
+pub(crate) fn contains_encrypted_credentials(connection: &Connection) -> Result<bool, String> {
+    for (table, column) in [
+        ("providers", "api_key"),
+        ("search_engine_configs", "api_key"),
+        ("plugin_configs", "value"),
+    ] {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                params![table, column],
+                |row| row.get(0),
+            )
+            .map_err(|_| "无法检查已有凭据")?;
+        if exists
+            && connection
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE CAST({column} AS TEXT) LIKE 'enc:%')"),
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|_| "无法检查已有凭据")?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

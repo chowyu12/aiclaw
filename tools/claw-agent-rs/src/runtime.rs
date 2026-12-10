@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, changes, mcp, queue,
+    attachments, changes, mcp, queue, search,
     turn::{self, Admission, Turn, TurnError},
 };
 
@@ -174,6 +174,31 @@ impl Runtime {
         self.dispatch_base(line)
     }
 
+    pub fn search_probe_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        let frame = serde_json::from_slice::<Value>(line).ok()?;
+        if frame["method"] != "search/test" {
+            return None;
+        }
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let params = frame["params"].clone();
+        let app_db = self.app_db.clone();
+        Some(async move {
+            let Some(path) = app_db else {
+                return failure(&id, -32603, "搜索引擎配置库未启用");
+            };
+            match search::test(&path, params).await {
+                Ok(value) => reply(&id, value),
+                Err(error) => failure(&id, -32603, &error),
+            }
+        })
+    }
+
     pub fn mcp_probe_request(
         &self,
         line: &[u8],
@@ -253,6 +278,22 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "search/list" | "search/create" | "search/update" | "search/delete" => {
+                    let Some(path) = &self.app_db else {
+                        return answer(failure(id, -32603, "搜索引擎配置库未启用"));
+                    };
+                    let result = match method {
+                        "search/list" => search::list(path),
+                        "search/delete" => {
+                            search::delete(path, params["id"].as_i64().unwrap_or_default())
+                        }
+                        _ => search::save(path, params.clone(), method == "search/update"),
+                    };
+                    return answer(match result {
+                        Ok(value) => reply(id, value),
+                        Err(error) => failure(id, -32602, &error),
+                    });
+                }
                 "mcp/read" | "mcp/write" => {
                     let response = match &self.mcp {
                         Some(config) => {

@@ -1784,3 +1784,222 @@ async fn desktop_mcp_oauth_validates_callback_refreshes_and_preserves_saved_cred
     let _ = browser.get(format!("{origin}/done")).send().await;
     server.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_search_uses_saved_engines_and_live_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("app").join("aiclaw.db");
+    let home = temp.path().join("agent-home");
+    let search = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let search_url = format!("http://{}", search.local_addr().unwrap());
+    let model_url = format!("http://{}/v1", model.local_addr().unwrap());
+    let key = "fixture-search-secret";
+    let link = "https://example.com/article";
+    let search_fixture = thread::spawn(move || {
+        for kind in ["serpapi", "aliyun-iqs", "tavily"] {
+            let (mut stream, _) = search.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (head, bytes) = http_fixture_raw_request(&stream).unwrap();
+            let line = head.lines().next().unwrap();
+            let content = match kind {
+                "serpapi" => {
+                    assert!(line.starts_with("GET /proxy/search.json?"));
+                    let target = line.split_ascii_whitespace().nth(1).unwrap();
+                    let pairs = url::Url::parse(&format!("http://fixture{target}"))
+                        .unwrap()
+                        .query_pairs()
+                        .into_owned()
+                        .collect::<std::collections::HashMap<_, _>>();
+                    assert_eq!(pairs["engine"], "bing");
+                    assert_eq!(pairs["api_key"], key);
+                    assert_eq!(pairs["num"], "3");
+                    assert_eq!(pairs["q"], "probe");
+                    json!({"organic_results":[{"title":"Lookup","link":link,"snippet":"Summary"}]})
+                }
+                "aliyun-iqs" => {
+                    assert!(line.starts_with("POST /search/unified HTTP"));
+                    assert!(
+                        head.lines()
+                            .any(|line| line == format!("authorization: Bearer {key}"))
+                    );
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["advancedParams"]["numResults"], 3);
+                    assert_eq!(body["engineType"], "LiteAdvanced");
+                    json!({"pageItems":[{"title":"Lookup","link":link,"mainText":"Summary"}]})
+                }
+                _ => {
+                    assert!(line.starts_with("POST /search HTTP"));
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["max_results"], 2);
+                    assert_eq!(body["api_key"], key);
+                    assert_eq!(body["query"], "working search");
+                    json!({"results":[{"title":"Lookup","url":format!("{link}#details"),"content":format!("Summary and {key}")}]})
+                }
+            };
+            return_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                &content.to_string(),
+            );
+        }
+    });
+    let model_fixture = thread::spawn(move || {
+        for index in 0..3 {
+            let (mut stream, _) = model.accept().unwrap();
+            let body = request_body(&stream);
+            let declares = body["tools"]
+                .as_array()
+                .unwrap_or(&Vec::new())
+                .iter()
+                .any(|tool| tool["function"]["name"] == "web_search");
+            assert_eq!(declares, index < 2);
+            assert!(!body.to_string().contains(key));
+            start_sse(&mut stream);
+            if index == 0 {
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                        "index":0,"id":"search_call","type":"function",
+                        "function":{"name":"web_search","arguments":r#"{"query":"working search","limit":2}"#}
+                    }]}}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                if index == 1 {
+                    let result = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|msg| msg["role"] == "tool")
+                        .unwrap();
+                    let result: Value =
+                        serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result["results"][0]["url"], format!("{link}#details"));
+                    assert!(
+                        result["results"][0]["snippet"]
+                            .as_str()
+                            .unwrap()
+                            .contains("[已隐藏]")
+                    );
+                }
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+    let runtime = Runtime::new(home, Some(database.clone()));
+    let rpc = |method: &str, params: Value| {
+        let response = dispatch(&runtime, method, params).response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    assert_eq!(rpc("search/list", json!({}))["engines"], json!([]));
+    assert!(!database.exists());
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch(
+        "CREATE TABLE search_engine_configs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, name TEXT NOT NULL,
+      base_url TEXT NOT NULL, api_key TEXT, enabled NUMERIC NOT NULL DEFAULT false,
+      created_at DATETIME, updated_at DATETIME);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO search_engine_configs VALUES (?,?,?, ?,?, false,'2026-01-01 00:00:00','2026-01-01 00:00:00')",
+        rusqlite::params![10, "serpapi", "Legacy", format!("{search_url}/proxy?engine=bing&api_key=discard"), key],
+    ).unwrap();
+    let legacy = rpc("search/list", json!({}));
+    assert_eq!(legacy["engines"][0]["id"], 10);
+    assert_eq!(legacy["engines"][0]["apiKeySet"], true);
+    assert!(!legacy.to_string().contains(key));
+    let iqs = rpc(
+        "search/create",
+        json!({
+            "provider":"aliyun-iqs","baseUrl":format!("{search_url}/search/unified"),"apiKey":format!("bearer {key}")
+        }),
+    );
+    let active = rpc(
+        "search/create",
+        json!({
+            "provider":"tavily","enabled":true,"baseUrl":search_url,"apiKey":key
+        }),
+    );
+    let stored: String = db
+        .query_row(
+            "SELECT api_key FROM search_engine_configs WHERE id=?",
+            [active["id"].as_i64().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(stored.starts_with("enc:v1:"));
+    assert!(!stored.contains(key));
+    let renamed = rpc("search/update", json!({"id":active["id"],"name":"Primary"}));
+    assert_eq!(renamed["name"], "Primary");
+    assert_eq!(renamed["apiKeySet"], true);
+    for (id, provider) in [(json!(10), "serpapi"), (iqs["id"].clone(), "aliyun-iqs")] {
+        let frame = json!({"jsonrpc":"2.0","id":1,"method":"search/test","params":{"id":id,"query":"probe"}});
+        let response = runtime
+            .search_probe_request(frame.to_string().as_bytes())
+            .unwrap()
+            .await;
+        assert_eq!(response["result"]["provider"], provider, "{response}");
+        assert_eq!(response["result"]["results"][0]["snippet"], "Summary");
+        assert_eq!(response["result"]["results"][0]["url"], link);
+    }
+    let session = rpc(
+        "session/start",
+        json!({
+            "model":{"model":"fixture","baseUrl":model_url,"apiProtocol":"chat-completions"}
+        }),
+    )["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    for index in 0..2 {
+        if index == 1 {
+            let cleared = rpc("search/update", json!({"id":active["id"],"apiKey":""}));
+            assert_eq!(cleared["apiKeySet"], false);
+            rpc("search/delete", json!({"id":active["id"]}));
+        }
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"Do a search"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        let captured = events.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            turn.pending
+                .unwrap()
+                .run(Arc::new(move |event| captured.lock().unwrap().push(event))),
+        )
+        .await
+        .unwrap();
+    }
+    let sources = |items: Vec<Value>| {
+        items
+            .iter()
+            .find(|item| item["toolName"] == "web_search" && item["sources"].is_array())
+            .unwrap()["sources"]
+            .clone()
+    };
+    let history = rpc("session/history", json!({"sessionId":session}));
+    let live = sources(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event["params"]["item"].clone())
+            .collect(),
+    );
+    assert_eq!(live[0]["url"], link);
+    assert_eq!(live, sources(history["items"].as_array().unwrap().clone()));
+    search_fixture.join().unwrap();
+    model_fixture.join().unwrap();
+}

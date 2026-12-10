@@ -261,7 +261,7 @@ fn artifacts(tool: &str, output: &str, saved: Option<&[String]>) -> Vec<String> 
         .collect()
 }
 
-fn sources(tool: &str, output: &str, saved: Option<&[Value]>) -> Vec<Value> {
+pub(crate) fn sources(tool: &str, output: &str, saved: Option<&[Value]>) -> Vec<Value> {
     if let Some(saved) = saved.filter(|items| !items.is_empty()) {
         return saved.to_vec();
     }

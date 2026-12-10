@@ -85,6 +85,13 @@ fn serve(
                 }));
                 continue;
             }
+            if let Some(probe) = runtime.search_probe_request(&line) {
+                let output = Arc::clone(&writer);
+                requests.push(executor.spawn(async move {
+                    let _ = write_frame(&output, &probe.await);
+                }));
+                continue;
+            }
             if let Some(probe) = runtime.mcp_probe_request(&line) {
                 let output = Arc::clone(&writer);
                 requests.push(executor.spawn(async move {

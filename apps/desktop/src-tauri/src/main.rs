@@ -69,6 +69,11 @@ async fn desktop_rpc(
             | "files/media"
             | "files/existingOutputs"
             | "files/listAttachments"
+            | "search/list"
+            | "search/create"
+            | "search/update"
+            | "search/delete"
+            | "search/test"
             | "mcp/read"
             | "mcp/write"
             | "mcp/probe"
@@ -82,6 +87,9 @@ async fn desktop_rpc(
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
     if let Some(catalog) = runtime.model_catalog_request(request.as_bytes()) {
         return decode_rpc_response(catalog.await);
+    }
+    if let Some(probe) = runtime.search_probe_request(request.as_bytes()) {
+        return decode_rpc_response(probe.await);
     }
     if let Some(probe) = runtime.mcp_probe_request(request.as_bytes()) {
         return decode_rpc_response(probe.await);

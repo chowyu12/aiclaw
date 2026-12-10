@@ -803,6 +803,16 @@ async fn run_tool(
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
+    } else if call.name == "web_search" {
+        tokio::select! {
+            biased;
+            _ = &mut *stop => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            result = context.tools.search_web(&call.arguments) => result,
+        }
     } else if let Some(tool) = context.mcp.get(&call.name) {
         match context.call_mcp(tool, &call.arguments, stop).await {
             Ok(text) => Ok(text),
@@ -851,6 +861,13 @@ async fn run_tool(
     if let Some(path) = artifact {
         item["artifacts"] = json!([path]);
         record["artifacts"] = item["artifacts"].clone();
+    }
+    if !failed {
+        let sources = crate::history::sources(&call.name, &output, None);
+        if !sources.is_empty() {
+            item["sources"] = json!(sources);
+            record["sources"] = item["sources"].clone();
+        }
     }
     emit("item/completed", json!({"item":item}));
     record["sampling"] = item;

@@ -85,6 +85,13 @@ export async function installTauriBridge(): Promise<void> {
       remove: (id: number) => rpc("provider/delete", { id }),
       models: async (id: number) => (await rpc<{ models: string[] }>("provider/models", { id })).models,
     },
+    search: {
+      list: async () => (await rpc<{ engines: unknown[] }>("search/list")).engines,
+      create: (params: unknown) => rpc("search/create", params),
+      update: (params: unknown) => rpc("search/update", params),
+      remove: (id: number) => rpc("search/delete", { id }),
+      test: (params: unknown) => rpc("search/test", params),
+    },
     groups: {
       read: readGroups,
     },

@@ -11,6 +11,7 @@ mod providers;
 mod queue;
 mod reasoning;
 pub mod runtime;
+mod search;
 mod session;
 pub mod session_store;
 pub mod turn;
