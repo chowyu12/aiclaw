@@ -19,13 +19,15 @@ pub(crate) fn wire_effort(
         .as_str()
         .unwrap_or("");
     let accepts = levels.is_empty() || levels.split(',').any(|level| level == effort);
-    if !explicit && (reasoning != "supported" || !accepts) {
+    let protocol = model["apiProtocol"].as_str().unwrap_or("");
+    if !explicit
+        && (reasoning != "supported" || !accepts || protocol == "gemini" && levels.is_empty())
+    {
         return Ok(None);
     }
     if reasoning == "unsupported" || !accepts {
         return Err(format!("该模型不支持推理强度：{effort}"));
     }
-    let protocol = model["apiProtocol"].as_str().unwrap_or("");
     let extended = matches!(effort, "minimal" | "xhigh" | "max" | "ultra");
     let supported_protocol = matches!(protocol, "" | "chat-completions" | "responses")
         || protocol == "anthropic-messages" && matches!(effort, "max" | "xhigh")

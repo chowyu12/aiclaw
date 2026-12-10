@@ -21,20 +21,34 @@ fn rpc(mut input: impl Write, id: u64, method: &str, params: Value) {
 
 #[test]
 fn text_turn_streams_persists_and_deduplicates_submissions() {
-    run_turns(false, false);
+    run_turns(false, "chat-completions");
 }
 
 #[test]
 fn encrypted_provider_uses_latest_saved_endpoint_without_exposing_key() {
-    run_turns(true, false);
+    run_turns(true, "chat-completions");
 }
 
 #[test]
 fn responses_text_turn_streams_and_can_be_interrupted() {
-    run_turns(false, true);
+    run_turns(false, "responses");
 }
 
-fn run_turns(saved_provider: bool, responses: bool) {
+#[test]
+fn anthropic_text_turn_streams_and_can_be_interrupted() {
+    run_turns(false, "anthropic-messages");
+}
+
+#[test]
+fn gemini_text_turn_streams_and_can_be_interrupted() {
+    run_turns(false, "gemini");
+}
+
+fn run_turns(saved_provider: bool, protocol: &'static str) {
+    let responses = protocol == "responses";
+    let anthropic = protocol == "anthropic-messages";
+    let gemini = protocol == "gemini";
+    let native = anthropic || gemini;
     let store = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -62,9 +76,12 @@ fn run_turns(saved_provider: bool, responses: bool) {
             let mut reader = BufReader::new(&stream);
             let mut request_line = String::new();
             reader.read_line(&mut request_line).unwrap();
-            let expected_path = match (saved_provider, responses, attempt) {
-                (_, true, _) => "/v1/responses",
-                (true, false, 1) => "/v1/new/chat/completions",
+            let expected_path = match (protocol, saved_provider, attempt) {
+                ("responses", _, _) => "/v1/responses",
+                ("anthropic-messages", _, _) => "/v1/messages",
+                ("gemini", _, 0) => "/v1/models/test:streamGenerateContent?alt=sse",
+                ("gemini", _, _) => "/v1/models/replacement:streamGenerateContent?alt=sse",
+                (_, true, 1) => "/v1/new/chat/completions",
                 _ => "/v1/chat/completions",
             };
             assert!(
@@ -73,6 +90,8 @@ fn run_turns(saved_provider: bool, responses: bool) {
             );
             let mut size = 0;
             let mut authorization = String::new();
+            let mut native_key = String::new();
+            let mut anthropic_version = String::new();
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -83,6 +102,16 @@ fn run_turns(saved_provider: bool, responses: bool) {
                     && name.eq_ignore_ascii_case("authorization")
                 {
                     authorization = value.trim().to_owned();
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if anthropic && name.eq_ignore_ascii_case("x-api-key")
+                        || gemini && name.eq_ignore_ascii_case("x-goog-api-key")
+                    {
+                        native_key = value.trim().into();
+                    }
+                    if name.eq_ignore_ascii_case("anthropic-version") {
+                        anthropic_version = value.trim().into();
+                    }
                 }
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     size = value.trim().parse().unwrap();
@@ -96,6 +125,12 @@ fn run_turns(saved_provider: bool, responses: bool) {
                     ""
                 }
             );
+            if native {
+                assert_eq!(native_key, "native-fixture-key");
+            }
+            if anthropic {
+                assert_eq!(anthropic_version, "2023-06-01");
+            }
             let mut body = vec![0; size];
             reader.read_exact(&mut body).unwrap();
             seen_tx
@@ -106,6 +141,39 @@ fn run_turns(saved_provider: bool, responses: bool) {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
+            if native {
+                let text = if attempt == 0 { "你好" } else { "部分" };
+                let mut events = if anthropic {
+                    vec![
+                        json!({"type":"message_start"}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                    ]
+                } else {
+                    vec![json!({"candidates":[{"index":0,"content":{"parts":[
+                        {"thought":true,"text":"hidden native thought"},{"text":text}
+                    ]}}]})]
+                };
+                if attempt == 0 {
+                    if anthropic {
+                        events.extend([
+                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                            json!({"type":"message_stop"}),
+                        ]);
+                    } else {
+                        events.push(json!({"candidates":[{"index":0,"finishReason":"STOP"}]}));
+                    }
+                }
+                for event in events {
+                    write!(stream, "data: {event}\n\n").unwrap();
+                }
+                stream.flush().unwrap();
+                if attempt == 1 {
+                    assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+                }
+                continue;
+            }
             if responses {
                 let text = if attempt == 0 { "你好" } else { "部分" };
                 let delta = json!({"type":"response.output_text.delta","delta":text});
@@ -147,12 +215,16 @@ fn run_turns(saved_provider: bool, responses: bool) {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aiclaw-app-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aiclaw-app-server"));
+    command.env_remove("AICLAW_LLM_KEY");
+    if native {
+        command.env("AICLAW_LLM_KEY", "native-fixture-key");
+    }
+    let mut child = command
         .arg("serve")
         .arg(format!("--data-home={}", store.path().display()))
         .arg(format!("--app-db={}", app_db.display()))
         .env_remove("AICLAW_MASTER_KEY")
-        .env_remove("AICLAW_LLM_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -202,7 +274,7 @@ fn run_turns(saved_provider: bool, responses: bool) {
     let model = if saved_provider {
         json!({"providerId":1,"model":"test","baseUrl":"https://unused.invalid/v1","apiProtocol":"responses"})
     } else {
-        json!({"model":"test","baseUrl":base_url,"apiProtocol": if responses {"responses"} else {"chat-completions"}})
+        json!({"model":"test","baseUrl":base_url,"apiProtocol":protocol})
     };
     rpc(&mut input, 1, "session/start", json!({"model":model}));
     let start = next();
@@ -218,12 +290,26 @@ fn run_turns(saved_provider: bool, responses: bool) {
     if responses {
         assert_eq!(body["store"], false);
     }
-    assert!(
-        body[messages][1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("UTC+05:45")
-    );
+    let text = if anthropic {
+        assert!(
+            body["system"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Current local time")
+        );
+        body["messages"][0]["content"][0]["text"].as_str()
+    } else if gemini {
+        assert!(
+            body["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Current local time")
+        );
+        body["contents"][0]["parts"][0]["text"].as_str()
+    } else {
+        body[messages][1]["content"].as_str()
+    };
+    assert!(text.unwrap().contains("UTC+05:45"));
     let mut reply = String::new();
     let complete = loop {
         let event = next();
@@ -281,17 +367,26 @@ fn run_turns(saved_provider: bool, responses: bool) {
     let turn = ack["result"]["turnId"].as_str().unwrap();
     let body = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     if !saved_provider {
-        assert_eq!(body["model"], "replacement");
-        if responses {
-            assert_eq!(body["reasoning"]["effort"], "low");
-        } else {
-            assert_eq!(body["reasoning_effort"], "low");
+        if !gemini {
+            assert_eq!(body["model"], "replacement");
         }
+        let effort = match protocol {
+            "responses" => &body["reasoning"]["effort"],
+            "anthropic-messages" => &body["output_config"]["effort"],
+            "gemini" => &body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            _ => &body["reasoning_effort"],
+        };
+        assert_eq!(effort, if gemini { "LOW" } else { "low" });
     }
-    assert_eq!(
-        body[messages][2],
-        json!({"role":"assistant","content":"你好"})
-    );
+    let old_reply = if anthropic {
+        &body["messages"][1]["content"][0]["text"]
+    } else if gemini {
+        assert_eq!(body["contents"][1]["role"], "model");
+        &body["contents"][1]["parts"][0]["text"]
+    } else {
+        &body[messages][2]["content"]
+    };
+    assert_eq!(old_reply, "你好");
     assert_eq!(
         until(&|e| e["method"] == "item/delta")["params"]["delta"],
         "部分"

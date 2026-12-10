@@ -3,6 +3,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use url::Url;
 
+mod native;
+
+const TOOLS_UNAVAILABLE: &str = "此 Rust 内核尚未接入模型工具调用";
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct ChatModel {
@@ -17,6 +20,8 @@ pub(crate) struct ChatModel {
 enum Protocol {
     ChatCompletions,
     Responses,
+    Anthropic,
+    Gemini,
 }
 
 impl ChatModel {
@@ -29,6 +34,8 @@ impl ChatModel {
         let protocol = match model["apiProtocol"].as_str().unwrap_or("") {
             "" | "chat-completions" => Protocol::ChatCompletions,
             "responses" => Protocol::Responses,
+            "anthropic-messages" => Protocol::Anthropic,
+            "gemini" => Protocol::Gemini,
             protocol => return Err(format!("此 Rust 内核尚未接入模型协议 {protocol}")),
         };
         let base = model["baseUrl"]
@@ -46,13 +53,36 @@ impl ChatModel {
         {
             return Err("模型端点必须是无凭据、查询参数和片段的 HTTP(S) 地址".into());
         }
-        let path = endpoint.path().trim_end_matches('/');
-        let suffix = match protocol {
-            Protocol::ChatCompletions => "/chat/completions",
-            Protocol::Responses => "/responses",
-        };
-        if !path.ends_with(suffix) {
-            endpoint.set_path(&format!("{path}{suffix}"));
+        if protocol == Protocol::Gemini {
+            let configured_name = model["model"].as_str().unwrap_or("");
+            let model_name = configured_name
+                .strip_prefix("models/")
+                .unwrap_or(configured_name);
+            if model_name.is_empty() || model_name.contains(['/', '?', '#', '\\']) {
+                return Err("无效的 Gemini 模型 ID".into());
+            }
+            endpoint
+                .path_segments_mut()
+                .map_err(|_| "无效的 Gemini 端点")?
+                .pop_if_empty()
+                .push("models")
+                .push(&format!("{model_name}:streamGenerateContent"));
+            endpoint.query_pairs_mut().append_pair("alt", "sse");
+        } else {
+            let path = endpoint.path().trim_end_matches('/');
+            let suffix = match protocol {
+                Protocol::ChatCompletions => ["chat", "completions"].as_slice(),
+                Protocol::Responses => ["responses"].as_slice(),
+                Protocol::Anthropic => ["messages"].as_slice(),
+                Protocol::Gemini => unreachable!(),
+            };
+            if !path.ends_with(&format!("/{}", suffix.join("/"))) {
+                endpoint
+                    .path_segments_mut()
+                    .map_err(|_| "无效的模型端点")?
+                    .pop_if_empty()
+                    .extend(suffix);
+            }
         }
         let key = key.filter(|key| !key.trim().is_empty());
         let private_endpoint = endpoint.host().is_some_and(|host| match host {
@@ -70,33 +100,37 @@ impl ChatModel {
         if key.is_none() && !allow_keyless && !private_endpoint {
             return Err("模型 Key 未配置".into());
         }
-        let mut body = match protocol {
-            Protocol::ChatCompletions => {
-                json!({"model":model["model"],"messages":messages,"stream":true})
-            }
-            Protocol::Responses => {
-                json!({"model":model["model"],"input":messages,"stream":true,"store":false})
-            }
-        };
-        if let Some(temperature) = model["temperature"].as_f64().filter(|value| *value != 0.0) {
-            body["temperature"] = json!(temperature);
-        }
-        if let Some(max) = model["maxTokens"].as_u64().filter(|value| *value > 0) {
-            let key = if protocol == Protocol::Responses {
-                "max_output_tokens"
-            } else {
-                "max_tokens"
-            };
-            body[key] = json!(max);
-        }
         let effort = model["reasoningEffort"].as_str().unwrap_or("");
         let explicit = model["reasoningExplicit"].as_bool().unwrap_or(false);
-        if let Some(effort) = crate::reasoning::wire_effort(model, effort, explicit)? {
-            match protocol {
-                Protocol::Responses => body["reasoning"] = json!({"effort":effort}),
-                Protocol::ChatCompletions => body["reasoning_effort"] = json!(effort),
+        let effort = crate::reasoning::wire_effort(model, effort, explicit)?;
+        let body = if matches!(protocol, Protocol::Anthropic | Protocol::Gemini) {
+            native::encode(protocol, model, messages, effort.as_deref())
+        } else {
+            let mut body = if protocol == Protocol::Responses {
+                json!({"model":model["model"],"input":messages,"stream":true,"store":false})
+            } else {
+                json!({"model":model["model"],"messages":messages,"stream":true})
+            };
+            if let Some(temperature) = model["temperature"].as_f64().filter(|value| *value != 0.0) {
+                body["temperature"] = json!(temperature);
             }
-        }
+            if let Some(max) = model["maxTokens"].as_u64().filter(|value| *value > 0) {
+                let key = if protocol == Protocol::Responses {
+                    "max_output_tokens"
+                } else {
+                    "max_tokens"
+                };
+                body[key] = json!(max);
+            }
+            if let Some(effort) = effort {
+                if protocol == Protocol::Responses {
+                    body["reasoning"] = json!({"effort":effort});
+                } else {
+                    body["reasoning_effort"] = json!(effort);
+                }
+            }
+            body
+        };
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(600))
@@ -117,8 +151,15 @@ impl ChatModel {
             .post(self.endpoint)
             .header("Accept", "text/event-stream")
             .json(&self.body);
+        if self.protocol == Protocol::Anthropic {
+            request = request.header("anthropic-version", "2023-06-01");
+        }
         if let Some(key) = self.key {
-            request = request.bearer_auth(key);
+            request = match self.protocol {
+                Protocol::Anthropic => request.header("x-api-key", key),
+                Protocol::Gemini => request.header("x-goog-api-key", key),
+                _ => request.bearer_auth(key),
+            };
         }
         let mut response = request.send().await.map_err(|_| "连接模型服务失败")?;
         if !response.status().is_success() {
@@ -128,6 +169,7 @@ impl ChatModel {
         let mut data = Vec::new();
         let mut finished = false;
         let mut streamed_text = false;
+        let mut native_stream = native::AnthropicStream::default();
         while let Some(chunk) = response.chunk().await.map_err(|_| "模型数据流读取失败")? {
             pending.extend_from_slice(&chunk);
             let mut consumed = 0;
@@ -143,7 +185,7 @@ impl ChatModel {
                             return if self.protocol == Protocol::ChatCompletions || finished {
                                 Ok(())
                             } else {
-                                Err("Responses 模型数据流提前结束".into())
+                                Err("模型数据流提前结束".into())
                             };
                         }
                         let had_text = streamed_text;
@@ -153,13 +195,19 @@ impl ChatModel {
                                 delta(text);
                             }
                         };
-                        match self.protocol {
-                            Protocol::ChatCompletions => finished |= handle_event(&data, emit)?,
-                            Protocol::Responses => {
-                                if handle_response(&data, had_text, emit)? {
-                                    return Ok(());
-                                }
+                        let event = serde_json::from_slice::<Value>(&data)
+                            .map_err(|_| "模型返回无法解析的流式事件")?;
+                        let complete = match self.protocol {
+                            Protocol::ChatCompletions => {
+                                finished |= handle_event(&event, emit)?;
+                                false
                             }
+                            Protocol::Responses => handle_response(&event, had_text, emit)?,
+                            Protocol::Anthropic => native_stream.apply(&event, emit)?,
+                            Protocol::Gemini => native::apply_gemini(&event, emit)?,
+                        };
+                        if complete {
+                            return Ok(());
                         }
                         data.clear();
                     }
@@ -186,8 +234,7 @@ impl ChatModel {
     }
 }
 
-fn handle_event(data: &[u8], mut delta: impl FnMut(&str)) -> Result<bool, String> {
-    let event: Value = serde_json::from_slice(data).map_err(|_| "模型返回无法解析的流式事件")?;
+fn handle_event(event: &Value, mut delta: impl FnMut(&str)) -> Result<bool, String> {
     if !event["error"].is_null() {
         return Err("模型服务报告错误".into());
     }
@@ -197,7 +244,7 @@ fn handle_event(data: &[u8], mut delta: impl FnMut(&str)) -> Result<bool, String
         .is_some_and(|calls| !calls.is_empty())
         || choice["finish_reason"] == "tool_calls"
     {
-        return Err("此 Rust 内核尚未接入模型工具调用".into());
+        return Err(TOOLS_UNAVAILABLE.into());
     }
     if let Some(text) = choice["delta"]["content"].as_str() {
         delta(text);
@@ -206,11 +253,10 @@ fn handle_event(data: &[u8], mut delta: impl FnMut(&str)) -> Result<bool, String
 }
 
 fn handle_response(
-    data: &[u8],
+    event: &Value,
     had_text: bool,
     mut delta: impl FnMut(&str),
 ) -> Result<bool, String> {
-    let event: Value = serde_json::from_slice(data).map_err(|_| "模型返回无法解析的流式事件")?;
     let incomplete = || "Responses 返回不完整，已保留部分回答".to_owned();
     match event["type"].as_str().unwrap_or("") {
         "error" | "response.failed" | "response.incomplete" => return Err(incomplete()),
@@ -237,7 +283,7 @@ fn handle_response(
                     return Err(incomplete());
                 }
                 match item["type"].as_str() {
-                    Some("function_call") => return Err("此 Rust 内核尚未接入模型工具调用".into()),
+                    Some("function_call") => return Err(TOOLS_UNAVAILABLE.into()),
                     Some("reasoning") => {}
                     Some("message") => {
                         for content in item["content"].as_array().into_iter().flatten() {
