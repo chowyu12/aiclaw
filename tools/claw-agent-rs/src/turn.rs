@@ -143,6 +143,7 @@ pub struct Turn {
     audio: Vec<String>,
     references: Vec<thread::Reference>,
     user_input: bool,
+    mcp_servers: Value,
     schedules: Option<schedule::Store>,
 }
 
@@ -718,6 +719,7 @@ fn prepare_turn(
         audio: input.audio_paths.unwrap_or_default(),
         references: input.references,
         user_input,
+        mcp_servers: config["mcpServers"].clone(),
         schedules: services.schedules.cloned(),
     }))
 }
@@ -970,6 +972,7 @@ impl Turn {
             audio: audio_tokens,
             references,
             user_input,
+            mcp_servers,
             schedules,
         } = self;
         let emit = |method: &str, extra: Value| {
@@ -1125,7 +1128,7 @@ impl Turn {
             tokio::select! {
                 biased;
                 _ = &mut stop => None,
-                mounted = config.mount(&session_id) => Some(mounted),
+                mounted = config.mount(&session_id, &mcp_servers) => Some(mounted),
             }
         } else {
             Some(Mounted::default())

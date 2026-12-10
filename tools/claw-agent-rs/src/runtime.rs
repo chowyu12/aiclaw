@@ -283,6 +283,16 @@ impl Runtime {
         self
     }
 
+    pub fn with_mobile_mcp(mut self) -> Self {
+        if let Some(db) = &self.app_db {
+            self.mcp = Some(mcp::Config::mobile(
+                self.data_home.join("mcp-servers.json"),
+                db.clone(),
+            ));
+        }
+        self
+    }
+
     pub fn stage_attachment(
         &self,
         session: &str,
@@ -423,6 +433,9 @@ impl Runtime {
         if let Some(request) = self.mcp_probe_request(line) {
             return Some(Box::pin(request));
         }
+        if let Some(request) = self.mobile_mcp_request(line) {
+            return Some(Box::pin(request));
+        }
         self.mcp_oauth_request(line)
             .map(|request| Box::pin(request) as _)
     }
@@ -537,13 +550,50 @@ impl Runtime {
             .get("id")
             .filter(|id| id.is_i64() || id.is_string())?
             .clone();
-        let server = frame["params"]["id"].as_str().map(str::to_owned);
+        let params = frame["params"].clone();
         let config = self.mcp.clone();
         Some(async move {
-            let (Some(server), Some(config)) = (server, config) else {
+            let Some(config) = config else {
                 return failure(&id, -32602, "缺少 MCP 服务 ID 或配置");
             };
-            reply(&id, config.probe(&server).await)
+            if config.is_mobile() && params["server"].is_object() {
+                reply(&id, config.mobile_probe(params["server"].clone()).await)
+            } else if let Some(server) = params["id"].as_str() {
+                reply(&id, config.probe(server).await)
+            } else {
+                failure(&id, -32602, "缺少 MCP 服务 ID 或配置")
+            }
+        })
+    }
+
+    fn mobile_mcp_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        let config = self.mcp.clone().filter(mcp::Config::is_mobile)?;
+        let frame: Value = serde_json::from_slice(line).ok()?;
+        let method = frame["method"].as_str()?;
+        if !matches!(
+            method,
+            "mobile/mcp/catalog"
+                | "mobile/mcp/test"
+                | "mobile/mcp/save"
+                | "mobile/mcp/toggle"
+                | "mobile/mcp/delete"
+        ) {
+            return None;
+        }
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let method = method.to_owned();
+        let params = frame["params"].clone();
+        Some(async move {
+            match config.mobile_request(&method, params).await {
+                Ok(result) => reply(&id, result),
+                Err(error) => failure(&id, -32603, &error),
+            }
         })
     }
 

@@ -31,7 +31,7 @@ pub(crate) async fn start(app: AppHandle) -> Result<String, String> {
         let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db")))
             .with_live_timeline()
             .with_attachment_root(home.join("attachments"))
-            .with_mcp_config(home.join("mcp-servers.json"))
+            .with_mobile_mcp()
             .with_protected_paths(vec![home.clone()]);
         let (input, requests) = mpsc::channel(32);
         let version = app.package_info().version.to_string();

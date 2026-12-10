@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
+mod mobile;
 mod oauth;
 mod reuse;
 use reuse::{Binding, Fingerprint, Pool, Slot};
@@ -72,6 +73,7 @@ struct Catalog {
 pub(crate) struct Config {
     path: PathBuf,
     cli: bool,
+    mobile: Option<mobile::Mobile>,
     writer: Arc<Mutex<()>>,
     pool: Arc<Mutex<Pool>>,
     oauth: oauth::Manager,
@@ -96,6 +98,8 @@ struct Server {
     env: HashMap<String, String>,
     #[serde(default)]
     oauth: bool,
+    #[serde(default)]
+    mobile_connection: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -110,6 +114,7 @@ impl Config {
         Self {
             path,
             cli: false,
+            mobile: None,
             oauth: oauth::Manager::new(oauth_path),
             writer: Arc::new(Mutex::new(())),
             pool: Arc::new(Mutex::new(Pool::default())),
@@ -278,28 +283,34 @@ impl Config {
         }
     }
 
-    pub(crate) async fn mount(&self, session: &str) -> Mounted {
+    pub(crate) async fn mount(&self, session: &str, session_servers: &Value) -> Mounted {
         let (slots, status) = {
             // Serialize snapshot admission with config writes. No I/O to a server under this lock.
             let _writer = self.writer.lock().unwrap();
-            let rows = match self.read() {
-                Ok(rows) => rows,
-                Err(error) => {
-                    self.close(None);
-                    return Mounted {
-                        status: BTreeMap::from([("MCP".into(), error)]),
-                        ..Mounted::default()
-                    };
+            let (rows, mut errors) = if let Some(mobile) = &self.mobile {
+                mobile.rows(session_servers)
+            } else {
+                match self.read() {
+                    Ok(rows) => (rows, BTreeMap::new()),
+                    Err(error) => {
+                        self.close(None);
+                        return Mounted {
+                            status: BTreeMap::from([("MCP".into(), error)]),
+                            ..Mounted::default()
+                        };
+                    }
                 }
             };
             let (configured, status) = enabled_servers(&rows);
+            errors.extend(status);
             let mut pool = self.pool.lock().unwrap();
-            pool.reconcile(
+            pool.reconcile_for(
+                self.mobile.as_ref().map(|_| session),
                 configured
                     .iter()
                     .map(|(server, fingerprint)| (server.id.as_str(), *fingerprint)),
             );
-            (pool.slots(session, configured.into_iter()), status)
+            (pool.slots(session, configured.into_iter()), errors)
         };
         let mut mounted = Mounted {
             status,

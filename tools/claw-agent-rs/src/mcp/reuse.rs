@@ -22,6 +22,7 @@ struct Entry {
     fingerprint: Fingerprint,
     used_at: Instant,
     slot: Arc<Slot>,
+    mobile_connection: Option<String>,
 }
 
 pub(super) struct Slot {
@@ -81,13 +82,34 @@ impl Slot {
 }
 
 impl Pool {
+    pub(super) fn retire_mobile(&mut self, id: &str) {
+        self.entries.retain(|_, entry| {
+            if entry.mobile_connection.as_deref() == Some(id) {
+                entry.slot.retire();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(super) fn reconcile<'a>(
         &mut self,
         configured: impl Iterator<Item = (&'a str, Fingerprint)>,
     ) {
+        self.reconcile_for(None, configured);
+    }
+
+    pub(super) fn reconcile_for<'a>(
+        &mut self,
+        session: Option<&str>,
+        configured: impl Iterator<Item = (&'a str, Fingerprint)>,
+    ) {
         let current = configured.collect::<HashMap<_, _>>();
-        self.entries.retain(|(_, id), entry| {
-            if current.get(id.as_str()) == Some(&entry.fingerprint) {
+        self.entries.retain(|(owner, id), entry| {
+            if session.is_some_and(|session| session != owner)
+                || current.get(id.as_str()) == Some(&entry.fingerprint)
+            {
                 true
             } else {
                 entry.slot.retire();
@@ -120,6 +142,7 @@ impl Pool {
                         fingerprint,
                         used_at: now,
                         slot: Arc::new(Slot::new()),
+                        mobile_connection: server.mobile_connection.clone(),
                     });
                 entry.used_at = now;
                 (server, entry.slot.clone())
