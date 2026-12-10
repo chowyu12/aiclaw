@@ -483,7 +483,7 @@ fn browser_extension_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 }
 
 fn extension_view(app: &tauri::AppHandle, mut state: Value) -> Value {
-    state["extensionTabsOnly"] = json!(true);
+    state["extensionManualSetup"] = json!(true);
     state["browsers"] = json!([]);
     state["extensionDir"] = json!(
         browser_extension_path(app)

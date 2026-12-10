@@ -46,6 +46,7 @@ struct Page {
 pub(crate) struct DesktopBrowser {
     app: AppHandle,
     pub(crate) extension: Arc<extension::Bridge>,
+    extension_sessions: extension::Sessions,
     enabled: AtomicBool,
     pages: Mutex<HashMap<String, Page>>,
     next: AtomicU64,
@@ -57,6 +58,7 @@ impl DesktopBrowser {
         Self {
             app,
             extension,
+            extension_sessions: extension::Sessions::default(),
             enabled: AtomicBool::new(false),
             pages: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
@@ -146,10 +148,10 @@ impl BrowserHost for DesktopBrowser {
     fn action<'a>(&'a self, session: &'a str, action: Action) -> BrowserResult<'a> {
         Box::pin(async move {
             if self.extension.selected() {
-                if matches!(action, Action::Tabs) {
-                    return self.extension.list_tabs().await;
-                }
-                return Err("当前扩展连接只支持列出标签页".into());
+                return self
+                    .extension_sessions
+                    .action(&self.extension, session, action, &self.next_control)
+                    .await;
             }
             if !self.enabled.load(Ordering::Acquire) {
                 return Err("浏览器已停用".into());
@@ -171,7 +173,7 @@ impl BrowserHost for DesktopBrowser {
             match action {
                 Action::Extract => page.read(true).await,
                 Action::Snapshot => page.read(false).await,
-                Action::Tabs => Err("请在设置里启用浏览器扩展".into()),
+                Action::Tabs | Action::UseTab(_) => Err("请在设置里启用浏览器扩展".into()),
                 Action::Screenshot => Err("浏览器截图需通过图片工具返回".into()),
                 Action::Back => {
                     let prior = page.load.borrow().started;
@@ -209,6 +211,7 @@ impl BrowserHost for DesktopBrowser {
     }
 
     fn close(&self, session: &str) {
+        self.extension_sessions.close(session);
         let page = self.pages.lock().unwrap().remove(session);
         if let Some(page) = page {
             let _ = page.window.destroy();
@@ -439,33 +442,37 @@ impl Page {
         if !web_address(&url) || value["url"].as_str() != Some(url.as_str()) {
             return Err("页面已变化，请重新读取当前网页".into());
         }
-        let text = value["text"].as_str().ok_or("浏览器未返回页面内容")?;
-        let title = value["title"].as_str().unwrap_or_default();
-        let mut snapshot = format!("{title}\n{url}");
-        if let Some(controls) = value["controls"].as_array()
-            && !controls.is_empty()
-        {
-            use std::fmt::Write;
-            snapshot.push_str("\n\n可操作元素\n");
-            for control in controls {
-                let Some(index) = control["index"].as_u64() else {
-                    continue;
-                };
-                let label = control["label"].as_str().unwrap_or_default();
-                let kind = control["kind"].as_str().unwrap_or_default();
-                let _ = write!(snapshot, "[{index}] {kind} {label}");
-                if let Some(options) = control["options"].as_array() {
-                    let options = options.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-                    let selected = control["selected"].as_str().unwrap_or_default();
-                    let _ = write!(snapshot, "（已选 {selected}，选项 {}）", options.join("、"));
-                }
-                snapshot.push('\n');
-            }
-        }
-        snapshot.push_str("\n\n");
-        snapshot.push_str(text);
-        Ok(snapshot)
+        format_snapshot(value, &url)
     }
+}
+
+fn format_snapshot(value: Value, url: &url::Url) -> Result<String, String> {
+    let text = value["text"].as_str().ok_or("浏览器未返回页面内容")?;
+    let title = value["title"].as_str().unwrap_or_default();
+    let mut snapshot = format!("{title}\n{url}");
+    if let Some(controls) = value["controls"].as_array()
+        && !controls.is_empty()
+    {
+        use std::fmt::Write;
+        snapshot.push_str("\n\n可操作元素\n");
+        for control in controls {
+            let Some(index) = control["index"].as_u64() else {
+                continue;
+            };
+            let label = control["label"].as_str().unwrap_or_default();
+            let kind = control["kind"].as_str().unwrap_or_default();
+            let _ = write!(snapshot, "[{index}] {kind} {label}");
+            if let Some(options) = control["options"].as_array() {
+                let options = options.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                let selected = control["selected"].as_str().unwrap_or_default();
+                let _ = write!(snapshot, "（已选 {selected}，选项 {}）", options.join("、"));
+            }
+            snapshot.push('\n');
+        }
+    }
+    snapshot.push_str("\n\n");
+    snapshot.push_str(text);
+    Ok(snapshot)
 }
 
 fn element_request(index: u64, operation: ElementAction, keep_snapshot: bool) -> Value {

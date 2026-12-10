@@ -232,7 +232,7 @@ export const settings: Record<string, string> = {
     "Once on, the “Tools” menu at the top of the chat shows how much it actually saves.",
 
   // ---------- 配置页：浏览器 ----------
-  "Chrome／Edge 扩展当前支持配对和列出标签页。网页操作可使用 AIClaw 自带窗口。": "The Chrome or Edge extension supports pairing and listing tabs. Use the built-in AIClaw window to operate pages.",
+  "连接后，AIClaw 可以打开网页，或在你确认后读取 Chrome／Edge 中已有的标签页。": "Once connected, AIClaw can open pages or read an existing Chrome or Edge tab with your approval.",
   "已连接 {browser}": "Connected to {browser}",
   "请在浏览器配对页核对代码后点「允许」。": "Check the code on the browser pairing page and select Allow.",
   "在 Chrome／Edge 的扩展管理页打开开发者模式，选择「加载已解压的扩展程序」，再选择此目录。": "On the Chrome or Edge extensions page, turn on Developer mode, select Load unpacked, and choose this folder.",

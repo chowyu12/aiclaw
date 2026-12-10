@@ -90,7 +90,7 @@ async function connect() {
       scheduleReconnect();
       return;
     }
-    const conn = { ws, token: pairToken, nonce: "", authed: false, selfClosed: 0 };
+    const conn = { ws, token: pairToken, nonce: "", authed: false, selfClosed: 0, tauriTabs: new Map() };
     socket = ws;
     current = conn;
     ws.onopen = () => {
@@ -105,6 +105,9 @@ async function connect() {
         current = null;
       }
       if (pairing && pairing.ws === ws) void endPairing("配对中途连接断开了，稍后会自动重试。");
+      for (const [owner, created] of conn.tauriTabs) {
+        void created.then(() => queueCleanup(owner)).catch(() => {});
+      }
       void onClosed(conn.selfClosed || event.code, Boolean(pairToken), conn.selfClosed !== 0);
     };
     ws.onerror = () => {
@@ -252,7 +255,15 @@ async function onMessage(conn, raw) {
   }
   if (typeof message.id !== "number" || typeof message.op !== "string") return;
   try {
-    const result = await handle(message.op, message.args ?? {});
+    const args = message.args ?? {};
+    const operation = handle(message.op, args);
+    const owner = args.owner;
+    const tauriOwned = typeof owner === "string" && /^aiclaw-tauri:[a-f0-9]{32}$/.test(owner);
+    if (tauriOwned && message.op === "tabs.create") {
+      conn.tauriTabs.set(owner, operation.then(() => {}, () => {}));
+    }
+    const result = await operation;
+    if (tauriOwned && message.op === "tabs.cleanup") conn.tauriTabs.delete(owner);
     ws.send(JSON.stringify({ id: message.id, ok: true, result }));
   } catch (error) {
     ws.send(JSON.stringify({ id: message.id, ok: false, error: error instanceof Error ? error.message : String(error) }));
@@ -332,11 +343,8 @@ async function handle(op, args) {
       return listTabs();
     case "tabs.create":
       return createTab(args.url, args.owner);
-    case "tabs.cleanup": {
-      const cleanup = cleanupQueue.then(() => cleanupTabs(args.owner));
-      cleanupQueue = cleanup.catch(() => {});
-      return cleanup;
-    }
+    case "tabs.cleanup":
+      return queueCleanup(args.owner);
     case "tabs.navigate":
       return navigateTab(args.tabId, args.url);
     case "tabs.back":
@@ -459,6 +467,12 @@ async function createTab(url, owner) {
   }
   await loaded.done;
   return getTab(tab.id);
+}
+
+function queueCleanup(owner) {
+  const cleanup = cleanupQueue.then(() => cleanupTabs(owner));
+  cleanupQueue = cleanup.catch(() => {});
+  return cleanup;
 }
 
 /** Group membership is visual only; never use it as evidence that a tab is ours. */

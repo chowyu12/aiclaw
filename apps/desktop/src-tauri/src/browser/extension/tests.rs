@@ -109,3 +109,95 @@ async fn rejects_web_origins_pairs_reuses_legacy_token_and_serves_tabs() {
     ready(&bridge, |status| status["listening"] == false).await;
     worker.abort();
 }
+
+// Run with the bundled extension in an isolated Chromium profile. The fixture server
+// must serve two pages with the titles and contents below.
+#[tokio::test]
+#[ignore = "requires an isolated Chrome or Edge profile and local fixture server"]
+async fn native_extension_navigation_and_cleanup() {
+    use aiclaw_app_server::browser::Action;
+
+    let fixture = std::env::var("AICLAW_BROWSER_FIXTURE").unwrap();
+    let first = url::Url::parse(&fixture).unwrap();
+    assert_eq!(first.host_str(), Some("127.0.0.1"));
+    let second = first.join("second").unwrap();
+    let bridge = Bridge::new(PORT);
+    let worker = tokio::spawn(bridge.clone().run());
+    bridge.configure(Some("isolated-native-fixture-token".into()));
+    ready(&bridge, |state| state["listening"] == true).await;
+    println!("EXTENSION_FIXTURE_LISTENING");
+    let mut status = bridge.status();
+    time::timeout(
+        Duration::from_secs(40),
+        status.wait_for(|state| {
+            if let Some(code) = state["pairingCode"]
+                .as_str()
+                .filter(|code| !code.is_empty())
+            {
+                println!("EXTENSION_FIXTURE_PAIR {code}");
+            }
+            state["browser"] != ""
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let sessions = Sessions::default();
+    let next = AtomicU64::new(1);
+    let action = |session, action| sessions.action(&bridge, session, action, &next);
+    let tabs: Value =
+        serde_json::from_str(&action("existing", Action::Tabs).await.unwrap()).unwrap();
+    let existing = tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["url"] == first.as_str())
+        .expect("fixture tab missing")["tabId"]
+        .as_u64()
+        .unwrap();
+    let adopted = action("existing", Action::UseTab(existing)).await.unwrap();
+    assert!(adopted.contains("Edge test first") && adopted.contains("[1] button Inspect"));
+    let extracted = action("existing", Action::Extract).await.unwrap();
+    assert!(extracted.contains("First fixture body"));
+    assert!(!extracted.contains("可操作元素"));
+
+    let moved = action("existing", Action::Navigate(second.clone()))
+        .await
+        .unwrap();
+    assert!(moved.contains("Second fixture body"));
+    let back = action("existing", Action::Back).await.unwrap();
+    assert!(back.contains("First fixture body"));
+    sessions.close("existing");
+    let created = action("new", Action::Navigate(second.clone()))
+        .await
+        .unwrap();
+    assert!(created.contains("Second fixture body"));
+    sessions.close("new");
+
+    let tab_listing = || async {
+        let listing = bridge.list_tabs().await.unwrap();
+        serde_json::from_str::<Value>(&listing).unwrap()
+    };
+    time::timeout(Duration::from_secs(8), async {
+        loop {
+            let list = tab_listing().await;
+            let tabs = list["tabs"].as_array().unwrap();
+            assert!(tabs.iter().any(|tab| tab["tabId"] == existing));
+            if !tabs.iter().any(|tab| tab["url"] == second.as_str()) {
+                break;
+            }
+            time::sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    action("disconnect", Action::Navigate(second))
+        .await
+        .unwrap();
+    println!("EXTENSION_FIXTURE_DISCONNECT");
+    bridge.configure(None);
+    ready(&bridge, |state| state["listening"] == false).await;
+    worker.abort();
+}

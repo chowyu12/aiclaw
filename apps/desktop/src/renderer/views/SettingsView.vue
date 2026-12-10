@@ -573,9 +573,9 @@ async function purge(): Promise<void> {
         />
         <span>{{ t("浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）") }}</span>
       </label>
-      <div v-if="store.config.browser && bridge?.extensionTabsOnly" class="field backend">
+      <div v-if="store.config.browser && bridge?.extensionManualSetup" class="field backend">
         <template v-if="store.config.browserBackend === 'extension'">
-          <p class="guide-lead">{{ t("Chrome／Edge 扩展当前支持配对和列出标签页。网页操作可使用 AIClaw 自带窗口。") }}</p>
+          <p class="guide-lead">{{ t("连接后，AIClaw 可以打开网页，或在你确认后读取 Chrome／Edge 中已有的标签页。") }}</p>
           <p v-if="bridge.browser" class="bridge-status ok"><span class="dot" />{{ t("已连接 {browser}", { browser: bridge.browser }) }}</p>
           <p v-if="bridge.error" class="bridge-status bad"><span class="dot" />{{ bridge.error }}</p>
           <div v-if="bridge.pairingCode" class="pairing">

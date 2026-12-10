@@ -28,6 +28,9 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod sessions;
+pub(super) use sessions::Sessions;
+
 pub(crate) const PORT: u16 = 17891;
 const ORIGIN: &str = "chrome-extension://doofgbncfflbmekanpfocimbideeiadd";
 const HEARTBEAT: Duration = Duration::from_secs(20);
@@ -39,6 +42,12 @@ const MAX_FRAME: usize = 32 * 1024 * 1024;
 type Socket = WebSocketStream<TcpStream>;
 type Receipt = oneshot::Sender<Result<Value, String>>;
 
+struct RequestCommand {
+    op: &'static str,
+    args: Value,
+    receipt: Receipt,
+}
+
 #[derive(Default)]
 struct Active {
     listening: bool,
@@ -47,12 +56,13 @@ struct Active {
     pairing: Option<Pairing>,
 }
 
+#[derive(Clone)]
 struct Peer {
     id: u64,
     cancel: CancellationToken,
     user_agent: String,
     version: String,
-    requests: mpsc::Sender<Receipt>,
+    requests: mpsc::Sender<RequestCommand>,
 }
 
 struct Pairing {
@@ -319,14 +329,17 @@ impl Bridge {
                 request = work.recv() => {
                     let Some(request) = request else { break; };
                     pending.retain(|_, receiver| !receiver.is_closed());
+                    if request.receipt.is_closed() {
+                        continue;
+                    }
                     if pending.len() >= 16 {
-                        let _ = request.send(Err("浏览器扩展正忙".into()));
+                        let _ = request.receipt.send(Err("浏览器扩展正忙".into()));
                         continue;
                     }
                     let id = request_id;
                     request_id += 1;
-                    pending.insert(id,request);
-                    if !send(socket,json!({"id":id,"op":"tabs.list","args":{}})).await { break; }
+                    pending.insert(id,request.receipt);
+                    if !send(socket,json!({"id":id,"op":request.op,"args":request.args})).await { break; }
                 }
                 reply = receive(socket) => {
                     let Some(reply) = reply else { break; };
@@ -334,11 +347,12 @@ impl Bridge {
                         last_pong = time::Instant::now();
                     } else if let Some(sender) = reply["id"].as_u64().and_then(|id| pending.remove(&id)) {
                         let _ = sender.send(if reply["ok"] == true { Ok(reply["result"].clone()) }
-                            else { Err("浏览器扩展未能列出标签页".into()) });
+                            else { Err("浏览器未能执行操作，请检查标签页是否可访问".into()) });
                     }
                 }
             }
         }
+        cancel.cancel();
         self.update(|active| {
             if active.peer.as_ref().is_some_and(|peer| peer.id == id) {
                 active.peer = None;
@@ -346,27 +360,45 @@ impl Bridge {
         });
     }
 
-    pub(crate) async fn tabs(&self) -> Result<Value, String> {
-        let requests = self
-            .active
+    fn peer(&self) -> Result<Peer, String> {
+        self.active
             .lock()
             .unwrap()
             .peer
-            .as_ref()
-            .map(|peer| peer.requests.clone())
-            .ok_or("浏览器扩展未连接，请先完成配对")?;
-        let (send, receive) = oneshot::channel();
-        requests
-            .try_send(send)
-            .map_err(|_| "浏览器扩展正忙或已断开")?;
-        time::timeout(HANDSHAKE, receive)
-            .await
-            .map_err(|_| "浏览器扩展响应超时")?
-            .map_err(|_| "浏览器扩展已断开")?
+            .clone()
+            .ok_or_else(|| "浏览器扩展未连接，请先完成配对".into())
     }
 
-    pub(crate) async fn list_tabs(&self) -> Result<String, String> {
-        let result = self.tabs().await?;
+    #[cfg(test)]
+    async fn list_tabs(&self) -> Result<String, String> {
+        Ok(json!({"tabs":self.peer()?.visible_tabs().await?}).to_string())
+    }
+}
+
+impl Peer {
+    async fn request(&self, op: &'static str, args: Value) -> Result<Value, String> {
+        let (receipt, receive) = oneshot::channel();
+        let timeout = match op {
+            "tabs.create" | "tabs.navigate" => Duration::from_secs(35),
+            _ => HANDSHAKE,
+        };
+        if self.cancel.is_cancelled() {
+            return Err("浏览器已重新连接，请重新选择标签页".into());
+        }
+        self.requests
+            .try_send(RequestCommand { op, args, receipt })
+            .map_err(|_| "浏览器扩展正忙或已断开")?;
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err("浏览器已重新连接，请重新选择标签页".into()),
+            response = time::timeout(timeout, receive) => response
+                .map_err(|_| "浏览器扩展响应超时")?
+                .map_err(|_| "浏览器扩展已断开")?,
+        }
+    }
+
+    async fn visible_tabs(&self) -> Result<Vec<Value>, String> {
+        let result = self.request("tabs.list", json!({})).await?;
         let tabs = result.as_array().ok_or("浏览器扩展没有返回标签页列表")?;
         let visible: Vec<_> = tabs.iter().filter_map(|tab| {
             let id = tab["tabId"].as_u64()?;
@@ -376,7 +408,7 @@ impl Bridge {
             }
             Some(json!({"tabId":id,"title":field(tab,"title",300),"url":url,"active":tab["active"]==true}))
         }).take(64).collect();
-        Ok(json!({"tabs":visible}).to_string())
+        Ok(visible)
     }
 }
 
