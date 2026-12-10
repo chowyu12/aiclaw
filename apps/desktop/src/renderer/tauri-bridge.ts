@@ -55,6 +55,11 @@ function pendingNamespace(name: string, implementation: object = {}): object {
 }
 
 export async function installTauriBridge(): Promise<void> {
+  const preventWebviewFileNavigation = (event: DragEvent) => {
+    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+  };
+  window.addEventListener("dragover", preventWebviewFileNavigation);
+  window.addEventListener("drop", preventWebviewFileNavigation);
   const handlers = new Set<EventHandler>();
   const approvalHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
@@ -85,6 +90,25 @@ export async function installTauriBridge(): Promise<void> {
     },
     dialog: { pickDirectory: () => invoke<string | null>("desktop_pick_directory") },
     files: {
+      listAttachments: async (sessionId: string) => {
+        type Item = { id: string; name: string; size: number };
+        const attachments: Item[] = [];
+        let offset: number | undefined = 0;
+        while (offset !== undefined) {
+          const page: { attachments: Item[]; nextOffset?: number } = await rpc("files/listAttachments", { sessionId, offset });
+          attachments.push(...page.attachments);
+          offset = page.nextOffset;
+        }
+        return attachments;
+      },
+      saveAttachment: (sessionId: string, id: string) => invoke("desktop_save_attachment", { sessionId, id }),
+      stageAttachment: (name: string, data: Uint8Array, sessionId: string) =>
+        invoke("desktop_stage_attachment", data, {
+          headers: {
+            "x-aiclaw-filename": new URLSearchParams({ name }).toString(),
+            "x-aiclaw-session": sessionId,
+          },
+        }),
       browse: (sessionId: string, path = "", query = "") => rpc("files/browse", { sessionId, path, query }),
       existingOutputs: (sessionId: string, paths: string[]) => rpc<string[]>("files/existingOutputs", { sessionId, paths }),
       preview: async (path: string, sessionId: string, version?: string) => {
@@ -141,9 +165,6 @@ export async function installTauriBridge(): Promise<void> {
       send: async (input: Record<string, unknown>) => {
         const timeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
         const utcOffsetMinutes = -new Date().getTimezoneOffset();
-        if (Array.isArray(input.attachmentClaims) && input.attachmentClaims.length) {
-          throw new Error("Tauri 桌面端尚未迁移文件附件");
-        }
         return (await rpc<{ turnId: string }>("turn/start", { ...input, timeZone, utcOffsetMinutes })).turnId;
       },
       interrupt: (sessionId: string, turnId?: string) => rpc("turn/interrupt", { sessionId, turnId }),

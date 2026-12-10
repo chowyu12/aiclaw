@@ -14,16 +14,18 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    changes, queue,
+    attachments, changes, queue,
     turn::{self, Admission, Turn, TurnError},
 };
 
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
+pub const MAX_ATTACHMENT_BYTES: usize = attachments::MAX_BYTES;
 
 #[derive(Clone)]
 pub struct Runtime {
     data_home: PathBuf,
     app_db: Option<PathBuf>,
+    attachments: Option<attachments::Store>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
@@ -69,10 +71,39 @@ impl Runtime {
         Self {
             data_home,
             app_db,
+            attachments: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
         }
+    }
+
+    pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
+        self.attachments = Some(attachments::Store::new(root));
+        self
+    }
+
+    pub fn stage_attachment(
+        &self,
+        session: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<Value, String> {
+        self.attachments
+            .as_ref()
+            .ok_or("此客户端未配置附件目录")?
+            .stage(session, name, bytes)
+    }
+
+    pub fn attachment_original(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<(String, Vec<u8>), String> {
+        self.attachments
+            .as_ref()
+            .ok_or("此客户端未配置附件目录")?
+            .original(session, id)
     }
 
     pub fn set_desktop_policy(&self, value: &str) -> Result<(), String> {
@@ -149,6 +180,23 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "files/listAttachments" => {
+                    let result = self
+                        .attachments
+                        .as_ref()
+                        .ok_or("此客户端未配置附件目录".into())
+                        .and_then(|store| {
+                            let offset = params["offset"]
+                                .as_u64()
+                                .and_then(|value| usize::try_from(value).ok())
+                                .unwrap_or(0);
+                            store.list(session, offset, 100)
+                        });
+                    return answer(match result {
+                        Ok(result) => reply(id, result),
+                        Err(error) => failure(id, -32602, &error),
+                    });
+                }
                 "files/browse" | "files/preview" | "files/media" | "files/existingOutputs" => {
                     let response = match files::dispatch(
                         &self.data_home,
@@ -368,7 +416,13 @@ impl Runtime {
                 queue_result(id, result, Some(session))
             }
             Some("resume" | "steer") if !self.active.lock().unwrap().contains_key(session) => {
-                match turn::claim(&self.data_home, self.app_db.as_deref(), session, request) {
+                match turn::claim(
+                    &self.data_home,
+                    self.app_db.as_deref(),
+                    self.attachments.as_ref(),
+                    session,
+                    request,
+                ) {
                     Ok(turn) => self.launch(id, turn, true),
                     Err(error) => queue_result(id, Err(error), None),
                 }
@@ -404,7 +458,13 @@ impl Runtime {
     fn start_turn(&self, id: &Value, params: Value, session: &str) -> Dispatch {
         let _admission = self.admission.lock().unwrap();
         let busy = self.active.lock().unwrap().contains_key(session);
-        match turn::admit(&self.data_home, self.app_db.as_deref(), params, busy) {
+        match turn::admit_with_attachments(
+            &self.data_home,
+            self.app_db.as_deref(),
+            self.attachments.as_ref(),
+            params,
+            busy,
+        ) {
             Ok(Admission::Replay { turn_id, queued }) => {
                 let mut result = json!({"turnId":turn_id});
                 if queued {
@@ -479,6 +539,7 @@ impl PendingTurn {
                     let turn = turn::claim(
                         &runtime.data_home,
                         runtime.app_db.as_deref(),
+                        runtime.attachments.as_ref(),
                         &session,
                         &request,
                     )

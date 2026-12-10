@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -67,6 +68,7 @@ async fn desktop_rpc(
             | "files/preview"
             | "files/media"
             | "files/existingOutputs"
+            | "files/listAttachments"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
@@ -101,6 +103,82 @@ fn decode_rpc_response(response: Value) -> Result<Value, String> {
         return Err(message.to_owned());
     }
     Ok(response["result"].clone())
+}
+
+#[tauri::command]
+async fn desktop_stage_attachment(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    let header = |key| {
+        request
+            .headers()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.len() <= 2048)
+            .ok_or("附件上传参数无效")
+    };
+    let name = url::form_urlencoded::parse(header("x-aiclaw-filename")?.as_bytes())
+        .next()
+        .map(|(_, name)| name.into_owned())
+        .ok_or("缺少附件名称")?;
+    let session_id = header("x-aiclaw-session")?.to_owned();
+    let limit = aiclaw_app_server::runtime::MAX_ATTACHMENT_BYTES;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) if bytes.len() <= limit => bytes.clone(),
+        // Tauri's postMessage fallback serializes a typed array as JSON.
+        tauri::ipc::InvokeBody::Json(Value::Array(bytes)) if bytes.len() <= limit => bytes
+            .iter()
+            .map(|byte| byte.as_u64().and_then(|value| u8::try_from(value).ok()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("附件上传内容无效")?,
+        tauri::ipc::InvokeBody::Raw(_) | tauri::ipc::InvokeBody::Json(Value::Array(_)) => {
+            return Err("附件超过 25 MiB".into());
+        }
+        _ => return Err("附件上传内容无效".into()),
+    };
+    let runtime = host.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.stage_attachment(&session_id, &name, &bytes)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn desktop_save_attachment(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    session_id: String,
+    id: String,
+) -> Result<(), String> {
+    verify_window(&window)?;
+    let runtime = host.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (name, bytes) = runtime.attachment_original(&session_id, &id)?;
+        let Some(destination) = window
+            .dialog()
+            .file()
+            .set_file_name(name)
+            .blocking_save_file()
+        else {
+            return Ok(());
+        };
+        let destination = destination.into_path().map_err(|error| error.to_string())?;
+        let parent = destination.parent().ok_or("保存路径无效")?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temp.write_all(&bytes)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|error| error.to_string())?;
+        temp.persist(destination)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -244,7 +322,8 @@ fn main() {
                 .app_config_dir()?
                 .join("desktop-preferences.json");
             let app_db = app.path().home_dir()?.join(".aiclaw").join("aiclaw.db");
-            let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db));
+            let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
+                .with_attachment_root(legacy_dir.join("attachments").join("documents"));
             let preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
             let policy = match (&preferences_config, &legacy_config) {
@@ -267,7 +346,9 @@ fn main() {
             desktop_preferences,
             desktop_groups,
             desktop_pick_directory,
-            desktop_workspace_open
+            desktop_workspace_open,
+            desktop_stage_attachment,
+            desktop_save_attachment
         ])
         .build(tauri::generate_context!())
         .expect("failed to start AIClaw desktop host")

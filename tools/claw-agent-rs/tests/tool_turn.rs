@@ -726,3 +726,158 @@ async fn wait_event(
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn desktop_attachments_are_bound_to_a_chat_and_read_by_the_agent() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("agent-home");
+    let root = temp.path().join("attachments/documents");
+    let runtime = Runtime::new(home.clone(), None).with_attachment_root(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let make_session = || {
+        dispatch(
+            &runtime,
+            "session/start",
+            json!({"model":{"model":"fixture","baseUrl":base_url}}),
+        )
+        .response
+        .unwrap()["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = make_session();
+    let second = make_session();
+    let staged = runtime
+        .stage_attachment(&first, "财务说明.txt", "本月合计 42 元".as_bytes())
+        .unwrap();
+    let id = staged["id"].as_str().unwrap().to_owned();
+    assert!(runtime.attachment_original(&first, &id).is_err());
+    let send = |session: &str, token: &Value| {
+        dispatch(
+            &runtime,
+            "turn/start",
+            json!({
+                "sessionId":session,
+                "requestId":"attachment-turn",
+                "text": format!("请查看附件\n[attachment:{id}]"),
+                "attachmentClaims":[{"id":id,"claimToken":token}],
+            }),
+        )
+    };
+    assert!(send(&second, &staged["claimToken"]).response.unwrap()["error"].is_object());
+    assert!(send(&first, &json!("invalid")).response.unwrap()["error"].is_object());
+
+    let legacy_id = "4451e3bc-fdf3-49ad-ad29-1b49ffa5448c";
+    let legacy = root.join(legacy_id);
+    std::fs::create_dir(&legacy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let original = b"original from Electron";
+    let sha = Sha256::digest(original)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    std::fs::write(legacy.join("original"), original).unwrap();
+    std::fs::write(
+        legacy.join("record.json"),
+        json!({
+            "id":legacy_id,"name":"existing.txt","size":original.len(),"sha256":sha,
+            "createdAt":1000,"draftSessionId":first,"claimHash":"a".repeat(64),"owners":[first]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.attachment_original(&first, legacy_id).unwrap().1,
+        original
+    );
+
+    let expected_id = id.clone();
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let body = request_body(&stream);
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "read_attachment")
+        );
+        assert!(body["messages"].to_string().contains(&expected_id));
+        assert!(!body["messages"].to_string().contains("本月合计 42 元"));
+        start_sse(&mut stream);
+        let arguments = json!({"attachmentId": expected_id,"mode":"read"}).to_string();
+        send_event(
+            &mut stream,
+            json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"type":"function","id":"read-doc","function":{"name":"read_attachment","arguments":arguments}}
+        ]},"finish_reason":"tool_calls"}]}),
+        );
+        write!(stream, "data: [DONE]\n\n").unwrap();
+        drop(stream);
+        let (mut stream, _) = listener.accept().unwrap();
+        let follow = request_body(&stream);
+        let output = follow["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let result: Value = serde_json::from_str(output).unwrap();
+        assert_eq!(result["text"], "本月合计 42 元");
+        assert_eq!(result["attachment"]["id"], expected_id);
+        start_sse(&mut stream);
+        send_answer(&mut stream, Protocol::Chat);
+    });
+
+    let sent = send(&first, &staged["claimToken"]);
+    let response = sent.response.unwrap();
+    assert!(response["error"].is_null(), "{response}");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sent.pending.unwrap().run(Arc::new(|_| {})),
+    )
+    .await
+    .unwrap();
+    fixture.join().unwrap();
+
+    let replay = send(&first, &staged["claimToken"]);
+    assert_eq!(
+        replay.response.unwrap()["result"]["turnId"],
+        response["result"]["turnId"]
+    );
+    assert!(replay.pending.is_none());
+    let connection = rusqlite::Connection::open(home.join("sessions.db")).unwrap();
+    let payload: String = connection
+        .query_row(
+            "SELECT payload FROM submissions WHERE request_id='attachment-turn'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!payload.contains(staged["claimToken"].as_str().unwrap()));
+    assert!(runtime.attachment_original(&second, &id).is_err());
+
+    let reopened = Runtime::new(home, None).with_attachment_root(root.clone());
+    let result = dispatch(
+        &reopened,
+        "files/listAttachments",
+        json!({"sessionId":first}),
+    )
+    .response
+    .unwrap();
+    assert_eq!(result["result"]["total"], 2);
+    assert_eq!(result["result"]["attachments"][0]["id"], legacy_id);
+    assert_eq!(result["result"]["attachments"][1]["id"], id);
+    assert!(result["result"]["attachments"][1]["claimToken"].is_null());
+    assert_eq!(
+        reopened.attachment_original(&first, &id).unwrap().1,
+        "本月合计 42 元".as_bytes()
+    );
+    std::fs::write(root.join(&id).join("original"), "tampered").unwrap();
+    assert!(reopened.attachment_original(&first, &id).is_err());
+}

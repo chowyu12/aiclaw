@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::{
     agent_tools::Tools,
     approval::{Policy, TurnApproval},
+    attachments::{Claim, Store},
     changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
     session_store::{has_column, open_existing_for_write},
@@ -44,7 +45,7 @@ struct Input {
     images: Option<Vec<String>>,
     audio_paths: Option<Vec<Value>>,
     references: Option<Vec<Value>>,
-    attachment_claims: Option<Vec<Value>>,
+    attachment_claims: Option<Vec<Claim>>,
     mode: Option<String>,
     #[serde(default)]
     idle_only: bool,
@@ -59,17 +60,11 @@ impl Input {
         {
             return Err(TurnError::invalid("需要会话 ID 和消息正文或图片"));
         }
-        if [
-            &input.audio_paths,
-            &input.references,
-            &input.attachment_claims,
-        ]
-        .iter()
-        .any(|items| items.as_ref().is_some_and(|items| !items.is_empty()))
+        if [&input.audio_paths, &input.references]
+            .iter()
+            .any(|items| items.as_ref().is_some_and(|items| !items.is_empty()))
         {
-            return Err(TurnError::invalid(
-                "此 Rust 内核尚未接入文档、音频和会话引用",
-            ));
+            return Err(TurnError::invalid("此 Rust 内核尚未接入音频和会话引用"));
         }
         Ok(input)
     }
@@ -119,10 +114,21 @@ pub struct Turn {
 pub fn admit(
     data_home: &Path,
     app_db: Option<&Path>,
+    payload: Value,
+    busy: bool,
+) -> Result<Admission, TurnError> {
+    admit_with_attachments(data_home, app_db, None, payload, busy)
+}
+
+pub(crate) fn admit_with_attachments(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    attachments: Option<&Store>,
     mut payload: Value,
     busy: bool,
 ) -> Result<Admission, TurnError> {
-    let input = Input::parse(payload.clone())?;
+    let mut input = Input::parse(payload.clone())?;
+    let claims = input.attachment_claims.take().unwrap_or_default();
     let images = input.images();
     let request_id = input
         .request_id
@@ -133,7 +139,12 @@ pub fn admit(
     if request_id.len() > 256 {
         return Err(TurnError::invalid("requestId is too long"));
     }
-    let (fingerprint_type, digest) = if images.is_empty() {
+    let (fingerprint_type, digest) = if !claims.is_empty() {
+        let ids = claims.iter().map(|claim| &claim.id).collect::<Vec<_>>();
+        let content =
+            serde_json::to_vec(&(&input.text, images, ids)).map_err(TurnError::internal)?;
+        ("rust-attachments", Sha256::digest(&content))
+    } else if images.is_empty() {
         ("rust-text", Sha256::digest(input.text.as_bytes()))
     } else {
         let content = serde_json::to_vec(&(&input.text, images)).map_err(TurnError::internal)?;
@@ -147,6 +158,11 @@ pub fn admit(
             .collect::<String>()
     );
     payload["requestId"] = json!(request_id);
+    payload
+        .as_object_mut()
+        .expect("validated turn object")
+        .remove("attachmentClaims");
+    let session = input.session_id.clone();
     let mut connection = submission_db(data_home)?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -211,11 +227,18 @@ pub fn admit(
             &transaction,
             data_home,
             app_db,
+            attachments,
             input,
             &request_id,
             turn_id,
         )?)
     };
+    if !claims.is_empty() {
+        attachments
+            .ok_or_else(|| TurnError::invalid("此客户端未配置附件目录"))?
+            .bind(&session, &claims)
+            .map_err(TurnError::invalid)?;
+    }
     transaction.commit().map_err(TurnError::internal)?;
     Ok(admission)
 }
@@ -265,6 +288,7 @@ fn active_session(
 pub(crate) fn claim(
     data_home: &Path,
     app_db: Option<&Path>,
+    attachments: Option<&Store>,
     session: &str,
     request_id: &str,
 ) -> Result<Box<Turn>, TurnError> {
@@ -281,7 +305,15 @@ pub(crate) fn claim(
     let mut payload: Value = serde_json::from_str(&payload).map_err(TurnError::internal)?;
     payload["sessionId"] = json!(session);
     let input = Input::parse(payload)?;
-    let turn = prepare_turn(&transaction, data_home, app_db, input, request_id, turn_id)?;
+    let turn = prepare_turn(
+        &transaction,
+        data_home,
+        app_db,
+        attachments,
+        input,
+        request_id,
+        turn_id,
+    )?;
     transaction.execute(
         "UPDATE submissions SET state='running' WHERE session_id=? AND request_id=? AND state='queued'",
         params![session, request_id],
@@ -294,6 +326,7 @@ fn prepare_turn(
     transaction: &Transaction<'_>,
     data_home: &Path,
     app_db: Option<&Path>,
+    attachments: Option<&Store>,
     input: Input,
     request_id: &str,
     turn_id: String,
@@ -318,6 +351,7 @@ fn prepare_turn(
         &workdir,
         data_home,
         app_db,
+        attachments.map(|store| (store.clone(), input.session_id.clone())),
     ));
     let clock = tools.clock();
     let message_id = format!("user_{}", Uuid::new_v4().simple());

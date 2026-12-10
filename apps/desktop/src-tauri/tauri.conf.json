@@ -6,7 +6,7 @@
     "frontendDist": "../dist/renderer-tauri"
   },
   "app": {
-    "windows": [{ "label": "main", "title": "AIClaw" }],
+    "windows": [{ "label": "main", "title": "AIClaw", "dragDropEnabled": false }],
     "security": {
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'"
     }
