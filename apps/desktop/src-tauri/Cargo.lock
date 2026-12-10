@@ -88,7 +88,13 @@ name = "aiclaw-desktop"
 version = "0.1.0"
 dependencies = [
  "aiclaw-app-server",
+ "block2",
+ "cairo-rs",
  "hex",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-web-kit",
  "reqwest",
  "serde_json",
  "sha2",
@@ -100,6 +106,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "webkit2gtk",
+ "webview2-com",
+ "windows 0.62.2",
 ]
 
 [[package]]

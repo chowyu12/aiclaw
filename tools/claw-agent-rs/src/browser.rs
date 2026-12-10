@@ -8,11 +8,18 @@ mod workflow;
 pub use workflow::{Condition, ConditionTarget, Step};
 
 pub type BrowserResult<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+pub type BrowserCapture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
 
 /// Owns browser state in the desktop host. The Agent supplies a validated action after approval.
 pub trait BrowserHost: Send + Sync {
     fn enabled(&self) -> bool;
     fn action<'a>(&'a self, session: &'a str, action: Action) -> BrowserResult<'a>;
+    fn supports_capture(&self) -> bool {
+        false
+    }
+    fn capture<'a>(&'a self, _session: &'a str) -> BrowserCapture<'a> {
+        Box::pin(async { Err("当前浏览器不支持截图".into()) })
+    }
     fn close(&self, session: &str);
 }
 
@@ -20,6 +27,7 @@ pub trait BrowserHost: Send + Sync {
 pub enum Action {
     Navigate(url::Url),
     Snapshot,
+    Screenshot,
     Extract,
     Back,
     Scroll(i32),
@@ -44,7 +52,7 @@ pub enum ElementAction {
     Scroll,
 }
 
-pub(crate) fn definitions(writes: bool) -> Vec<Value> {
+pub(crate) fn definitions(writes: bool, capture: bool) -> Vec<Value> {
     let empty = json!({});
     let mut definitions = vec![
         definition(
@@ -60,6 +68,14 @@ pub(crate) fn definitions(writes: bool) -> Vec<Value> {
             &[],
         ),
     ];
+    if capture {
+        definitions.push(definition(
+            "browser_screenshot",
+            "Capture the current browser viewport. Use browser_snapshot for numbered controls, and use this image to inspect visible layout, charts, or images.",
+            empty.clone(),
+            &[],
+        ));
+    }
     if writes {
         let index = json!({"type":"integer","minimum":1,"description":"Control number from the latest snapshot"});
         definitions.extend([
@@ -125,6 +141,7 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
     let invalid = |_| "浏览器元素参数无效".to_owned();
     Some(match name {
         "browser_snapshot" => Ok(Action::Snapshot),
+        "browser_screenshot" => Ok(Action::Screenshot),
         "browser_extract" => Ok(Action::Extract),
         "browser_back" => Ok(Action::Back),
         "browser_navigate" => {
@@ -224,7 +241,7 @@ impl Action {
                     .join("\n"),
             ),
             Self::Element { index, operation } => Some(operation.change(*index)),
-            Self::Snapshot | Self::Extract | Self::Check(_) => None,
+            Self::Snapshot | Self::Screenshot | Self::Extract | Self::Check(_) => None,
         }
     }
 

@@ -7147,8 +7147,9 @@ async fn code_mode_runs_independent_reads_concurrently_but_waits_for_write_appro
 }
 
 #[tokio::test]
-async fn desktop_browser_navigates_after_approval_and_closes_on_interrupt() {
-    use aiclaw_app_server::browser::{Action, BrowserHost, BrowserResult};
+async fn desktop_browser_navigates_after_approval_captures_images_and_closes_on_interrupt() {
+    use aiclaw_app_server::browser::{Action, BrowserCapture, BrowserHost, BrowserResult};
+    use image::{ImageEncoder, codecs::png::PngEncoder};
 
     struct Browser {
         calls: Mutex<Vec<String>>,
@@ -7176,28 +7177,58 @@ async fn desktop_browser_navigates_after_approval_and_closes_on_interrupt() {
         fn close(&self, session: &str) {
             self.closed.lock().unwrap().push(session.into());
         }
+
+        fn supports_capture(&self) -> bool {
+            true
+        }
+
+        fn capture<'a>(&'a self, _session: &'a str) -> BrowserCapture<'a> {
+            Box::pin(async {
+                let mut png = Vec::new();
+                PngEncoder::new(&mut png)
+                    .write_image(&[33, 66, 99].repeat(12), 4, 3, image::ExtendedColorType::Rgb8)
+                    .unwrap();
+                Ok(png)
+            })
+        }
     }
 
     let home = tempfile::tempdir().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", server.local_addr().unwrap());
     let model = thread::spawn(move || {
-        for index in 0..3 {
+        for index in 0..4 {
             let (mut stream, _) = server.accept().unwrap();
             let body = request_body(&stream);
-            assert!(body["tools"].as_array().unwrap().iter()
-                .any(|tool| tool["function"]["name"] == "browser_navigate"));
+            for name in ["browser_navigate", "browser_screenshot"] {
+                assert!(body["tools"].as_array().unwrap().iter()
+                    .any(|tool| tool["function"]["name"] == name));
+            }
             start_sse(&mut stream);
             if index == 1 {
                 assert!(body.to_string().contains("fixture visible page"));
+            }
+            if index == 2 {
+                let messages = body["messages"].as_array().unwrap();
+                assert!(messages.iter().any(|message| {
+                    message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| {
+                        part["image_url"]["url"].as_str().is_some_and(|url| {
+                            url.starts_with("data:image/jpeg;base64,")
+                        })
+                    }))
+                }), "{body}");
                 send_answer(&mut stream, Protocol::Chat);
                 continue;
             }
             let path = if index == 0 { "page" } else { "wait" };
-            let arguments = json!({"url":format!("https://example.com/{path}")}).to_string();
+            let (name, arguments) = if index == 1 {
+                ("browser_screenshot", "{}".into())
+            } else {
+                ("browser_navigate", json!({"url":format!("https://example.com/{path}")}).to_string())
+            };
             send_event(&mut stream, json!({"choices":[{"delta":{"tool_calls":[{"index":0,
                 "id":format!("browse-{index}"),"type":"function",
-                "function":{"name":"browser_navigate","arguments":arguments}
+                "function":{"name":name,"arguments":arguments}
             }]},"finish_reason":"tool_calls"}]}));
             write!(stream, "data: [DONE]\n\n").unwrap();
         }
@@ -7209,7 +7240,7 @@ async fn desktop_browser_navigates_after_approval_and_closes_on_interrupt() {
     });
     let runtime = Runtime::new(home.path().join("agent"), None).with_browser(browser.clone());
     let session = dispatch(&runtime, "session/start", json!({
-        "approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+        "approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url,"capabilities":{"vision":"supported"}}
     })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
     let start = |text: &str| dispatch(&runtime, "turn/start", json!({"sessionId":session,"text":text})).pending.unwrap();
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -7223,6 +7254,12 @@ async fn desktop_browser_navigates_after_approval_and_closes_on_interrupt() {
     };
     approve(&approval["id"]);
     tokio::time::timeout(Duration::from_secs(5), first).await.unwrap().unwrap();
+    let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
+        .response.unwrap();
+    let capture = history["result"]["items"].as_array().unwrap().iter()
+        .find(|item| item["toolName"] == "browser_screenshot").unwrap();
+    assert_eq!(capture["content"][0]["hint"], "浏览器截图");
+    assert!(capture["content"][0]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
     browser.opened.notified().await;
     assert_eq!(*browser.calls.lock().unwrap(), [format!("{session} https://example.com/page")]);
 

@@ -8,8 +8,8 @@ use std::{
 };
 
 use aiclaw_app_server::browser::{
-    Action, BrowserHost, BrowserResult, Condition, ConditionTarget, ElementAction, Step,
-    web_address,
+    Action, BrowserCapture, BrowserHost, BrowserResult, Condition, ConditionTarget, ElementAction,
+    Step, web_address,
 };
 use serde_json::{Value, json};
 use tauri::{
@@ -19,6 +19,7 @@ use tauri::{
 use tokio::sync::{oneshot, watch};
 
 mod download;
+mod screenshot;
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(22);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -157,6 +158,7 @@ impl BrowserHost for DesktopBrowser {
             match action {
                 Action::Extract => page.read(true).await,
                 Action::Snapshot => page.read(false).await,
+                Action::Screenshot => Err("浏览器截图需通过图片工具返回".into()),
                 Action::Back => {
                     let prior = page.load.borrow().started;
                     let result = page.evaluate(
@@ -197,6 +199,24 @@ impl BrowserHost for DesktopBrowser {
         if let Some(page) = page {
             let _ = page.window.destroy();
         }
+    }
+
+    fn supports_capture(&self) -> bool {
+        cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))
+    }
+
+    fn capture<'a>(&'a self, session: &'a str) -> BrowserCapture<'a> {
+        Box::pin(async move {
+            if !self.enabled() {
+                return Err("浏览器已停用".into());
+            }
+            let page = self.existing(session).ok_or("请先打开一个网页")?;
+            screenshot::capture(&page).await
+        })
     }
 }
 

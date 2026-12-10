@@ -1066,8 +1066,11 @@ fn tool_definitions(
     policy: Policy,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
-    if tools.browser.as_ref().is_some_and(|host| host.enabled()) {
-        definitions.extend(browser::definitions(policy != Policy::Never));
+    if let Some(host) = tools.browser.as_ref().filter(|host| host.enabled()) {
+        definitions.extend(browser::definitions(
+            policy != Policy::Never,
+            host.supports_capture(),
+        ));
     }
     definitions.push(tool_output::definition());
     if policy != Policy::Never {
@@ -2044,7 +2047,7 @@ async fn run_tool(
     } else if let Some(action) = browser::parse(&call.name, &call.arguments)
         && context.tools.browser.is_some()
     {
-        match context.run_browser(action, stop).await {
+        match context.run_browser(action, &mut evidence, stop).await {
             Ok(text) => Ok(text),
             Err(ToolError::Declined) => {
                 outcome = Some("declined");
@@ -2693,6 +2696,7 @@ impl ToolContext<'_> {
     async fn run_browser(
         &self,
         action: Result<browser::Action, String>,
+        evidence: &mut CodeEvidence,
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<String, ToolError> {
         let action = action.map_err(ToolError::Failed)?;
@@ -2733,6 +2737,36 @@ impl ToolContext<'_> {
         if !host.enabled() {
             return Err(ToolError::Failed("当前会话的浏览器已停用".into()));
         }
+        if matches!(action, browser::Action::Screenshot) {
+            let fallback = self.image_fallback()?;
+            let bytes = tokio::select! {
+                biased;
+                _ = &mut *stop => {
+                    host.close(self.session_id);
+                    return Err(ToolError::Canceled);
+                }
+                result = host.capture(self.session_id) => result.map_err(ToolError::Failed)?,
+            };
+            let mut preview = tokio::task::spawn_blocking(move || {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                if bytes.len() > 16 * 1024 * 1024 {
+                    return Err("浏览器截图超过 16 MiB".into());
+                }
+                let (jpeg, description) = crate::agent_tools::view_image::preview(&bytes)?;
+                Ok(crate::agent_tools::ViewedImage {
+                    path: "浏览器截图".into(),
+                    base64: STANDARD.encode(jpeg),
+                    description,
+                })
+            });
+            let image = tokio::select! {
+                biased;
+                _ = &mut *stop => { preview.abort(); return Err(ToolError::Canceled); }
+                result = &mut preview => result.map_err(|_| ToolError::Failed("无法生成浏览器截图预览".into()))?
+                    .map_err(ToolError::Failed)?,
+            };
+            return self.show_image(image, fallback, evidence, stop).await;
+        }
         tokio::select! {
             biased;
             _ = stop => {
@@ -2749,13 +2783,7 @@ impl ToolContext<'_> {
         evidence: &mut CodeEvidence,
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<String, ToolError> {
-        let fallback = if self.direct_images {
-            None
-        } else {
-            Some(self.tools.vision().ok_or_else(|| {
-                ToolError::Failed("当前模型不能接收图片，请配置独立看图模型".into())
-            })?)
-        };
+        let fallback = self.image_fallback()?;
         let tools = self.tools.clone();
         let arguments = arguments.to_owned();
         let mut job = tokio::task::spawn_blocking(move || tools.view_image(&arguments));
@@ -2766,6 +2794,27 @@ impl ToolContext<'_> {
                 .map_err(|_| ToolError::Failed("无法读取工作区图片".into()))?
                 .map_err(ToolError::Failed)?,
         };
+        self.show_image(image, fallback, evidence, stop).await
+    }
+
+    fn image_fallback(&self) -> Result<Option<&vision::Fallback>, ToolError> {
+        if self.direct_images {
+            Ok(None)
+        } else {
+            self.tools
+                .vision()
+                .map(Some)
+                .ok_or_else(|| ToolError::Failed("当前模型不能接收图片，请配置独立看图模型".into()))
+        }
+    }
+
+    async fn show_image(
+        &self,
+        image: crate::agent_tools::ViewedImage,
+        fallback: Option<&vision::Fallback>,
+        evidence: &mut CodeEvidence,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
         let note = format!("已读取 {}（{}）。", image.path, image.description);
         evidence.content.push(json!({
             "type":"image",
