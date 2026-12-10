@@ -142,13 +142,35 @@ impl TurnApproval {
         stop: &mut oneshot::Receiver<()>,
         notify: &(dyn Fn(Value) + Sync),
     ) -> Result<bool, ()> {
+        self.confirm("write", title, path, cwd, stop, notify).await
+    }
+
+    pub(crate) async fn confirm_tool(
+        &self,
+        title: &str,
+        detail: &str,
+        stop: &mut oneshot::Receiver<()>,
+        notify: &(dyn Fn(Value) + Sync),
+    ) -> Result<bool, ()> {
+        self.confirm("tool", title, detail, "", stop, notify).await
+    }
+
+    async fn confirm(
+        &self,
+        kind: &str,
+        title: &str,
+        detail: &str,
+        cwd: &str,
+        stop: &mut oneshot::Receiver<()>,
+        notify: &(dyn Fn(Value) + Sync),
+    ) -> Result<bool, ()> {
         if self.stopped() {
             return Err(());
         }
         let mut request = self
             .approvals
             .request(json!({"sessionId":self.session,"turnId":self.turn,
-            "kind":"write","title":title,"detail":path,"cwd":cwd}));
+            "kind":kind,"title":title,"detail":detail,"cwd":cwd}));
         notify(
             json!({"jsonrpc":"2.0","id":request.id,"method":"approval/request","params":request.payload}),
         );

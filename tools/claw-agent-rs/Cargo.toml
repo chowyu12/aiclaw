@@ -5,10 +5,12 @@ edition = "2024"
 publish = false
 
 [dependencies]
+aho-corasick = "1"
 base64 = "0.23"
 ring = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = "1"
+rmcp = { version = "3.13", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 jiff = "0.2"

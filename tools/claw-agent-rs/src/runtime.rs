@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, changes, queue,
+    attachments, changes, mcp, queue,
     turn::{self, Admission, Turn, TurnError},
 };
 
@@ -26,6 +26,7 @@ pub struct Runtime {
     data_home: PathBuf,
     app_db: Option<PathBuf>,
     attachments: Option<attachments::Store>,
+    mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
@@ -72,6 +73,7 @@ impl Runtime {
             data_home,
             app_db,
             attachments: None,
+            mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
@@ -80,6 +82,11 @@ impl Runtime {
 
     pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
         self.attachments = Some(attachments::Store::new(root));
+        self
+    }
+
+    pub fn with_mcp_config(mut self, path: PathBuf) -> Self {
+        self.mcp = Some(mcp::Config::new(path));
         self
     }
 
@@ -159,6 +166,28 @@ impl Runtime {
         self.dispatch_base(line)
     }
 
+    pub fn mcp_probe_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static> {
+        let frame = serde_json::from_slice::<Value>(line).ok()?;
+        if frame["method"] != "mcp/probe" {
+            return None;
+        }
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let server = frame["params"]["id"].as_str().map(str::to_owned);
+        let config = self.mcp.clone();
+        Some(async move {
+            let (Some(server), Some(config)) = (server, config) else {
+                return failure(&id, -32602, "缺少 MCP 服务 ID 或配置");
+            };
+            reply(&id, config.probe(&server).await)
+        })
+    }
+
     fn dispatch_frame(&self, line: &[u8], frame: &Value) -> Dispatch {
         if frame.get("method").is_none()
             && let Some(id) = frame["id"]
@@ -180,6 +209,23 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "mcp/read" | "mcp/write" => {
+                    let response = match &self.mcp {
+                        Some(config) => {
+                            let result = if method == "mcp/read" {
+                                config.read().map(|rows| json!(rows))
+                            } else {
+                                config.write(&params["servers"])
+                            };
+                            match result {
+                                Ok(result) => reply(id, result),
+                                Err(error) => failure(id, -32602, &error),
+                            }
+                        }
+                        None => failure(id, -32602, "此客户端未配置 MCP 服务"),
+                    };
+                    return answer(response);
+                }
                 "files/listAttachments" => {
                     let result = self
                         .attachments
@@ -514,7 +560,9 @@ impl PendingTurn {
                 self.session_id.clone(),
                 turn.turn_id.clone(),
             ));
-            let completed = turn.run(stop, notify.clone(), approval).await;
+            let completed = turn
+                .run(stop, notify.clone(), approval, self.runtime.mcp.as_ref())
+                .await;
             let runtime = self.runtime.clone();
             let session = self.session_id.clone();
             let notify = notify.clone();

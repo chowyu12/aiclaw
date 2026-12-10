@@ -15,7 +15,6 @@ pub(super) fn encode(
     model: &Value,
     messages: Vec<Message<'_>>,
     effort: Option<&str>,
-    tools: Vec<Value>,
     scope: &Value,
 ) -> Result<Value, String> {
     let anthropic = protocol == Protocol::Anthropic;
@@ -82,15 +81,6 @@ pub(super) fn encode(
         if !system.is_empty() {
             request["system"] = json!(system);
         }
-        if !tools.is_empty() {
-            request["tools"] = json!(
-                tools
-                    .into_iter()
-                    .map(|tool| json!({"name":tool["name"],
-                "description":tool["description"],"input_schema":tool["parameters"]}))
-                    .collect::<Vec<_>>()
-            );
-        }
         if let Some(temperature) = temperature {
             request["temperature"] = json!(temperature);
         }
@@ -107,16 +97,6 @@ pub(super) fn encode(
         let mut request = json!({"contents": turns});
         if !system.is_empty() {
             request["systemInstruction"] = json!({"parts":system});
-        }
-        if !tools.is_empty() {
-            let declarations: Vec<_> = tools
-                .into_iter()
-                .map(|tool| {
-                    json!({"name":tool["name"],
-                "description":tool["description"],"parametersJsonSchema":tool["parameters"]})
-                })
-                .collect();
-            request["tools"] = json!([{"functionDeclarations":declarations}]);
         }
         if let Some(temperature) = temperature {
             request["generationConfig"]["temperature"] = json!(temperature);

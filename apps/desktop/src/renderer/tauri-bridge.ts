@@ -169,8 +169,12 @@ export async function installTauriBridge(): Promise<void> {
       },
       interrupt: (sessionId: string, turnId?: string) => rpc("turn/interrupt", { sessionId, turnId }),
     },
-    // The Rust text runtime currently mounts no tools that generate these lists.
-    mcp: { read: async () => [] },
+    mcp: {
+      read: () => rpc("mcp/read"),
+      write: (servers: unknown) => rpc("mcp/write", { servers }),
+      probe: (server: { id: string }) => rpc("mcp/probe", { id: server.id }),
+      status: async () => ({ state: "needs_login", error: t("此 Rust 版本尚未接入 MCP OAuth 登录") }),
+    },
     profiles: { list: async () => [
       { id: "auto", label: t("默认"), description: t("可直接写入所选工作区。") },
       { id: "always", label: t("严格"), description: t("所有有副作用的操作（含写文件）都先请你确认。") },

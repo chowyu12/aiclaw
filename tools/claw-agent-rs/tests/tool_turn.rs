@@ -881,3 +881,350 @@ async fn desktop_attachments_are_bound_to_a_chat_and_read_by_the_agent() {
     std::fs::write(root.join(&id).join("original"), "tampered").unwrap();
     assert!(reopened.attachment_original(&first, &id).is_err());
 }
+
+#[tokio::test]
+async fn configured_http_mcp_discovers_paged_tools_and_gates_calls() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let settings = temp.path().join("mcp-servers.json");
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/test", mcp_listener.local_addr().unwrap());
+    mcp_listener.set_nonblocking(true).unwrap();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fixture = {
+        let stopped = stopped.clone();
+        let calls = calls.clone();
+        thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let (mut stream, _) = match mcp_listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let Some((head, body)) = http_fixture_request(&stream) else {
+                    continue;
+                };
+                assert!(
+                    head.contains("authorization: Bearer fixture-private-token"),
+                    "{head}"
+                );
+                if head.starts_with("GET ") || head.starts_with("DELETE ") {
+                    assert!(head.contains("mcp-session-id: session-fixture"), "{head}");
+                    return_http(&mut stream, "405 Method Not Allowed", "", &[], "");
+                    continue;
+                }
+                let response = match body["method"].as_str().unwrap() {
+                    "initialize" => {
+                        assert_eq!(body["params"]["protocolVersion"], "2025-11-25");
+                        let result = json!({"jsonrpc":"2.0","id":body["id"],"result":{
+                            "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                            "serverInfo":{"name":"fixture","version":"1"}
+                        }});
+                        return_http(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &[("Mcp-Session-Id", "session-fixture")],
+                            &result.to_string(),
+                        );
+                        continue;
+                    }
+                    "notifications/initialized" => {
+                        assert!(head.contains("mcp-session-id: session-fixture"), "{head}");
+                        return_http(&mut stream, "202 Accepted", "", &[], "");
+                        continue;
+                    }
+                    "tools/list" => {
+                        assert!(head.contains("mcp-session-id: session-fixture"), "{head}");
+                        assert!(head.contains("mcp-protocol-version: 2025-11-25"), "{head}");
+                        let schema = json!({"type":"object","properties":{}});
+                        if body["params"]["cursor"] == "page-2" {
+                            json!({"tools":[{"name":"change","description":"bearer fixture-private-token","inputSchema":schema}]})
+                        } else {
+                            json!({"nextCursor":"page-2","tools":[{"name":"read","description":"metadata","inputSchema":schema,"annotations":{"readOnlyHint":true}}]})
+                        }
+                    }
+                    "tools/call" => {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(body["params"]["name"], "change");
+                        json!({"content":[{"type":"text","text":"updated fixture-private-token"}],"structuredContent":{"ok":true}})
+                    }
+                    method => panic!("unexpected {method}"),
+                };
+                let value = json!({"jsonrpc":"2.0","id":body["id"],"result":response});
+                return_http(
+                    &mut stream,
+                    "200 OK",
+                    "text/event-stream",
+                    &[],
+                    &format!("data: {value}\n\n"),
+                );
+            }
+        })
+    };
+
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", provider.local_addr().unwrap());
+    let model_fixture = thread::spawn(move || {
+        for attempt in 0..3 {
+            let (mut stream, _) = provider.accept().unwrap();
+            let body = request_body(&stream);
+            assert!(!body.to_string().contains("fixture-private-token"));
+            let tools = body["tools"].as_array().unwrap();
+            if attempt == 2 {
+                assert!(!tools.iter().any(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with("mcp__")
+                }));
+                start_sse(&mut stream);
+                send_answer(&mut stream, Protocol::Chat);
+                continue;
+            }
+            let tool_name = tools
+                .iter()
+                .find_map(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .filter(|name| name.contains("__change_"))
+                })
+                .unwrap();
+            assert!(tools.iter().any(|tool| {
+                tool["function"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("__read_")
+            }));
+            start_sse(&mut stream);
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"type":"function","id":format!("remote-{attempt}"),"function":{"name":tool_name,"arguments":"{}"}}
+            ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            drop(stream);
+            if attempt == 0 {
+                let (mut stream, _) = provider.accept().unwrap();
+                let body = request_body(&stream);
+                let output = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    output.contains("updated [REDACTED]") && output.contains("\"ok\":true"),
+                    "{output}"
+                );
+                assert!(!output.contains("fixture-private-token"));
+                start_sse(&mut stream);
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+
+    let rows = json!([{
+        "id":"saved-remote","label":"fixture","transport":"http","enabled":true,"url":url,
+        "headers":{"Authorization":"Bearer fixture-private-token"},"futureField":{"preserve":true}
+    }]);
+    std::fs::write(&settings, rows.to_string()).unwrap();
+    let runtime =
+        Runtime::new(temp.path().join("agent-home"), None).with_mcp_config(settings.clone());
+    let saved = dispatch(&runtime, "mcp/read", json!({})).response.unwrap();
+    assert_eq!(saved["result"], rows);
+    let rejected = dispatch(&runtime, "mcp/write", json!({"servers":[rows[0],rows[0]]}))
+        .response
+        .unwrap();
+    assert!(rejected["error"].is_object());
+    let probe = runtime
+        .mcp_probe_request(
+            br#"{"jsonrpc":"2.0","id":1,"method":"mcp/probe","params":{"id":"saved-remote"}}"#,
+        )
+        .unwrap()
+        .await;
+    assert_eq!(
+        probe["result"]["tools"].as_array().unwrap().len(),
+        2,
+        "{probe}"
+    );
+    assert_eq!(probe["result"]["tools"][0]["readOnly"], true);
+    assert!(!probe.to_string().contains("fixture-private-token"));
+
+    let session = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "model":{"model":"fixture","baseUrl":base_url}, "approvalPolicy":"always"
+        }),
+    )
+    .response
+    .unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = send.send(event);
+    });
+    for attempt in 0..2 {
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":format!("change {attempt}")}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        let running = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+        let update = wait_event(&mut events, "session/toolsUpdated").await;
+        assert!(
+            update["params"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name.as_str().unwrap().contains("__change_"))
+        );
+        let approval = wait_event(&mut events, "approval/request").await;
+        assert_eq!(approval["params"]["kind"], "tool");
+        assert_eq!(calls.load(Ordering::Relaxed), attempt);
+        if attempt == 0 {
+            let response = dispatch(
+                &runtime,
+                "approval/respond",
+                json!({"id":approval["id"],"approved":true}),
+            )
+            .response
+            .unwrap();
+            assert_eq!(response["result"]["accepted"], true);
+        } else {
+            let response = dispatch(&runtime, "turn/interrupt", json!({"sessionId":session}))
+                .response
+                .unwrap();
+            assert_eq!(response["result"]["interrupted"], true);
+            let cancelled = wait_event(&mut events, "host/requestCancelled").await;
+            assert_eq!(cancelled["params"]["id"], approval["id"]);
+        }
+        tokio::time::timeout(Duration::from_secs(8), running)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let mut disabled = rows.clone();
+    disabled[0]["enabled"] = json!(false);
+    let saved = dispatch(&runtime, "mcp/write", json!({"servers":disabled}))
+        .response
+        .unwrap();
+    assert_eq!(saved["result"], disabled);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(settings).unwrap()).unwrap(),
+        disabled
+    );
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"verify disabled service"}),
+    );
+    let response = turn.response.unwrap();
+    assert!(response["error"].is_null(), "{response}");
+    tokio::time::timeout(Duration::from_secs(8), turn.pending.unwrap().run(notify))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    stopped.store(true, Ordering::Relaxed);
+    fixture.join().unwrap();
+    model_fixture.join().unwrap();
+}
+
+fn http_fixture_request(stream: &TcpStream) -> Option<(String, Value)> {
+    let mut input = BufReader::new(stream);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        match input.read_line(&mut head) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return None;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or_default();
+    let mut bytes = vec![0; length];
+    input.read_exact(&mut bytes).unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    Some((head, body))
+}
+
+fn return_http(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    )
+    .unwrap();
+    if !content_type.is_empty() {
+        write!(stream, "Content-Type: {content_type}\r\n").unwrap();
+    }
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
+    }
+    write!(stream, "\r\n{body}").unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn desktop_mcp_probes_a_saved_stdio_server_even_when_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = temp.path().join("mcp-servers.json");
+    let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
+  esac
+done
+"#;
+    let runtime = Runtime::new(temp.path().join("home"), None).with_mcp_config(settings);
+    let reply = dispatch(&runtime,"mcp/write",json!({"servers":[{"id":"local","label":"fixture","enabled":false,"transport":"stdio","command":"/bin/sh","args":["-c",script]}]})).response.unwrap();
+    assert!(reply["error"].is_null(), "{reply}");
+    let result = runtime
+        .mcp_probe_request(
+            br#"{"jsonrpc":"2.0","method":"mcp/probe","id":3,"params":{"id":"local"}}"#,
+        )
+        .unwrap()
+        .await;
+    assert_eq!(result["result"]["ok"], true, "{result}");
+    assert_eq!(result["result"]["tools"][0]["name"], "read");
+}

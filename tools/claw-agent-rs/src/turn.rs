@@ -17,6 +17,7 @@ use crate::{
     attachments::{Claim, Store},
     changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
+    mcp::{self, Mounted, MountedTool},
     session_store::{has_column, open_existing_for_write},
 };
 
@@ -568,6 +569,7 @@ impl Turn {
         mut stop: oneshot::Receiver<()>,
         notify: Notify,
         approval: Arc<TurnApproval>,
+        mcp: Option<&mcp::Config>,
     ) -> Value {
         let Self {
             session_id,
@@ -595,8 +597,39 @@ impl Turn {
         }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
+        let mounted = if let Some(config) = mcp.filter(|_| model.tools_enabled()) {
+            tokio::select! {
+                biased;
+                _ = &mut stop => None,
+                mounted = config.mount() => Some(mounted),
+            }
+        } else {
+            Some(Mounted::default())
+        };
+        let Some(mounted) = mounted else {
+            let result = finish(&data_home, &session_id, &turn_id, &[], Some("uncertain"));
+            let error = result
+                .err()
+                .map_or_else(|| "已中断".into(), |error| format!("保存会话失败：{error}"));
+            return json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":session_id,"turnId":turn_id,"error":error}});
+        };
+        let definitions = mounted.definitions().collect::<Vec<_>>();
+        if mcp.is_some() {
+            let names = tools
+                .definitions()
+                .iter()
+                .chain(&definitions)
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            emit(
+                "session/toolsUpdated",
+                json!({"tools":names,"mcpStatus":mounted.status,"foldedTools":[]}),
+            );
+        }
+        model.extend_tools(definitions);
         let tool_context = ToolContext {
             tools,
+            mcp: mounted,
             policy,
             data_home: &data_home,
             approval,
@@ -739,16 +772,30 @@ async fn run_tool(
                 artifact = Some(path);
                 Ok(text)
             }
-            Err(WriteError::Declined) => {
+            Err(ToolError::Declined) => {
                 outcome = Some("declined");
                 Err("用户拒绝了这次操作".into())
             }
-            Err(WriteError::Canceled) => {
+            Err(ToolError::Canceled) => {
                 outcome = Some("canceled");
                 *interrupted = true;
                 Err("已中断".into())
             }
-            Err(WriteError::Failed(error)) => Err(error),
+            Err(ToolError::Failed(error)) => Err(error),
+        }
+    } else if let Some(tool) = context.mcp.get(&call.name) {
+        match context.call_mcp(tool, &call.arguments, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("MCP 调用已中断，已发出的请求结果待核对".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
         }
     } else {
         let input = ToolCall {
@@ -792,24 +839,69 @@ async fn run_tool(
 
 struct ToolContext<'a> {
     tools: Arc<Tools>,
+    mcp: Mounted,
     data_home: &'a Path,
     approval: Arc<TurnApproval>,
     policy: Policy,
     notify: Notify,
 }
 
-enum WriteError {
+enum ToolError {
     Declined,
     Canceled,
     Failed(String),
 }
 
 impl ToolContext<'_> {
+    async fn call_mcp(
+        &self,
+        tool: &MountedTool,
+        input: &str,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let arguments = serde_json::from_str(input)
+            .map_err(|_| ToolError::Failed("MCP 工具参数应为 JSON 对象".into()))?;
+        if !tool.read_only() {
+            let policy = self.approval.with_policy(self.policy, |policy| policy);
+            if policy == Policy::Never {
+                return Err(ToolError::Failed("无人值守模式无法批准此 MCP 工具".into()));
+            }
+            if policy != Policy::Bypass {
+                let title = format!("调用 MCP 工具 · {}", tool.target());
+                let mut detail = tool.redact(input);
+                if detail.len() > 4096 {
+                    detail.truncate(detail.floor_char_boundary(4096));
+                    detail.push('…');
+                }
+                let approved = self
+                    .approval
+                    .confirm_tool(&title, &detail, stop, &*self.notify)
+                    .await
+                    .map_err(|()| ToolError::Canceled)?;
+                if !approved {
+                    return Err(ToolError::Declined);
+                }
+            }
+            if self.approval.with_policy(self.policy, |current| {
+                current == Policy::Never || policy == Policy::Bypass && current != Policy::Bypass
+            }) {
+                return Err(ToolError::Failed(
+                    "审批策略已更新，请重新发起 MCP 调用".into(),
+                ));
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = stop => Err(ToolError::Canceled),
+            result = tool.call(arguments) => result.map_err(ToolError::Failed),
+        }
+    }
+
     async fn write(
         &self,
         call: &ToolCall,
         stop: &mut oneshot::Receiver<()>,
-    ) -> Result<(String, String), WriteError> {
+    ) -> Result<(String, String), ToolError> {
         let tools = self.tools.clone();
         let title = if call.name == "edit_file" {
             "修改文件"
@@ -820,8 +912,8 @@ impl ToolContext<'_> {
         let prepare = tokio::task::spawn_blocking(move || tools.prepare_write(&name, &args));
         let plan = tokio::select! {
             biased;
-            _ = &mut *stop => return Err(WriteError::Canceled),
-            plan = prepare => plan.map_err(|_| WriteError::Failed("无法准备文件写入".into()))?.map_err(WriteError::Failed)?,
+            _ = &mut *stop => return Err(ToolError::Canceled),
+            plan = prepare => plan.map_err(|_| ToolError::Failed("无法准备文件写入".into()))?.map_err(ToolError::Failed)?,
         };
         let confirmed = self
             .approval
@@ -831,9 +923,9 @@ impl ToolContext<'_> {
                 .approval
                 .confirm_write(title, &plan.path, &plan.cwd, stop, &*self.notify)
                 .await
-                .map_err(|()| WriteError::Canceled)?;
+                .map_err(|()| ToolError::Canceled)?;
             if !approved {
-                return Err(WriteError::Declined);
+                return Err(ToolError::Declined);
             }
         }
         let approval = self.approval.clone();
@@ -852,8 +944,8 @@ impl ToolContext<'_> {
             })
         })
         .await
-        .map_err(|_| WriteError::Failed("文件写入结果待核对".into()))?
-        .map_err(WriteError::Failed)
+        .map_err(|_| ToolError::Failed("文件写入结果待核对".into()))?
+        .map_err(ToolError::Failed)
     }
 }
 

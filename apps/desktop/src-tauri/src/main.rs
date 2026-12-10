@@ -69,6 +69,9 @@ async fn desktop_rpc(
             | "files/media"
             | "files/existingOutputs"
             | "files/listAttachments"
+            | "mcp/read"
+            | "mcp/write"
+            | "mcp/probe"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
@@ -76,6 +79,9 @@ async fn desktop_rpc(
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
     if let Some(catalog) = runtime.model_catalog_request(request.as_bytes()) {
         return decode_rpc_response(catalog.await);
+    }
+    if let Some(probe) = runtime.mcp_probe_request(request.as_bytes()) {
+        return decode_rpc_response(probe.await);
     }
     let events = window.clone();
     let dispatch = tauri::async_runtime::spawn_blocking(move || {
@@ -323,7 +329,8 @@ fn main() {
                 .join("desktop-preferences.json");
             let app_db = app.path().home_dir()?.join(".aiclaw").join("aiclaw.db");
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
-                .with_attachment_root(legacy_dir.join("attachments").join("documents"));
+                .with_attachment_root(legacy_dir.join("attachments").join("documents"))
+                .with_mcp_config(legacy_dir.join("mcp-servers.json"));
             let preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
             let policy = match (&preferences_config, &legacy_config) {

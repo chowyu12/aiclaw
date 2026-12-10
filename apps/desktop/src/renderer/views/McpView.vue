@@ -133,7 +133,7 @@ function summary(server: ServerRow): string {
 function startupSummary(server: ServerRow): string {
   if (!server.enabled) return "";
   const startup = store.sessionInfo?.mcpStartup?.find(item => item.name === (server.label || server.id));
-  if (!startup) return "";
+  if (!startup) return store.sessionInfo?.mcpStatus[server.label || server.id] ?? "";
   if (startup.state === "cached") return t("已用缓存工具清单，首次调用时连接");
   if (startup.state === "reused") return t("已复用 MCP 连接");
   const timing = startup.durationMs === undefined ? "" : t("启动耗时 {ms} ms", { ms: startup.durationMs });

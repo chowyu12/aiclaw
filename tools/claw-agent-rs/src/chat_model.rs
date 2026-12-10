@@ -52,6 +52,7 @@ pub(crate) struct ChatModel {
     key: Option<String>,
     body: Value,
     protocol: Protocol,
+    tools_enabled: bool,
     provider_scope: Value,
 }
 
@@ -161,18 +162,12 @@ impl ChatModel {
             Protocol::ChatCompletions => "chat-completions",
         };
         let provider_scope = json!({"providerId":model["providerId"].as_i64().unwrap_or_default(),"protocol":protocol_name,"baseUrl":base,"model":model["model"]});
-        let tools = if model["capabilities"]["tools"] == "unsupported" {
-            Vec::new()
-        } else {
-            tools
-        };
         let body = if native {
             native::encode(
                 protocol,
                 model,
                 messages,
                 effort.as_deref(),
-                tools,
                 &provider_scope,
             )?
         } else {
@@ -199,17 +194,6 @@ impl ChatModel {
             } else {
                 json!({"model":model["model"],"messages":input,"stream":true})
             };
-            if !tools.is_empty() {
-                body["tools"] = json!(
-                    tools
-                        .into_iter()
-                        .map(|definition| tool_calls::definition(protocol, definition))
-                        .collect::<Vec<_>>()
-                );
-                if protocol == Protocol::Responses {
-                    body["include"] = json!(["reasoning.encrypted_content"]);
-                }
-            }
             if let Some(temperature) = model["temperature"].as_f64().filter(|value| *value != 0.0) {
                 body["temperature"] = json!(temperature);
             }
@@ -235,14 +219,17 @@ impl ChatModel {
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|_| "无法初始化模型 HTTP 客户端")?;
-        Ok(Self {
+        let mut prepared = Self {
             client,
             endpoint,
             key,
             body,
             protocol,
+            tools_enabled: model["capabilities"]["tools"] != "unsupported",
             provider_scope,
-        })
+        };
+        prepared.extend_tools(tools);
+        Ok(prepared)
     }
 
     pub(crate) fn state(&self, round: &Round) -> Option<Value> {
@@ -280,6 +267,38 @@ impl ChatModel {
                 .iter()
                 .zip(results)
                 .map(|(call, result)| tool_calls::output(self.protocol, &call.id, result)),
+        );
+    }
+
+    pub(crate) fn tools_enabled(&self) -> bool {
+        self.tools_enabled
+    }
+
+    pub(crate) fn extend_tools(&mut self, definitions: Vec<Value>) {
+        if !self.tools_enabled || definitions.is_empty() {
+            return;
+        }
+        if self.body.get("tools").is_none() {
+            self.body["tools"] = if self.protocol == Protocol::Gemini {
+                json!([{"functionDeclarations": []}])
+            } else {
+                json!([])
+            };
+            if self.protocol == Protocol::Responses {
+                self.body["include"] = json!(["reasoning.encrypted_content"]);
+            }
+        }
+        let tools = if self.protocol == Protocol::Gemini {
+            &mut self.body["tools"][0]["functionDeclarations"]
+        } else {
+            &mut self.body["tools"]
+        };
+        tools.as_array_mut().expect("constructed tools array").extend(
+            definitions.into_iter().map(|tool| match self.protocol {
+                Protocol::Anthropic => json!({"name":tool["name"],"description":tool["description"],"input_schema":tool["parameters"]}),
+                Protocol::Gemini => json!({"name":tool["name"],"description":tool["description"],"parametersJsonSchema":tool["parameters"]}),
+                protocol => tool_calls::definition(protocol, tool),
+            }),
         );
     }
 
