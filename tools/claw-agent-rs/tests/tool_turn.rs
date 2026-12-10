@@ -583,6 +583,19 @@ async fn tracked_writes_obey_approval_stop_and_undo() {
     );
     first.await.unwrap();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "approved");
+    let mut completed_write = None;
+    while let Ok(event) = events.try_recv() {
+        if event["method"] == "item/completed"
+            && event["params"]["item"]["toolName"] == "write_file"
+        {
+            completed_write = Some(event);
+        }
+    }
+    let artifact_paths = json!([target.canonicalize().unwrap()]);
+    assert_eq!(
+        completed_write.unwrap()["params"]["item"]["artifacts"],
+        artifact_paths
+    );
 
     let second = tokio::spawn(start("overwrite").pending.unwrap().run(notify.clone()));
     let approval = wait_event(&mut events, "approval/request").await;
@@ -646,6 +659,16 @@ async fn tracked_writes_obey_approval_stop_and_undo() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside change");
 
     let reopened = Runtime::new(home, None);
+    let history = dispatch(&reopened, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert!(
+        history["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["toolName"] == "edit_file" && item["artifacts"] == artifact_paths })
+    );
     let changes = dispatch(&reopened, "changes/list", json!({"sessionId":session}))
         .response
         .unwrap();

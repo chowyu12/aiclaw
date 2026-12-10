@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
+    agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
     changes, queue,
@@ -79,6 +80,14 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn workspace_open_target(
+        &self,
+        session: &str,
+        path: &str,
+    ) -> Result<(PathBuf, bool), String> {
+        files::open_target(&self.data_home, self.app_db.as_deref(), session, path)
+    }
+
     pub fn interrupt_all(&self) {
         let _admission = self.admission.lock().unwrap();
         for turn in self.active.lock().unwrap().values_mut() {
@@ -140,6 +149,18 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "files/browse" | "files/preview" | "files/media" | "files/existingOutputs" => {
+                    let response = match files::dispatch(
+                        &self.data_home,
+                        self.app_db.as_deref(),
+                        method,
+                        params,
+                    ) {
+                        Ok(result) => reply(id, result),
+                        Err(message) => failure(id, -32602, &message),
+                    };
+                    return answer(response);
+                }
                 "approval/pending" => {
                     return answer(reply(id, json!({"approvals":self.approvals.pending()})));
                 }

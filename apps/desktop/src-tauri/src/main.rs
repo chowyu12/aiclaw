@@ -63,6 +63,10 @@ async fn desktop_rpc(
             | "approval/respond"
             | "changes/list"
             | "changes/undo"
+            | "files/browse"
+            | "files/preview"
+            | "files/media"
+            | "files/existingOutputs"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
@@ -97,6 +101,30 @@ fn decode_rpc_response(response: Value) -> Result<Value, String> {
         return Err(message.to_owned());
     }
     Ok(response["result"].clone())
+}
+
+#[tauri::command]
+async fn desktop_workspace_open(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    session_id: String,
+    path: String,
+    reveal: bool,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    let runtime = host.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (target, safe_association) = runtime.workspace_open_target(&session_id, &path)?;
+        if !reveal && safe_association {
+            tauri_plugin_opener::open_path(&target, None::<&str>)
+                .map_err(|error| error.to_string())?;
+            return Ok(json!({"ok":true,"action":"open","detail":target}));
+        }
+        tauri_plugin_opener::reveal_item_in_dir(&target).map_err(|error| error.to_string())?;
+        Ok(json!({"ok":true,"action":"reveal","detail":"已在文件管理器中显示此路径。"}))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -208,6 +236,7 @@ fn verify_window(window: &WebviewWindow) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let legacy_dir = app.path().config_dir()?.join("aiclaw");
             let preferences = app
@@ -237,7 +266,8 @@ fn main() {
             desktop_rpc,
             desktop_preferences,
             desktop_groups,
-            desktop_pick_directory
+            desktop_pick_directory,
+            desktop_workspace_open
         ])
         .build(tauri::generate_context!())
         .expect("failed to start AIClaw desktop host")

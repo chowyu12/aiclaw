@@ -9,11 +9,14 @@ import { htmlPreviewDocument } from "../html-preview";
 import { textMatches } from "../file-find";
 import { numberedDiff, splitDiff } from "../file-diff";
 import { t } from "../i18n";
+import { fileMediaType } from "../../shared/file-preview";
 
 const props = defineProps<{ preview: FilePreviewState }>();
+const mediaFile = computed(() => !!fileMediaType(props.preview.path));
 const htmlFile = computed(() => /\.html?$/i.test(props.preview.path));
 const canRender = computed(() => htmlFile.value || props.preview.language === "markdown");
 const mode = ref("source"), layout = ref("split"), copied = ref(false);
+const mediaError = ref(false);
 const closeButton = ref<HTMLButtonElement>();
 const previousFocus = document.activeElement as HTMLElement | null;
 const body = ref<HTMLElement>();
@@ -64,12 +67,12 @@ async function jumpLine(): Promise<void> {
   if(body.value)body.value.scrollTop=12+(value-1)*21;
 }
 function onFindKey(event:KeyboardEvent):void {
-  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="f"&&!event.altKey){event.preventDefault();void openFind();}
+  if(!mediaFile.value&&(event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="f"&&!event.altKey){event.preventDefault();void openFind();}
 }
 watch([findOpen,findQuery,mode,layout,()=>props.preview.request,()=>props.preview.content,()=>props.preview.loading,()=>props.preview.error],async()=>{await nextTick();highlightFind();},{flush:"post"});
 watch([findOpen, findQuery], async () => { await nextTick(); if (findOpen.value && findQuery.value) moveFind(0); }, { flush: "post" });
 watch(findQuery,()=>{findIndex.value=0;});
-watch(()=>props.preview.request,()=>{findIndex.value=0;activeLine.value=0;lineError.value="";});
+watch(()=>props.preview.request,()=>{findIndex.value=0;activeLine.value=0;lineError.value="";mediaError.value=false;if(mediaFile.value)closeFind();});
 let restoring = false, restoreTicket = 0;
 const positionKey = () => mode.value === "diff" ? `diff:${layout.value}` : mode.value;
 function restorePosition(): void {
@@ -142,10 +145,10 @@ onUnmounted(() => { window.clearInterval(previewCheck);window.removeEventListene
       <div class="preview-heading"><strong>{{ t('文件阅读区') }}</strong></div>
       <div class="preview-header-actions">
         <button :disabled="preview.loading || !!preview.error" :aria-label="t('打开文件所在目录')" :title="t('打开文件所在目录')" @click="actions.revealWorkspace(preview.path)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/></svg></button>
-        <button :aria-label="t('查找文件内容')" :title="t('查找文件内容')" @click="openFind"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg></button>
+        <button v-if="!mediaFile" :aria-label="t('查找文件内容')" :title="t('查找文件内容')" @click="openFind"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg></button>
         <button :disabled="preview.loading" :aria-label="t('刷新')" :title="t('重新读取当前文件')" @click="actions.refreshFilePreview()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span class="sr-only">{{ t('刷新') }}</span></button>
-        <button :disabled="preview.loading" :aria-label="t('对比')" :title="t('查看此文件最近一次记录的改动')" @click="actions.compareFilePreview()"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 9h3M15 15h3M16.5 13.5v3"/></svg><span class="sr-only">{{ t('对比') }}</span></button>
-        <button :disabled="preview.loading || !!preview.error" :aria-label="t('用系统应用打开')" :title="t('用系统应用打开')" @click="actions.openSystemFile(preview.path)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M21 3l-9 9"/><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg><span class="sr-only">{{ t('用系统应用打开') }}</span></button>
+        <button v-if="!mediaFile" :disabled="preview.loading" :aria-label="t('对比')" :title="t('查看此文件最近一次记录的改动')" @click="actions.compareFilePreview()"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 9h3M15 15h3M16.5 13.5v3"/></svg><span class="sr-only">{{ t('对比') }}</span></button>
+        <button :disabled="preview.loading || (!!preview.error && !mediaFile)" :aria-label="t('用系统应用打开')" :title="t('用系统应用打开')" @click="actions.openSystemFile(preview.path)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M21 3l-9 9"/><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg><span class="sr-only">{{ t('用系统应用打开') }}</span></button>
         <button ref="closeButton" class="preview-close" :aria-label="t('关闭文件预览')" @click="close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
     </header>
@@ -155,7 +158,7 @@ onUnmounted(() => { window.clearInterval(previewCheck);window.removeEventListene
         <button class="tab-close" :aria-label="t('关闭文件 {file}', { file: filename(tab.path) })" @click="actions.closePreviewTab(tab.request)">×</button>
       </div>
     </div>
-    <nav class="preview-tabs" :aria-label="t('预览视图')">
+    <nav v-if="!mediaFile" class="preview-tabs" :aria-label="t('预览视图')">
       <div class="preview-view-switch">
       <template v-if="preview.change">
         <button :aria-pressed="mode === 'diff'" @click="mode='diff'">{{ t('差异') }}</button>
@@ -184,6 +187,11 @@ onUnmounted(() => { window.clearInterval(previewCheck);window.removeEventListene
     <p v-if="preview.notice" class="preview-note" role="status">{{ preview.notice }}</p>
     <p v-if="preview.loading" class="preview-note" role="status">{{ t('正在读取文件…') }}</p>
     <p v-else-if="preview.error" class="preview-error" role="alert">{{ preview.error }}</p>
+    <div v-else-if="preview.media" class="preview-body media-preview">
+      <p v-if="mediaError" class="preview-error" role="alert">{{ t('无法预览此媒体文件。') }}</p>
+      <img v-else-if="preview.media.kind === 'image'" :src="preview.media.dataUrl" :alt="filename(preview.path)" @error="mediaError = true" />
+      <audio v-else :src="preview.media.dataUrl" controls preload="metadata" :aria-label="filename(preview.path)" @error="mediaError = true" />
+    </div>
     <template v-else>
       <div v-if="mode === 'diff'" ref="body" class="preview-body diff" @scroll="saveReading(true)">
         <p v-if="!diff.length" class="preview-note">{{ t('没有文本差异') }}</p>
@@ -211,6 +219,7 @@ onUnmounted(() => { window.clearInterval(previewCheck);window.removeEventListene
 </template>
 <style scoped>
 .html-preview{overflow:hidden;background:#fff}.html-preview iframe{display:block;width:100%;height:100%;border:0}
+.media-preview{display:grid;place-items:center;padding:16px}.media-preview img{max-width:100%;max-height:100%;object-fit:contain}.media-preview audio{width:min(100%,420px)}
 .file-preview{width:720px;max-width:56%;flex:none;min-width:0;height:calc(100% - 20px);margin:10px 10px 10px 0;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--rule);border-radius:var(--r-md);overflow:hidden;color:var(--ink)}
 .preview-header{display:flex;align-items:center;padding:9px 12px;gap:11px;flex:none}
 .preview-heading{flex:1;min-width:0}.preview-heading strong{font-size:12px;font-weight:400;color:var(--muted)}

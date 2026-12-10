@@ -285,6 +285,8 @@ export const shell: Record<string, string> = {
   "可直接写入所选工作区。": "Allows writes inside the selected workspace.",
   "直接写入所选工作区，无需确认。": "Writes to the selected workspace without confirmation.",
   "修改文件": "Edit file",
+  "无法预览此媒体文件。": "This media file cannot be previewed.",
+  "已在文件管理器中显示此路径。": "Revealed in the file manager.",
   "执行命令和调用外部工具前请你确认；读文件、写工作目录内的文件不问。": "Asks before running commands or calling external tools. Reading files and writing inside the workspace don't need approval.",
   "严格": "Strict",
   "AI 独立检查命令和外部工具，低风险且符合用户意图时自动执行；其余或检查失败时请你确认。文件工具读写工作区内外文件不审批，凭据路径保护仍生效。每次检查会调用当前会话模型。": "AI independently reviews commands and external tools. Low-risk operations matching your intent proceed; otherwise, or if review fails, you are asked to confirm. File tools read and write inside or outside the workspace without approval; credential path protection remains. Each review calls the current conversation model.",

@@ -696,11 +696,15 @@ async fn run_tool(
         *interrupted = true;
     }
     let mut outcome = None;
+    let mut artifact = None;
     let result = if *interrupted {
         Err("已中断".into())
     } else if matches!(call.name.as_str(), "write_file" | "edit_file") {
         match context.write(call, stop).await {
-            Ok(text) => Ok(text),
+            Ok((text, path)) => {
+                artifact = Some(path);
+                Ok(text)
+            }
             Err(WriteError::Declined) => {
                 outcome = Some("declined");
                 Err("用户拒绝了这次操作".into())
@@ -741,8 +745,14 @@ async fn run_tool(
         item["approvalOutcome"] = json!(outcome);
     }
     item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(started_at));
+    let mut record =
+        json!({"ID":id,"Role":"tool","Content":output,"ToolCallID":call.id,"At":started_at});
+    if let Some(path) = artifact {
+        item["artifacts"] = json!([path]);
+        record["artifacts"] = item["artifacts"].clone();
+    }
     emit("item/completed", json!({"item":item}));
-    let record = json!({"ID":id,"Role":"tool","Content":output,"ToolCallID":call.id,"At":started_at,"sampling":item});
+    record["sampling"] = item;
     (record, output)
 }
 
@@ -765,7 +775,7 @@ impl ToolContext<'_> {
         &self,
         call: &ToolCall,
         stop: &mut oneshot::Receiver<()>,
-    ) -> Result<String, WriteError> {
+    ) -> Result<(String, String), WriteError> {
         let tools = self.tools.clone();
         let title = if call.name == "edit_file" {
             "修改文件"
@@ -803,7 +813,8 @@ impl ToolContext<'_> {
                 if policy == Policy::Always && !confirmed {
                     return Err("审批策略已更新，请重新发起写入".into());
                 }
-                changes::write(&home, &approval, tools.workspace()?, plan)
+                let path = plan.path.clone();
+                changes::write(&home, &approval, tools.workspace()?, plan).map(|text| (text, path))
             })
         })
         .await

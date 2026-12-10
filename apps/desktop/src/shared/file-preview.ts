@@ -20,6 +20,21 @@ export function fileLanguage(path: string): string | null {
 export interface TextFilePreview { path: string; content: string; language: string; version: string; }
 export const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
 
+const mediaTypes: Record<string, string> = {
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif",
+  mp3: "audio/mpeg", m4a: "audio/mp4", mp4: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg",
+  opus: "audio/ogg", webm: "audio/webm", flac: "audio/flac", aac: "audio/aac",
+};
+
+export function fileMediaType(path: string): string | undefined {
+  const name = path.split(/[\\/]/).pop() ?? "";
+  const dot = name.lastIndexOf(".");
+  const extension = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+  return Object.hasOwn(mediaTypes, extension) ? mediaTypes[extension] : undefined;
+}
+
+export interface MediaFilePreview { dataUrl: string; kind: "image" | "audio"; }
+
 export function previewReference(file: string, reference: string): string {
   if (/^(?:[\\/]|~[\\/]|[A-Za-z]:[\\/])/.test(reference)) return reference;
   return file.slice(0, Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\")) + 1) + reference;

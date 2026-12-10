@@ -169,7 +169,7 @@ const api = {
       ipcRenderer.invoke(IPC.workspaceGit, sessionId, input),
     browse: (sessionId: string, path = "", query = "") => ipcRenderer.invoke(IPC.workspaceFiles, { sessionId, path, query }),
     /** 打开模型在对话里提到的一个路径。主进程会校验，渲染层不碰文件系统。 */
-    revealWorkspace: (path: string) => ipcRenderer.invoke(IPC.workspaceReveal, path),
+    revealWorkspace: (path: string, _sessionId?: string) => ipcRenderer.invoke(IPC.workspaceReveal, path),
     previewLayout: (open: boolean) => ipcRenderer.invoke(IPC.filePreviewLayout, open),
     existingOutputs: (sessionId: string, paths: string[]): Promise<string[]> => ipcRenderer.invoke(IPC.fileExistingOutputs, sessionId, paths),
     preview: (path: string, sessionId: string, version?: string) => ipcRenderer.invoke(IPC.filePreview, { path, sessionId, version }),

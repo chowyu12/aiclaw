@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::chat_model::ToolCall;
 
+pub(crate) mod files;
 mod write;
 pub(crate) use write::WritePlan;
 

@@ -4,7 +4,7 @@ import type { ComputerControlState, ComputerControlAction } from "../shared/comp
 import type { ConfigurationCard, ConfigurationReply, ConfigurationOutcome } from "../shared/app-config";
 import { reactive, readonly } from "vue";
 import type { FileChange, PendingSubmission, SessionWork } from "@aiclaw/agent-client";
-import { fileLanguage, type TextFilePreview } from "../shared/file-preview";
+import { fileLanguage, fileMediaType, type MediaFilePreview, type TextFilePreview } from "../shared/file-preview";
 import { describeError } from "./errors";
 import { defaultModelChoice, modelChoices, usable, type ModelChoice } from "./model-choices";
 import {
@@ -57,6 +57,7 @@ const EMPTY_TIMELINE: TimelineEntry[] = [];
 export interface FilePreviewState {
   request: number; sessionId: string; path: string; content: string; language: string;
   loading: boolean; error: string; notice?: string; referencePath?: string; change?: FileChange; version?: string;
+  media?: MediaFilePreview;
   reading?: { mode: string; layout: string; positions: Record<string, { top: number; left: number }> };
 }
 let previewRequest = 0;
@@ -817,12 +818,12 @@ export const actions = {
    * 读失败不进错误条：一张显示不出来的图旁边写一句原因就够了，不该盖住
    * 正在进行的对话。
    */
-  async readMedia(path: string, sessionId?: string): Promise<{ dataUrl: string; kind: "image" | "audio" }> {
-    return (await window.aiclaw.files.media(path, sessionId)) as { dataUrl: string; kind: "image" | "audio" };
+  async readMedia(path: string, sessionId?: string): Promise<MediaFilePreview> {
+    return (await window.aiclaw.files.media(path, sessionId || state.sessionId)) as MediaFilePreview;
   },
 
-  async revealWorkspace(path: string): Promise<void> {
-    try { await window.aiclaw.files.revealWorkspace(path); }
+  async revealWorkspace(path: string, sessionId?: string): Promise<void> {
+    try { await window.aiclaw.files.revealWorkspace(path, sessionId || state.sessionId); }
     catch (error) { state.error = describeError(error); }
   },
 
@@ -899,20 +900,23 @@ export const actions = {
   async openFile(path: string, refresh = false, targetSessionId?: string): Promise<void> {
     if (targetSessionId && targetSessionId !== state.sessionId) return actions.openSystemFile(path, targetSessionId);
     state.fileBrowser = false;
-    if (!fileLanguage(path) || !state.sessionId) return actions.openSystemFile(path, state.sessionId);
+    const language = fileLanguage(path);
+    const mediaType = fileMediaType(path);
+    if ((!language && !mediaType) || !state.sessionId) return actions.openSystemFile(path, state.sessionId);
     const existing = state.filePreviews.find(tab => tab.sessionId === state.sessionId && (tab.path === path || tab.referencePath === path));
     if (existing && !refresh) { actions.activateFilePreview(existing.request); return; }
     const sessionId = state.sessionId, request = ++previewRequest;
-    putFilePreview({ request, sessionId, path, referencePath: existing?.referencePath ?? path, content: "", language: fileLanguage(path)!, loading: true, error: "" });
+    putFilePreview({ request, sessionId, path, referencePath: existing?.referencePath ?? path, content: "", language: language ?? "", loading: true, error: "" });
     try {
-      const result = await window.aiclaw.files.preview(path, sessionId) as TextFilePreview | null;
+      const result = mediaType ? { media: await actions.readMedia(path, sessionId) }
+        : (await window.aiclaw.files.preview(path, sessionId)) as TextFilePreview | null;
       const tab = state.filePreviews.find(tab => tab.request === request);
       if (!tab || sessionId !== state.sessionId) return;
       if (!result) { actions.closePreviewTab(request); await actions.openSystemFile(path, sessionId); return; }
       putFilePreview({ ...tab, ...result, loading: false }, false);
     } catch (error) {
       const tab = state.filePreviews.find(tab => tab.request === request);
-      if (tab && sessionId === state.sessionId) { tab.error = describeError(error); tab.loading = false; tab.version = ""; }
+      if (tab && sessionId === state.sessionId) { tab.error = describeError(error); tab.loading = false; if (!mediaType) tab.version = ""; }
     }
   },
 

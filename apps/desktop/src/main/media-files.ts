@@ -4,6 +4,7 @@ import { extname, isAbsolute, join, resolve } from "node:path";
 
 import { classifyOpen, protectedLocations } from "./open-file-rules.js";
 import { tr } from "../shared/i18n.js";
+import { fileMediaType, type MediaFilePreview } from "../shared/file-preview.js";
 
 /**
  * 界面要显示的两类文件：用户发出去的音频、模型生成的图与音频。
@@ -14,28 +15,6 @@ import { tr } from "../shared/i18n.js";
  * 这边判的是「能不能把它的字节交给渲染层」。渲染层拿到 data URL 会直接塞进
  * <img>/<audio>，所以只放行确定是图或音频的扩展名，其余一律拒绝。
  */
-
-/** 渲染层能内联显示的图片。 */
-const IMAGE_EXTENSIONS = new Map([
-  [".png", "image/png"],
-  [".jpg", "image/jpeg"],
-  [".jpeg", "image/jpeg"],
-  [".webp", "image/webp"],
-  [".gif", "image/gif"],
-]);
-
-/** 渲染层能播放的音频。与 <audio> 在 Chromium 上支持的格式一致。 */
-const AUDIO_EXTENSIONS = new Map([
-  [".mp3", "audio/mpeg"],
-  [".m4a", "audio/mp4"],
-  [".mp4", "audio/mp4"],
-  [".wav", "audio/wav"],
-  [".ogg", "audio/ogg"],
-  [".opus", "audio/ogg"],
-  [".webm", "audio/webm"],
-  [".flac", "audio/flac"],
-  [".aac", "audio/aac"],
-]);
 
 /**
  * 内联显示的大小上限。
@@ -48,12 +27,6 @@ const MAX_INLINE_BYTES = 24 * 1024 * 1024;
 /** 音频文件的大小上限，与内核里转写的上限一致。 */
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 
-export interface MediaFile {
-  /** `data:<type>;base64,…`，可以直接给 <img src> 或 <audio src>。 */
-  dataUrl: string;
-  kind: "image" | "audio";
-}
-
 /**
  * 读一个要内联显示的文件。
  *
@@ -62,7 +35,7 @@ export interface MediaFile {
 export function readMedia(
   raw: string,
   options: { base: string; protectedPaths: string[] },
-): MediaFile {
+): MediaFilePreview {
   const text = raw.trim();
   if (!text) throw new Error(tr("路径是空的"));
 
@@ -81,9 +54,8 @@ export function readMedia(
   check(path);
 
   const extension = extname(path).toLowerCase();
-  const image = IMAGE_EXTENSIONS.get(extension);
-  const audio = AUDIO_EXTENSIONS.get(extension);
-  if (!image && !audio) {
+  const type = fileMediaType(path);
+  if (!type) {
     // 说清楚而不是静默返回空：界面上一个不显示的图和一个加载失败的图，
     // 用户看到的是同一件事，但原因完全不同。
     throw new Error(tr("不支持内联显示 {type}", { type: extension || tr("这种文件") }));
@@ -97,9 +69,8 @@ export function readMedia(
     throw new Error(tr("文件太大（{size} MB），在访达里打开看吧", { size: (info.size / (1 << 20)).toFixed(1) }));
   }
 
-  const type = image ?? audio!;
   return {
-    kind: image ? "image" : "audio",
+    kind: type.startsWith("image/") ? "image" : "audio",
     dataUrl: `data:${type};base64,${readFileSync(real).toString("base64")}`,
   };
 }
@@ -120,7 +91,7 @@ export function stageAudio(name: string, base64: string, directoryRoot: string):
     throw new Error(tr("音频太大（{size} MB，上限 25 MB）", { size: (data.length / (1 << 20)).toFixed(1) }));
   }
   const extension = extname(name).toLowerCase();
-  if (!AUDIO_EXTENSIONS.has(extension)) {
+  if (!isAudioName(name)) {
     throw new Error(tr("不支持这种音频格式（{format}）", { format: extension || name }));
   }
   // 一次一个目录：同名文件不会互相覆盖，而用文件名加时间戳仍然可能撞上。
@@ -142,5 +113,5 @@ function sanitize(raw: string): string {
 
 /** 这个文件名看起来是不是音频。渲染层判断附件类型时也用它。 */
 export function isAudioName(name: string): boolean {
-  return AUDIO_EXTENSIONS.has(extname(name).toLowerCase());
+  return fileMediaType(name)?.startsWith("audio/") ?? false;
 }

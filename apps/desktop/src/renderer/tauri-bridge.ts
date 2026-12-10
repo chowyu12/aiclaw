@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DEFAULT_CONFIG, normalizeConfig } from "../main/config-defaults";
+import { fileLanguage, type TextFilePreview } from "../shared/file-preview";
 import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, SessionGroupsView, SessionStartView } from "../shared/types";
 import type { AiclawApi } from "../preload/index.cts";
 import { t } from "./i18n";
@@ -83,6 +84,21 @@ export async function installTauriBridge(): Promise<void> {
       read: readGroups,
     },
     dialog: { pickDirectory: () => invoke<string | null>("desktop_pick_directory") },
+    files: {
+      browse: (sessionId: string, path = "", query = "") => rpc("files/browse", { sessionId, path, query }),
+      existingOutputs: (sessionId: string, paths: string[]) => rpc<string[]>("files/existingOutputs", { sessionId, paths }),
+      preview: async (path: string, sessionId: string, version?: string) => {
+        const preview = await rpc<Omit<TextFilePreview, "language"> | null | false>("files/preview", { sessionId, path, version });
+        return preview ? { ...preview, language: fileLanguage(preview.path) ?? "plaintext" } : preview;
+      },
+      media: (path: string, sessionId?: string) => rpc("files/media", { sessionId, path }),
+      open: async (path: string, sessionId?: string) => {
+        const result = await invoke<{ ok: boolean; action: string; detail: string }>("desktop_workspace_open", { sessionId: sessionId ?? "", path, reveal: false });
+        return result.action === "reveal" ? { ...result, detail: t(result.detail) } : result;
+      },
+      revealWorkspace: (path: string, sessionId?: string) => invoke("desktop_workspace_open", { sessionId: sessionId ?? "", path, reveal: true }),
+      previewLayout: async () => undefined,
+    },
     session: {
       start: async (input?: { workspace?: string }) => {
         const config = await readConfig();
