@@ -84,8 +84,14 @@ jobs:
       - run: npm run build -w @aiclaw/agent-client && npm run build:main -w @aiclaw/desktop
       - run: npx --no-install electron scripts/smoke-computer.cjs
 
+  package-cli:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-cli.yml
+
   mac-sign:
-    needs: package
+    needs: [package, package-cli]
     runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
@@ -104,6 +110,11 @@ jobs:
         with:
           name: aiclaw-packages
           path: package-files
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: aiclaw-cli-darwin-*
+          path: package-files
+          merge-multiple: true
       - run: node scripts/sign-mac-packages.mjs package-files
       - uses: actions/upload-artifact@v4
         with:
@@ -146,7 +157,6 @@ jobs:
           (cd release && zip -9qry "../dist-release/AIClaw-${TAG}-mac-x64.zip"   "AIClaw-darwin-x64")
           (cd release && zip -9qry "../dist-release/AIClaw-${TAG}-win-x64.zip"   "AIClaw-win32-x64")
           (cd release && zip -9qry "../dist-release/AIClaw-${TAG}-linux-x64.zip" "AIClaw-linux-x64")
-          bash scripts/package-cli.sh "$TAG"
           ls -la dist-release/
       - uses: actions/upload-artifact@v4
         with:
@@ -158,7 +168,7 @@ jobs:
           if-no-files-found: error
 
   windows-installer:
-    needs: package
+    needs: [package, package-cli]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -186,6 +196,10 @@ jobs:
           $zip = @(Get-ChildItem package-files/*-win-x64.zip)
           if ($zip.Count -ne 1) { throw "Expected one Windows ZIP" }
           Expand-Archive $zip[0].FullName -DestinationPath release
+      - uses: actions/download-artifact@v4
+        with:
+          name: aiclaw-cli-windows-x64
+          path: package-files
       - name: Verify the standalone Windows CLI
         shell: pwsh
         run: |
@@ -215,7 +229,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, computer-contract, mac-sign, windows-installer, mobile]
+    needs: [test, computer-contract, package-cli, mac-sign, windows-installer, mobile]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -238,6 +252,14 @@ jobs:
           pattern: aiclaw-mobile-*
           path: release/mobile
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: aiclaw-cli-windows-x64
+          path: release/cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: aiclaw-cli-linux-x64
+          path: release/cli
       - name: Prepare notes and checksums
         # actions/checkout fetches the tag by commit SHA, which leaves a
         # lightweight tag behind and loses the annotation — the release then
@@ -249,7 +271,7 @@ jobs:
           mkdir -p dist-release
           tag="$GITHUB_REF_NAME"
           cp "release/base/AIClaw-${tag}-win-x64.zip" "release/base/AIClaw-${tag}-linux-x64.zip" release/mac/AIClaw-v*-mac-*.zip release/installer/*.exe dist-release/
-          cp "release/base/AIClaw-CLI-${tag}-windows-x64.zip" "release/base/AIClaw-CLI-${tag}-linux-x64.zip" \
+          cp "release/cli/AIClaw-CLI-${tag}-windows-x64.zip" "release/cli/AIClaw-CLI-${tag}-linux-x64.zip" \
              "release/mac/AIClaw-CLI-${tag}-darwin-arm64.zip" "release/mac/AIClaw-CLI-${tag}-darwin-x64.zip" dist-release/
           cp release/mobile/*.apk release/mobile/*.ipa dist-release/
           cd dist-release
