@@ -3744,7 +3744,7 @@ async fn desktop_goal_limits_cancel_sampling_and_preserve_recovery_controls() {
                 0 => {
                     // Leave the response open until the runtime cancels its read.
                     stream.flush().unwrap();
-                    assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+                    assert_model_request_closed(&mut stream);
                 }
                 1 => send_goal_text(&mut stream, "开始检查。", Some(12)),
                 _ => send_goal_text(&mut stream, "开始检查。", None),
@@ -3900,7 +3900,7 @@ async fn desktop_goal_pause_and_legacy_recovery_do_not_replay_interrupted_work()
         start_sse(&mut stream);
         stream.flush().unwrap();
         request_seen.send(()).unwrap();
-        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+        assert_model_request_closed(&mut stream);
     });
     let session = start_goal_session(&runtime, &base_url);
     let set = dispatch(
@@ -3995,4 +3995,217 @@ async fn desktop_goal_pause_and_legacy_recovery_do_not_replay_interrupted_work()
         true
     );
     assert_eq!(resume()["result"]["status"], "active");
+}
+
+fn assert_model_request_closed(stream: &mut TcpStream) {
+    match stream.read(&mut [0; 1]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        result => panic!("expected the canceled model request to close, got {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn desktop_context_compacts_after_threshold_or_provider_rejection() {
+    for reactive in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(temp.path().to_owned(), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let fixture = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let first_request = request_body(&first);
+            assert_eq!(first_request["messages"].as_array().unwrap().len(), 2);
+            context_reply(
+                &mut first,
+                &format!(
+                    "Original full reply: {}",
+                    "记录 a project detail. ".repeat(2600)
+                ),
+                126,
+            );
+            if reactive {
+                for summarized in [false, true] {
+                    let (mut rejected, _) = listener.accept().unwrap();
+                    let body = request_body(&rejected);
+                    assert_eq!(body.get("tools").is_none(), summarized);
+                    return_http(
+                        &mut rejected,
+                        "400 Bad Request",
+                        "application/json",
+                        &[],
+                        r#"{"error":{"code":"context_length_exceeded","message":"maximum context length"}}"#,
+                    );
+                }
+            }
+            let (mut summary, _) = listener.accept().unwrap();
+            let request = request_body(&summary);
+            assert!(request.get("tools").is_none());
+            assert!(
+                request["messages"]
+                    .to_string()
+                    .contains("Write a concise handoff")
+            );
+            assert_eq!(
+                request["messages"]
+                    .to_string()
+                    .contains("Conversation excerpt"),
+                reactive
+            );
+            context_reply(&mut summary, "Handoff: project progress verified.", 125);
+            let (mut next, _) = listener.accept().unwrap();
+            let request = request_body(&next);
+            let messages = request["messages"].to_string();
+            assert!(request["tools"].is_array());
+            assert!(messages.contains("Handoff: project progress verified."));
+            assert!(messages.contains("Latest request must stay"));
+            assert!(!messages.contains("Original full reply"));
+            context_reply(&mut next, "Continued from handoff.", 315);
+        });
+        let window = if reactive { 0 } else { 12000 };
+        let started = dispatch(&runtime, "session/start", json!({"model":{
+            "model":"fixture","baseUrl":base_url,"apiProtocol":"chat-completions","contextWindow":window
+        }})).response.unwrap();
+        let session = started["result"]["sessionId"].as_str().unwrap();
+        assert!(
+            run_context_turn(&runtime, session, "First request").await["params"]["error"].is_null()
+        );
+        let status = dispatch(&runtime, "session/context", json!({"sessionId":session}))
+            .response
+            .unwrap();
+        assert_eq!(status["result"]["lastInputTokens"], 126);
+        assert_eq!(status["result"]["window"], window);
+        assert_eq!(status["result"]["compactions"], 0);
+        let completion = run_context_turn(&runtime, session, "Latest request must stay").await;
+        assert!(completion["params"]["error"].is_null(), "{completion}");
+        fixture.join().unwrap();
+        let reopened = Runtime::new(temp.path().to_owned(), None);
+        let status = dispatch(&reopened, "session/context", json!({"sessionId":session}))
+            .response
+            .unwrap();
+        let result = &status["result"];
+        assert_eq!(result["lastInputTokens"], 315);
+        assert_eq!(result["compactions"], 1);
+        assert!(
+            result["records"][0]["before"].as_u64().unwrap()
+                > result["records"][0]["after"].as_u64().unwrap()
+        );
+        let history = dispatch(&reopened, "session/history", json!({"sessionId":session}))
+            .response
+            .unwrap();
+        let transcript = history["result"]["items"].to_string();
+        assert!(transcript.contains("Original full reply"));
+        assert!(transcript.contains("Continued from handoff"));
+        assert!(!transcript.contains("Handoff: project progress verified."));
+    }
+}
+
+#[tokio::test]
+async fn desktop_context_preserves_existing_checkpoint_when_summary_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = request_body(&stream);
+        assert!(request.get("tools").is_none());
+        start_sse(&mut stream);
+        write!(stream, "data: [DONE]\n\n").unwrap();
+        stream.flush().unwrap();
+    });
+    let started = dispatch(
+        &runtime,
+        "session/start",
+        json!({"model":{
+            "model":"fixture","baseUrl":base_url,"contextWindow":12000
+        }}),
+    )
+    .response
+    .unwrap();
+    let session = started["result"]["sessionId"].as_str().unwrap();
+    let db = rusqlite::Connection::open(temp.path().join("sessions.db")).unwrap();
+    let old = json!([
+        {"ID":"old_user","Role":"user","Content":"Prior request","Images":["fixture-original-image"]},
+        {"ID":"old_reply","Role":"assistant","Content":format!("Raw history {}", "原始资料".repeat(3600))}
+    ]);
+    let seed = db
+        .query_row("SELECT config FROM sessions WHERE id=?", [session], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap();
+    let mut seed: Value = serde_json::from_str(&seed).unwrap();
+    seed["modelSeesImages"] = json!("unsupported");
+    seed["contextUsage"] = json!({"input":11700,"model":seed["model"]});
+    db.execute(
+        "UPDATE sessions SET messages=?1,config=?2 WHERE id=?3",
+        [old.to_string(), seed.to_string(), session.to_owned()],
+    )
+    .unwrap();
+    let status = dispatch(&runtime, "session/context", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert_eq!(status["result"]["lastInputTokens"], 11700);
+    assert_eq!(status["result"]["hasImages"], true);
+    // Discard the fixture image bytes before starting the model turn.
+    db.execute(
+        "UPDATE sessions SET messages=json_remove(messages,'$[0].Images') WHERE id=?",
+        [session],
+    )
+    .unwrap();
+    let completion = run_context_turn(&runtime, session, "Next request").await;
+    assert_eq!(
+        completion["params"]["error"],
+        "模型没有生成可用的上下文摘要"
+    );
+    fixture.join().unwrap();
+    let checkpoint = db
+        .query_row(
+            "SELECT messages FROM sessions WHERE id=?",
+            [session],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    assert!(checkpoint.contains("Raw history"));
+    let status = dispatch(&runtime, "session/context", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert_eq!(status["result"]["compactions"], 0);
+}
+
+fn context_reply(stream: &mut TcpStream, text: &str, input_tokens: i64) {
+    start_sse(stream);
+    send_event(
+        stream,
+        json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}),
+    );
+    send_event(
+        stream,
+        json!({"choices":[],"usage":{"prompt_tokens":input_tokens,"completion_tokens":12}}),
+    );
+    write!(stream, "data: [DONE]\n\n").unwrap();
+    stream.flush().unwrap();
+}
+
+async fn run_context_turn(runtime: &Runtime, session: &str, text: &str) -> Value {
+    let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    let pending = dispatch(
+        runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":text}),
+    );
+    assert!(
+        pending.response.as_ref().unwrap()["error"].is_null(),
+        "{:?}",
+        pending.response
+    );
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        pending.pending.unwrap().run(Arc::new(move |event| {
+            let _ = events.send(event);
+        })),
+    )
+    .await
+    .unwrap();
+    wait_event(&mut incoming, "turn/completed").await
 }

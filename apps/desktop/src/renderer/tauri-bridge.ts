@@ -182,6 +182,7 @@ export async function installTauriBridge(): Promise<void> {
       remove: async (sessionId: string) => (
         await rpc<{ deleted: string[] }>("session/delete", { sessionId })
       ).deleted,
+      context: (sessionId: string) => rpc("session/context", { sessionId }),
       work: (sessionId: string) => rpc("session/work", { sessionId }),
       setGoal: (sessionId: string, goal: unknown) => rpc("goal/set", { sessionId, goal }),
       updateGoal: (sessionId: string, update: unknown) => rpc("goal/update", { sessionId, update }),

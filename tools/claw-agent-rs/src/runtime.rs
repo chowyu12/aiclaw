@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, audio, changes, goal, mcp, memory,
+    attachments, audio, changes, context, goal, mcp, memory,
     providers::RoleModel,
     question::{Answer, Questions},
     queue, schedule, search,
@@ -769,6 +769,25 @@ impl Runtime {
                         dispatch.queue_changed = Some(session.into());
                     }
                     return dispatch;
+                }
+                "session/context" => {
+                    let services = self.turn_services();
+                    let result = context::status(
+                        &self.data_home,
+                        self.app_db.as_deref(),
+                        session,
+                        |config, workdir| {
+                            turn::context_tools(
+                                &self.data_home,
+                                self.app_db.as_deref(),
+                                &services,
+                                config,
+                                workdir,
+                                session,
+                            )
+                        },
+                    );
+                    return queue_result(id, result, None);
                 }
                 "session/work" => {
                     let _admission = self.admission.lock().unwrap();

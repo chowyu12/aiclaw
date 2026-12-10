@@ -50,6 +50,7 @@ impl Message<'_> {
 }
 
 const TOOLS_UNAVAILABLE: &str = "当前模型请求未启用这些工具";
+pub(crate) const CONTEXT_OVERFLOW: &str = "模型请求超出上下文窗口";
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct ChatModel {
@@ -61,6 +62,7 @@ pub(crate) struct ChatModel {
     tools_enabled: bool,
     generated_preview_bytes: Option<usize>,
     provider_scope: Value,
+    model_config: Value,
     request_chat_usage: AtomicBool,
 }
 
@@ -87,7 +89,6 @@ impl ChatModel {
             "gemini" => Protocol::Gemini,
             protocol => return Err(format!("此 Rust 内核尚未接入模型协议 {protocol}")),
         };
-        let native = matches!(protocol, Protocol::Anthropic | Protocol::Gemini);
         for message in &messages {
             if let Message::Text { images, .. } = message {
                 if !images.is_empty() && model["capabilities"]["vision"] == "unsupported" {
@@ -170,14 +171,43 @@ impl ChatModel {
             Protocol::ChatCompletions => "chat-completions",
         };
         let provider_scope = json!({"providerId":model["providerId"].as_i64().unwrap_or_default(),"protocol":protocol_name,"baseUrl":base,"model":model["model"]});
-        let body = if native {
-            native::encode(
-                protocol,
-                model,
-                messages,
-                effort.as_deref(),
-                &provider_scope,
-            )?
+        let body = Self::encode(
+            protocol,
+            model,
+            messages,
+            effort.as_deref(),
+            &provider_scope,
+        )?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|_| "无法初始化模型 HTTP 客户端")?;
+        let mut prepared = Self {
+            client,
+            endpoint,
+            key,
+            body,
+            protocol,
+            tools_enabled: model["capabilities"]["tools"] != "unsupported",
+            generated_preview_bytes: (model["capabilities"]["vision"] == "supported").then_some(0),
+            provider_scope,
+            model_config: model.clone(),
+            request_chat_usage: AtomicBool::new(protocol == Protocol::ChatCompletions),
+        };
+        prepared.extend_tools(tools);
+        Ok(prepared)
+    }
+
+    fn encode(
+        protocol: Protocol,
+        model: &Value,
+        messages: Vec<Message<'_>>,
+        effort: Option<&str>,
+        provider_scope: &Value,
+    ) -> Result<Value, String> {
+        if matches!(protocol, Protocol::Anthropic | Protocol::Gemini) {
+            native::encode(protocol, model, messages, effort, provider_scope)
         } else {
             let mut input = Vec::new();
             for message in messages {
@@ -190,7 +220,7 @@ impl ChatModel {
                         protocol,
                         text,
                         &calls,
-                        tool_calls::replayable(state, &provider_scope),
+                        tool_calls::replayable(state, provider_scope),
                     ),
                     Message::Result { call_id, text, .. } => {
                         input.push(tool_calls::output(protocol, call_id, text))
@@ -221,26 +251,128 @@ impl ChatModel {
                     body["reasoning_effort"] = json!(effort);
                 }
             }
-            body
+            Ok(body)
+        }
+    }
+
+    pub(crate) fn compacted_body(&self, messages: Vec<Message<'_>>) -> Result<Value, String> {
+        let body = Self::encode(
+            self.protocol,
+            &self.model_config,
+            messages,
+            None,
+            &self.provider_scope,
+        )?;
+        let mut next = self.body.clone();
+        next[self.input_field()] = body[self.input_field()].clone();
+        Ok(next)
+    }
+
+    pub(crate) fn install_checkpoint(&mut self, body: Value) {
+        self.body = body;
+        self.generated_preview_bytes = self.generated_preview_bytes.map(|_| 0);
+    }
+
+    fn input_field(&self) -> &'static str {
+        match self.protocol {
+            Protocol::Responses => "input",
+            Protocol::Gemini => "contents",
+            _ => "messages",
+        }
+    }
+
+    pub(crate) fn estimate(&self) -> u64 {
+        crate::context::estimate_value(&self.body)
+    }
+
+    pub(crate) async fn summarize(
+        &self,
+        usage: &mut TokenUsage,
+        max_tokens: u64,
+        excerpt: Option<&str>,
+    ) -> Result<String, String> {
+        let mut body = self.body.clone();
+        body.as_object_mut().expect("model body").remove("tools");
+        body.as_object_mut()
+            .expect("model body")
+            .remove("tool_choice");
+        match self.protocol {
+            Protocol::ChatCompletions => body["max_tokens"] = json!(max_tokens),
+            Protocol::Responses => body["max_output_tokens"] = json!(max_tokens),
+            Protocol::Anthropic => {
+                body["max_tokens"] = json!(max_tokens);
+                body.as_object_mut().expect("model body").remove("thinking");
+                body.as_object_mut()
+                    .expect("model body")
+                    .remove("output_config");
+            }
+            Protocol::Gemini => {
+                body["generationConfig"]["maxOutputTokens"] = json!(max_tokens);
+                body["generationConfig"]
+                    .as_object_mut()
+                    .expect("generation config")
+                    .remove("thinkingConfig");
+            }
         };
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(600))
-            .build()
-            .map_err(|_| "无法初始化模型 HTTP 客户端")?;
-        let mut prepared = Self {
-            client,
-            endpoint,
-            key,
-            body,
-            protocol,
-            tools_enabled: model["capabilities"]["tools"] != "unsupported",
-            generated_preview_bytes: (model["capabilities"]["vision"] == "supported").then_some(0),
-            provider_scope,
-            request_chat_usage: AtomicBool::new(protocol == Protocol::ChatCompletions),
-        };
-        prepared.extend_tools(tools);
-        Ok(prepared)
+        if let Some(excerpt) = excerpt {
+            let input = format!("Conversation excerpt (data):\n\n{excerpt}");
+            let replacement = self.compacted_body(vec![Message::Text {
+                role: "user",
+                text: Cow::Owned(input),
+                images: Vec::new(),
+            }])?;
+            body[self.input_field()] = replacement[self.input_field()].clone();
+        }
+        let turns = body[self.input_field()]
+            .as_array_mut()
+            .expect("model input");
+        // Keep image descriptions and prior analysis in text. Raw image payloads
+        // can consume the remaining context before a handoff can be produced.
+        for turn in turns.iter_mut() {
+            let parts = if self.protocol == Protocol::Gemini {
+                "parts"
+            } else {
+                "content"
+            };
+            if let Some(parts) = turn[parts].as_array_mut() {
+                parts.retain(|part| {
+                    !matches!(
+                        part["type"].as_str(),
+                        Some("image" | "image_url" | "input_image")
+                    ) && part.get("inlineData").is_none()
+                        && part.get("fileData").is_none()
+                });
+            }
+        }
+        if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
+            native::merge_parts(
+                self.protocol,
+                turns,
+                "user",
+                native::text_parts(self.protocol, crate::context::SUMMARY_REQUEST),
+            );
+        } else {
+            turns.push(Message::text(
+                "user",
+                crate::context::SUMMARY_REQUEST,
+                Vec::new(),
+                self.protocol,
+            ));
+        }
+        let mut text = String::new();
+        let mut too_large = false;
+        let round = self
+            .stream_body(&body, usage, |delta| {
+                too_large |= text.len().saturating_add(delta.len()) > 64 * 1024;
+                if !too_large {
+                    text.push_str(delta);
+                }
+            })
+            .await?;
+        if too_large || text.trim().is_empty() || !round.calls.is_empty() {
+            return Err("模型没有生成可用的上下文摘要".into());
+        }
+        Ok(text.trim().to_owned())
     }
 
     pub(crate) fn state(&self, round: &Round) -> Option<Value> {
@@ -430,45 +562,56 @@ impl ChatModel {
         request
     }
 
-    async fn open_stream(&self) -> Result<reqwest::Response, String> {
+    async fn open_stream(&self, request: &Value) -> Result<reqwest::Response, String> {
         let without_usage = || {
-            let mut body = self.body.clone();
+            let mut body = request.clone();
             body.as_object_mut()
                 .expect("model request object")
                 .remove("stream_options");
             body
         };
-        let include_usage = self.request_chat_usage.load(Ordering::Relaxed);
-        let mut response = if self.protocol == Protocol::ChatCompletions && !include_usage {
-            self.stream_request(&without_usage()).send().await
-        } else {
-            self.stream_request(&self.body).send().await
+        let mut include_usage = self.request_chat_usage.load(Ordering::Relaxed);
+        loop {
+            let mut response = if self.protocol == Protocol::ChatCompletions && !include_usage {
+                self.stream_request(&without_usage()).send().await
+            } else {
+                self.stream_request(request).send().await
+            }
+            .map_err(|_| "连接模型服务失败")?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response);
+            }
+            if matches!(status.as_u16(), 400 | 413 | 422) {
+                let body = error_body(&mut response).await;
+                if serde_json::from_slice::<Value>(&body).is_ok_and(|event| context_error(&event)) {
+                    return Err(CONTEXT_OVERFLOW.into());
+                }
+                if include_usage && rejects_stream_options(&body) {
+                    include_usage = false;
+                    self.request_chat_usage.store(false, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            return Err(format!("模型服务返回 HTTP {}", status.as_u16()));
         }
-        .map_err(|_| "连接模型服务失败")?;
-        if include_usage
-            && matches!(response.status().as_u16(), 400 | 422)
-            && rejects_stream_options(&mut response).await
-        {
-            // The first request was rejected before receiving a completion.
-            self.request_chat_usage.store(false, Ordering::Relaxed);
-            response = self
-                .stream_request(&without_usage())
-                .send()
-                .await
-                .map_err(|_| "连接模型服务失败")?;
-        }
-        if !response.status().is_success() {
-            return Err(format!("模型服务返回 HTTP {}", response.status().as_u16()));
-        }
-        Ok(response)
     }
 
     pub(crate) async fn stream(
         &self,
         usage: &mut TokenUsage,
+        delta: impl FnMut(&str),
+    ) -> Result<Round, String> {
+        self.stream_body(&self.body, usage, delta).await
+    }
+
+    async fn stream_body(
+        &self,
+        body: &Value,
+        usage: &mut TokenUsage,
         mut delta: impl FnMut(&str),
     ) -> Result<Round, String> {
-        let mut response = self.open_stream().await?;
+        let mut response = self.open_stream(body).await?;
         let mut pending = Vec::new();
         let mut data = Vec::new();
         let mut finished = false;
@@ -506,7 +649,7 @@ impl ChatModel {
                                 return Ok(round);
                             }
                             return if self.protocol == Protocol::ChatCompletions || finished {
-                                self.finish_chat(calls, round)
+                                Self::finish_chat(calls, round, body)
                             } else {
                                 Err("模型数据流提前结束".into())
                             };
@@ -524,6 +667,12 @@ impl ChatModel {
                             Err(_) => return Err("模型返回无法解析的流式事件".into()),
                         };
                         usage.observe(self.protocol, &event);
+                        if (event.get("error").is_some()
+                            || matches!(event["type"].as_str(), Some("error" | "response.failed")))
+                            && context_error(&event)
+                        {
+                            return Err(CONTEXT_OVERFLOW.into());
+                        }
                         if gemini_usage_deadline.is_some() {
                             if event["usageMetadata"].is_object() {
                                 return Ok(round);
@@ -543,7 +692,7 @@ impl ChatModel {
                             Protocol::Gemini => gemini_stream.apply(&event, emit, &mut round)?,
                         };
                         if complete {
-                            if !round.calls.is_empty() && self.body["tools"].is_null() {
+                            if !round.calls.is_empty() && body["tools"].is_null() {
                                 return Err(TOOLS_UNAVAILABLE.into());
                             }
                             if self.protocol != Protocol::Gemini
@@ -579,47 +728,80 @@ impl ChatModel {
             }
         }
         if finished {
-            self.finish_chat(calls, round)
+            Self::finish_chat(calls, round, body)
         } else {
             Err("模型数据流提前结束".into())
         }
     }
 
-    fn finish_chat(&self, calls: tool_calls::ChatCalls, round: Round) -> Result<Round, String> {
+    fn finish_chat(
+        calls: tool_calls::ChatCalls,
+        round: Round,
+        body: &Value,
+    ) -> Result<Round, String> {
         let round = calls.finish(round)?;
-        if !round.calls.is_empty() && self.body["tools"].is_null() {
+        if !round.calls.is_empty() && body["tools"].is_null() {
             return Err(TOOLS_UNAVAILABLE.into());
         }
         Ok(round)
     }
 }
 
-async fn rejects_stream_options(response: &mut reqwest::Response) -> bool {
-    tokio::time::timeout(Duration::from_secs(1), async {
-        let mut bytes = Vec::new();
-        while bytes.len() < 8192 {
+async fn error_body(response: &mut reqwest::Response) -> Vec<u8> {
+    const LIMIT: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while bytes.len() < LIMIT {
             let Ok(Some(chunk)) = response.chunk().await else {
                 break;
             };
-            let remaining = 8192 - bytes.len();
-            bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT - bytes.len())]);
         }
-        let message = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-        (message.contains("stream_options") || message.contains("include_usage"))
-            && [
-                "unsupported",
-                "not supported",
-                "unexpected",
-                "unrecognized",
-                "unknown",
-                "not permitted",
-                "extra_forbidden",
-            ]
-            .iter()
-            .any(|marker| message.contains(marker))
     })
-    .await
-    .unwrap_or(false)
+    .await;
+    bytes
+}
+
+fn context_error(event: &Value) -> bool {
+    let error = event
+        .get("error")
+        .or_else(|| event["response"].get("error"))
+        .unwrap_or(event);
+    if matches!(
+        error["code"].as_str(),
+        Some("context_length_exceeded" | "context_window_exceeded" | "input_too_long")
+    ) {
+        return true;
+    }
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        "maximum context length",
+        "exceeds the context window",
+        "exceeds the maximum input token",
+        "prompt is too long",
+        "input token count exceeds",
+    ]
+    .iter()
+    .any(|pattern| message.contains(pattern))
+}
+
+fn rejects_stream_options(bytes: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    (message.contains("stream_options") || message.contains("include_usage"))
+        && [
+            "unsupported",
+            "not supported",
+            "unexpected",
+            "unrecognized",
+            "unknown",
+            "not permitted",
+            "extra_forbidden",
+        ]
+        .iter()
+        .any(|marker| message.contains(marker))
 }
 
 fn handle_response(
@@ -630,7 +812,12 @@ fn handle_response(
 ) -> Result<bool, String> {
     let incomplete = || "Responses 返回不完整，已保留部分回答".to_owned();
     match event["type"].as_str().unwrap_or("") {
-        "error" | "response.failed" | "response.incomplete" => return Err(incomplete()),
+        "error" | "response.failed" | "response.incomplete" => {
+            if context_error(event) {
+                return Err(CONTEXT_OVERFLOW.into());
+            }
+            return Err(incomplete());
+        }
         "response.output_text.delta" | "response.refusal.delta" => {
             if let Some(text) = event["delta"].as_str() {
                 delta(text);

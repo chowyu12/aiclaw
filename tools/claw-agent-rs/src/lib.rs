@@ -5,6 +5,7 @@ mod attachments;
 mod audio;
 mod changes;
 mod chat_model;
+mod context;
 mod credentials;
 mod goal;
 pub mod history;

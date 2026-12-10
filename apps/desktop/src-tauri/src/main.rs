@@ -62,6 +62,7 @@ async fn desktop_rpc(
             | "session/search"
             | "session/search/cancel"
             | "session/history"
+            | "session/context"
             | "session/configure"
             | "session/rename"
             | "session/archive"

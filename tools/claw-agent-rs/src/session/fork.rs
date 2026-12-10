@@ -70,6 +70,7 @@ pub(crate) fn fork(
     config.insert("forkSourceId".into(), json!(source));
     config.insert("forkItemId".into(), json!(item));
     config.remove("parentId");
+    config.remove("contextUsage");
     config.remove("agentPath");
     let model = if input["model"].is_null() {
         parse_model(config.remove("model").unwrap_or(Value::Null), false)?

@@ -18,8 +18,10 @@ use crate::{
     approval::{Policy, TurnApproval},
     attachments::{Claim, Store},
     audio, changes,
-    chat_model::{ChatModel, Image, Message, TokenUsage, Tokens, ToolCall, read_images},
-    goal,
+    chat_model::{
+        CONTEXT_OVERFLOW, ChatModel, Image, Message, TokenUsage, Tokens, ToolCall, read_images,
+    },
+    context, goal,
     history::thread,
     host_request::WaitError,
     image_generation,
@@ -132,6 +134,7 @@ pub struct Turn {
     data_home: PathBuf,
     model_name: String,
     model: ChatModel,
+    checkpoint: Checkpoint,
     user: Value,
     tools: Arc<Tools>,
     policy: Policy,
@@ -140,6 +143,160 @@ pub struct Turn {
     references: Vec<thread::Reference>,
     user_input: bool,
     schedules: Option<schedule::Store>,
+}
+
+struct Checkpoint {
+    instructions: String,
+    current: String,
+    configured_model: Value,
+    effective_model: Value,
+    direct_images: bool,
+    window: u64,
+    previous_input: u64,
+}
+
+impl Checkpoint {
+    fn due(&self, model: &ChatModel) -> bool {
+        self.window > 0
+            && self.previous_input.max(model.estimate()) >= self.window.saturating_mul(9) / 10
+    }
+
+    async fn compact(
+        &mut self,
+        model: &mut ChatModel,
+        turn: &str,
+        user: &Value,
+        tools: &ToolContext<'_>,
+        stop: &mut oneshot::Receiver<()>,
+        turn_tokens: &mut Tokens,
+    ) -> Result<Option<Value>, String> {
+        let home = tools.data_home;
+        let session = tools.session_id;
+        let history = {
+            let db = crate::session_store::open_read(home)
+                .map_err(|error| error.to_string())?
+                .ok_or("会话库不存在")?;
+            context::snapshot(&db, session)
+                .map_err(|error| error.message)?
+                .1
+        };
+        let current_id = user["ID"].as_str().ok_or("消息 ID 缺失")?;
+        let current = history
+            .iter()
+            .find(|message| message["ID"] == current_id)
+            .ok_or("无法读取当前消息")?;
+        if !history.iter().any(|message| {
+            message["ID"] != current_id
+                && matches!(
+                    message["Role"].as_str(),
+                    Some("user" | "assistant" | "tool")
+                )
+        }) {
+            return Ok(None);
+        }
+        let before = model.estimate();
+        let charge_goal = tools.goal_clock.active();
+        let maximum = if self.window == 0 {
+            4096
+        } else {
+            (self.window / 8).clamp(128, 4096)
+        };
+        let mut excerpt = None;
+        let summary = loop {
+            let at = Utc::now().timestamp_millis();
+            let started = Instant::now();
+            let mut tokens = TokenUsage::default();
+            let summary = tokio::select! {
+                biased;
+                _ = &mut *stop => Err("已中断".into()),
+                result = model.summarize(&mut tokens, maximum, excerpt.as_deref()) => result,
+            };
+            turn_tokens.add(tokens.tokens());
+            let accounting = usage::Event {
+                at,
+                operation: usage::Operation::Model {
+                    name: self.effective_model["model"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .into(),
+                    tokens: tokens.tokens(),
+                },
+                duration_ms: started.elapsed().as_millis() as i64,
+                failed: summary.is_err(),
+                detail: "compact".into(),
+            };
+            finish_accounted(home, session, turn, &[], None, &[accounting])
+                .map_err(|error| error.to_string())?;
+            if charge_goal {
+                let goal = tools
+                    .goal_clock
+                    .account(home, session, tokens.budget_tokens(), summary.is_ok(), true)
+                    .map_err(|error| error.message)?;
+                if let Some(reason) = goal.as_ref().and_then(goal::Goal::limit_message) {
+                    return Err(reason.into());
+                }
+            }
+            match summary {
+                Err(error) if error == CONTEXT_OVERFLOW && excerpt.is_none() => {
+                    let budget = if self.window > 0 {
+                        (self.window / 3).clamp(256, 30_000)
+                    } else {
+                        4000
+                    };
+                    excerpt = Some(context::history_excerpt(&history, budget));
+                }
+                result => break result?,
+            }
+        };
+        if tools.approval.stopped() {
+            return Err("已中断".into());
+        }
+        let mut prior = context::previous_messages(&history, current_id, self.window, &summary);
+        let mut current_text = self.current.clone();
+        for key in ["visionDescription", "audioTranscript"] {
+            if let Some(text) = current[key].as_str() {
+                current_text.push_str("\n\n");
+                current_text.push_str(text);
+            }
+        }
+        if let Some(goal) = tools
+            .goal_clock
+            .read(home, session)
+            .map_err(|error| error.message)?
+        {
+            current_text.push_str("\n\n");
+            current_text.push_str(&goal.prompt());
+        }
+        let images = current["Images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let wire = wire_messages(
+            &prior,
+            &self.instructions,
+            &current_text,
+            &images,
+            self.direct_images,
+        )
+        .map_err(|error| error.message)?;
+        let body = model.compacted_body(wire)?;
+        let after = context::estimate_value(&body);
+        if after >= before {
+            return Ok(None);
+        }
+        prior.push(current.clone());
+        context::save_compaction(home, session, &prior, before, after)
+            .map_err(|error| error.message)?;
+        model.install_checkpoint(body);
+        self.previous_input = 0;
+        Ok(Some(
+            json!({"id":format!("notice_{}", Uuid::new_v4().simple()),"kind":"notice",
+            "text":"上下文已压缩，保留近期用户消息与进度摘要。","at":Utc::now().timestamp_millis()}),
+        ))
+    }
 }
 
 pub fn admit(
@@ -416,19 +573,14 @@ fn prepare_turn(
     } else {
         None
     };
-    let tools = Arc::new(Tools::new(
-        device_zone(input.time_zone.as_deref(), input.utc_offset_minutes),
-        &workdir,
+    let tools = Arc::new(session_tools(
         data_home,
         app_db,
-        services
-            .attachments
-            .map(|store| (store.clone(), input.session_id.clone())),
-        match services.skills {
-            Some(store) => store.catalog(&workdir, &config["skillDirs"]),
-            None => skills::Catalog::configured(&config["skillDirs"]),
-        },
-        roles,
+        &services,
+        &config,
+        &workdir,
+        &input.session_id,
+        device_zone(input.time_zone.as_deref(), input.utc_offset_minutes),
     ));
     if !input.audio().is_empty() {
         tools.audio_model("stt").map_err(TurnError::invalid)?;
@@ -466,6 +618,19 @@ fn prepare_turn(
         &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
     );
     let wire = wire_messages(&history, &instructions, &current, images, direct_images)?;
+    let checkpoint = Checkpoint {
+        instructions: instructions.clone(),
+        current: current.clone(),
+        configured_model: config["model"].clone(),
+        effective_model: resolved.config.clone(),
+        direct_images,
+        window: resolved.config["contextWindow"]
+            .as_u64()
+            .filter(|window| *window > 0)
+            .or(resolved.config["capabilities"]["contextWindow"].as_u64())
+            .unwrap_or_default(),
+        previous_input: context::last_input(&config, &resolved.config),
+    };
     let model = ChatModel::prepare(
         &resolved.config,
         wire,
@@ -531,6 +696,7 @@ fn prepare_turn(
         turn_id,
         model_name: config["model"]["model"].as_str().unwrap_or("").into(),
         model,
+        checkpoint,
         user,
         tools,
         policy,
@@ -688,6 +854,58 @@ fn history_images(images: &Value) -> Result<Vec<Image<'_>>, TurnError> {
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 pub(crate) type ActiveThread = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+pub(crate) fn context_tools(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    services: &Services<'_>,
+    config: &Value,
+    workdir: &str,
+    session: &str,
+) -> Vec<Value> {
+    let policy = Policy::parse(config["approvalPolicy"].as_str().unwrap_or_default())
+        .unwrap_or(Policy::OnWrite);
+    let tools = session_tools(
+        data_home,
+        app_db,
+        services,
+        config,
+        workdir,
+        session,
+        device_zone(None, None),
+    );
+    tool_definitions(
+        &tools,
+        services.user_input && policy != Policy::Never,
+        services.schedules.is_some(),
+        policy,
+    )
+}
+
+fn session_tools(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    services: &Services<'_>,
+    config: &Value,
+    workdir: &str,
+    session: &str,
+    zone: jiff::tz::TimeZone,
+) -> Tools {
+    Tools::new(
+        zone,
+        workdir,
+        data_home,
+        app_db,
+        services
+            .attachments
+            .map(|store| (store.clone(), session.into())),
+        match services.skills {
+            Some(store) => store.catalog(workdir, &config["skillDirs"]),
+            None => skills::Catalog::configured(&config["skillDirs"]),
+        },
+        services.desktop_roles.as_ref().unwrap_or(&config["roles"]),
+    )
+}
+
 fn tool_definitions(
     tools: &Tools,
     user_input: bool,
@@ -729,6 +947,7 @@ impl Turn {
             data_home,
             model_name,
             mut model,
+            mut checkpoint,
             user,
             tools,
             policy,
@@ -940,6 +1159,7 @@ impl Turn {
         let mut final_result = Ok(());
         let mut last_revision = None;
         let mut stalls = 0;
+        let mut compactions = 0;
         for round_number in 1..=GOAL_CHECKPOINT_SAMPLES {
             if round_number > 1 {
                 let refreshed = tokio::select! {
@@ -956,31 +1176,142 @@ impl Turn {
                     update_mcp(&tool_context.mcp, &mut model, &tool_context.tools);
                 }
             }
+            if compactions < 2 && checkpoint.due(&model) {
+                match checkpoint
+                    .compact(
+                        &mut model,
+                        &turn_id,
+                        &user,
+                        &tool_context,
+                        &mut stop,
+                        &mut turn_tokens,
+                    )
+                    .await
+                {
+                    Ok(Some(item)) => {
+                        compactions += 1;
+                        emit("item/completed", json!({"item":item}));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        final_result =
+                            finish(&data_home, &session_id, &turn_id, &[], Some("uncertain"))
+                                .map_err(|error| format!("保存会话失败：{error}"))
+                                .and(Err(error));
+                        break;
+                    }
+                }
+            }
             sequence += 1;
             let id = format!("msg_{}", Uuid::new_v4().simple());
             let sampling_id = format!("llm_{}", Uuid::new_v4().simple());
             let at = Utc::now().timestamp_millis();
-            let started = Instant::now();
+            let mut started = Instant::now();
             let goal_was_active = goal_clock.active();
             let mut model_usage = TokenUsage::default();
             let mut sampling = json!({"id":sampling_id,"kind":"llm","model":model_name,"summary":model_name,"seq":sequence,"round":round_number,"startedAt":at});
             emit("item/started", json!({"item":sampling}));
             let mut output = String::new();
             let mut oversized = false;
-            let result = tokio::select! {
-                biased;
-                _ = &mut stop => Err("已中断".to_owned()),
-                result = model.stream(&mut model_usage, |delta| {
-                    if reply_bytes + delta.len() > MAX_REPLY_BYTES { oversized = true; }
-                    if oversized { return; }
-                    if output.is_empty() {
-                        emit("item/started", json!({"item":{"id":id,"kind":"agentMessage","at":at}}));
+            let mut recovered_context = false;
+            let mut charged_rejection = false;
+            let result = loop {
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut stop => Err("已中断".to_owned()),
+                    result = model.stream(&mut model_usage, |delta| {
+                        if reply_bytes + delta.len() > MAX_REPLY_BYTES { oversized = true; }
+                        if oversized { return; }
+                        if output.is_empty() {
+                            emit("item/started", json!({"item":{"id":id,"kind":"agentMessage","at":at}}));
+                        }
+                        reply_bytes += delta.len();
+                        output.push_str(delta);
+                        emit("item/delta", json!({"itemId":id,"delta":delta}));
+                    }) => result
+                };
+                if output.is_empty()
+                    && !oversized
+                    && !recovered_context
+                    && compactions < 2
+                    && result
+                        .as_ref()
+                        .is_err_and(|error| error == CONTEXT_OVERFLOW)
+                {
+                    if goal_was_active && let Some(tokens) = model_usage.budget_tokens() {
+                        charged_rejection = true;
+                        let accounted =
+                            goal_clock.account(&data_home, &session_id, Some(tokens), false, true);
+                        match accounted {
+                            Ok(goal) => {
+                                if let Some(reason) =
+                                    goal.as_ref().and_then(goal::Goal::limit_message)
+                                {
+                                    break Err(reason.into());
+                                }
+                            }
+                            Err(error) => break Err(error.message),
+                        }
                     }
-                    reply_bytes += delta.len();
-                    output.push_str(delta);
-                    emit("item/delta", json!({"itemId":id,"delta":delta}));
-                }) => result
+                    match checkpoint
+                        .compact(
+                            &mut model,
+                            &turn_id,
+                            &user,
+                            &tool_context,
+                            &mut stop,
+                            &mut turn_tokens,
+                        )
+                        .await
+                    {
+                        Ok(Some(item)) => {
+                            let rejected = usage::Event {
+                                at,
+                                operation: usage::Operation::Model {
+                                    name: model_name.clone(),
+                                    tokens: model_usage.tokens(),
+                                },
+                                duration_ms: started.elapsed().as_millis() as i64,
+                                failed: true,
+                                detail: String::new(),
+                            };
+                            let _ = finish_accounted(
+                                &data_home,
+                                &session_id,
+                                &turn_id,
+                                &[],
+                                None,
+                                &[rejected],
+                            );
+                            turn_tokens.add(model_usage.tokens());
+                            model_usage = TokenUsage::default();
+                            charged_rejection = false;
+                            started = Instant::now();
+                            recovered_context = true;
+                            compactions += 1;
+                            emit("item/completed", json!({"item":item}));
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(error) => break Err(error),
+                    }
+                }
+                break result;
             };
+            checkpoint.previous_input = if result.is_ok() && !oversized {
+                model_usage.tokens().input_tokens.max(0) as u64
+            } else {
+                0
+            };
+            if let Err(error) = context::save_input(
+                &data_home,
+                &session_id,
+                &checkpoint.configured_model,
+                &checkpoint.effective_model,
+                checkpoint.previous_input,
+            ) {
+                eprintln!("Failed to store context usage: {}", error.message);
+            }
             let result = if oversized {
                 Err("模型回复超过大小限制".into())
             } else {
@@ -990,7 +1321,11 @@ impl Turn {
                 goal_clock.account(
                     &data_home,
                     &session_id,
-                    model_usage.budget_tokens(),
+                    if charged_rejection {
+                        None
+                    } else {
+                        model_usage.budget_tokens()
+                    },
                     result.is_ok(),
                     true,
                 )
