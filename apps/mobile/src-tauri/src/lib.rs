@@ -1,5 +1,6 @@
 use std::ffi::{c_char, CStr, CString};
 use std::sync::OnceLock;
+mod release;
 mod workspace_file;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -14,12 +15,7 @@ extern "C" {
     ) -> *mut c_char;
     fn MobileSend(frame: *const c_char) -> *mut c_char;
     fn MobileStop();
-    fn MobileReleaseURL(
-        tag: *const c_char,
-        backup: libc::c_int,
-        url: *mut *mut c_char,
-    ) -> *mut c_char;
-    fn MobileReleaseTag(tag: *mut *mut c_char) -> *mut c_char;
+
 }
 
 extern "C" fn receive(value: *const c_char) {
@@ -208,34 +204,15 @@ async fn generated_media(app: AppHandle, name: String) -> Result<String, String>
 
 #[tauri::command]
 async fn latest_release_tag() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let mut tag = std::ptr::null_mut();
-        result(unsafe { MobileReleaseTag(&mut tag) })?;
-        let version = unsafe { CStr::from_ptr(tag) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { libc::free(tag.cast()) };
-        Ok(version)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    release::Releases::new()?.latest().await
 }
 
 #[tauri::command]
 async fn open_release_page(app: AppHandle, tag: String, backup: bool) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let url = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let tag = CString::new(tag).map_err(|e| e.to_string())?;
-        let mut url = std::ptr::null_mut();
-        result(unsafe { MobileReleaseURL(tag.as_ptr(), i32::from(backup), &mut url) })?;
-        let value = unsafe { CStr::from_ptr(url) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { libc::free(url.cast()) };
-        Ok(value)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let url = release::Releases::new()?
+        .download(&tag, std::env::consts::OS, backup)
+        .await?;
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())
