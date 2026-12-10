@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use crate::chat_model::ToolCall;
 
+mod write;
+pub(crate) use write::WritePlan;
+
 const MAX_READ: usize = 64 * 1024;
 const MAX_LIST: usize = 512;
 
@@ -58,8 +61,27 @@ impl Tools {
             ));
             tools.push(definition("read_file", "Read a page of UTF-8 text in the selected workspace. Use nextByteOffset to continue a truncated read.",
                 json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"byte_offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}), &["path"]));
+            tools.push(definition("write_file", "Write the complete UTF-8 contents of a file in the selected workspace. Create missing parent directories. Approval follows the session policy.",
+                json!({"path":{"type":"string"},"content":{"type":"string"}}), &["path", "content"]));
+            tools.push(definition("edit_file", "Replace one exact occurrence of old_text in a UTF-8 workspace file. Approval follows the session policy.",
+                json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
         }
         tools
+    }
+
+    pub(crate) fn prepare_write(&self, name: &str, args: &str) -> Result<WritePlan, String> {
+        let workspace = self.workspace.as_ref().ok_or("此会话没有可写入的工作区")?;
+        if name == "edit_file" {
+            workspace.prepare_edit(args)
+        } else {
+            workspace.prepare_write(args)
+        }
+    }
+
+    pub(crate) fn workspace(&self) -> Result<&Workspace, String> {
+        self.workspace
+            .as_ref()
+            .ok_or_else(|| "此会话没有可用的工作区".into())
     }
 
     pub(crate) fn execute(&self, call: &ToolCall) -> Result<String, String> {
@@ -107,14 +129,14 @@ struct ReadArgs {
     limit: Option<usize>,
 }
 
-struct Workspace {
+pub(crate) struct Workspace {
     directory: Dir,
     root: PathBuf,
     protected: Vec<PathBuf>,
 }
 
 impl Workspace {
-    fn open(workdir: &str, data_home: &Path, app_db: Option<&Path>) -> Option<Self> {
+    pub(crate) fn open(workdir: &str, data_home: &Path, app_db: Option<&Path>) -> Option<Self> {
         if workdir.trim().is_empty() {
             return None;
         }

@@ -13,11 +13,15 @@ use uuid::Uuid;
 
 use crate::{
     agent_tools::Tools,
+    approval::{Policy, TurnApproval},
+    changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
     session_store::{has_column, open_existing_for_write},
 };
 
 const WORK_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS work_state (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(session_id,kind));
 CREATE TABLE IF NOT EXISTS submissions (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, turn_id TEXT NOT NULL, state TEXT NOT NULL,
   payload TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(session_id,request_id));
@@ -109,6 +113,7 @@ pub struct Turn {
     model: ChatModel,
     user: Value,
     tools: Arc<Tools>,
+    policy: Policy,
 }
 
 pub fn admit(
@@ -296,6 +301,8 @@ fn prepare_turn(
     let (config, checkpoint) = active_session(transaction, &input.session_id)?;
     let images = input.images();
     let config: Value = serde_json::from_str(&config).map_err(TurnError::internal)?;
+    let policy = Policy::parse(config["approvalPolicy"].as_str().unwrap_or_default())
+        .map_err(TurnError::invalid)?;
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
         .unwrap_or_default();
@@ -396,6 +403,7 @@ fn prepare_turn(
         model,
         user,
         tools,
+        policy,
     }))
 }
 
@@ -521,7 +529,12 @@ impl Turn {
         );
     }
 
-    pub async fn run(self, mut stop: oneshot::Receiver<()>, notify: Notify) -> Value {
+    pub(crate) async fn run(
+        self,
+        mut stop: oneshot::Receiver<()>,
+        notify: Notify,
+        approval: Arc<TurnApproval>,
+    ) -> Value {
         let Self {
             session_id,
             turn_id,
@@ -530,6 +543,7 @@ impl Turn {
             mut model,
             user,
             tools,
+            policy,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -547,6 +561,13 @@ impl Turn {
         }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
+        let tool_context = ToolContext {
+            tools,
+            policy,
+            data_home: &data_home,
+            approval,
+            notify: notify.clone(),
+        };
         let mut sequence = 0;
         let mut reply_bytes = 0;
         let mut final_result = Ok(());
@@ -617,7 +638,7 @@ impl Turn {
                     sequence += 1;
                     let (record, text) = run_tool(
                         call,
-                        tools.clone(),
+                        &tool_context,
                         &mut stop,
                         &mut interrupted,
                         sequence,
@@ -661,7 +682,7 @@ impl Turn {
 
 async fn run_tool(
     call: &ToolCall,
-    tools: Arc<Tools>,
+    context: &ToolContext<'_>,
     stop: &mut oneshot::Receiver<()>,
     interrupted: &mut bool,
     seq: u64,
@@ -674,18 +695,34 @@ async fn run_tool(
     if !*interrupted && !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         *interrupted = true;
     }
+    let mut outcome = None;
     let result = if *interrupted {
         Err("已中断".into())
+    } else if matches!(call.name.as_str(), "write_file" | "edit_file") {
+        match context.write(call, stop).await {
+            Ok(text) => Ok(text),
+            Err(WriteError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(WriteError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(WriteError::Failed(error)) => Err(error),
+        }
     } else {
         let input = ToolCall {
             id: call.id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
         };
+        let tools = context.tools.clone();
         let mut job = tokio::task::spawn_blocking(move || tools.execute(&input));
         tokio::select! {
             biased;
-            _ = stop => {
+            _ = &mut *stop => {
                 *interrupted = true;
                 job.abort();
                 Err("已中断".into())
@@ -693,14 +730,86 @@ async fn run_tool(
             result = &mut job => result.unwrap_or_else(|_| Err("工具执行失败".into())),
         }
     };
+    if !*interrupted && !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        *interrupted = true;
+    }
     let failed = result.is_err();
     let output = result.unwrap_or_else(|error| format!("错误：{error}"));
     item["toolResult"] = json!(output);
     item["toolFailed"] = json!(failed);
+    if let Some(outcome) = outcome {
+        item["approvalOutcome"] = json!(outcome);
+    }
     item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(started_at));
     emit("item/completed", json!({"item":item}));
     let record = json!({"ID":id,"Role":"tool","Content":output,"ToolCallID":call.id,"At":started_at,"sampling":item});
     (record, output)
+}
+
+struct ToolContext<'a> {
+    tools: Arc<Tools>,
+    data_home: &'a Path,
+    approval: Arc<TurnApproval>,
+    policy: Policy,
+    notify: Notify,
+}
+
+enum WriteError {
+    Declined,
+    Canceled,
+    Failed(String),
+}
+
+impl ToolContext<'_> {
+    async fn write(
+        &self,
+        call: &ToolCall,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, WriteError> {
+        let tools = self.tools.clone();
+        let title = if call.name == "edit_file" {
+            "修改文件"
+        } else {
+            "写入文件"
+        };
+        let (name, args) = (call.name.clone(), call.arguments.clone());
+        let prepare = tokio::task::spawn_blocking(move || tools.prepare_write(&name, &args));
+        let plan = tokio::select! {
+            biased;
+            _ = &mut *stop => return Err(WriteError::Canceled),
+            plan = prepare => plan.map_err(|_| WriteError::Failed("无法准备文件写入".into()))?.map_err(WriteError::Failed)?,
+        };
+        let confirmed = self
+            .approval
+            .with_policy(self.policy, |policy| policy == Policy::Always);
+        if confirmed {
+            let approved = self
+                .approval
+                .confirm_write(title, &plan.path, &plan.cwd, stop, &*self.notify)
+                .await
+                .map_err(|()| WriteError::Canceled)?;
+            if !approved {
+                return Err(WriteError::Declined);
+            }
+        }
+        let approval = self.approval.clone();
+        let tools = self.tools.clone();
+        let home = self.data_home.to_owned();
+        let fallback = self.policy;
+        // Once a write starts, await its recorded outcome even if Stop arrives.
+        // The worker checks the stop flag again immediately before replacing the file.
+        tokio::task::spawn_blocking(move || {
+            approval.with_policy(fallback, |policy| {
+                if policy == Policy::Always && !confirmed {
+                    return Err("审批策略已更新，请重新发起写入".into());
+                }
+                changes::write(&home, &approval, tools.workspace()?, plan)
+            })
+        })
+        .await
+        .map_err(|_| WriteError::Failed("文件写入结果待核对".into()))?
+        .map_err(WriteError::Failed)
+    }
 }
 
 fn finish(

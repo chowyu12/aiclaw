@@ -1,5 +1,7 @@
 mod agent_tools;
 pub mod app_server;
+mod approval;
+mod changes;
 mod chat_model;
 mod credentials;
 pub mod history;

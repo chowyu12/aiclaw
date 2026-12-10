@@ -20,6 +20,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "font",
     "fontSize",
     "language",
+    "profile",
 ];
 
 struct DesktopHost {
@@ -58,6 +59,10 @@ async fn desktop_rpc(
             | "session/recover"
             | "turn/start"
             | "turn/interrupt"
+            | "approval/pending"
+            | "approval/respond"
+            | "changes/list"
+            | "changes/undo"
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
@@ -117,6 +122,7 @@ fn desktop_preferences(
             }
             let valid = match key.as_str() {
                 "providerId" | "contextWindow" | "fontSize" => value.is_u64(),
+                "profile" => matches!(value.as_str(), Some("auto" | "always" | "bypass")),
                 _ => value.is_string(),
             };
             if !valid {
@@ -136,7 +142,16 @@ fn desktop_preferences(
             .map_err(|error| error.to_string())?;
     }
     legacy.extend(preferences);
+    host.runtime
+        .set_desktop_policy(desktop_policy(legacy.get("profile")))?;
     Ok(Value::Object(legacy))
+}
+
+fn desktop_policy(value: Option<&Value>) -> &str {
+    match value.and_then(Value::as_str) {
+        Some(policy @ ("always" | "bypass")) => policy,
+        _ => "auto",
+    }
 }
 
 #[tauri::command]
@@ -200,8 +215,18 @@ fn main() {
                 .app_config_dir()?
                 .join("desktop-preferences.json");
             let app_db = app.path().home_dir()?.join(".aiclaw").join("aiclaw.db");
+            let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db));
+            let preferences_config = read_object(&preferences);
+            let legacy_config = read_object(&legacy_dir.join("config.json"));
+            let policy = match (&preferences_config, &legacy_config) {
+                (Ok(preferences), Ok(legacy)) => {
+                    desktop_policy(preferences.get("profile").or_else(|| legacy.get("profile")))
+                }
+                _ => "always",
+            };
+            runtime.set_desktop_policy(policy)?;
             app.manage(DesktopHost {
-                runtime: Runtime::new(legacy_dir.join("agent-home"), Some(app_db)),
+                runtime,
                 legacy_dir,
                 preferences,
                 config_write: Mutex::new(()),

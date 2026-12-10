@@ -477,3 +477,229 @@ fn send_tool_calls(stream: &mut TcpStream, protocol: Protocol) {
         }
     }
 }
+
+#[tokio::test]
+async fn tracked_writes_obey_approval_stop_and_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    let home = temp.path().join("agent");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let target = workspace.join("docs").join("note.txt");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for (index, content) in ["approved", "declined", "canceled", "automatic", "stale"]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "write_file")
+            );
+            start_sse(&mut stream);
+            let (tool, args) = if index == 3 {
+                (
+                    "edit_file",
+                    json!({"path":"docs/note.txt","old_text":"approved","new_text":content}),
+                )
+            } else {
+                (
+                    "write_file",
+                    json!({"path":"docs/note.txt","content":content}),
+                )
+            };
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"type":"function","id":format!("write-{index}"),
+                 "function":{"name":tool,"arguments":args.to_string()}}
+            ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            drop(stream);
+            if index == 2 {
+                continue;
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let result = body["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(result["tool_call_id"], format!("write-{index}"));
+            let text = result["content"].as_str().unwrap();
+            match index {
+                1 => assert!(text.contains("用户拒绝")),
+                4 => assert!(text.contains("文件已有其他改动")),
+                _ => assert!(text.starts_with("已写入")),
+            }
+            start_sse(&mut stream);
+            send_answer(&mut stream, Protocol::Chat);
+        }
+    });
+
+    let runtime = Runtime::new(home.clone(), None);
+    let session = dispatch(&runtime, "session/start", json!({
+        "workdir":workspace, "approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+    })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+    let start = |text: &str| {
+        dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":text}),
+        )
+    };
+    let response =
+        |method: &str, params: Value| dispatch(&runtime, method, params).response.unwrap();
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |value| {
+        let _ = events_tx.send(value);
+    });
+
+    let first = tokio::spawn(start("create").pending.unwrap().run(notify.clone()));
+    let approval = wait_event(&mut events, "approval/request").await;
+    let id = approval["id"].as_str().unwrap();
+    assert_eq!(approval["params"]["kind"], "write");
+    assert!(
+        approval["params"]["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("docs/note.txt")
+    );
+    assert!(!target.exists());
+    assert!(!target.parent().unwrap().exists());
+    assert_eq!(
+        response("approval/pending", json!({}))["result"]["approvals"][0]["id"],
+        id
+    );
+    let reply = json!({"jsonrpc":"2.0","id":id,"result":{"approved":true}});
+    assert!(
+        runtime
+            .dispatch(reply.to_string().as_bytes())
+            .response
+            .is_none()
+    );
+    first.await.unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "approved");
+
+    let second = tokio::spawn(start("overwrite").pending.unwrap().run(notify.clone()));
+    let approval = wait_event(&mut events, "approval/request").await;
+    assert_eq!(
+        response(
+            "approval/respond",
+            json!({"id":approval["id"],"approved":false})
+        )["result"]["accepted"],
+        true
+    );
+    second.await.unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "approved");
+
+    let third = tokio::spawn(start("stop").pending.unwrap().run(notify.clone()));
+    let approval = wait_event(&mut events, "approval/request").await;
+    assert_eq!(
+        response(
+            "turn/interrupt",
+            json!({"sessionId":session,"turnId":approval["params"]["turnId"]})
+        )["result"]["interrupted"],
+        true
+    );
+    let cancelled = wait_event(&mut events, "host/requestCancelled").await;
+    assert_eq!(cancelled["params"]["id"], approval["id"]);
+    third.await.unwrap();
+    assert_eq!(
+        response(
+            "approval/respond",
+            json!({"id":approval["id"],"approved":true})
+        )["result"]["accepted"],
+        false
+    );
+    assert_eq!(
+        response("approval/pending", json!({}))["result"]["approvals"],
+        json!([])
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "approved");
+
+    runtime.set_desktop_policy("auto").unwrap();
+    let fourth = start("automatic");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fourth.pending.unwrap().run(notify.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "automatic");
+
+    runtime.set_desktop_policy("always").unwrap();
+    let fifth = tokio::spawn(start("stale").pending.unwrap().run(notify));
+    let approval = wait_event(&mut events, "approval/request").await;
+    std::fs::write(&target, "outside change").unwrap();
+    assert_eq!(
+        response(
+            "approval/respond",
+            json!({"id":approval["id"],"approved":true})
+        )["result"]["accepted"],
+        true
+    );
+    fifth.await.unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside change");
+
+    let reopened = Runtime::new(home, None);
+    let changes = dispatch(&reopened, "changes/list", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let changes = changes["result"].as_array().unwrap();
+    let overwrite = changes
+        .iter()
+        .find(|change| change["after"] == "automatic")
+        .unwrap();
+    let create = changes
+        .iter()
+        .find(|change| change["after"] == "approved")
+        .unwrap();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(overwrite["before"], "approved");
+    assert_eq!(overwrite["state"], "applied");
+    assert_eq!(overwrite["conflict"], true);
+    let undo = |id: &Value| {
+        dispatch(
+            &reopened,
+            "changes/undo",
+            json!({"sessionId":session,"changeId":id}),
+        )
+        .response
+        .unwrap()
+    };
+    assert!(undo(&overwrite["id"])["error"].is_object());
+    std::fs::write(&target, "automatic").unwrap();
+    assert_eq!(undo(&overwrite["id"])["result"]["undone"], true);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "approved");
+    assert_eq!(undo(&create["id"])["result"]["undone"], true);
+    assert!(!target.exists());
+    fixture.join().unwrap();
+}
+
+fn start_sse(stream: &mut TcpStream) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+}
+
+async fn wait_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    method: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = events.recv().await.unwrap();
+            if value["method"] == method {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}

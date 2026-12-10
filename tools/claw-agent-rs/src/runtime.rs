@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
@@ -9,7 +12,8 @@ use tokio::sync::oneshot;
 
 use crate::{
     app_server::handle_frame,
-    queue,
+    approval::{Approvals, Policy, TurnApproval},
+    changes, queue,
     turn::{self, Admission, Turn, TurnError},
 };
 
@@ -21,6 +25,7 @@ pub struct Runtime {
     app_db: Option<PathBuf>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     admission: Arc<Mutex<()>>,
+    approvals: Approvals,
 }
 
 struct ActiveTurn {
@@ -28,10 +33,12 @@ struct ActiveTurn {
     cancel: Option<oneshot::Sender<()>>,
     scheduled: VecDeque<String>,
     steering: Option<String>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl ActiveTurn {
     fn stop(&mut self) -> bool {
+        self.stopped.store(true, Ordering::Release);
         self.scheduled.clear();
         let steering = self.steering.take().is_some();
         if let Some(cancel) = self.cancel.take() {
@@ -63,7 +70,13 @@ impl Runtime {
             app_db,
             active: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(Mutex::new(())),
+            approvals: Approvals::default(),
         }
+    }
+
+    pub fn set_desktop_policy(&self, value: &str) -> Result<(), String> {
+        self.approvals.desktop_policy(Policy::parse(value)?);
+        Ok(())
     }
 
     pub fn interrupt_all(&self) {
@@ -100,13 +113,67 @@ impl Runtime {
     }
 
     pub fn dispatch(&self, line: &[u8]) -> Dispatch {
-        if let Ok(frame) = serde_json::from_slice::<Value>(line)
-            && let Some(method) = frame["method"].as_str()
+        if let Ok(frame) = serde_json::from_slice::<Value>(line) {
+            return self.dispatch_frame(line, &frame);
+        }
+        self.dispatch_base(line)
+    }
+
+    fn dispatch_frame(&self, line: &[u8], frame: &Value) -> Dispatch {
+        if frame.get("method").is_none()
+            && let Some(id) = frame["id"]
+                .as_str()
+                .filter(|id| id.starts_with("approval_"))
+        {
+            self.approvals
+                .respond(id, frame["result"]["approved"] == true);
+            return Dispatch {
+                response: None,
+                shutdown: false,
+                pending: None,
+                queue_changed: None,
+            };
+        }
+        if let Some(method) = frame["method"].as_str()
             && let Some(id) = frame.get("id").filter(|id| id.is_i64() || id.is_string())
         {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "approval/pending" => {
+                    return answer(reply(id, json!({"approvals":self.approvals.pending()})));
+                }
+                "approval/respond" => {
+                    let Some(request) = params["id"].as_str() else {
+                        return answer(failure(id, -32602, "缺少审批请求 ID"));
+                    };
+                    let Some(approved) = params["approved"].as_bool() else {
+                        return answer(failure(id, -32602, "缺少审批结果"));
+                    };
+                    return answer(reply(
+                        id,
+                        json!({"accepted":self.approvals.respond(request, approved)}),
+                    ));
+                }
+                "changes/list" => {
+                    return queue_result(
+                        id,
+                        changes::list(&self.data_home, self.app_db.as_deref(), session),
+                        None,
+                    );
+                }
+                "changes/undo" => {
+                    let _admission = self.admission.lock().unwrap();
+                    if self.active.lock().unwrap().contains_key(session) {
+                        return answer(failure(id, -32602, "请等待当前轮次结束"));
+                    }
+                    let change_id = params["changeId"].as_str().unwrap_or_default();
+                    return queue_result(
+                        id,
+                        changes::undo(&self.data_home, self.app_db.as_deref(), session, change_id),
+                        None,
+                    );
+                }
                 "turn/start" => return self.start_turn(id, params.clone(), session),
                 "turn/interrupt" => {
                     let _admission = self.admission.lock().unwrap();
@@ -231,6 +298,7 @@ impl Runtime {
                 cancel: Some(cancel),
                 scheduled,
                 steering: None,
+                stopped: Arc::new(AtomicBool::new(false)),
             },
         );
         stop
@@ -294,6 +362,7 @@ impl Runtime {
                     .get_mut(session)
                     .expect("admission holds the active turn");
                 if let Some(cancel) = running.cancel.take() {
+                    running.stopped.store(true, Ordering::Release);
                     running.scheduled.retain(|id| id != request);
                     running.steering = Some(request.into());
                     let _ = cancel.send(());
@@ -349,7 +418,22 @@ impl PendingTurn {
         let mut turn = self.turn.take().expect("unstarted turn");
         let mut stop = self.stop.take().expect("unstarted turn cancellation");
         loop {
-            let completed = turn.run(stop, notify.clone()).await;
+            let stopped = self
+                .runtime
+                .active
+                .lock()
+                .unwrap()
+                .get(&self.session_id)
+                .expect("active turn")
+                .stopped
+                .clone();
+            let approval = Arc::new(TurnApproval::new(
+                self.runtime.approvals.clone(),
+                stopped,
+                self.session_id.clone(),
+                turn.turn_id.clone(),
+            ));
+            let completed = turn.run(stop, notify.clone(), approval).await;
             let runtime = self.runtime.clone();
             let session = self.session_id.clone();
             let notify = notify.clone();

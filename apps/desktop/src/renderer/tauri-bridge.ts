@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DEFAULT_CONFIG, normalizeConfig } from "../main/config-defaults";
-import type { AgentEventPayload, AppConfigView, HistoryItemView, SessionGroupsView, SessionStartView } from "../shared/types";
+import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, SessionGroupsView, SessionStartView } from "../shared/types";
 import type { AiclawApi } from "../preload/index.cts";
+import { t } from "./i18n";
 
 type Unsubscribe = () => void;
 type EventHandler = (payload: unknown) => void;
@@ -35,6 +36,10 @@ function noopSubscription(): Unsubscribe {
   return () => undefined;
 }
 
+function approvalView(approval: ApprovalPayload): ApprovalPayload {
+  return { ...approval, title: t(approval.title) };
+}
+
 // This bridge is used only by the Tauri migration build. Calls without a native
 // implementation fail locally and never acquire a generic native capability.
 function pendingNamespace(name: string, implementation: object = {}): object {
@@ -50,7 +55,13 @@ function pendingNamespace(name: string, implementation: object = {}): object {
 
 export async function installTauriBridge(): Promise<void> {
   const handlers = new Set<EventHandler>();
-  const unlisten = await listen<AgentEventPayload>(EVENTS, ({ payload }) => {
+  const approvalHandlers = new Set<EventHandler>();
+  const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
+    if (payload.method === "approval/request" && payload.id) {
+      const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
+      for (const handler of approvalHandlers) handler(approval);
+      return;
+    }
     for (const handler of handlers) handler(payload);
   }, { target: "main" });
   window.addEventListener("pagehide", () => { void Promise.resolve().then(unlisten).catch(() => undefined); }, { once: true });
@@ -96,6 +107,8 @@ export async function installTauriBridge(): Promise<void> {
         rpc("session/queueEdit", { sessionId, requestId, text, expectedText }),
       recover: (sessionId: string, requestId: string, action: "resume" | "dismiss" | "steer") =>
         rpc("session/recover", { sessionId, requestId, action }),
+      changes: (sessionId: string) => rpc("changes/list", { sessionId }),
+      undo: (sessionId: string, changeId: string) => rpc("changes/undo", { sessionId, changeId }),
       configure: ({ sessionId, ...model }: { sessionId: string; providerId: number; model: string; contextWindow: number; reasoningEffort?: string }) =>
         rpc("session/configure", { sessionId, model }),
       reasoning: async (sessionId: string, reasoningEffort: string) =>
@@ -121,10 +134,18 @@ export async function installTauriBridge(): Promise<void> {
     },
     // The Rust text runtime currently mounts no tools that generate these lists.
     mcp: { read: async () => [] },
-    profiles: { list: async () => [] },
+    profiles: { list: async () => [
+      { id: "auto", label: t("默认"), description: t("可直接写入所选工作区。") },
+      { id: "always", label: t("严格"), description: t("所有有副作用的操作（含写文件）都先请你确认。") },
+      { id: "bypass", label: t("全部放行"), description: t("直接写入所选工作区，无需确认。") },
+    ] },
     skills: { list: async () => [] },
     configuration: { pending: async () => [] },
-    approval: { pending: async () => [] },
+    approval: {
+      pending: async () => (await rpc<{ approvals: ApprovalPayload[] }>("approval/pending")).approvals.map(approvalView),
+      respond: async (id: string, approved: boolean, scope?: "once" | "session") =>
+        (await rpc<{ accepted: boolean }>("approval/respond", { id, approved, scope })).accepted,
+    },
     question: { pending: async () => [] },
     clipboard: {
       write: async (text: string) => { await navigator.clipboard.writeText(text); return true; },
@@ -135,7 +156,11 @@ export async function installTauriBridge(): Promise<void> {
         return () => handlers.delete(handler);
       },
       computerStatus: noopSubscription, schedules: noopSubscription, openSession: noopSubscription,
-      approval: noopSubscription, configuration: noopSubscription, question: noopSubscription,
+      approval: (handler: EventHandler) => {
+        approvalHandlers.add(handler);
+        return () => approvalHandlers.delete(handler);
+      },
+      configuration: noopSubscription, question: noopSubscription,
       runtimeStatus: noopSubscription, updateProgress: noopSubscription, updateCheck: noopSubscription,
     },
   };
