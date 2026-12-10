@@ -1,6 +1,7 @@
 {
   "productName": "AIClaw",
-  "identifier": "com.aiclaw.desktop",
+  "identifier": "com.github.chowyu12.aiclaw",
+  "version": "../package.json",
   "build": {
     "beforeBuildCommand": "npm run build:renderer:tauri",
     "frontendDist": "../dist/renderer-tauri"
@@ -12,8 +13,8 @@
     }
   },
   "bundle": {
-    "active": false,
-    "icon": ["../assets/icon.png"],
-    "macOS": { "infoPlist": "Info.plist" }
+    "active": true,
+    "icon": ["../assets/icon.png", "../assets/icon.ico", "../assets/icon.icns"],
+    "macOS": { "infoPlist": "Info.plist", "minimumSystemVersion": "13.0" }
   }
 }

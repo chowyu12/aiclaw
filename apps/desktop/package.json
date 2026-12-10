@@ -9,6 +9,7 @@
     "dev": "vite",
     "build:renderer": "vite build",
     "build:renderer:tauri": "vite build --mode tauri",
+    "build:tauri": "tauri build",
     "build:main": "tsc -p tsconfig.main.json && esbuild src/main/document-worker.ts --bundle --platform=node --target=node22 --format=cjs --define:import.meta.filename=__filename --external:unpdf --external:7z-wasm --external:pdfjs-dist --outfile=dist/main/document-worker.cjs",
     "build": "npm run build:main && npm run build:preload && npm run build:renderer",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.preload.json && vue-tsc -p tsconfig.renderer.json --noEmit",

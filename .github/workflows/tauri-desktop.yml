@@ -1,0 +1,141 @@
+name: Tauri desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/tauri-rust-migration]
+    paths:
+      - 'apps/desktop/**'
+      - 'packages/**'
+      - 'tools/claw-agent-rs/**'
+      - 'package-lock.json'
+      - '.github/workflows/tauri-desktop.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Package and verify ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: mac-arm64, runner: macos-15, target: aarch64-apple-darwin, bundles: 'app,dmg' }
+          - { platform: mac-x64, runner: macos-15-intel, target: x86_64-apple-darwin, bundles: 'app,dmg' }
+          - { platform: win-x64, runner: windows-2022, target: x86_64-pc-windows-msvc, bundles: nsis }
+          - { platform: linux-x64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bundles: 'deb,appimage' }
+    env:
+      TARGET: ${{ matrix.target }}
+      BUNDLE_DIR: apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle
+      RUST_TOOLCHAIN: "1.100.1"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the Rust toolchain
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+      - name: Install Linux packaging and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth xdotool
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build the Tauri app and installers
+        shell: bash
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+        run: npm run build:tauri -w @aiclaw/desktop -- --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked
+      - name: Verify and launch the application from the macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg=("$BUNDLE_DIR"/dmg/*.dmg)
+          test -s "${dmg[0]}"
+          hdiutil verify "${dmg[0]}"
+          smoke_dir=$(mktemp -d)
+          mkdir "$smoke_dir/mount" "$smoke_dir/home"
+          hdiutil attach -nobrowse -readonly -mountpoint "$smoke_dir/mount" "${dmg[0]}"
+          trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; hdiutil detach "$smoke_dir/mount"' EXIT
+          contents="$smoke_dir/mount/AIClaw.app/Contents"
+          info="$contents/Info.plist"
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          test "$(plutil -extract CFBundleIdentifier raw "$info")" = com.github.chowyu12.aiclaw
+          test "$(plutil -extract CFBundleShortVersionString raw "$info")" = "$version"
+          test -n "$(plutil -extract NSMicrophoneUsageDescription raw "$info")"
+          executable=$(plutil -extract CFBundleExecutable raw "$info")
+          arch="${TARGET%%-*}"
+          if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
+          test "$(lipo -archs "$contents/MacOS/$executable")" = "$arch"
+          agent_home="$smoke_dir/home/Library/Application Support/aiclaw/agent-home"
+          mkdir -p "$agent_home"
+          db="$agent_home/sessions.db"
+          sqlite3 "$db" "CREATE TABLE work_state(kind TEXT, body TEXT);
+            INSERT INTO work_state VALUES ('goal','{\"status\":\"active\"}');"
+          HOME="$smoke_dir/home" "$contents/MacOS/$executable" >"$smoke_dir/app.log" 2>&1 &
+          pid=$!
+          for attempt in {1..30}; do
+            kill -0 "$pid" || { cat "$smoke_dir/app.log"; exit 1; }
+            [[ "$(sqlite3 "$db" "SELECT json_extract(body,'$.status') FROM work_state")" == paused ]] && break
+            sleep 1
+          done
+          test "$(sqlite3 "$db" "SELECT json_extract(body,'$.status') FROM work_state")" = paused
+          mkdir -p desktop-packages
+          cp "${dmg[0]}" desktop-packages/
+      - name: Verify Windows installer and installed application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "$env:BUNDLE_DIR/nsis" -Filter '*-setup.exe' | Select-Object -First 1
+          if (!$installer -or $installer.Length -eq 0) { throw 'NSIS installer missing' }
+          $destination = Join-Path $env:RUNNER_TEMP 'AIClawDesktopSmoke'
+          $setup = Start-Process $installer.FullName -ArgumentList '/S', "/D=$destination" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "NSIS installer failed with $($setup.ExitCode)" }
+          $executable = Join-Path $destination 'aiclaw-desktop.exe'
+          if (!(Test-Path $executable)) { throw 'Installed executable missing' }
+          $app = Start-Process $executable -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+            if ($app.HasExited) { throw "Installed application exited during startup ($($app.ExitCode))" }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
+          }
+          New-Item -ItemType Directory desktop-packages | Out-Null
+          Copy-Item $installer.FullName desktop-packages
+      - name: Verify Debian package and launch the AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=("$BUNDLE_DIR"/deb/*.deb)
+          appimage=("$BUNDLE_DIR"/appimage/*.AppImage)
+          test -s "${deb[0]}"
+          test -x "${appimage[0]}"
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          test "$(dpkg-deb --field "${deb[0]}" Version)" = "$version"
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run --auto-servernum bash -euc '
+            "$1" >"$RUNNER_TEMP/aiclaw-desktop.log" 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            timeout 45s xdotool search --sync --onlyvisible --name "^AIClaw$" ||
+              { cat "$RUNNER_TEMP/aiclaw-desktop.log"; exit 1; }
+            kill -0 "$pid"
+          ' bash "${appimage[0]}"
+          mkdir -p desktop-packages
+          cp "${deb[0]}" "${appimage[0]}" desktop-packages/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiclaw-tauri-desktop-${{ matrix.platform }}
+          path: desktop-packages/*
+          if-no-files-found: error

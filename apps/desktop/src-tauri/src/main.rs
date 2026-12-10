@@ -653,7 +653,8 @@ fn main() {
             let legacy_dir = app.path().config_dir()?.join("aiclaw");
             let preferences = app
                 .path()
-                .app_config_dir()?
+                .config_dir()?
+                .join("com.aiclaw.desktop")
                 .join("desktop-preferences.json");
             let home = app.path().home_dir()?;
             let app_dir = home.join(".aiclaw");

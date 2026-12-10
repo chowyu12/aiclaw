@@ -23,12 +23,13 @@
 | MCP 与渠道 | Tauri 沿用自定义 MCP 配置。Rust 支持测试 HTTP 和 stdio 连接、分页发现工具、按会话复用连接，在模型采样之间刷新变化的工具清单。应用退出、归档会话及修改或停用服务会释放对应连接。HTTP 支持自定义请求头和桌面浏览器 OAuth 登录，沿用 Go 写入的加密授权，支持令牌刷新和退出。调用可能有副作用的工具受审批策略约束。桌面联网搜索支持 Tavily、SerpAPI 和阿里云 IQS，沿用旧版配置及加密 Key，可逐个测试，并在对话和历史中显示来源。Tauri 插件页可复用旧版邮件插件的启停状态、账号和加密授权码，支持保存、测试 IMAP/SMTP，并通过 DNS 发现企业邮箱服务器。桌面对话可查信、读信、保存附件、发信和回复。插件提供的 MCP、技能及消息渠道待迁移 | 验证会话挂载、鉴权、工具审批与停止、公共服务兼容及移动端市场真机接入 |
 | CLI | 可通过 `make build-cli` 构建 Rust 版 `aiclaw`。沿用 CLI SQLite 会话、模型数据库及 `config.json`，支持终端交互、JSONL、会话查询续聊、审批和 Ctrl+C 中断 | 四平台发布包由独立 Rust 构建矩阵生成，保留 macOS 签名和 Release 校验清单。[四平台分支构建、测试与 ZIP 校验已通过](https://github.com/chowyu12/aiclaw/actions/runs/48604959195)。正式签名流程和外部 MCP 服务兼容仍需验收 |
 | 移动 | Android 和 iOS 的更新查询与下载地址选择已移到 Rust。启用 `rust-kernel` 可在移动端 Tauri 进程内运行 Rust Agent，复用原会话库，支持基本对话、停止、审批及会话快照。MCP 市场支持官方 Registry 和魔搭 MCP 广场的搜索与分页，支持配置 HTTPS 地址及请求头、测试和查看工具。Rust 复用旧版加密连接配置，并按启停状态挂载工具。文档读取复用 WebView 内旧版会话附件库，可分页并在停止时取消解析。音频附件可使用配置的听写模型转写，结果可用于后续对话。手机可导入本地 SKILL.md，Rust Agent 可读取已启用的技能。已有会话在下一次发送时应用最新启停设置。手机邮箱沿用旧版加密账号，支持分别测试 IMAP 和 SMTP。Agent 可查信、读信、保存附件、发信和回复，发信及回复需要确认收件人和正文。默认发布构建仍使用 Go 桥接 | 检查真机更新、会话恢复、MCP 市场、模型能力标记、附件和邮箱，验收真机技能导入，补齐原生音频输入和 Code Mode 后切换默认构建 |
-| 分发 | 待迁移 | 各平台构建签名、现有安装升级、GitHub Release、OSS 校验清单与官网版本同步 |
+| 分发 | 迁移分支的 Tauri 桌面构建生成 macOS 双架构 DMG、Windows x64 NSIS 和 Linux x64 DEB、AppImage，构建内嵌 Rust 内核。沿用正式应用标识、版本号和图标，原 Tauri 预览版的偏好设置仍从原目录读取 | 各平台构建签名、现有安装升级、GitHub Release、OSS 校验清单与官网版本同步 |
 
 ## 验证方式
 
 - Rust 内核用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml` 验证兼容性。
 - 桌面宿主用 `npm run build:renderer:tauri -w @aiclaw/desktop` 生成界面资源，再用 `cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 检查 Tauri 工程。
+- 桌面预览安装包由迁移分支的 Tauri desktop packages 流水线构建。可在本机用 `npm run build:tauri -w @aiclaw/desktop -- --bundles app -- --locked` 构建 macOS 应用包。
 - 移动 Rust 内核可用 `cargo check --locked --manifest-path apps/mobile/src-tauri/Cargo.toml --target aarch64-apple-ios --lib --features rust-kernel` 检查 iOS 构建。该选项下的 Android HTTPS 请求使用内置公共根证书。
 - 移动 MCP 实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib public_mobile_mcp_catalogs_and_connections -- --ignored --nocapture`，覆盖目录查询、带请求头的配置提示、公开服务工具发现、启用、实际工具调用和停用。
 - 公共模型目录实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib live_public_catalog_sync_marks_configured_models -- --ignored`，验证两个目录能为已配置的模型补全能力。
