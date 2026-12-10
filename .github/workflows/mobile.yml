@@ -164,9 +164,11 @@ jobs:
         if: matrix.platform == 'android'
         shell: bash
         run: |
+          sdkmanager="${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
           for delay in 0 3 10; do
             sleep "$delay"
-            if sdkmanager --install emulator --channel=0; then
+            if "$sdkmanager" --install emulator --channel=0; then
               exit 0
             fi
           done
