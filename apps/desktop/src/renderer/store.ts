@@ -121,6 +121,7 @@ const state = reactive({
   config: null as AppConfigView | null,
   profiles: [] as { id: string; label: string; description: string }[],
   sessions: [] as SessionSummaryView[],
+  searchTarget: null as { sessionId: string; itemId: string } | null,
   /** 会话搜索。关键词为空时界面用 sessions，不看这里。 */
   sessionSearch: {
  requestId: "",
@@ -517,6 +518,7 @@ export const actions = {
    */
   async newSession(workspace?: string, projectId?: string): Promise<void> {
     sessionRestoreRequest++;
+    state.searchTarget = null;
     state.loadingSession = "";
     state.sessionLoadError = "";
     state.view = "chat";
@@ -539,7 +541,12 @@ export const actions = {
    * 现在立刻切过去显示已有的记录（有活动记录就是它，没有就是空的加一个「载入中」），
    * 历史回来了再填。慢是另一回事，把界面按住是错的。
    */
-  async openSession(sessionId: string): Promise<void> {
+  async openSession(sessionId: string, itemId?: string): Promise<void> {
+    state.searchTarget = itemId ? { sessionId, itemId } : null;
+    if (itemId) {
+      state.fileBrowser = false;
+      state.filePreview = null;
+    }
     state.view = "chat";
     ensureLive(state.live, sessionId).unread = false;
     if (sessionId === state.sessionId && (state.loadingSession === sessionId || state.sessionInfo?.sessionId === sessionId)) return;
@@ -578,6 +585,10 @@ export const actions = {
     } finally {
       if (state.loadingSession === sessionId && request === sessionRestoreRequest) state.loadingSession = "";
     }
+  },
+
+  clearSearchTarget(): void {
+    state.searchTarget = null;
   },
 
   // Closing the pane retains its tabs for the next open/restart.

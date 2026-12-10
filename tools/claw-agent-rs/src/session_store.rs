@@ -5,10 +5,13 @@ use std::{
 };
 
 use chrono::{DateTime, Local, Utc};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, Row, TransactionBehavior, params};
 use serde::Serialize;
 
-#[derive(Serialize)]
+mod search;
+pub(crate) use search::search_sessions;
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     id: String,
@@ -22,6 +25,10 @@ pub struct SessionSummary {
     parent_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     archived_at: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    snippet: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    match_item_id: String,
 }
 
 // Match the existing wire representation: local RFC 3339 with no trailing fractional zeros.
@@ -44,17 +51,11 @@ fn format_timestamp(column: usize, millis: i64) -> rusqlite::Result<String> {
 }
 
 pub fn list_sessions(data_home: &Path, archived: bool) -> rusqlite::Result<Vec<SessionSummary>> {
-    let database = data_home.join("sessions.db");
-    let connection = match Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-    {
-        Ok(connection) => connection,
-        Err(_) if std::fs::exists(&database).is_ok_and(|exists| !exists) => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let Some(connection) = open_read(data_home)? else {
+        return Ok(Vec::new());
     };
-    connection.busy_timeout(Duration::from_secs(5))?;
     let has_archive_column = has_column(&connection, "archived_at")?;
-    let columns = "id, title, created_at, updated_at, workdir, model, turn_count,
-                   COALESCE(json_extract(config, '$.parentId'), '')";
+    let columns = SUMMARY_COLUMNS;
     let query = match (has_archive_column, archived) {
         (true, false) => format!(
             "SELECT {columns}, NULL FROM sessions WHERE archived_at = 0 ORDER BY updated_at DESC"
@@ -66,24 +67,41 @@ pub fn list_sessions(data_home: &Path, archived: bool) -> rusqlite::Result<Vec<S
         (false, true) => return Ok(Vec::new()),
     };
     let mut statement = connection.prepare(&query)?;
-    statement
-        .query_map([], |row| {
-            Ok(SessionSummary {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                created_at: format_timestamp(2, row.get(2)?)?,
-                updated_at: format_timestamp(3, row.get(3)?)?,
-                workdir: row.get(4)?,
-                model: row.get(5)?,
-                turn_count: row.get(6)?,
-                parent_id: row.get(7)?,
-                archived_at: row
-                    .get::<_, Option<i64>>(8)?
-                    .map(|millis| format_timestamp(8, millis))
-                    .transpose()?,
-            })
-        })?
-        .collect()
+    statement.query_map([], summary)?.collect()
+}
+
+const SUMMARY_COLUMNS: &str = "id, title, created_at, updated_at, workdir, model, turn_count,
+                              COALESCE(json_extract(config, '$.parentId'), '')";
+
+fn summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
+    Ok(SessionSummary {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        created_at: format_timestamp(2, row.get(2)?)?,
+        updated_at: format_timestamp(3, row.get(3)?)?,
+        workdir: row.get(4)?,
+        model: row.get(5)?,
+        turn_count: row.get(6)?,
+        parent_id: row.get(7)?,
+        archived_at: row
+            .get::<_, Option<i64>>(8)?
+            .map(|millis| format_timestamp(8, millis))
+            .transpose()?,
+        snippet: String::new(),
+        match_item_id: String::new(),
+    })
+}
+
+fn open_read(data_home: &Path) -> rusqlite::Result<Option<Connection>> {
+    let database = data_home.join("sessions.db");
+    match Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(connection) => {
+            connection.busy_timeout(Duration::from_secs(5))?;
+            Ok(Some(connection))
+        }
+        Err(_) if std::fs::exists(&database).is_ok_and(|exists| !exists) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn has_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {

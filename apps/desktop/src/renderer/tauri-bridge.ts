@@ -144,6 +144,10 @@ export async function installTauriBridge(): Promise<void> {
       },
       history,
       list: async () => (await rpc<{ sessions: unknown[] }>("session/list")).sessions,
+      search: async (keyword: string, requestId?: string) => (
+        await rpc<{ sessions: unknown[] }>("session/search", { keyword, requestId })
+      ).sessions,
+      cancelSearch: (requestId: string) => rpc("session/search/cancel", { requestId }),
       archived: async () => (await rpc<{ sessions: unknown[] }>("session/listArchived")).sessions,
       rename: (sessionId: string, title: string) => rpc("session/rename", { sessionId, title }),
       archive: async (sessionId: string, archived: boolean) => (

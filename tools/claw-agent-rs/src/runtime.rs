@@ -15,6 +15,7 @@ use crate::{
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
     attachments, changes, mcp, queue, search,
+    session_search::Searches,
     turn::{self, Admission, Turn, TurnError},
 };
 
@@ -30,6 +31,7 @@ pub struct Runtime {
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
+    searches: Searches,
 }
 
 struct ActiveTurn {
@@ -77,6 +79,7 @@ impl Runtime {
             active: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
+            searches: Searches::default(),
         }
     }
 
@@ -132,6 +135,7 @@ impl Runtime {
     }
 
     pub fn interrupt_all(&self) {
+        self.searches.shutdown();
         let _admission = self.admission.lock().unwrap();
         for turn in self.active.lock().unwrap().values_mut() {
             turn.stop();
@@ -172,6 +176,47 @@ impl Runtime {
             return self.dispatch_frame(line, &frame);
         }
         self.dispatch_base(line)
+    }
+
+    pub fn session_search_request(
+        &self,
+        line: &[u8],
+        emit: Notify,
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        let frame = serde_json::from_slice::<Value>(line).ok()?;
+        if frame["method"] != "session/search" {
+            return None;
+        }
+        let id = frame
+            .get("id")
+            .filter(|id| id.is_i64() || id.is_string())?
+            .clone();
+        let params = &frame["params"];
+        let parse = |name: &str, limit: usize| match params.get(name) {
+            None => Ok(String::new()),
+            Some(value) if value.is_null() => Ok(String::new()),
+            Some(value) => value
+                .as_str()
+                .filter(|text| text.len() <= limit)
+                .map(str::to_owned)
+                .ok_or("会话搜索参数无效"),
+        };
+        let request = parse("requestId", 128).and_then(|request_id| {
+            let keyword = parse("keyword", 1024)?;
+            let search = self.searches.start(&request_id)?;
+            Ok((request_id, keyword, search))
+        });
+        let home = self.data_home.clone();
+        Some(async move {
+            let (request_id, keyword, search) = match request {
+                Ok(request) => request,
+                Err(error) => return failure(&id, -32602, error),
+            };
+            match search.run(home, request_id, keyword, emit).await {
+                Ok(value) => reply(&id, value),
+                Err(error) => failure(&id, -32603, error),
+            }
+        })
     }
 
     pub fn search_probe_request(
@@ -278,6 +323,16 @@ impl Runtime {
             let params = &frame["params"];
             let session = params["sessionId"].as_str().unwrap_or("");
             match method {
+                "session/search/cancel" => {
+                    let Some(request_id) = params["requestId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 128)
+                    else {
+                        return answer(failure(id, -32602, "会话搜索请求 ID 无效"));
+                    };
+                    self.searches.cancel(request_id);
+                    return answer(reply(id, json!({"cancelled":true})));
+                }
                 "search/list" | "search/create" | "search/update" | "search/delete" => {
                     let Some(path) = &self.app_db else {
                         return answer(failure(id, -32603, "搜索引擎配置库未启用"));

@@ -104,7 +104,7 @@ pub fn stored_history(data_home: &Path, session_id: &str) -> HistoryResult<Optio
     Ok(Some(items))
 }
 
-fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?)",
         [name],
@@ -132,7 +132,7 @@ fn render_history(messages: &[Message], model: &str) -> Vec<Value> {
                 seq = 0;
                 round = 0;
                 items.push(item(json!({
-                    "id": message_id(message, "user", index), "kind": "userMessage",
+                    "id": message_id(&message.id, "user", index), "kind": "userMessage",
                     "text": text, "at": message.at, "images": images, "references": refs,
                     "requestId": message.request_id
                 })));
@@ -159,7 +159,7 @@ fn render_history(messages: &[Message], model: &str) -> Vec<Value> {
                 items.push(sampling);
                 if !message.content.trim().is_empty() {
                     items.push(item(json!({
-                        "id": message_id(message, "msg", index), "kind": "agentMessage",
+                        "id": message_id(&message.id, "msg", index), "kind": "agentMessage",
                         "text": message.content, "at": message.at
                     })));
                 }
@@ -179,15 +179,15 @@ fn render_history(messages: &[Message], model: &str) -> Vec<Value> {
     items
 }
 
-fn message_id(message: &Message, prefix: &str, index: usize) -> String {
-    if message.id.is_empty() {
+pub(crate) fn message_id(id: &str, prefix: &str, index: usize) -> String {
+    if id.is_empty() {
         format!("{prefix}_h{index}")
     } else {
-        message.id.clone()
+        id.to_owned()
     }
 }
 
-fn legacy_synthetic(text: &str) -> bool {
+pub(crate) fn legacy_synthetic(text: &str) -> bool {
     text == "（上一步截屏的画面）" || [
         "用户主动中断了上一轮。",
         "上一个模型已经开始处理这个任务，并留下了它的思考过程摘要。",

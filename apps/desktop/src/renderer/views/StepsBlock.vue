@@ -104,7 +104,7 @@ function llmSubline(step: Turn["steps"][number]): string {
         <div v-for="[phase,label] in phases" :key="phase"><span>{{ t(label) }}</span><span>{{ formatDuration(timing.totals[phase]) }}</span></div>
         <small>{{ t('按已记录阶段的墙钟时间计算，重叠步骤只计一次。') }}</small>
       </details>
-      <details v-for="step in turn.steps" :key="step.id" class="step" :data-state="step.state" :data-nested="!!step.parentId">
+      <details v-for="step in turn.steps" :key="step.id" class="step" :data-history-item="step.callId || step.id" :data-state="step.state" :data-nested="!!step.parentId">
         <summary @click="loadArtifacts(step)">
           <div class="row">
             <span class="dot" :data-state="step.state" aria-hidden="true"><svg v-if="step.state === 'done'" viewBox="0 0 12 12"><path d="m2.5 6 2.3 2.3 4.7-5"/></svg><span v-else-if="step.state === 'failed'">×</span></span>

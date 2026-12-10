@@ -13,5 +13,6 @@ mod reasoning;
 pub mod runtime;
 mod search;
 mod session;
+mod session_search;
 pub mod session_store;
 pub mod turn;

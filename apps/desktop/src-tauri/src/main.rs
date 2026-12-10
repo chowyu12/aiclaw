@@ -51,6 +51,8 @@ async fn desktop_rpc(
             | "session/resume"
             | "session/list"
             | "session/listArchived"
+            | "session/search"
+            | "session/search/cancel"
             | "session/history"
             | "session/configure"
             | "session/rename"
@@ -87,6 +89,15 @@ async fn desktop_rpc(
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
     if let Some(catalog) = runtime.model_catalog_request(request.as_bytes()) {
         return decode_rpc_response(catalog.await);
+    }
+    let search_events = window.clone();
+    if let Some(search) = runtime.session_search_request(
+        request.as_bytes(),
+        Arc::new(move |event| {
+            let _ = search_events.emit_to(search_events.label(), "aiclaw://agent-event", &event);
+        }),
+    ) {
+        return decode_rpc_response(search.await);
     }
     if let Some(probe) = runtime.search_probe_request(request.as_bytes()) {
         return decode_rpc_response(probe.await);

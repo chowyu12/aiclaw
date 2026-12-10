@@ -55,10 +55,12 @@ const draft = computed({ get: () => draftFor(store.sessionId).text, set: value =
 const scroller = ref<HTMLElement | null>(null);
 const modelOpen = ref(false);
 const policyOpen = ref(false);
+const focusedHistoryItem = computed(() => store.searchTarget?.sessionId === store.sessionId ? store.searchTarget : null);
 
 async function scrollToEnd(): Promise<void> {
   await nextTick();
   const element = scroller.value;
+  if (focusedHistoryItem.value) return;
   if (element) element.scrollTop = element.scrollHeight;
 }
 
@@ -600,6 +602,7 @@ async function submit(): Promise<void> {
     .filter((item): item is AudioAttachment => item.kind === "audio")
     .map((item) => ({ name: item.name, data: item.data }));
   if (!text.trim() && images.length === 0 && audio.length === 0) return;
+  actions.clearSearchTarget();
   const references = activeReferences(text, bindings.value);
   resetDraftHistory(target);
   draft.value = "";
@@ -865,6 +868,30 @@ function toggleProcess(turn: Turn): void {
   stepsOverride.value = next;
 }
 
+let positionedTarget: typeof focusedHistoryItem.value = null;
+watch([focusedHistoryItem, turns, scroller], async ([target, currentTurns, pane]) => {
+  if (!target || !pane || target === positionedTarget) return;
+  const turn = currentTurns.find(candidate => candidate.user?.id === target.itemId
+    || candidate.messages.some(message => message.id === target.itemId)
+    || candidate.steps.some(step => step.callId === target.itemId || step.id === target.itemId));
+  if (!turn) return;
+  if (turn.user?.id !== target.itemId && finalMessage(turn)?.id !== target.itemId) {
+    const next = new Map(stepsOverride.value);
+    next.set(turn.key, true);
+    const block = turnBlocks(turn, turn.key === runningKey.value).find(entry => entry.kind === "activity"
+      && entry.steps.some(step => step.callId === target.itemId || step.id === target.itemId));
+    if (block) next.set(block.key, true);
+    stepsOverride.value = next;
+  }
+  await nextTick();
+  if (target !== focusedHistoryItem.value || pane !== scroller.value) return;
+  const element = pane.querySelector<HTMLElement>(`[data-history-item="${CSS.escape(target.itemId)}"]`);
+  if (!element) return;
+  if (element instanceof HTMLDetailsElement) element.open = true;
+  pane.scrollTop += element.getBoundingClientRect().top - pane.getBoundingClientRect().top - 16;
+  positionedTarget = target;
+}, { flush: "post", immediate: true });
+
 function stepsSummary(turn: Turn): string {
   if (turn.key === runningKey.value) return t(thinkingOnly(turn) ? "正在思考…" : "正在处理…");
   const elapsed = stepsElapsed(turn.steps);
@@ -936,7 +963,7 @@ const forking = ref(false);
                  （写个 *星号* 不该变成斜体）。助手消息才渲染 Markdown。 -->
             <!-- 提问与它下面那一行包在一起：鼠标在这块上面时才显示时间与复制
                  （与 Codex / Claude 一样），平时整屏只有正文。 -->
-            <div v-if="turn.user" class="say">
+            <div v-if="turn.user" class="say" :data-history-item="turn.user.id">
             <MessageIdentity v-if="store.config?.theme === 'mint'" user :at="turn.user.at" />
             <div class="msg user">
               <div class="bubble">
@@ -995,7 +1022,7 @@ const forking = ref(false);
               </button>
               <div v-if="processOpen(turn)" class="process-body">
                 <template v-for="block in turnBlocks(turn, turn.key === runningKey)" :key="block.key">
-                  <div v-if="block.kind === 'message'" class="msg agent progress-message">
+                  <div v-if="block.kind === 'message'" class="msg agent progress-message" :data-history-item="block.message.id">
                     <MessageIdentity v-if="store.config?.theme === 'mint'" :at="block.message.at" />
                     <FileReferences class="prose" :html="renderMarkdown(block.message.text)" :session-id="store.sessionId" :run-scope="block.message.streaming ? undefined : block.message.id" />
                     <span v-if="block.message.streaming" class="caret">▌</span>
@@ -1014,7 +1041,7 @@ const forking = ref(false);
             </section>
 
             <!-- 最终回答独立于过程；复制、反馈和交付文件均只属于这条回答。 -->
-            <div v-if="answerDone(turn)" class="say final-answer">
+            <div v-if="answerDone(turn)" class="say final-answer" :data-history-item="finalMessage(turn)?.id">
             <MessageIdentity v-if="store.config?.theme === 'mint'" :at="finalMessage(turn)?.at" :steps="turn.steps" />
             <div v-else class="answer-byline"><BrandLogo compact />AIClaw</div>
             <div v-if="answerDone(turn)" class="msg agent">

@@ -57,6 +57,7 @@ export type TimelineEntry =
       kind: "step";
       id: string;
       parentId?: string;
+      callId?: string;
       phase?: "approval" | "save";
       content?: readonly { type: string; url: string; hint?: string }[];
       /** llm：一次模型采样；tool：工具调用；notice：内核说的话。 */
@@ -132,6 +133,7 @@ export interface Applied {
 type StepStats = Pick<
   Extract<TimelineEntry, { kind: "step" }>,
   | "content"
+  | "callId"
   | "parentId"
   | "phase"
   | "seq"
@@ -212,6 +214,7 @@ export function stepStats(item: Record<string, unknown>): StepStats {
   const usage = item.usage as { totalTokens?: number } | undefined;
   return {
     content: Array.isArray(item.content) ? item.content as { type: string; url: string; hint?: string }[] : undefined,
+    callId: typeof item.callId === "string" ? item.callId : undefined,
     parentId: typeof item.parentId === "string" ? item.parentId : undefined,
     phase: item.phase === "approval" || item.phase === "save" ? item.phase : undefined,
     seq: numberOr(item.seq),

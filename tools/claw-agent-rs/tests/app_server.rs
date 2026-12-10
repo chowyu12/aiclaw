@@ -646,3 +646,162 @@ fn legacy_provider_route_survives_first_rust_edit() {
     assert_eq!(migrated["providers"][0], legacy["providers"][0]);
     assert_eq!(migrated["providers"][1], legacy["providers"][1]);
 }
+
+#[tokio::test]
+async fn session_search_streams_results_from_old_and_new_history_and_honors_cancel() {
+    use std::sync::{Arc, Mutex};
+
+    use aiclaw_app_server::runtime::Runtime;
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Connection::open(home.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER,
+            workdir TEXT, model TEXT, turn_count INTEGER, config TEXT, messages TEXT,
+            archived_at INTEGER DEFAULT 0
+        );
+        CREATE TABLE transcript (
+            session_id TEXT, message_id TEXT, body TEXT, sequence INTEGER PRIMARY KEY
+        );",
+    )
+    .unwrap();
+    let shown = json!({"ID":"shown","Role":"user","Content":"never find hidden prompt",
+        "Shown":{"Text":format!("{}Straße附近{}", "路".repeat(32), "口".repeat(45))}});
+    let put = |id: &str, title: &str, updated: i64, archived: i64, messages: Value| {
+        db.execute(
+            "INSERT INTO sessions VALUES (?,?,0,?,'/workspace','test',1,'{}',?,?)",
+            rusqlite::params![id, title, updated, messages.to_string(), archived],
+        )
+        .unwrap();
+    };
+    put("body", "Calendar", 4000, 0, json!([shown]));
+    put("title", "STRASSE notes", 3000, 0, json!([]));
+    put(
+        "indexed",
+        "A chat",
+        2000,
+        0,
+        json!([{"ID":"obsolete","Role":"user","Content":"obsolete checkpoint"}]),
+    );
+    put("archived", "STRASSE archived", 5000, 4000, json!([]));
+    put(
+        "hidden",
+        "Background",
+        1000,
+        0,
+        json!([
+            {"ID":"s","Role":"system","Content":"STRASSE"},
+            {"ID":"u","Role":"user","Content":"STRASSE","Shown":{"Hidden":true,"Text":"STRASSE"}},
+            {"Role":"assistant","Content":"STRASSE was mentioned in the logs"},
+        ]),
+    );
+    db.execute(
+        "INSERT INTO transcript VALUES ('indexed','tool',?,1)",
+        [
+            json!({"ID":"tool","Role":"tool","Content":"See Straße.","ToolCallID":"tool-request"})
+                .to_string(),
+        ],
+    )
+    .unwrap();
+    let runtime = Runtime::new(home.path().to_owned(), None);
+    let frame = |keyword: &str, request_id: &str| {
+        json!({
+            "id":1,"method":"session/search","params":{"requestId":request_id,"keyword":keyword}
+        })
+        .to_string()
+    };
+    let cancel = |runtime: &Runtime, request_id: &str| {
+        let frame =
+            json!({"id":2,"method":"session/search/cancel","params":{"requestId":request_id}});
+        assert_eq!(
+            runtime
+                .dispatch(frame.to_string().as_bytes())
+                .response
+                .unwrap()["result"]["cancelled"],
+            true
+        );
+    };
+
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let record = events.clone();
+    let result = runtime
+        .session_search_request(
+            frame(" STRASSE ", "one").as_bytes(),
+            Arc::new(move |event| record.lock().unwrap().push(event)),
+        )
+        .unwrap()
+        .await;
+    assert!(result["error"].is_null(), "{result}");
+    let results = result["result"]["sessions"].as_array().unwrap();
+    let ids: Vec<_> = results
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["body", "title", "indexed", "hidden"]);
+    assert_eq!(results[0]["matchItemId"], "shown");
+    assert!(results[0]["snippet"].as_str().unwrap().starts_with('…'));
+    assert!(results[0]["snippet"].as_str().unwrap().ends_with('…'));
+    assert!(
+        results[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Straße附近")
+    );
+    assert_eq!(results[2]["matchItemId"], "tool-request");
+    assert_eq!(results[3]["matchItemId"], "msg_h2");
+
+    let events = events.lock().unwrap().clone();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["method"], "session/searchPartial");
+    assert_eq!(events[0]["params"]["requestId"], "one");
+    assert_eq!(events[0]["params"]["keyword"], " STRASSE ");
+    assert_eq!(events[0]["params"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["params"]["sessions"][0]["id"], "title");
+    assert_eq!(events[1]["params"]["sessions"][0]["id"], "body");
+
+    for keyword in ["hidden prompt", "obsolete checkpoint", "STRASSE archived"] {
+        let result = runtime
+            .session_search_request(frame(keyword, "").as_bytes(), Arc::new(|_| {}))
+            .unwrap()
+            .await;
+        assert_eq!(result["result"]["sessions"], json!([]));
+    }
+    cancel(&runtime, "early");
+    let early = runtime
+        .session_search_request(
+            frame("STRASSE", "early").as_bytes(),
+            Arc::new(|_| panic!("already cancelled")),
+        )
+        .unwrap()
+        .await;
+    assert!(early["error"].is_object());
+    let copy = runtime.clone();
+    let active = runtime
+        .session_search_request(
+            frame("STRASSE", "active").as_bytes(),
+            Arc::new(move |_| {
+                let payload =
+                    br#"{"id":3,"method":"session/search/cancel","params":{"requestId":"active"}}"#;
+                assert_eq!(
+                    copy.dispatch(payload).response.unwrap()["result"]["cancelled"],
+                    true
+                );
+            }),
+        )
+        .unwrap()
+        .await;
+    assert!(active["error"].is_object(), "{active}");
+
+    let worker = runtime
+        .session_search_request(
+            frame("STRASSE", "replacement").as_bytes(),
+            Arc::new(|_| panic!("old request was replaced")),
+        )
+        .unwrap();
+    let replacement = runtime
+        .session_search_request(frame("missing", "replacement").as_bytes(), Arc::new(|_| {}))
+        .unwrap();
+    assert!(worker.await["error"].is_object());
+    assert_eq!(replacement.await["result"]["sessions"], json!([]));
+}

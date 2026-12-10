@@ -85,6 +85,19 @@ fn serve(
                 }));
                 continue;
             }
+            let events = Arc::clone(&writer);
+            if let Some(search) = runtime.session_search_request(
+                &line,
+                Arc::new(move |event| {
+                    let _ = write_frame(&events, &event);
+                }),
+            ) {
+                let output = Arc::clone(&writer);
+                requests.push(executor.spawn(async move {
+                    let _ = write_frame(&output, &search.await);
+                }));
+                continue;
+            }
             if let Some(probe) = runtime.search_probe_request(&line) {
                 let output = Arc::clone(&writer);
                 requests.push(executor.spawn(async move {
