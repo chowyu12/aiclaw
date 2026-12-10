@@ -52,6 +52,7 @@ fn run_worker() -> io::Result<()> {
         initial.summary,
         &CancellationToken::new(),
         Duration::from_millis(initial.budget_ms).min(CPU_BUDGET),
+        Instant::now() + CELL_LIFETIME,
         move |request| {
             let (input, output) = &mut *pipe.borrow_mut();
             output
@@ -72,15 +73,12 @@ pub(super) async fn supervise(
     source: String,
     summary: Value,
     mut host: Host,
-    cancel: CancellationToken,
+    control: CellControl,
     budget: Duration,
 ) {
-    let result = supervise_child(executable, source, summary, &mut host, &cancel, budget).await;
-    if !cancel.is_cancelled() {
-        let report =
-            result.unwrap_or_else(|error| Err(format!("Code Mode 工作进程通信失败：{error}")));
-        let _ = host.events.send(Event::Finished(report)).await;
-    }
+    let result = supervise_child(executable, source, summary, &mut host, &control, budget).await;
+    let report = result.unwrap_or_else(|error| Err(format!("Code Mode 工作进程通信失败：{error}")));
+    control.report(host.events, report).await;
 }
 
 async fn supervise_child(
@@ -88,7 +86,7 @@ async fn supervise_child(
     source: String,
     summary: Value,
     host: &mut Host,
-    cancel: &CancellationToken,
+    control: &CellControl,
     budget: Duration,
 ) -> io::Result<Result<(), String>> {
     let mut command = Command::new(executable);
@@ -112,16 +110,24 @@ async fn supervise_child(
     };
     let result = tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "worker cancelled")),
+        _ = control.cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "worker cancelled")),
+        _ = tokio::time::sleep_until(control.deadline) => Err(io::Error::new(io::ErrorKind::TimedOut, "脚本达到运行时限")),
         result = relay(&mut input, &mut output, host, initial) => result,
     };
     drop(input);
     if result.is_ok() {
-        match timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(Ok(status)) if status.success() => return result,
-            Ok(Ok(status)) => return Err(io::Error::other(format!("worker exited with {status}"))),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {}
+        let exited = tokio::select! {
+            biased;
+            _ = control.cancel.cancelled() => None,
+            status = timeout(Duration::from_secs(5), child.wait()) => status.ok(),
+        };
+        match exited {
+            Some(Ok(status)) if status.success() => return result,
+            Some(Ok(status)) => {
+                return Err(io::Error::other(format!("worker exited with {status}")));
+            }
+            Some(Err(error)) => return Err(error),
+            None => {}
         }
     }
     let _ = child.kill().await;

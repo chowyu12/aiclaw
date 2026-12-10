@@ -5547,3 +5547,129 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
         "exactly once"
     );
 }
+
+#[tokio::test]
+async fn code_mode_joins_workers_before_turn_completion_and_cancels_pending_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let runtime = Runtime::new(root.path().join("agent"), None).with_code_worker(
+        std::path::PathBuf::from(env!("CARGO_BIN_EXE_aiclaw-app-server")),
+    );
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", model.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for step in 0..3 {
+            let (mut stream, _) = model.accept().unwrap();
+            let request = request_body(&stream);
+            start_sse(&mut stream);
+            if step == 1 {
+                let last = request["messages"].as_array().unwrap().last().unwrap();
+                assert!(
+                    last["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Script running with cell ID")
+                );
+                send_answer(&mut stream, Protocol::Chat);
+                continue;
+            }
+            let code = if step == 0 {
+                "notify('ready'); await tools.write_file({path:'abandoned.txt',content:'late write'});"
+            } else {
+                "await tools.write_file({path:'interrupted.txt',content:'late write'});"
+            };
+            let arguments =
+                json!({"title":"Check cell cancellation","code":code,"yield_time_ms":5000});
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":format!("cell-cancellation-{step}"),"type":"function","function":{
+                    "name":"exec","arguments":arguments.to_string()
+                }}
+            ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+        }
+    });
+    let new_session = || {
+        dispatch(
+            &runtime,
+            "session/start",
+            json!({
+                "workdir":workspace,"codeMode":true,"approvalPolicy":"always",
+                "model":{"model":"fixture","baseUrl":url}
+            }),
+        )
+        .response
+        .unwrap()["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for user_interrupt in [false, true] {
+        let session = new_session();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+            let _ = sender.send(event);
+        });
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"run script"}),
+        );
+        let id = turn.response.unwrap()["result"]["turnId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let worker = tokio::spawn(turn.pending.unwrap().run(notify));
+
+        if user_interrupt {
+            let approval = wait_event(&mut events, "approval/request").await;
+            let reply = dispatch(
+                &runtime,
+                "turn/interrupt",
+                json!({"sessionId":session,"turnId":id}),
+            )
+            .response
+            .unwrap();
+            assert!(reply["error"].is_null(), "{reply}");
+            let canceled = wait_event(&mut events, "host/requestCancelled").await;
+            assert_eq!(canceled["params"]["id"], approval["id"]);
+            let completed = wait_event(&mut events, "turn/completed").await;
+            assert_eq!(completed["params"]["error"], "已中断");
+            let late = dispatch(
+                &runtime,
+                "approval/respond",
+                json!({"id":approval["id"],"approved":true}),
+            )
+            .response
+            .unwrap();
+            assert_ne!(late["result"]["accepted"], true, "{late}");
+        } else {
+            let completed = wait_event(&mut events, "turn/completed").await;
+            assert!(
+                completed["params"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("仍有 Code Mode 脚本在运行")
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(root.path().join("agent/sessions.db")).unwrap();
+    let uncertain: u32 = db
+        .query_row(
+            "SELECT COUNT(*) FROM submissions WHERE state='uncertain'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(uncertain, 2);
+    assert!(!workspace.join("abandoned.txt").exists());
+    assert!(!workspace.join("interrupted.txt").exists());
+    fixture.join().unwrap();
+}

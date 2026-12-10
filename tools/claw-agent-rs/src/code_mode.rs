@@ -3,7 +3,10 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +32,7 @@ mod process;
 pub use process::worker_command;
 
 const CPU_BUDGET: Duration = Duration::from_secs(30);
+const CELL_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Default)]
 pub(crate) struct State {
@@ -232,7 +236,7 @@ impl Cells {
         let id = format!("cell_{}", self.next);
         Ok((
             id,
-            Cell::launch(request.code, catalog, state, CPU_BUDGET),
+            Cell::launch(request.code, catalog, state, CPU_BUDGET, CELL_LIFETIME),
             limits,
         ))
     }
@@ -243,6 +247,19 @@ impl Cells {
 
     pub(crate) fn take(&mut self, id: &str) -> Option<Cell> {
         self.slots.remove(id)
+    }
+
+    pub(crate) async fn finish(self) -> usize {
+        let mut running = 0;
+        let mut cells = self.slots.into_values().collect::<Vec<_>>();
+        for cell in &mut cells {
+            running += usize::from(!cell.control.finished.load(Ordering::Acquire));
+            cell.cancel();
+        }
+        for cell in cells {
+            cell.join().await;
+        }
+        running
     }
 }
 
@@ -260,49 +277,120 @@ pub(crate) enum Event {
     Finished(Result<(), String>),
 }
 
+#[derive(Clone)]
+struct CellControl {
+    cancel: CancellationToken,
+    finished: Arc<AtomicBool>,
+    deadline: tokio::time::Instant,
+}
+
+impl CellControl {
+    async fn report(&self, events: mpsc::Sender<Event>, result: Result<(), String>) {
+        self.finished.store(true, Ordering::Release);
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {}
+            _ = events.send(Event::Finished(result)) => {}
+        }
+    }
+}
+
 pub(crate) struct Cell {
     pub events: mpsc::Receiver<Event>,
-    cancel: CancellationToken,
+    control: CellControl,
+    worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Cell {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.control.cancel.cancel();
     }
 }
 
 impl Cell {
-    fn launch(source: String, catalog: Catalog, state: State, budget: Duration) -> Self {
+    fn launch(
+        source: String,
+        catalog: Catalog,
+        state: State,
+        budget: Duration,
+        lifetime: Duration,
+    ) -> Self {
         let (sender, events) = mpsc::channel(32);
-        let cancel = CancellationToken::new();
-        let worker_cancel = cancel.clone();
+        let control = CellControl {
+            cancel: CancellationToken::new(),
+            finished: Arc::new(AtomicBool::new(false)),
+            deadline: tokio::time::Instant::now() + lifetime,
+        };
+        let worker_control = control.clone();
         let summary = catalog.summary();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(executable) = state.worker.clone() {
             let host = Host::new(catalog, state, sender);
-            tokio::spawn(process::supervise(
+            let worker = tokio::spawn(process::supervise(
                 executable,
                 source,
                 summary,
                 host,
-                worker_cancel,
+                worker_control,
                 budget,
             ));
-            return Self { events, cancel };
+            return Self {
+                events,
+                control,
+                worker: Some(worker),
+            };
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         debug_assert!(state.worker.is_none());
-        let mut_host = std::cell::RefCell::new(Host::new(catalog, state, sender.clone()));
-        let runtime = tokio::runtime::Handle::current();
-        // The same host checks and effects apply to the embedded mobile worker.
-        tokio::task::spawn_blocking(move || {
-            let result = execute(&source, summary, &worker_cancel, budget, move |request| {
-                let mut host = mut_host.borrow_mut();
-                runtime.block_on(host.handle(request))
-            });
-            let _ = sender.blocking_send(Event::Finished(result));
+        let host = Host::new(catalog, state, sender.clone());
+        let worker = tokio::spawn(async move {
+            let cancel = worker_control.cancel.clone();
+            let deadline = worker_control.deadline;
+            let runtime = tokio::runtime::Handle::current();
+            let result = tokio::task::spawn_blocking(move || {
+                let host = std::cell::RefCell::new(host);
+                let host_cancel = cancel.clone();
+                execute(&source, summary, &cancel, budget, deadline.into_std(), move |request| {
+                    let mut host = host.borrow_mut();
+                    runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = host_cancel.cancelled() => Err("Code Mode 已停止".into()),
+                            _ = tokio::time::sleep_until(deadline) => Err("Code Mode 脚本达到运行时限".into()),
+                            result = host.handle(request) => result,
+                        }
+                    })
+                })
+            })
+            .await
+            .unwrap_or_else(|_| Err("Code Mode 工作线程意外终止".into()));
+            worker_control.report(sender, result).await;
         });
-        Self { events, cancel }
+        Self {
+            events,
+            control,
+            worker: Some(worker),
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.control.deadline
+    }
+
+    fn cancel(&mut self) {
+        self.control.cancel.cancel();
+        self.events.close();
+    }
+
+    pub(crate) async fn stop(mut self) {
+        self.cancel();
+        self.join().await;
+    }
+
+    pub(crate) async fn join(mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.await;
+        }
     }
 }
 
@@ -475,6 +563,7 @@ fn execute(
     summary: Value,
     cancel: &CancellationToken,
     budget: Duration,
+    wall_deadline: Instant,
     exchange: impl Fn(Request) -> Result<String, String> + 'static,
 ) -> Result<(), String> {
     let runtime = Runtime::new().map_err(display)?;
@@ -484,7 +573,8 @@ fn execute(
     let interrupted = deadline.clone();
     let interrupt_cancel = cancel.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        interrupt_cancel.is_cancelled() || Instant::now() >= interrupted.get()
+        let now = Instant::now();
+        interrupt_cancel.is_cancelled() || now >= wall_deadline || now >= interrupted.get()
     })));
     let context = Context::full(&runtime).map_err(display)?;
     let clock_start = Instant::now();
@@ -558,7 +648,11 @@ fn execute(
             .catch(&ctx)
             .map_err(display)?;
         loop {
-            if cancel.is_cancelled() || Instant::now() >= deadline.get() {
+            let now = Instant::now();
+            if now >= wall_deadline {
+                return Err("Code Mode 脚本达到运行时限".into());
+            }
+            if cancel.is_cancelled() || now >= deadline.get() {
                 return Err("Code Mode 已停止或执行超时".into());
             }
             if let Some(result) = promise.result::<JsValue>() {
@@ -624,6 +718,7 @@ mod tests {
             catalog.clone(),
             State::default(),
             Duration::from_secs(2),
+            CELL_LIFETIME,
         );
         let Some(Event::Output {
             text: value,
@@ -646,10 +741,55 @@ mod tests {
             catalog,
             State::default(),
             Duration::from_millis(50),
+            CELL_LIFETIME,
         );
         let event = tokio::time::timeout(Duration::from_secs(2), cell.events.recv())
             .await
             .unwrap();
         assert!(matches!(event, Some(Event::Finished(Err(_)))));
+    }
+    #[tokio::test]
+    async fn wall_deadline_expires_while_waiting_for_the_host() {
+        let mut cell = Cell::launch(
+            "return await tools.pending({});".into(),
+            Catalog::new(vec![json!({"name":"pending"})]),
+            State::default(),
+            Duration::from_secs(30),
+            Duration::from_millis(150),
+        );
+        let Some(Event::Invoke { reply, .. }) = cell.events.recv().await else {
+            panic!("missing host call");
+        };
+        let report = tokio::time::timeout(Duration::from_secs(2), cell.events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(report, Some(Event::Finished(Err(message))) if message.contains("运行时限"))
+        );
+        cell.join().await;
+        assert!(reply.send(Ok("too late".into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn finish_cancels_and_joins_cells_waiting_for_host_replies() {
+        let mut cell = Cell::launch(
+            "return await tools.pending({});".into(),
+            Catalog::new(vec![json!({"name":"pending"})]),
+            State::default(),
+            CPU_BUDGET,
+            CELL_LIFETIME,
+        );
+        let Some(Event::Invoke { reply, .. }) = cell.events.recv().await else {
+            panic!("missing host call");
+        };
+        let mut cells = Cells::default();
+        cells.insert("cell_1".into(), cell);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), cells.finish())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(reply.send(Ok("too late".into())).is_err());
     }
 }

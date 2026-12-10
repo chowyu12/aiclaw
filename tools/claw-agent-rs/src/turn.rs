@@ -49,6 +49,8 @@ const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REASONING_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_SAMPLES: u64 = 8;
 const MAX_MODEL_RETRIES: u32 = 4;
+const UNCOLLECTED_CODE_CELLS: &str =
+    "轮次结束时仍有 Code Mode 脚本在运行。脚本已停止，请核对已执行的操作后再继续。";
 const GOAL_CHECKPOINT_SAMPLES: u64 = 64;
 
 #[derive(Deserialize)]
@@ -1579,6 +1581,13 @@ impl Turn {
                     continue;
                 }
             }
+            if let Some(code) = tool_context.code.as_mut()
+                && code.finish().await > 0
+                && result.is_ok()
+                && final_result.is_ok()
+            {
+                final_result = Err(UNCOLLECTED_CODE_CELLS.into());
+            }
             let state = if (result.is_ok() || limit_reached) && final_result.is_ok() {
                 "completed"
             } else {
@@ -1596,6 +1605,10 @@ impl Turn {
             .and(final_result)
             .and(result.map(|_| ()));
             break;
+        }
+        // Error and interruption paths may exit before writing the final sampling checkpoint.
+        if let Some(code) = tool_context.code.as_mut() {
+            code.finish().await;
         }
         let mut params = json!({"sessionId":session_id,"turnId":turn_id,"usage":turn_tokens});
         if let Err(error) = final_result {
@@ -2119,6 +2132,12 @@ struct CodeContext {
     cells: std::sync::Mutex<code_mode::Cells>,
 }
 
+impl CodeContext {
+    async fn finish(&mut self) -> usize {
+        std::mem::take(self.cells.get_mut().unwrap()).finish().await
+    }
+}
+
 fn code_title(call: &ToolCall) -> Option<String> {
     if call.name != "exec" {
         return None;
@@ -2160,7 +2179,7 @@ async fn run_code(
                 .take(&input.cell_id)
                 .ok_or("此轮中找不到运行中的 Code Mode 脚本")?;
             if input.terminate {
-                drop(cell);
+                cell.stop().await;
                 return Ok("Code Mode 脚本已停止".into());
             }
             (input.cell_id, cell, limits)
@@ -2175,6 +2194,7 @@ async fn run_code(
             biased;
             _ = &mut *stop => {
                 *interrupted = true;
+                cell.stop().await;
                 return Err("已中断".into());
             }
             _ = tokio::time::sleep_until(deadline) => Some(code_mode::Event::Yield),
@@ -2198,7 +2218,10 @@ async fn run_code(
                 code.cells.lock().unwrap().insert(id.clone(), cell);
                 break None;
             }
-            Some(code_mode::Event::Finished(result)) => break Some(result),
+            Some(code_mode::Event::Finished(result)) => {
+                cell.join().await;
+                break Some(result);
+            }
             Some(code_mode::Event::Invoke {
                 name,
                 arguments,
@@ -2213,16 +2236,34 @@ async fn run_code(
                     name,
                     arguments,
                 };
-                let tool = Box::pin(run_tool(
-                    &child,
-                    context,
-                    stop,
-                    interrupted,
-                    sequence,
-                    emit,
-                    true,
-                ))
-                .await;
+                let (abort_child, mut child_stop) = oneshot::channel();
+                let mut child_interrupted = false;
+                let mut expired = false;
+                let tool = {
+                    let mut pending = Box::pin(run_tool(
+                        &child,
+                        context,
+                        &mut child_stop,
+                        &mut child_interrupted,
+                        sequence,
+                        emit,
+                        true,
+                    ));
+                    tokio::select! {
+                        biased;
+                        _ = &mut *stop => {
+                            *interrupted = true;
+                            let _ = abort_child.send(());
+                            pending.await
+                        }
+                        _ = tokio::time::sleep_until(cell.deadline()) => {
+                            expired = true;
+                            let _ = abort_child.send(());
+                            pending.await
+                        }
+                        tool = &mut pending => tool,
+                    }
+                };
                 let mut evidence = tool.record["sampling"].clone();
                 for field in ["toolArgs", "toolResult"] {
                     if let Some(text) = evidence[field].as_str().filter(|text| text.len() > 8192) {
@@ -2236,7 +2277,12 @@ async fn run_code(
                     *preview = tool.preview;
                 }
                 if *interrupted {
+                    cell.stop().await;
                     return Err("已中断".into());
+                }
+                if expired {
+                    cell.stop().await;
+                    break Some(Err("Code Mode 脚本达到运行时限".into()));
                 }
                 let outcome = if tool.record["sampling"]["toolFailed"] == true {
                     Err(tool.output)
@@ -2245,7 +2291,10 @@ async fn run_code(
                 };
                 let _ = reply.send(outcome);
             }
-            None => break Some(Err("Code Mode 执行进程意外终止".into())),
+            None => {
+                cell.join().await;
+                break Some(Err("Code Mode 执行进程意外终止".into()));
+            }
         }
     };
     let mut output = tokio::select! {
