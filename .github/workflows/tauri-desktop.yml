@@ -23,8 +23,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: mac-arm64, runner: macos-15, target: aarch64-apple-darwin, bundles: 'app,dmg' }
-          - { platform: mac-x64, runner: macos-15-intel, target: x86_64-apple-darwin, bundles: 'app,dmg' }
+          - { platform: mac-arm64, runner: macos-15, target: aarch64-apple-darwin, bundles: app }
+          - { platform: mac-x64, runner: macos-15-intel, target: x86_64-apple-darwin, bundles: app }
           - { platform: win-x64, runner: windows-2022, target: x86_64-pc-windows-msvc, bundles: nsis }
           - { platform: linux-x64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bundles: 'deb,appimage' }
     env:
@@ -60,22 +60,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dmg=("$BUNDLE_DIR"/dmg/*.dmg)
-          test -s "${dmg[0]}"
-          hdiutil verify "${dmg[0]}"
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          arch="${TARGET%%-*}"
+          if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
           smoke_dir=$(mktemp -d)
-          mkdir "$smoke_dir/mount" "$smoke_dir/home"
-          hdiutil attach -nobrowse -readonly -mountpoint "$smoke_dir/mount" "${dmg[0]}"
+          mkdir -p desktop-packages "$smoke_dir/image" "$smoke_dir/mount" "$smoke_dir/home"
+          ditto "$BUNDLE_DIR/macos/AIClaw.app" "$smoke_dir/image/AIClaw.app"
+          ln -s /Applications "$smoke_dir/image/Applications"
+          dmg="desktop-packages/AIClaw-v$version-mac-$arch.dmg"
+          hdiutil create -quiet -volname AIClaw -format UDZO -srcfolder "$smoke_dir/image" "$dmg"
+          hdiutil verify "$dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$smoke_dir/mount" "$dmg"
           trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; hdiutil detach "$smoke_dir/mount"' EXIT
           contents="$smoke_dir/mount/AIClaw.app/Contents"
           info="$contents/Info.plist"
-          version=$(node -p "require('./apps/desktop/package.json').version")
           test "$(plutil -extract CFBundleIdentifier raw "$info")" = com.github.chowyu12.aiclaw
           test "$(plutil -extract CFBundleShortVersionString raw "$info")" = "$version"
           test -n "$(plutil -extract NSMicrophoneUsageDescription raw "$info")"
           executable=$(plutil -extract CFBundleExecutable raw "$info")
-          arch="${TARGET%%-*}"
-          if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
           test "$(lipo -archs "$contents/MacOS/$executable")" = "$arch"
           agent_home="$smoke_dir/home/Library/Application Support/aiclaw/agent-home"
           mkdir -p "$agent_home"
@@ -90,8 +92,6 @@ jobs:
             sleep 1
           done
           test "$(sqlite3 "$db" "SELECT json_extract(body,'$.status') FROM work_state")" = paused
-          mkdir -p desktop-packages
-          cp "${dmg[0]}" desktop-packages/
       - name: Verify Windows installer and installed application
         if: runner.os == 'Windows'
         shell: pwsh
