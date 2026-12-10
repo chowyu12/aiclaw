@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 mod archives;
 mod legacy;
+mod workspace;
+pub(crate) use workspace::{OfficeRead, read_workspace_office};
 
 const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
@@ -464,17 +466,7 @@ fn extract_xml(bytes: &[u8], kind: OfficeContent) -> Result<String, String> {
             Event::CData(value) if text => {
                 output.push_str(&value.xml_content(XmlVersion::Implicit1_0))
             }
-            Event::GeneralRef(value) if text => {
-                if let Some(character) = value.resolve_char_ref().map_err(display)? {
-                    output.push(character);
-                } else {
-                    let entity = value.as_ref();
-                    output.push_str(
-                        quick_xml::escape::resolve_predefined_entity(entity)
-                            .ok_or("文档包含未知的 XML 实体")?,
-                    );
-                }
-            }
+            Event::GeneralRef(value) if text => append_entity(&mut output, value)?,
             Event::End(tag) if tag.local_name().as_ref() == "p" => output.push('\n'),
             Event::Empty(tag)
                 if kind == OfficeContent::Word && tag.local_name().as_ref() == "tab" =>
@@ -490,6 +482,21 @@ fn extract_xml(bytes: &[u8], kind: OfficeContent) -> Result<String, String> {
             return Err("文档正文超过读取上限".into());
         }
     }
+}
+
+fn append_entity(
+    output: &mut String,
+    value: quick_xml::events::BytesRef<'_>,
+) -> Result<(), String> {
+    if let Some(character) = value.resolve_char_ref().map_err(display)? {
+        output.push(character);
+    } else {
+        output.push_str(
+            quick_xml::escape::resolve_predefined_entity(value.as_ref())
+                .ok_or("文档包含未知的 XML 实体")?,
+        );
+    }
+    Ok(())
 }
 
 fn sections(
@@ -810,6 +817,15 @@ mod tests {
             parse("file.pptx", &slides, &read()).unwrap()["text"],
             "第一页\n\nSpeaker notes\n讲话备注\n"
         );
+        let args = serde_json::from_value(json!({"path":"slides.pptx","slides":"1"})).unwrap();
+        let page = read_workspace_office(&slides, &args).unwrap();
+        assert_eq!(page["totalSlides"], 2);
+        assert_eq!(
+            page["text"],
+            "## Slide 1\n\n第一页\n\n### Speaker notes\n\n讲话备注\n\n"
+        );
+        let args = serde_json::from_value(json!({"path":"slides.pptx","slides":"3"})).unwrap();
+        assert!(read_workspace_office(&slides, &args).is_err());
         let broken = pack(&[(
             "word/document.xml",
             "<!DOCTYPE x [<!ENTITY r 'unsafe'>]><x/>",
@@ -972,6 +988,15 @@ mod tests {
         assert_eq!(
             parse("income.xlsx", &xlsx, &read()).unwrap()["text"],
             "金额\t2\n"
+        );
+        let args =
+            serde_json::from_value(json!({"path":"income.xlsm","sheet":"收入","range":"$B$1"}))
+                .unwrap();
+        let page = read_workspace_office(&xlsx, &args).unwrap();
+        assert_eq!(page["range"], "B1:B1");
+        assert_eq!(
+            page["text"],
+            "| 行 | B |\n| --- | --- |\n| 1 | 2 (=1+1) |\n"
         );
         let xls = include_bytes!("../../../../scripts/fixtures/document-attachments/sample.xls");
         assert!(

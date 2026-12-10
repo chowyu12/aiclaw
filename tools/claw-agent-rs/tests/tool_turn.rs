@@ -76,6 +76,17 @@ async fn run_tool_turn(protocol: Protocol) {
     )
     .unwrap();
     std::fs::write(home.join("private.txt"), "private fixture value").unwrap();
+    let mut document = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    document
+        .start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+    document.write_all(br#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Workspace brief</w:t></w:r></w:p></w:body>"#).unwrap();
+    let document = document.finish().unwrap().into_inner();
+    std::fs::write(workspace.join("brief.docx"), &document).unwrap();
+    std::fs::write(home.join("private.docx"), &document).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(home.join("private.txt"), workspace.join("alias.txt")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -169,7 +180,7 @@ async fn run_tool_turn(protocol: Protocol) {
     if matches!(protocol, Protocol::Chat) {
         assert_eq!(initial["stream_options"]["include_usage"], true);
     }
-    for (index, name) in ["current_time", "list_dir", "read_file"]
+    for (index, name) in ["current_time", "list_dir", "read_file", "read_office"]
         .into_iter()
         .enumerate()
     {
@@ -194,9 +205,11 @@ async fn run_tool_turn(protocol: Protocol) {
         .iter()
         .filter(|item| item["kind"] == "toolCall")
         .collect();
-    assert_eq!(tool_items.len(), if cfg!(unix) { 5 } else { 4 });
+    assert_eq!(tool_items.len(), if cfg!(unix) { 7 } else { 6 });
     assert_eq!(tool_items[2]["toolName"], "read_file");
     assert_eq!(tool_items[3]["toolFailed"], true);
+    assert_eq!(tool_items[tool_items.len() - 2]["toolName"], "read_office");
+    assert_eq!(tool_items.last().unwrap()["toolFailed"], true);
     assert_eq!(items.last().unwrap()["text"], "verified answer");
     if matches!(protocol, Protocol::Responses) {
         let summaries: Vec<_> = items
@@ -321,7 +334,7 @@ async fn run_tool_turn(protocol: Protocol) {
         summary["totals"],
         json!({
             "input":36,"output":21,"total":57,"modelCalls":4,"modelFailed":0,
-            "toolCalls":tool_items.len(),"toolFailed":if cfg!(unix) { 2 } else { 1 },"sessions":1
+            "toolCalls":tool_items.len(),"toolFailed":if cfg!(unix) { 3 } else { 2 },"sessions":1
         })
     );
     assert_eq!(summary["days"].as_array().unwrap().len(), 7);
@@ -431,6 +444,9 @@ fn assert_tool_outputs(elements: &Value, protocol: Protocol) {
     if cfg!(unix) {
         assert!(results[4].starts_with("错误："));
     }
+    let office: Value = serde_json::from_str(results[results.len() - 2]).unwrap();
+    assert_eq!(office["text"], "## Workspace brief\n\n");
+    assert!(results.last().unwrap().starts_with("错误："));
     assert!(
         !results
             .iter()
@@ -509,6 +525,8 @@ fn send_tool_calls(stream: &mut TcpStream, protocol: Protocol) {
     if cfg!(unix) {
         calls.push(("read_file", r#"{"path":"alias.txt"}"#));
     }
+    calls.push(("read_office", r#"{"path":"brief.docx"}"#));
+    calls.push(("read_office", r#"{"path":"internal-state/private.docx"}"#));
     match protocol {
         Protocol::Responses => {
             let mut output = vec![
