@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use aiclaw_app_server::browser::{Action, BrowserHost, BrowserResult, ElementAction, web_address};
+use aiclaw_app_server::browser::{
+    Action, BrowserHost, BrowserResult, Condition, ConditionTarget, ElementAction, Step,
+    web_address,
+};
 use serde_json::{Value, json};
 use tauri::{
     AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -167,6 +170,9 @@ impl BrowserHost for DesktopBrowser {
                     page.read(false).await
                 }
                 Action::Element { index, operation } => page.control(index, operation).await,
+                Action::Key(key) => page.perform(json!({"kind":"key","key":key})).await,
+                Action::Check(condition) => page.check(condition).await,
+                Action::Batch { steps, expect } => page.batch(steps, expect).await,
                 Action::Navigate(_) => unreachable!(),
             }
         })
@@ -181,16 +187,131 @@ impl BrowserHost for DesktopBrowser {
 }
 
 impl Page {
-    async fn control(mut self, index: u64, operation: ElementAction) -> Result<String, String> {
-        let request = match operation {
-            ElementAction::Click => json!({"kind":"click","index":index}),
-            ElementAction::Type { text, submit } => {
-                json!({"kind":"type","index":index,"text":text,"submit":submit})
-            }
-            ElementAction::Select(value) => json!({"kind":"select","index":index,"value":value}),
-            ElementAction::Scroll => json!({"kind":"scroll","index":index}),
-        };
+    async fn control(self, index: u64, operation: ElementAction) -> Result<String, String> {
+        self.perform(element_request(index, operation, false)).await
+    }
+
+    async fn perform(self, request: Value) -> Result<String, String> {
         let prior = self.load.borrow().started;
+        self.apply(request).await?;
+        self.settle(prior).await?.read(false).await
+    }
+
+    async fn batch(self, steps: Vec<Step>, expect: Option<Condition>) -> Result<String, String> {
+        let prior = self.load.borrow().started;
+        let total = steps.len();
+        if let Some(selector) = expect
+            .as_ref()
+            .and_then(|condition| match &condition.target {
+                ConditionTarget::Visible(selector)
+                | ConditionTarget::Enabled(selector)
+                | ConditionTarget::Text {
+                    selector: Some(selector),
+                    ..
+                } => Some(selector),
+                _ => None,
+            })
+        {
+            self.apply(json!({"kind":"validate","selector":selector}))
+                .await?;
+        }
+        for (number, step) in steps.into_iter().enumerate() {
+            let more = number + 1 < total;
+            let request = element_request(step.index, step.operation, more);
+            let result = async {
+                if self.load.borrow().started != prior {
+                    return Err("网页已提前跳转".into());
+                }
+                if self
+                    .observe(
+                        json!({"kind":"ready","index":step.index}),
+                        Duration::from_millis(1200),
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Err("原来的元素未进入可操作状态".into());
+                }
+                self.apply(request).await
+            }
+            .await;
+            if let Err(error) = result {
+                let note = format!(
+                    "批量操作停在第 {} 步，前 {number} 步已执行。{error}。请核对页面再决定后续操作。",
+                    number + 1
+                );
+                let snapshot = self.read(false).await.unwrap_or_default();
+                return Err(format!("{note}\n\n{snapshot}"));
+            }
+        }
+        let page = self
+            .settle(prior)
+            .await
+            .map_err(|error| format!("已执行 {total} 步，结果待核对。{error}"))?;
+        let result = if let Some(condition) = expect {
+            page.check(condition).await
+        } else {
+            page.read(false).await
+        };
+        result
+            .map(|snapshot| format!("已执行 {total} 步\n{snapshot}"))
+            .map_err(|error| format!("已执行 {total} 步，结果待核对。{error}"))
+    }
+
+    async fn check(&self, condition: Condition) -> Result<String, String> {
+        let request = match condition.target {
+            ConditionTarget::Visible(selector) => {
+                json!({"kind":"check","match":"visible","selector":selector})
+            }
+            ConditionTarget::Enabled(selector) => {
+                json!({"kind":"check","match":"enabled","selector":selector})
+            }
+            ConditionTarget::Text { selector, value } => {
+                json!({"kind":"check","match":"text_contains","selector":selector,"value":value})
+            }
+            ConditionTarget::Url(value) => {
+                json!({"kind":"check","match":"url_contains","value":value})
+            }
+        };
+        let evidence = self.observe(request, condition.timeout).await?;
+        let snapshot = self.read(false).await?;
+        match evidence {
+            Some(evidence) => Ok(format!(
+                "Verification matched（已匹配）\n{evidence}\n\n{snapshot}"
+            )),
+            None => Err(format!("等待结束，条件未匹配\n\n{snapshot}")),
+        }
+    }
+
+    async fn observe(&self, request: Value, timeout: Duration) -> Result<Option<String>, String> {
+        let script = format!("({DOM_SCRIPT})({request})");
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let started = self.load.borrow().started;
+            if self.load.borrow().finished >= started {
+                match tokio::time::timeout_at(deadline, self.evaluate(&script)).await {
+                    Ok(Ok(value)) => {
+                        if let Some(error) = value["error"].as_str() {
+                            return Err(error.into());
+                        }
+                        if let Some(evidence) = value["match"].as_str() {
+                            return Ok(Some(evidence.chars().take(560).collect::<String>()));
+                        }
+                    }
+                    Ok(Err(error)) if self.load.borrow().started == started => return Err(error),
+                    Ok(Err(_)) => {}
+                    Err(_) => return Ok(None),
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+        }
+    }
+
+    async fn apply(&self, request: Value) -> Result<(), String> {
         let value = self.evaluate(&format!("({DOM_SCRIPT})({request})")).await?;
         if let Some(error) = value["error"].as_str() {
             return Err(error.into());
@@ -198,6 +319,10 @@ impl Page {
         if value["ok"] != true {
             return Err("操作结果待核对，请先重新读取页面".into());
         }
+        Ok(())
+    }
+
+    async fn settle(mut self, prior: u64) -> Result<Self, String> {
         let started = tokio::time::timeout(NAVIGATION_START_TIMEOUT, async {
             self.load
                 .wait_for(|load| load.started > prior)
@@ -206,14 +331,14 @@ impl Page {
         })
         .await;
         match started {
-            Ok(Ok(_)) => {}
+            Ok(Ok(())) => self.wait_loaded(prior).await?,
             Ok(Err(_)) => return Err("浏览器窗口已关闭".into()),
-            Err(_) => return self.read(false).await,
+            Err(_) => {}
         }
-        self.after_navigation(prior).await
+        Ok(self)
     }
 
-    async fn after_navigation(mut self, prior: u64) -> Result<String, String> {
+    async fn wait_loaded(&mut self, prior: u64) -> Result<(), String> {
         tokio::time::timeout(
             PAGE_TIMEOUT,
             self.load
@@ -222,6 +347,11 @@ impl Page {
         .await
         .map_err(|_| "网页加载超时。请核对窗口后再读取页面")?
         .map_err(|_| "浏览器窗口已关闭")?;
+        Ok(())
+    }
+
+    async fn after_navigation(mut self, prior: u64) -> Result<String, String> {
+        self.wait_loaded(prior).await?;
         self.read(false).await
     }
 
@@ -287,4 +417,17 @@ impl Page {
         snapshot.push_str(text);
         Ok(snapshot)
     }
+}
+
+fn element_request(index: u64, operation: ElementAction, keep_snapshot: bool) -> Value {
+    let mut request = match operation {
+        ElementAction::Click => json!({"kind":"click","index":index}),
+        ElementAction::Type { text, submit } => {
+            json!({"kind":"type","index":index,"text":text,"submit":submit})
+        }
+        ElementAction::Select(value) => json!({"kind":"select","index":index,"value":value}),
+        ElementAction::Scroll => json!({"kind":"scroll","index":index}),
+    };
+    request["keepSnapshot"] = json!(keep_snapshot);
+    request
 }

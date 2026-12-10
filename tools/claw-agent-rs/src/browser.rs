@@ -4,6 +4,9 @@ use std::pin::Pin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod workflow;
+pub use workflow::{Condition, ConditionTarget, Step};
+
 pub type BrowserResult<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 
 /// Owns browser state in the desktop host. The Agent supplies a validated action after approval.
@@ -20,6 +23,12 @@ pub enum Action {
     Extract,
     Back,
     Scroll(i32),
+    Key(&'static str),
+    Check(Condition),
+    Batch {
+        steps: Vec<Step>,
+        expect: Option<Condition>,
+    },
     Element {
         index: u64,
         operation: ElementAction,
@@ -79,6 +88,7 @@ pub(crate) fn definitions(writes: bool) -> Vec<Value> {
                 json!({"index":index,"value":{"type":"string","maxLength":2048}}), &["index","value"]),
         ]);
     }
+    definitions.extend(workflow::definitions(writes));
     definitions
 }
 
@@ -106,9 +116,7 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
         value: String,
     }
     let element = |index, operation| {
-        if index == 0 || index >= (1u64 << 53) {
-            return Err("请输入最新页面快照中的元素编号".into());
-        }
+        valid_index(index)?;
         Ok(Action::Element { index, operation })
     };
     let invalid = |_| "浏览器元素参数无效".to_owned();
@@ -170,8 +178,16 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
                 }
                 element(args.index, ElementAction::Select(args.value))
             }),
-        _ => return None,
+        _ => return workflow::parse(name, arguments),
     })
+}
+
+fn valid_index(index: u64) -> Result<(), String> {
+    if index == 0 || index >= (1u64 << 53) {
+        Err("请输入最新页面快照中的元素编号".into())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn web_address(url: &url::Url) -> bool {
@@ -189,14 +205,16 @@ impl Action {
             Self::Navigate(url) => Some(format!("打开 {url}")),
             Self::Back => Some("返回上一页".into()),
             Self::Scroll(dy) => Some(format!("滚动 {dy} 像素")),
-            Self::Element { index, operation } => Some(match operation {
-                ElementAction::Click => format!("点击 {index} 号元素"),
-                ElementAction::Type { submit: true, .. } => format!("填写 {index} 号输入框并提交"),
-                ElementAction::Type { .. } => format!("填写 {index} 号输入框"),
-                ElementAction::Select(value) => format!("在 {index} 号下拉框选择 {value}"),
-                ElementAction::Scroll => format!("滚动到 {index} 号元素"),
-            }),
-            Self::Snapshot | Self::Extract => None,
+            Self::Key(key) => Some(format!("在网页中按 {key}")),
+            Self::Batch { steps, .. } => Some(
+                steps
+                    .iter()
+                    .map(|step| step.operation.change(step.index))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Self::Element { index, operation } => Some(operation.change(*index)),
+            Self::Snapshot | Self::Extract | Self::Check(_) => None,
         }
     }
 
@@ -204,10 +222,23 @@ impl Action {
         matches!(
             self,
             Self::Navigate(_)
+                | Self::Key("Enter")
                 | Self::Element {
                     operation: ElementAction::Type { submit: true, .. },
                     ..
                 }
         )
+    }
+}
+
+impl ElementAction {
+    fn change(&self, index: u64) -> String {
+        match self {
+            Self::Click => format!("点击 {index} 号元素"),
+            Self::Type { submit: true, .. } => format!("填写 {index} 号输入框并提交"),
+            Self::Type { .. } => format!("填写 {index} 号输入框"),
+            Self::Select(value) => format!("在 {index} 号下拉框选择 {value}"),
+            Self::Scroll => format!("滚动到 {index} 号元素"),
+        }
     }
 }
