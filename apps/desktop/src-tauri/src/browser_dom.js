@@ -171,7 +171,7 @@
     if (node.localName === "input" && node.type === "file") {
       return failed("请选择网页中的文件，浏览器工具无法代选本机文件");
     }
-    if (node.hasAttribute("download")) return failed("此链接用于下载文件");
+    if (node.hasAttribute("download")) return failed("此链接用于下载文件，请用 browser_download");
     if (node.target && !["_self", "_parent", "_top"].includes(node.target.toLowerCase())) {
       const address = node.href && /^https?:$/.test(node.protocol) ? new URL(node.href) : null;
       if (address && !address.username && !address.password) {
@@ -182,6 +182,30 @@
     if (node.href && !["http:", "https:"].includes(node.protocol)) return failed("此链接无法在浏览器中打开");
     if (!request.keepSnapshot) document[snapshotKey] = undefined;
     node.click();
+    return { ok: true };
+  }
+
+  if (request.kind === "download_link" || request.kind === "download_start") {
+    const link = node.closest("a[href]");
+    if (!link || !/^https?:$/.test(link.protocol) || link.username || link.password) {
+      return failed("只能下载快照中可直接打开的 HTTP(S) 文件链接");
+    }
+    const address = new URL(link.href);
+    address.hash = "";
+    if (request.kind === "download_link") return { url: address.href };
+    if (request.url !== address.href) return failed("下载链接已变化，请重新取得页面快照");
+
+    const anchor = document.createElement("a");
+    const frame = document.createElement("iframe");
+    frame.name = request.frame;
+    frame.hidden = true;
+    anchor.href = address.href;
+    anchor.download = link.getAttribute("download") || "";
+    anchor.target = frame.name;
+    anchor.hidden = true;
+    document.body.append(frame, anchor);
+    anchor.click();
+    anchor.remove();
     return { ok: true };
   }
 

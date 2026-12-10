@@ -23,6 +23,7 @@ pub enum Action {
     Extract,
     Back,
     Scroll(i32),
+    Download(u64),
     Key(&'static str),
     Check(Condition),
     Batch {
@@ -81,6 +82,8 @@ pub(crate) fn definitions(writes: bool) -> Vec<Value> {
                 &[],
             ),
             definition("browser_click", "Click a numbered control from the latest snapshot.",
+                json!({"index":index}), &["index"]),
+            definition("browser_download", "Download a direct HTTP(S) link from the latest snapshot using the current browser session. Returns the verified saved path. After a timeout verify the download state before retrying.",
                 json!({"index":index}), &["index"]),
             definition("browser_type", "Replace a numbered input's text. Pass submit=true to submit its form.",
                 json!({"index":index,"text":{"type":"string","maxLength":16384},"submit":{"type":"boolean"}}), &["index","text"]),
@@ -156,6 +159,12 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
         "browser_click" => serde_json::from_str::<Indexed>(arguments)
             .map_err(invalid)
             .and_then(|args| element(args.index, ElementAction::Click)),
+        "browser_download" => serde_json::from_str::<Indexed>(arguments)
+            .map_err(invalid)
+            .and_then(|args| {
+                valid_index(args.index)?;
+                Ok(Action::Download(args.index))
+            }),
         "browser_type" => serde_json::from_str::<TypeInput>(arguments)
             .map_err(invalid)
             .and_then(|args| {
@@ -205,6 +214,7 @@ impl Action {
             Self::Navigate(url) => Some(format!("打开 {url}")),
             Self::Back => Some("返回上一页".into()),
             Self::Scroll(dy) => Some(format!("滚动 {dy} 像素")),
+            Self::Download(index) => Some(format!("将 {index} 号链接的文件保存到系统下载目录")),
             Self::Key(key) => Some(format!("在网页中按 {key}")),
             Self::Batch { steps, .. } => Some(
                 steps
@@ -222,6 +232,7 @@ impl Action {
         matches!(
             self,
             Self::Navigate(_)
+                | Self::Download(_)
                 | Self::Key("Enter")
                 | Self::Element {
                     operation: ElementAction::Type { submit: true, .. },

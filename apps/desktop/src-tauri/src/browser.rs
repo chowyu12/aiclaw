@@ -18,6 +18,8 @@ use tauri::{
 };
 use tokio::sync::{oneshot, watch};
 
+mod download;
+
 const PAGE_TIMEOUT: Duration = Duration::from_secs(22);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_WINDOWS: usize = 16;
@@ -36,6 +38,7 @@ struct Page {
     window: WebviewWindow,
     load: watch::Receiver<Load>,
     next_control: Arc<AtomicU64>,
+    downloads: Arc<download::Downloads>,
 }
 
 pub(crate) struct DesktopBrowser {
@@ -85,6 +88,8 @@ impl DesktopBrowser {
             }
         }
         let (load, receiver) = watch::channel(Load::default());
+        let downloads = Arc::new(download::Downloads::default());
+        let download_events = downloads.clone();
         let label = format!(
             "aiclaw-browser-{}",
             self.next.fetch_add(1, Ordering::Relaxed)
@@ -96,7 +101,7 @@ impl DesktopBrowser {
             .on_navigation(web_address)
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .on_permission_request(|_, _| PermissionResponse::Deny)
-            .on_download(|_, _| false)
+            .on_download(move |_, event| download_events.event(event))
             .on_page_load(move |_, event| {
                 if !web_address(event.url()) {
                     return;
@@ -112,6 +117,7 @@ impl DesktopBrowser {
             window,
             load: receiver,
             next_control: self.next_control.clone(),
+            downloads,
         };
         let mut pages = self.pages.lock().unwrap();
         if !self.enabled() || pages.len() >= MAX_WINDOWS {
@@ -170,6 +176,14 @@ impl BrowserHost for DesktopBrowser {
                     page.read(false).await
                 }
                 Action::Element { index, operation } => page.control(index, operation).await,
+                Action::Download(index) => {
+                    let path = self.app.path();
+                    let root = path
+                        .download_dir()
+                        .or_else(|_| path.home_dir().map(|dir| dir.join("Downloads")))
+                        .map_err(|_| "无法确定系统下载目录")?;
+                    download::download(&page, index, &root).await
+                }
                 Action::Key(key) => page.perform(json!({"kind":"key","key":key})).await,
                 Action::Check(condition) => page.check(condition).await,
                 Action::Batch { steps, expect } => page.batch(steps, expect).await,
