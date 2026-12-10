@@ -34,7 +34,7 @@ fi
 xcrun simctl launch "$device" com.aiclaw.mobile
 kernel_ready() {
   if [[ "$kernel" == rust ]]; then
-    rust_session_was_opened "$home/sessions.db"
+    rust_session_was_restored "$home/sessions.db"
   else
     find "$data" -name sessions.db -size +0c | grep -q . &&
       find "$data" -name aiclaw.db -size +0c | grep -q .
@@ -47,5 +47,5 @@ for _ in {1..60}; do
   fi
   sleep 1
 done
-echo "The app did not initialize the local session database" >&2
+echo "The app did not initialize the session database and restore the fixture" >&2
 exit 1

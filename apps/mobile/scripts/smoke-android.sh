@@ -35,10 +35,23 @@ adb shell monkey -p com.aiclaw.mobile -c android.intent.category.LAUNCHER 1
 kernel_ready() {
   if [[ "$kernel" == rust ]]; then
     adb exec-out run-as com.aiclaw.mobile cat private/sessions.db > "$fixture/started.db" &&
-      rust_session_was_opened "$fixture/started.db"
+      rust_session_was_restored "$fixture/started.db"
   else
     adb shell "run-as com.aiclaw.mobile sh -c 'test -s private/sessions.db && test -s private/aiclaw.db'"
   fi
+}
+diagnose() {
+  adb shell run-as com.aiclaw.mobile ls -l private workspace || true
+  adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' || true
+  adb shell uiautomator dump /sdcard/aiclaw-window.xml >/dev/null &&
+    adb shell cat /sdcard/aiclaw-window.xml | head -c 8000 || true
+  adb logcat -b crash -d | tail -80 || true
+  adb logcat -d | grep -Ei 'com.aiclaw.mobile|tauri|console|SIGSEGV|SIGABRT|panic:|FATAL' | tail -100 || true
+}
+fail() {
+  echo "$1" >&2
+  diagnose
+  exit 1
 }
 for _ in {1..60}; do
   if kernel_ready; then
@@ -47,25 +60,38 @@ for _ in {1..60}; do
       adb shell "run-as com.aiclaw.mobile sh -c 'cd \"\$(find cache -type d -name sessions)\" && mkdir aiclaw-smoke && rmdir aiclaw-smoke'"
     fi
     echo "Android started its embedded $kernel kernel"
+    if [[ "$kernel" == rust ]]; then
+      visible_message() {
+        adb shell uiautomator dump /sdcard/aiclaw-window.xml >/dev/null &&
+          adb shell cat /sdcard/aiclaw-window.xml | grep -F 'Restore this message' >/dev/null
+      }
+      for _ in {1..10}; do
+        if visible_message; then break; fi
+        sleep 1
+      done
+      visible_message || fail "The restored chat message did not appear in the WebView"
+      echo "Android restored an existing chat in the WebView"
+    fi
     # At the root chat page, Back should background the app.
     home=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tail -1 | tr -d '\r')
     home_package=${home%%/*}
     test "$home" != "$home_package"
     focused() { adb shell dumpsys window | grep 'mCurrentFocus='; }
-    pid=$(adb shell pidof com.aiclaw.mobile)
+    pid=$(adb shell pidof com.aiclaw.mobile) || fail "AIClaw stopped before the Back test"
     adb shell input keyevent KEYCODE_BACK
     for _ in {1..20}; do
       if focused | grep -F "$home_package/"; then break; fi
       sleep 0.5
     done
-    focused | grep -F "$home_package/"
+    focused | grep -F "$home_package/" || fail "Back did not return to the Android launcher"
     adb shell monkey -p com.aiclaw.mobile -c android.intent.category.LAUNCHER 1
     for _ in {1..20}; do
       if focused | grep -F 'com.aiclaw.mobile/'; then break; fi
       sleep 0.5
     done
-    focused | grep -F 'com.aiclaw.mobile/'
-    test "$(adb shell pidof com.aiclaw.mobile)" = "$pid"
+    focused | grep -F 'com.aiclaw.mobile/' || fail "Android did not resume AIClaw"
+    test -n "$pid" && test "$(adb shell pidof com.aiclaw.mobile)" = "$pid" ||
+      fail "Back replaced or stopped the AIClaw process"
     echo "Android backgrounded and resumed the app after Back"
     # Deliver a real system share to the running app and verify the durable handoff.
     adb shell am start -W -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT share-fixture \
@@ -77,15 +103,8 @@ for _ in {1..60}; do
       fi
       sleep 0.5
     done
-    exit 1
+    fail "Android did not receive the system share"
   fi
   sleep 1
 done
-adb shell run-as com.aiclaw.mobile pwd
-adb shell run-as com.aiclaw.mobile ls -l private workspace || true
-adb shell run-as com.aiclaw.mobile find . -maxdepth 5 | head -80 || true
-adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' || true
-adb shell uiautomator dump /sdcard/window.xml && adb shell cat /sdcard/window.xml | head -c 6000 || true
-adb logcat -b crash -d | tail -180
-adb logcat -d | grep -Ei 'com.aiclaw.mobile|tauri|console|go runtime|SIGSEGV|SIGABRT|panic:|FATAL' | tail -160 || true
-exit 1
+fail "The app did not initialize the session database and restore the fixture"
