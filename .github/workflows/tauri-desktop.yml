@@ -2,6 +2,21 @@ name: Tauri desktop packages
 
 on:
   workflow_dispatch:
+    inputs:
+      signed_candidate:
+        description: Sign macOS and include archives used by older desktop updaters
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      signed_candidate:
+        type: boolean
+        default: false
+    secrets:
+      AICLAW_MAC_SIGNING_P12_BASE64:
+        required: false
+      AICLAW_MAC_SIGNING_PASSWORD:
+        required: false
   push:
     branches: [codex/tauri-rust-migration]
     paths:
@@ -32,6 +47,7 @@ jobs:
       BUNDLE_DIR: apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle
       RUST_TOOLCHAIN: "1.100.1"
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      SIGNED_CANDIDATE: ${{ inputs.signed_candidate && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -60,6 +76,19 @@ jobs:
         run: |
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol updater::tests
+      - name: Sign the macOS candidate with the pinned release identity
+        if: runner.os == 'macOS' && inputs.signed_candidate
+        shell: bash
+        env:
+          AICLAW_MAC_SIGNING_P12_BASE64: ${{ secrets.AICLAW_MAC_SIGNING_P12_BASE64 }}
+          AICLAW_MAC_SIGNING_PASSWORD: ${{ secrets.AICLAW_MAC_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node scripts/mac-signing.mjs --setup
+          node --input-type=module -e '
+            import { signMacBundle } from "./scripts/mac-signing.mjs";
+            signMacBundle(process.argv[1], "com.github.chowyu12.aiclaw");
+          ' "$BUNDLE_DIR/macos/AIClaw.app"
       - name: Verify and launch the application from the macOS disk image
         if: runner.os == 'macOS'
         shell: bash
@@ -85,7 +114,16 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$info")" = "$version"
           test -n "$(plutil -extract NSMicrophoneUsageDescription raw "$info")"
           executable=$(plutil -extract CFBundleExecutable raw "$info")
+          test "$executable" = AIClaw
           test "$(lipo -archs "$contents/MacOS/$executable")" = "$arch"
+          if [[ "$SIGNED_CANDIDATE" == true ]]; then
+            node --input-type=module -e '
+              import { verifyMacBundle } from "./scripts/mac-signing.mjs";
+              verifyMacBundle(process.argv[1], "com.github.chowyu12.aiclaw");
+            ' "$smoke_dir/mount/AIClaw.app"
+            ditto -c -k --keepParent "$smoke_dir/mount/AIClaw.app" \
+              "desktop-packages/AIClaw-v$version-mac-$label.zip"
+          fi
           agent_home="$smoke_dir/home/Library/Application Support/aiclaw/agent-home"
           mkdir -p "$agent_home"
           db="$agent_home/sessions.db"
@@ -121,6 +159,10 @@ jobs:
           New-Item -ItemType Directory desktop-packages | Out-Null
           $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
           Copy-Item $installer.FullName "desktop-packages/AIClaw-v$version-tauri-win-x64-setup.exe"
+          if ($env:SIGNED_CANDIDATE -eq "true") {
+            Copy-Item $installer.FullName "desktop-packages/AIClaw-v$version-win-x64-setup.exe"
+            Compress-Archive -Path $executable -DestinationPath "desktop-packages/AIClaw-v$version-win-x64.zip"
+          }
       - name: Verify Debian package and launch the AppImage
         if: runner.os == 'Linux'
         shell: bash
@@ -143,6 +185,9 @@ jobs:
           mkdir -p desktop-packages
           cp "${deb[0]}" "desktop-packages/AIClaw-v$version-tauri-linux-x64.deb"
           cp "${appimage[0]}" "desktop-packages/AIClaw-v$version-tauri-linux-x64.AppImage"
+          if [[ "$SIGNED_CANDIDATE" == true ]]; then
+            zip -j "desktop-packages/AIClaw-v$version-linux-x64.zip" "${appimage[0]}"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: aiclaw-tauri-desktop-${{ matrix.platform }}

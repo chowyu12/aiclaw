@@ -8,9 +8,16 @@ on:
         description: Build the embedded Rust kernel preview
         type: boolean
         default: false
+      signed_packages:
+        description: Sign the Android release APK with the existing release key
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       rust_kernel:
+        type: boolean
+        default: false
+      signed_packages:
         type: boolean
         default: false
 
@@ -21,6 +28,7 @@ jobs:
   mobile:
     env:
       AICLAW_MOBILE_KERNEL: ${{ (inputs.rust_kernel || (github.event_name == 'push' && github.ref == 'refs/heads/codex/tauri-rust-migration')) && 'rust' || 'go' }}
+      AICLAW_ANDROID_SIGN: ${{ inputs.signed_packages && 'true' || 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -70,46 +78,60 @@ jobs:
           else
             cp src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/
           fi
-      - name: Build and sign Android APK
-        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'go'
+      - name: Build and inspect the Android APK
+        if: matrix.platform == 'android'
+        working-directory: apps/mobile
+        run: |
+          set -euo pipefail
+          options=(--target aarch64)
+          build=release
+          if [[ "$AICLAW_MOBILE_KERNEL" == go ]]; then
+            libs=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+            mkdir -p "$libs"
+            cp src-tauri/native/aarch64-linux-android/libagent.so "$libs/"
+          else
+            options+=(--features rust-kernel)
+            if [[ "$AICLAW_ANDROID_SIGN" != true ]]; then
+              build=debug
+              options+=(--debug)
+            fi
+          fi
+          bash scripts/build-android-apk.sh "${options[@]}"
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name "*$build*.apk" -print -quit)
+          test -s "$apk"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/aiclaw-apk-entries.txt"
+          grep -Fx lib/arm64-v8a/libaiclaw_mobile_lib.so "$RUNNER_TEMP/aiclaw-apk-entries.txt"
+          if [[ "$AICLAW_MOBILE_KERNEL" == go ]]; then
+            grep -Fx lib/arm64-v8a/libagent.so "$RUNNER_TEMP/aiclaw-apk-entries.txt"
+          elif grep -Eq '^lib/[^/]+/libagent\.so$' "$RUNNER_TEMP/aiclaw-apk-entries.txt"; then
+            echo "The Rust APK contains the legacy Go library" >&2
+            exit 1
+          fi
+          cp "$apk" "$RUNNER_TEMP/aiclaw-arm64.apk"
+      - name: Sign the Android release APK
+        if: matrix.platform == 'android' && (env.AICLAW_MOBILE_KERNEL == 'go' || inputs.signed_packages)
         working-directory: apps/mobile
         env:
           KEYSTORE: ${{ secrets.AICLAW_ANDROID_KEYSTORE }}
           STORE_PASSWORD: ${{ secrets.AICLAW_ANDROID_PASSWORD }}
         run: |
-          libs=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
-          mkdir -p "$libs"
-          cp src-tauri/native/aarch64-linux-android/libagent.so "$libs/"
-          bash scripts/build-android-apk.sh --target aarch64
-          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
-          test -s "$apk"
-          unzip -Z1 "$apk" | grep -Fx lib/arm64-v8a/libagent.so
           test -n "$KEYSTORE"
           umask 077
           printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/mobile.p12"
           trap 'rm -f "$RUNNER_TEMP/mobile.p12"' EXIT
           build_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           mkdir -p packages
-          "$build_tools" sign --ks "$RUNNER_TEMP/mobile.p12" --ks-pass env:STORE_PASSWORD --out packages/AIClaw-android-arm64.apk "$apk"
+          "$build_tools" sign --ks "$RUNNER_TEMP/mobile.p12" --ks-pass env:STORE_PASSWORD --out packages/AIClaw-android-arm64.apk "$RUNNER_TEMP/aiclaw-arm64.apk"
           "$build_tools" verify packages/AIClaw-android-arm64.apk
-      - name: Build Android Rust preview APK
-        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'rust'
+      - name: Verify the Android Rust preview APK
+        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'rust' && !inputs.signed_packages
         working-directory: apps/mobile
         run: |
           set -euo pipefail
-          bash scripts/build-android-apk.sh --debug --target aarch64 --features rust-kernel
-          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*debug*.apk' -print -quit)
-          test -s "$apk"
-          unzip -Z1 "$apk" > apk-entries.txt
-          grep -Fx lib/arm64-v8a/libaiclaw_mobile_lib.so apk-entries.txt
-          if grep -Eq '^lib/[^/]+/libagent\.so$' apk-entries.txt; then
-            echo "The Rust APK contains the legacy Go library" >&2
-            exit 1
-          fi
           build_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          "$build_tools" verify "$apk"
+          "$build_tools" verify "$RUNNER_TEMP/aiclaw-arm64.apk"
           mkdir -p packages
-          cp "$apk" packages/AIClaw-android-arm64-rust-preview.apk
+          cp "$RUNNER_TEMP/aiclaw-arm64.apk" packages/AIClaw-android-arm64-rust-preview.apk
       - name: Build iPhone application
         if: matrix.platform == 'ios'
         working-directory: apps/mobile
