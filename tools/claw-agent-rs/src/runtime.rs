@@ -38,6 +38,7 @@ pub struct Runtime {
     desktop_mail: Option<mail::Desktop>,
     mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
+    code_worker: Option<PathBuf>,
     code_states: Arc<Mutex<VecDeque<(String, crate::code_mode::State)>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
@@ -103,6 +104,7 @@ impl Runtime {
             desktop_mail: None,
             mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
+            code_worker: None,
             code_states: Arc::new(Mutex::new(VecDeque::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
@@ -115,6 +117,12 @@ impl Runtime {
             protected_paths: Vec::new(),
             timeline: Timeline::default(),
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn with_code_worker(mut self, executable: PathBuf) -> Self {
+        self.code_worker = Some(executable);
+        self
     }
 
     fn expire_goal(
@@ -1446,7 +1454,10 @@ impl PendingTurn {
                     let entry = existing
                         .and_then(|index| states.remove(index))
                         .unwrap_or_else(|| {
-                            (self.session_id.clone(), crate::code_mode::State::default())
+                            (
+                                self.session_id.clone(),
+                                crate::code_mode::State::new(self.runtime.code_worker.clone()),
+                            )
                         });
                     let state = entry.1.clone();
                     states.push_back(entry);

@@ -5290,7 +5290,7 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let fixture = thread::spawn(move || {
-        for stage in 0..5 {
+        for stage in 0..7 {
             let (mut stream, _) = listener.accept().unwrap();
             let body = request_body(&stream);
             assert_eq!(
@@ -5339,11 +5339,27 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
                     "exec",
                     json!({"title":"Check saved script state","code":"return {attempts:load('attempts')};"}),
                 )),
-                _ => {
+                4 => {
                     assert_eq!(
                         serde_json::from_str::<Value>(result).unwrap(),
                         json!({"attempts":1})
                     );
+                    Some((
+                        "exec",
+                        json!({
+                            "title":"Start a cancellable worker",
+                            "code":"notify('waiting'); await new Promise(resolve => setTimeout(resolve, 60000));",
+                            "yield_time_ms":5000
+                        }),
+                    ))
+                }
+                5 => {
+                    assert!(result.contains("waiting"), "{result}");
+                    assert!(result.contains("cell_2"), "{result}");
+                    Some(("wait", json!({"cell_id":"cell_2","terminate":true})))
+                }
+                _ => {
+                    assert_eq!(result, "Code Mode 脚本已停止");
                     None
                 }
             };
@@ -5361,7 +5377,9 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
         }
     });
 
-    let runtime = Runtime::new(home.clone(), None);
+    let runtime = Runtime::new(home.clone(), None).with_code_worker(std::path::PathBuf::from(
+        env!("CARGO_BIN_EXE_aiclaw-app-server"),
+    ));
     let start = dispatch(
         &runtime,
         "session/start",

@@ -647,6 +647,12 @@ fn desktop_open_skills(
 }
 
 fn main() {
+    if let Some(result) = aiclaw_app_server::code_mode_worker_command() {
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -664,6 +670,7 @@ fn main() {
             let default_workspace = home.join("aiclaw");
             let app_db = app_dir.join("aiclaw.db");
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
+                .with_code_worker(std::env::current_exe()?)
                 .with_user_input()
                 .with_desktop_mail()
                 .with_schedules(legacy_dir.join("schedules.json"))

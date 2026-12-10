@@ -11,6 +11,10 @@ use serde_json::Value;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(result) = aiclaw_app_server::code_mode_worker_command() {
+        return result.map_err(Into::into);
+    }
     let mut args = env::args_os().skip(1);
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("version" | "--version" | "-v") => println!("{}", env!("CARGO_PKG_VERSION")),
@@ -52,6 +56,8 @@ fn serve(
     let executor = tokio::runtime::Runtime::new()?;
     let runtime = Runtime::new(data_home.to_owned(), app_db.map(Path::to_owned))
         .with_mcp_config(data_home.join("mcp-servers.json"));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let runtime = runtime.with_code_worker(env::current_exe()?);
     let runtime = if let Some(user_home) = std::env::home_dir() {
         let app_dir = app_db
             .and_then(Path::parent)

@@ -17,15 +17,19 @@
   let next = 0;
   let remaining = 200;
   const text = value => (typeof value === "string" ? value : stringify(value)) ?? "";
+  const print = (value, shouldYield) => {
+    const error = output(value, shouldYield);
+    if (error) throw new Error(error);
+  };
   const globals = {
     // A blocking Atomics.wait call would bypass the VM interrupt handler.
     Atomics: undefined,
     SharedArrayBuffer: undefined,
     tools: Object.freeze(tools),
     ALL_TOOLS: entries,
-    text: value => output(text(value) + "\n", false),
-    notify: value => output(text(value) + "\n", true),
-    yield_control: () => output("", true),
+    text: value => print(text(value) + "\n", false),
+    notify: value => print(text(value) + "\n", true),
+    yield_control: () => print("", true),
     exit: () => { throw earlyExit; },
     store: (key, value) => {
       const encoded = stringify(value);
@@ -34,8 +38,9 @@
       if (error) throw new Error(error);
     },
     load: key => {
-      const value = read(String(key));
-      return value ? parse(value) : undefined;
+      const result = parse(read(String(key)));
+      if (result.Err !== undefined) throw new Error(result.Err);
+      return result.Ok ? parse(result.Ok) : undefined;
     },
     setTimeout: (fn, delay = 0, ...args) => {
       if (typeof fn !== "function") throw new TypeError("Timer callback must be a function");

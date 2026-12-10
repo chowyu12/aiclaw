@@ -70,8 +70,20 @@ impl Drop for Shutdown<'_> {
     }
 }
 
+fn main() -> ExitCode {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(result) = aiclaw_app_server::code_mode_worker_command() {
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    cli_main()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn cli_main() -> ExitCode {
     let args = match env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())
@@ -155,6 +167,12 @@ async fn run(options: &mut Options, out: &Console, input: &Input) -> Result<(), 
         .with_protected_paths(protected)
         .with_cli_mcp_config(options.config.clone())
         .with_user_input();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let executable = env::current_exe()
+            .map_err(|error| format!("cannot resolve the Code Mode worker executable: {error}"))?;
+        runtime = runtime.with_code_worker(executable);
+    }
     if let Some(home) = env::home_dir() {
         runtime = runtime.with_skills(home, options.home.clone());
     }
@@ -288,6 +306,15 @@ async fn run_turn(
     out: &Console,
     input: Option<&Input>,
 ) -> Result<(), Failure> {
+    // Install one listener before the turn can send its first model request.
+    #[cfg(unix)]
+    let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    #[cfg(windows)]
+    let signal = tokio::signal::windows::ctrl_c();
+    let mut signal = signal.map_err(|error| format!("cannot listen for Ctrl+C: {error}"))?;
+    let interrupt = signal.recv();
+    tokio::pin!(interrupt);
+
     let now = jiff::Zoned::now();
     let mut request = dispatch(
         runtime,
@@ -314,7 +341,7 @@ async fn run_turn(
     let stopped = loop {
         let frame = tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => break Err(INTERRUPTED.to_owned()),
+            _ = &mut interrupt => break Err(INTERRUPTED.to_owned()),
             event = events.recv() => event,
         };
         let Some(frame) = frame else {
@@ -331,7 +358,7 @@ async fn run_turn(
             });
             let written = tokio::select! {
                 biased;
-                _ = tokio::signal::ctrl_c() => Err(INTERRUPTED.into()),
+                _ = &mut interrupt => Err(INTERRUPTED.into()),
                 result = render.completed(params) => result,
             };
             if let Err(error) = written {
@@ -342,7 +369,7 @@ async fn run_turn(
         }
         let outcome = tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => Err(INTERRUPTED.into()),
+            _ = &mut interrupt => Err(INTERRUPTED.into()),
             result = handle_frame(runtime, &frame, input, &mut render) => result,
         };
         if let Err(error) = outcome {

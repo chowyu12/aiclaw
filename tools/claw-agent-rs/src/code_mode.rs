@@ -1,6 +1,7 @@
 use std::{
     cell::Cell as LocalCell,
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex},
     thread,
@@ -10,7 +11,7 @@ use std::{
 use rquickjs::{
     CatchResultExt, Context, Ctx, Function, Object, Promise, Runtime, Value as JsValue,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -22,17 +23,32 @@ const STORE_KEYS: usize = 256;
 const OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_CALLS: usize = 200;
 const MAX_CELLS: usize = 8;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod process;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use process::worker_command;
+
 const CPU_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default)]
-pub(crate) struct State(Arc<Mutex<HashMap<String, String>>>);
+pub(crate) struct State {
+    data: Arc<Mutex<HashMap<String, String>>>,
+    worker: Option<PathBuf>,
+}
 
 impl State {
+    pub(crate) fn new(worker: Option<PathBuf>) -> Self {
+        Self {
+            worker,
+            ..Self::default()
+        }
+    }
+
     fn set(&self, key: String, value: String) -> Result<(), String> {
         if key.len() > 256 || value.len() > VALUE_BYTES {
             return Err("Code Mode 存储键或值超过上限".into());
         }
-        let mut data = self.0.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
         let before = data.get(&key).map(String::len).unwrap_or(0);
         let size = data.values().map(String::len).sum::<usize>() - before + value.len();
         if size > STORE_BYTES || (!data.contains_key(&key) && data.len() >= STORE_KEYS) {
@@ -111,7 +127,7 @@ impl Catalog {
     }
 
     fn summary(&self) -> Value {
-        Value::Array(self.0.iter().map(|entry| json!({"name":entry.ident,"description":entry.definition["description"]})).collect())
+        Value::Array(self.0.iter().map(|entry| json!({"name":entry.ident,"description":limit_text(entry.definition["description"].as_str().unwrap_or_default(), 1024)})).collect())
     }
 
     fn discover(&self, name: &str, input: &Value) -> Option<Result<String, String>> {
@@ -259,8 +275,30 @@ impl Cell {
         let (sender, events) = mpsc::channel(32);
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
+        let summary = catalog.summary();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(executable) = state.worker.clone() {
+            let host = Host::new(catalog, state, sender);
+            tokio::spawn(process::supervise(
+                executable,
+                source,
+                summary,
+                host,
+                worker_cancel,
+                budget,
+            ));
+            return Self { events, cancel };
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        debug_assert!(state.worker.is_none());
+        let mut_host = std::cell::RefCell::new(Host::new(catalog, state, sender.clone()));
+        let runtime = tokio::runtime::Handle::current();
+        // The same host checks and effects apply to the embedded mobile worker.
         tokio::task::spawn_blocking(move || {
-            let result = execute(&source, catalog, state, &sender, &worker_cancel, budget);
+            let result = execute(&source, summary, &worker_cancel, budget, move |request| {
+                let mut host = mut_host.borrow_mut();
+                runtime.block_on(host.handle(request))
+            });
             let _ = sender.blocking_send(Event::Finished(result));
         });
         Self { events, cancel }
@@ -275,30 +313,135 @@ fn limit_text(text: &str, limit: usize) -> &str {
     &text[..text.floor_char_boundary(text.len().min(limit))]
 }
 
-fn send_output(
-    sender: &mpsc::Sender<Event>,
-    submitted: &LocalCell<usize>,
-    already_truncated: &LocalCell<bool>,
-    text: &str,
-) {
-    let prefix = limit_text(text, OUTPUT_BYTES.saturating_sub(submitted.get()));
-    let truncated = prefix.len() < text.len() && !already_truncated.replace(true);
-    if !prefix.is_empty() || truncated {
-        submitted.set(submitted.get() + prefix.len());
-        let _ = sender.blocking_send(Event::Output {
-            text: prefix.to_owned(),
-            truncated,
-        });
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+enum Request {
+    Invoke { name: String, arguments: String },
+    Output { text: String, request_yield: bool },
+    Store { key: String, value: String },
+    Load { key: String },
+}
+
+struct Host {
+    catalog: Catalog,
+    state: State,
+    events: mpsc::Sender<Event>,
+    calls: usize,
+    messages: usize,
+    output: usize,
+    truncated: bool,
+}
+
+impl Host {
+    fn new(catalog: Catalog, state: State, events: mpsc::Sender<Event>) -> Self {
+        Self {
+            catalog,
+            state,
+            events,
+            calls: 0,
+            messages: 0,
+            output: 0,
+            truncated: false,
+        }
+    }
+
+    async fn handle(&mut self, request: Request) -> Result<String, String> {
+        self.messages += 1;
+        if self.messages > 4096 {
+            return Err("Code Mode 主机请求超过上限".into());
+        }
+        match request {
+            Request::Invoke { name, arguments } => self.invoke(name, arguments).await,
+            Request::Store { key, value } => {
+                if value.len() > VALUE_BYTES || serde_json::from_str::<Value>(&value).is_err() {
+                    return Err("Code Mode 存储需要有效 JSON".into());
+                }
+                self.state.set(key, value)?;
+                Ok(String::new())
+            }
+            Request::Load { key } => Ok(self
+                .state
+                .data
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default()),
+            Request::Output {
+                text,
+                request_yield,
+            } => {
+                let prefix = limit_text(&text, OUTPUT_BYTES.saturating_sub(self.output));
+                let shortened = prefix.len() < text.len();
+                let notice = shortened && !self.truncated;
+                self.truncated |= shortened;
+                if !prefix.is_empty() || notice {
+                    self.output += prefix.len();
+                    self.events
+                        .send(Event::Output {
+                            text: prefix.to_owned(),
+                            truncated: notice,
+                        })
+                        .await
+                        .map_err(|_| "Code Mode 已停止")?;
+                }
+                if request_yield {
+                    self.events
+                        .send(Event::Yield)
+                        .await
+                        .map_err(|_| "Code Mode 已停止")?;
+                }
+                Ok(String::new())
+            }
+        }
+    }
+
+    async fn invoke(&mut self, name: String, arguments: String) -> Result<String, String> {
+        self.calls += 1;
+        if self.calls > MAX_CALLS || arguments.len() > VALUE_BYTES {
+            return Err("Code Mode 工具调用超过上限".into());
+        }
+        let args: Value = serde_json::from_str(&arguments).map_err(display)?;
+        if !args.is_object() {
+            return Err("工具参数必须是 JSON 对象".into());
+        }
+        if let Some(result) = self.catalog.discover(&name, &args) {
+            return result;
+        }
+        let name = self
+            .catalog
+            .0
+            .iter()
+            .find(|entry| entry.ident == name)
+            .and_then(|entry| entry.definition["name"].as_str())
+            .ok_or("此脚本没有该工具")?
+            .to_owned();
+        let (reply, result) = oneshot::channel();
+        self.events
+            .send(Event::Invoke {
+                name,
+                arguments,
+                reply,
+            })
+            .await
+            .map_err(|_| "Code Mode 已停止")?;
+        let result = result.await.map_err(|_| "Code Mode 已停止")?;
+        match result {
+            Ok(value) if value.len() > VALUE_BYTES => {
+                Err("工具结果超过 Code Mode 单次读取上限，请分页读取".into())
+            }
+            Err(error) => Err(limit_text(&error, VALUE_BYTES).to_owned()),
+            other => other,
+        }
     }
 }
 
 fn execute(
     source: &str,
-    catalog: Catalog,
-    state: State,
-    sender: &mpsc::Sender<Event>,
+    summary: Value,
     cancel: &CancellationToken,
     budget: Duration,
+    exchange: impl Fn(Request) -> Result<String, String> + 'static,
 ) -> Result<(), String> {
     let runtime = Runtime::new().map_err(display)?;
     runtime.set_memory_limit(48 * 1024 * 1024);
@@ -312,57 +455,18 @@ fn execute(
     let context = Context::full(&runtime).map_err(display)?;
     let clock_start = Instant::now();
     let result = context.with(|ctx| {
-        let calls = LocalCell::new(0);
-        let printed = Rc::new(LocalCell::new(0));
-        let output_count = printed.clone();
-        let truncated_output = Rc::new(LocalCell::new(false));
-        let output_notice = truncated_output.clone();
-        let channel = sender.clone();
-        let tool_catalog = catalog.clone();
-        let tool_channel = sender.clone();
+        let bridge = Rc::new(exchange);
+        let tools = Rc::clone(&bridge);
         let tool_deadline = deadline.clone();
-        let local = state.clone();
         let invoke = Function::new(
             ctx.clone(),
             move |name: String, arguments: String| -> String {
-                let result = (|| {
-                    calls.set(calls.get() + 1);
-                    if calls.get() > MAX_CALLS || arguments.len() > VALUE_BYTES {
-                        return Err("Code Mode 工具调用超过上限".into());
-                    }
-                    let args: Value = serde_json::from_str(&arguments).map_err(display)?;
-                    if !args.is_object() {
-                        return Err("工具参数必须是 JSON 对象".into());
-                    }
-                    if let Some(result) = tool_catalog.discover(&name, &args) {
-                        return result;
-                    }
-                    let name = tool_catalog
-                        .0
-                        .iter()
-                        .find(|entry| entry.ident == name)
-                        .and_then(|entry| entry.definition["name"].as_str())
-                        .ok_or("此脚本没有该工具")?
-                        .to_owned();
-                    let (reply, result) = oneshot::channel();
-                    let waiting = Instant::now();
-                    tool_channel
-                        .blocking_send(Event::Invoke {
-                            name,
-                            arguments,
-                            reply,
-                        })
-                        .map_err(|_| "Code Mode 已停止")?;
-                    let result = result.blocking_recv().map_err(|_| "Code Mode 已停止")?;
-                    tool_deadline.set(tool_deadline.get() + waiting.elapsed());
-                    result.and_then(|value| {
-                        if value.len() > VALUE_BYTES {
-                            Err("工具结果超过 Code Mode 单次读取上限，请分页读取".into())
-                        } else {
-                            Ok(value)
-                        }
-                    })
-                })();
+                if arguments.len() > VALUE_BYTES {
+                    return json!({"ok":false,"error":"Code Mode 工具参数超过上限"}).to_string();
+                }
+                let waiting = Instant::now();
+                let result = tools(Request::Invoke { name, arguments });
+                tool_deadline.set(tool_deadline.get() + waiting.elapsed());
                 match result {
                     Ok(value) => json!({"ok":true,"value":value}),
                     Err(error) => json!({"ok":false,"error":error}),
@@ -371,25 +475,34 @@ fn execute(
             },
         )
         .map_err(display)?;
-        let output = Function::new(ctx.clone(), move |output: String, should_yield: bool| {
-            send_output(&channel, &output_count, &output_notice, &output);
-            if should_yield {
-                let _ = channel.blocking_send(Event::Yield);
-            }
+        let output_bridge = Rc::clone(&bridge);
+        let output = Function::new(ctx.clone(), move |text: String, request_yield: bool| {
+            output_bridge(Request::Output {
+                text: limit_text(&text, OUTPUT_BYTES + 4).to_owned(),
+                request_yield,
+            })
+            .err()
+            .unwrap_or_default()
         })
         .map_err(display)?;
+        let store_bridge = Rc::clone(&bridge);
         let store = Function::new(ctx.clone(), move |key: String, value: String| {
-            local.set(key, value).err().unwrap_or_default()
+            if key.len() > 256 || value.len() > VALUE_BYTES {
+                return "Code Mode 存储键或值超过上限".into();
+            }
+            store_bridge(Request::Store { key, value })
+                .err()
+                .unwrap_or_default()
         })
         .map_err(display)?;
+        let load_bridge = Rc::clone(&bridge);
         let load = Function::new(ctx.clone(), move |key: String| {
-            state
-                .0
-                .lock()
-                .unwrap()
-                .get(&key)
-                .cloned()
-                .unwrap_or_default()
+            let result = if key.len() > 256 {
+                Err("Code Mode 存储键超过上限".to_owned())
+            } else {
+                load_bridge(Request::Load { key })
+            };
+            serde_json::to_string(&result).unwrap_or_default()
         })
         .map_err(display)?;
         let now = Function::new(ctx.clone(), move || {
@@ -400,9 +513,7 @@ fn execute(
             .eval(include_str!("code_mode/bootstrap.js"))
             .catch(&ctx)
             .map_err(display)?;
-        let summary = ctx
-            .json_parse(catalog.summary().to_string())
-            .map_err(display)?;
+        let summary = ctx.json_parse(summary.to_string()).map_err(display)?;
         let helpers: Object = install
             .call((invoke, output, store, load, now, summary))
             .catch(&ctx)
@@ -436,7 +547,10 @@ fn execute(
                     Err(error) => return Err(error.to_string()),
                 };
                 if let Some(value) = render(&ctx, value)? {
-                    send_output(sender, &printed, &truncated_output, &value);
+                    bridge(Request::Output {
+                        text: limit_text(&value, OUTPUT_BYTES + 4).to_owned(),
+                        request_yield: false,
+                    })?;
                 }
                 return Ok(());
             }

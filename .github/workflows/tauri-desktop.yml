@@ -24,6 +24,7 @@ on:
       - 'packages/**'
       - 'tools/claw-agent-rs/**'
       - 'package-lock.json'
+      - 'scripts/smoke-tauri-code-worker.mjs'
       - '.github/workflows/tauri-desktop.yml'
 
 permissions:
@@ -124,6 +125,7 @@ jobs:
             ditto -c -k --keepParent "$smoke_dir/mount/AIClaw.app" \
               "desktop-packages/AIClaw-v$version-mac-$label.zip"
           fi
+          node scripts/smoke-tauri-code-worker.mjs "$contents/MacOS/$executable"
           agent_home="$smoke_dir/home/Library/Application Support/aiclaw/agent-home"
           mkdir -p "$agent_home"
           db="$agent_home/sessions.db"
@@ -148,6 +150,8 @@ jobs:
           if ($setup.ExitCode -ne 0) { throw "NSIS installer failed with $($setup.ExitCode)" }
           $executable = Join-Path $destination 'aiclaw-desktop.exe'
           if (!(Test-Path $executable)) { throw 'Installed executable missing' }
+          node scripts/smoke-tauri-code-worker.mjs $executable
+          if ($LASTEXITCODE -ne 0) { throw "Installed Code Mode worker failed ($LASTEXITCODE)" }
           $app = Start-Process $executable -PassThru
           try {
             Start-Sleep -Seconds 5
@@ -174,6 +178,7 @@ jobs:
           test -x "${appimage[0]}"
           version=$(node -p "require('./apps/desktop/package.json').version")
           test "$(dpkg-deb --field "${deb[0]}" Version)" = "$version"
+          APPIMAGE_EXTRACT_AND_RUN=1 node scripts/smoke-tauri-code-worker.mjs "${appimage[0]}"
           APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run --auto-servernum bash -euc '
             "$1" >"$RUNNER_TEMP/aiclaw-desktop.log" 2>&1 &
             pid=$!
