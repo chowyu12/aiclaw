@@ -17,8 +17,10 @@ use crate::{
 
 mod bindings;
 mod dingtalk;
+mod feishu;
 mod schema;
 mod socket;
+mod stream_inbox;
 pub(crate) mod telegram;
 mod wechat;
 mod workers;
@@ -184,7 +186,7 @@ impl Store {
                 "uuid":plugin.uuid,"pluginId":bundle.id(),"name":bundle.name(),
                 "description":bundle.manifest["description"],"version":bundle.manifest["version"],
                 "source":"builtin","enabled":plugin.enabled,"permissions":bundle.manifest["permissions"],
-                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk"),"textOnly":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk")
+                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk"|"feishu"),"textOnly":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk"|"feishu")
             }))
         }).collect()
     }
@@ -280,7 +282,10 @@ impl Store {
                 if !ready {
                     return Err("请先添加并配置渠道连接".into());
                 }
-                if !matches!(plugin.bundle.channel(), "telegram" | "wechat" | "dingtalk") {
+                if !matches!(
+                    plugin.bundle.channel(),
+                    "telegram" | "wechat" | "dingtalk" | "feishu"
+                ) {
                     return Err("此渠道的消息收发正在迁移".into());
                 }
             }

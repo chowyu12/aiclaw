@@ -16,7 +16,8 @@ impl Runtime {
             tokio::join!(
                 store.run_telegram(self.clone(), notify.clone()),
                 store.run_wechat(self.clone(), notify.clone()),
-                store.run_dingtalk(self.clone(), notify)
+                store.run_dingtalk(self.clone(), notify.clone()),
+                store.run_feishu(self.clone(), notify)
             );
         }
     }

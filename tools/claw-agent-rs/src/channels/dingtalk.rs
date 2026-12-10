@@ -1,30 +1,23 @@
-use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
-use base64::prelude::*;
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use reqwest::{Client, Url};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ERROR, Route, Store, Values, account, bindings, lookup, settings, socket,
-    workers::{self, Bot as _},
+    ERROR, Store, Values, account, lookup, settings, socket,
+    stream_inbox::{self, Admission, Inbox, digest},
+    workers,
 };
 use crate::runtime::{Notify, Runtime};
 
 const GATEWAY: &str = "https://api.dingtalk.com/v1.0/gateway/connections/open";
 const TOPIC: &str = "/v1.0/im/bot/messages/get";
-const CONCURRENT: usize = 4;
-const BACKLOG: usize = 32;
-const RECEIPTS: i64 = 4096;
 
 #[derive(Clone, PartialEq)]
 struct Bot {
@@ -85,57 +78,6 @@ impl workers::Bot for Bot {
     fn name(&self) -> &str {
         &self.name
     }
-}
-
-impl Bot {
-    fn current(&self, store: &Store, db: &Connection) -> Result<bool, String> {
-        Ok(Self::load(store, db, &self.connection)?.is_some_and(|bot| {
-            bot.plugin == self.plugin && bot.id == self.id && bot.secret == self.secret
-        }))
-    }
-
-    fn route(&self, store: &Store, external: &str) -> Result<Option<Route>, String> {
-        let Some(db) = store.open(false)? else {
-            return Ok(None);
-        };
-        let tx = db.unchecked_transaction().map_err(|_| ERROR)?;
-        if !self.current(store, &tx)? {
-            return Ok(None);
-        }
-        bindings::read_route(&tx, &self.plugin, Self::CHANNEL, &self.connection, external)
-    }
-
-    fn record(&self, store: &Store, message: &Inbound, room: bool) -> Result<Admission, String> {
-        let account = digest(&self.id);
-        store.write(|db| {
-            if !self.current(store, db)? { return Ok(Admission::Busy); }
-            let claimed = db.execute(
-                "INSERT OR IGNORE INTO rust_channel_receipts(connection_id,channel_id,account_key,event_key)
-                 VALUES (?1,?2,?3,?4)",
-                params![self.connection, Self::CHANNEL, account, message.event],
-            ).map_err(|_| ERROR)?;
-            if claimed == 0 { return Ok(Admission::Ignore); }
-            let route = bindings::observe_binding(db, &self.plugin, Self::CHANNEL, &self.connection,
-                &message.external, &message.display)?;
-            if route.is_some() && !room {
-                db.execute("DELETE FROM rust_channel_receipts WHERE connection_id=?1 AND channel_id=?2
-                    AND account_key=?3 AND event_key=?4",
-                    params![self.connection, Self::CHANNEL, account, message.event]).map_err(|_| ERROR)?;
-                return Ok(Admission::Busy);
-            }
-            db.execute("DELETE FROM rust_channel_receipts WHERE connection_id=?1 AND channel_id=?2 AND id <= (
-                SELECT id FROM rust_channel_receipts WHERE connection_id=?1 AND channel_id=?2
-                ORDER BY id DESC LIMIT 1 OFFSET ?3)", params![self.connection, Self::CHANNEL, RECEIPTS])
-                .map_err(|_| ERROR)?;
-            Ok(if route.is_some() { Admission::Queued } else { Admission::Ignore })
-        })
-    }
-}
-
-enum Admission {
-    Queued,
-    Ignore,
-    Busy,
 }
 
 #[derive(Deserialize)]
@@ -222,10 +164,6 @@ impl Callback {
 
 fn identifier(text: &str) -> bool {
     !text.is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
-}
-
-fn digest(input: &str) -> String {
-    BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(input.as_bytes()))
 }
 
 fn service_url(raw: &str, scheme: &str) -> Result<Url, &'static str> {
@@ -366,21 +304,12 @@ impl Transport {
 
     async fn serve(&self, bot: &Bot, stream: &mut socket::Socket) -> String {
         let stop = self.stop.child_token();
-        let mut active = HashSet::new();
-        let mut pending = VecDeque::<Inbound>::new();
+        let mut inbox = Inbox::<Inbound>::default();
         let mut deliveries = FuturesUnordered::new();
         let deadline = time::sleep(Duration::from_secs(125));
         tokio::pin!(deadline);
         let reason = loop {
-            while active.len() < CONCURRENT {
-                let Some(index) = pending
-                    .iter()
-                    .position(|msg| !active.contains(&msg.external))
-                else {
-                    break;
-                };
-                let message = pending.remove(index).expect("queued message");
-                active.insert(message.external.clone());
+            while let Some((external, message)) = inbox.next() {
                 let stop = &stop;
                 deliveries.push(async move {
                     if let Err(error) = self.deliver(bot, stop, &message).await
@@ -388,13 +317,13 @@ impl Transport {
                     {
                         self.store.report_worker(bot, "running", 0, &error);
                     }
-                    message.external
+                    external
                 });
             }
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break "钉钉连接已停止",
-                Some(external) = deliveries.next(), if !deliveries.is_empty() => { active.remove(&external); }
+                Some(external) = deliveries.next(), if !deliveries.is_empty() => { inbox.complete(&external); }
                 _ = &mut deadline => break "钉钉连接读取超时",
                 event = stream.next() => {
                     deadline.as_mut().reset(time::Instant::now() + Duration::from_secs(125));
@@ -426,8 +355,8 @@ impl Transport {
                         ("SYSTEM", Some("ping")) => (200,"ok",frame.data.as_str()),
                         ("CALLBACK", Some(TOPIC)) => match serde_json::from_str::<Callback>(&frame.data) {
                             Ok(callback) => match callback.normalize() {
-                                Some(inbound) => match bot.record(&self.store, &inbound, pending.len() < BACKLOG) {
-                                    Ok(Admission::Queued) => { pending.push_back(inbound); (200,"ok","") }
+                                Some(inbound) => match stream_inbox::record(&self.store, bot, &inbound.event, &inbound.external, &inbound.display, inbox.has_room()) {
+                                    Ok(Admission::Queued) => { inbox.push(inbound.external.clone(), inbound); (200,"ok","") }
                                     Ok(Admission::Ignore) => (200,"ok",""),
                                     Ok(Admission::Busy) => (503,"assistant busy",""),
                                     Err(_) => (503,"assistant unavailable",""),
@@ -459,7 +388,7 @@ impl Transport {
         stop: &CancellationToken,
         message: &Inbound,
     ) -> Result<(), String> {
-        let Some(mut route) = bot.route(&self.store, &message.external)? else {
+        let Some(mut route) = stream_inbox::route(&self.store, bot, &message.external)? else {
             return Ok(());
         };
         let Some(reply) = self
@@ -485,7 +414,8 @@ impl Transport {
         };
         for chunk in chars.chunks(4000) {
             if stop.is_cancelled()
-                || bot.route(&self.store, &message.external)?.as_ref() != Some(&route)
+                || stream_inbox::route(&self.store, bot, &message.external)?.as_ref()
+                    != Some(&route)
             {
                 break;
             }
