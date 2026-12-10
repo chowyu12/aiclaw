@@ -23,7 +23,7 @@ use crate::{
         ChatModel, Image, Message, ModelError, StreamDelta, TokenUsage, Tokens, ToolCall,
         read_images,
     },
-    context, goal,
+    code_mode, context, goal,
     history::thread,
     host_request::WaitError,
     image_generation, mail,
@@ -151,6 +151,7 @@ pub struct Turn {
     user_input: bool,
     mcp_servers: Value,
     schedules: Option<schedule::Store>,
+    code_mode: bool,
 }
 
 struct Checkpoint {
@@ -746,6 +747,7 @@ fn prepare_turn(
         user_input,
         mcp_servers: config["mcpServers"].clone(),
         schedules: services.schedules.cloned(),
+        code_mode: config["codeMode"] == true,
     }))
 }
 
@@ -981,6 +983,10 @@ fn tool_definitions(
 }
 
 impl Turn {
+    pub(crate) fn code_mode_enabled(&self) -> bool {
+        self.code_mode && self.model.tools_enabled()
+    }
+
     pub(crate) fn abandon(self) {
         let _ = finish(
             &self.data_home,
@@ -1001,6 +1007,7 @@ impl Turn {
         questions: &Questions,
         attachments: Option<&MobileAttachments>,
         goal_clock: &goal::Clock,
+        code_state: Option<code_mode::State>,
     ) -> Value {
         let Self {
             session_id,
@@ -1019,6 +1026,7 @@ impl Turn {
             user_input,
             mcp_servers,
             schedules,
+            code_mode: _,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -1186,6 +1194,7 @@ impl Turn {
             return json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":session_id,"turnId":turn_id,"error":error}});
         };
         let has_schedules = schedules.is_some();
+        let code_enabled = code_state.is_some();
         let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools| {
             let definitions = tool_definitions(tools, user_input, has_schedules, policy)
                 .into_iter()
@@ -1195,15 +1204,29 @@ impl Turn {
                 .iter()
                 .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
+            let (definitions, names, folded, catalog) = if code_enabled && !definitions.is_empty() {
+                let catalog = code_mode::Catalog::new(definitions);
+                (
+                    catalog.definitions(),
+                    vec!["exec".into(), "wait".into()],
+                    catalog.names(),
+                    Some(catalog),
+                )
+            } else {
+                (definitions, names, Vec::new(), None)
+            };
             emit(
                 "session/toolsUpdated",
-                json!({"tools":names,"mcpStatus":mounted.status,"foldedTools":[]}),
+                json!({"tools":names,"mcpStatus":mounted.status,"foldedTools":folded}),
             );
             model.replace_tools(definitions);
+            catalog
         };
-        if mcp.is_some() {
-            update_mcp(&mounted, &mut model, &tools);
-        }
+        let catalog = if mcp.is_some() || code_state.is_some() {
+            update_mcp(&mounted, &mut model, &tools)
+        } else {
+            None
+        };
         let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
             tools,
@@ -1218,6 +1241,11 @@ impl Turn {
             goal_clock,
             approval,
             notify: notify.clone(),
+            code: catalog.zip(code_state).map(|(catalog, state)| CodeContext {
+                catalog,
+                state,
+                cells: std::sync::Mutex::new(code_mode::Cells::default()),
+            }),
         };
         let mut sequence = 0;
         let mut reply_bytes = 0;
@@ -1239,7 +1267,10 @@ impl Turn {
                     refreshed = tool_context.mcp.refresh() => refreshed,
                 };
                 if refreshed {
-                    update_mcp(&tool_context.mcp, &mut model, &tool_context.tools);
+                    let catalog = update_mcp(&tool_context.mcp, &mut model, &tool_context.tools);
+                    if let Some((code, catalog)) = tool_context.code.as_mut().zip(catalog) {
+                        code.catalog = catalog;
+                    }
                 }
             }
             if compactions < 2 && checkpoint.due(&model) {
@@ -1477,19 +1508,20 @@ impl Turn {
                 let mut previews = Vec::new();
                 let mut interrupted = false;
                 for call in &round.calls {
-                    sequence += 1;
                     let tool = run_tool(
                         call,
                         &tool_context,
                         &mut stop,
                         &mut interrupted,
-                        sequence,
+                        &mut sequence,
                         &emit,
+                        false,
                     )
                     .await;
                     records.push(tool.record);
                     outputs.push(tool.output);
                     accounting.extend(tool.usage);
+                    accounting.extend(tool.child_usage);
                     if previews.len() < 2 {
                         previews.extend(tool.preview);
                     }
@@ -1682,6 +1714,7 @@ struct ToolResult {
     output: String,
     preview: Option<String>,
     usage: Option<usage::Event>,
+    child_usage: Vec<usage::Event>,
 }
 
 async fn run_tool(
@@ -1689,9 +1722,12 @@ async fn run_tool(
     context: &ToolContext<'_>,
     stop: &mut oneshot::Receiver<()>,
     interrupted: &mut bool,
-    seq: u64,
-    emit: &impl Fn(&str, Value),
+    sequence: &mut u64,
+    emit: &(dyn Fn(&str, Value) + Sync),
+    nested: bool,
 ) -> ToolResult {
+    *sequence += 1;
+    let seq = *sequence;
     let id = format!("tool_{}", Uuid::new_v4().simple());
     let started_at = Utc::now().timestamp_millis();
     let clock = Instant::now();
@@ -1704,8 +1740,32 @@ async fn run_tool(
     let mut outcome = None;
     let mut artifact = None;
     let mut preview = None;
+    let mut children = Vec::new();
+    let mut child_usage = Vec::new();
     let result = if *interrupted {
         Err("已中断".into())
+    } else if !nested && context.code.is_some() {
+        if let Some(title) = code_title(call) {
+            item["title"] = json!(title);
+        }
+        let child_emit = |method: &str, mut params: Value| {
+            if let Some(item) = params.get_mut("item") {
+                item["parentId"] = json!(id);
+            }
+            emit(method, params);
+        };
+        run_code(
+            call,
+            context,
+            stop,
+            interrupted,
+            sequence,
+            &child_emit,
+            &mut children,
+            &mut child_usage,
+            &mut preview,
+        )
+        .await
     } else if matches!(
         call.name.as_str(),
         "create_goal" | "get_goal" | "update_goal"
@@ -1932,6 +1992,9 @@ async fn run_tool(
         *interrupted = true;
     }
     let failed = result.is_err();
+    if *interrupted && failed && outcome.is_none() && !nested && context.code.is_some() {
+        outcome = Some("canceled");
+    }
     let output = result.unwrap_or_else(|error| format!("错误：{error}"));
     item["toolResult"] = json!(output);
     item["toolFailed"] = json!(failed);
@@ -1954,6 +2017,9 @@ async fn run_tool(
         }
     }
     emit("item/completed", json!({"item":item}));
+    if !children.is_empty() {
+        item["codeChildren"] = json!(children);
+    }
     record["sampling"] = item;
     let usage = attempted.then(|| usage::Event {
         at: started_at,
@@ -1980,6 +2046,7 @@ async fn run_tool(
         output,
         preview,
         usage,
+        child_usage,
     }
 }
 
@@ -1996,6 +2063,156 @@ struct ToolContext<'a> {
     approval: Arc<TurnApproval>,
     policy: Policy,
     notify: Notify,
+    code: Option<CodeContext>,
+}
+
+struct CodeContext {
+    catalog: code_mode::Catalog,
+    state: code_mode::State,
+    cells: std::sync::Mutex<code_mode::Cells>,
+}
+
+fn code_title(call: &ToolCall) -> Option<String> {
+    if call.name != "exec" {
+        return None;
+    }
+    serde_json::from_str::<Value>(&call.arguments).ok()?["title"]
+        .as_str()
+        .map(|title| title.chars().take(120).collect())
+}
+
+async fn run_code(
+    call: &ToolCall,
+    context: &ToolContext<'_>,
+    stop: &mut oneshot::Receiver<()>,
+    interrupted: &mut bool,
+    sequence: &mut u64,
+    emit: &(dyn Fn(&str, Value) + Sync),
+    children: &mut Vec<Value>,
+    accounting: &mut Vec<usage::Event>,
+    preview: &mut Option<String>,
+) -> Result<String, String> {
+    let code = context.code.as_ref().ok_or("当前会话未启用 Code Mode")?;
+    let (id, mut cell, limits) = match call.name.as_str() {
+        "exec" => {
+            let input =
+                serde_json::from_str(&call.arguments).map_err(|_| "无效的 Code Mode 参数")?;
+            code.cells
+                .lock()
+                .unwrap()
+                .start(input, code.catalog.clone(), code.state.clone())?
+        }
+        "wait" => {
+            let input: code_mode::Wait =
+                serde_json::from_str(&call.arguments).map_err(|_| "无效的 Code Mode 等待参数")?;
+            let limits = input.limits()?;
+            let cell = code
+                .cells
+                .lock()
+                .unwrap()
+                .take(&input.cell_id)
+                .ok_or("此轮中找不到运行中的 Code Mode 脚本")?;
+            if input.terminate {
+                drop(cell);
+                return Ok("Code Mode 脚本已停止".into());
+            }
+            (input.cell_id, cell, limits)
+        }
+        _ => return Err("Code Mode 已启用，请通过 exec 中的 tools 调用工具".into()),
+    };
+    let deadline = tokio::time::Instant::now() + limits.wait;
+    let mut output = String::new();
+    let mut truncated = false;
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = &mut *stop => {
+                *interrupted = true;
+                return Err("已中断".into());
+            }
+            _ = tokio::time::sleep_until(deadline) => Some(code_mode::Event::Yield),
+            event = cell.events.recv() => event,
+        };
+        match event {
+            Some(code_mode::Event::Output {
+                text,
+                truncated: worker_truncated,
+            }) => {
+                let keep = text
+                    .floor_char_boundary(text.len().min(limits.bytes.saturating_sub(output.len())));
+                output.push_str(&text[..keep]);
+                truncated |= worker_truncated || keep < text.len();
+            }
+            Some(code_mode::Event::Yield) => {
+                code.cells.lock().unwrap().insert(id.clone(), cell);
+                if truncated {
+                    output.push_str("\n输出已截断。");
+                }
+                let _ = std::fmt::Write::write_fmt(
+                    &mut output,
+                    format_args!("\nScript running with cell ID {id}. Use wait to continue."),
+                );
+                return Ok(output.trim().to_owned());
+            }
+            Some(code_mode::Event::Finished(result)) => {
+                if truncated {
+                    output.push_str("\n输出已截断。");
+                }
+                return match result {
+                    Ok(()) => Ok(output.trim().to_owned()),
+                    Err(error) if output.trim().is_empty() => Err(error),
+                    Err(error) => Err(format!("{}\n{error}", output.trim_end())),
+                };
+            }
+            Some(code_mode::Event::Invoke {
+                name,
+                arguments,
+                reply,
+            }) => {
+                if !code.catalog.contains(&name) {
+                    let _ = reply.send(Err("此工具在当前会话中已停用".into()));
+                    continue;
+                }
+                let child = ToolCall {
+                    id: format!("code_{}", Uuid::new_v4().simple()),
+                    name,
+                    arguments,
+                };
+                let tool = Box::pin(run_tool(
+                    &child,
+                    context,
+                    stop,
+                    interrupted,
+                    sequence,
+                    emit,
+                    true,
+                ))
+                .await;
+                let mut evidence = tool.record["sampling"].clone();
+                for field in ["toolArgs", "toolResult"] {
+                    if let Some(text) = evidence[field].as_str().filter(|text| text.len() > 8192) {
+                        evidence[field] =
+                            json!(format!("{}…", &text[..text.floor_char_boundary(8192)]));
+                    }
+                }
+                children.push(evidence);
+                accounting.extend(tool.usage);
+                if preview.is_none() {
+                    *preview = tool.preview;
+                }
+                if *interrupted {
+                    return Err("已中断".into());
+                }
+                let outcome = if tool.record["sampling"]["toolFailed"] == true {
+                    Err(tool.output)
+                } else {
+                    Ok(tool.output)
+                };
+                let _ = reply.send(outcome);
+            }
+            None => return Err("Code Mode 执行进程意外终止".into()),
+        }
+    }
 }
 
 enum ToolError {

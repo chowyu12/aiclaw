@@ -65,6 +65,11 @@ jobs:
       - name: Prepare Android tools
         if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'go'
         run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - name: Install Android Rust binding generator dependencies
+        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'rust'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
       - name: Build embedded kernel and frontend
         working-directory: apps/mobile
         run: |

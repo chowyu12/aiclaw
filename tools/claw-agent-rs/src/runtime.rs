@@ -38,6 +38,7 @@ pub struct Runtime {
     desktop_mail: Option<mail::Desktop>,
     mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
+    code_states: Arc<Mutex<VecDeque<(String, crate::code_mode::State)>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
     questions: Questions,
@@ -102,6 +103,7 @@ impl Runtime {
             desktop_mail: None,
             mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
+            code_states: Arc::new(Mutex::new(VecDeque::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
             questions: Questions::default(),
@@ -1145,6 +1147,10 @@ impl Runtime {
                         Err(error) => return answer(failure(id, -32603, &error.to_string())),
                     };
                     if deleting {
+                        self.code_states
+                            .lock()
+                            .unwrap()
+                            .retain(|(id, _)| !ids.contains(id));
                         if let Some(store) = &self.attachments
                             && let Err(error) = store.revoke_sessions(&ids)
                         {
@@ -1434,6 +1440,21 @@ impl PendingTurn {
                 let _ = goal_clock.begin(&self.runtime.data_home, &self.session_id);
                 let mut timed_out = false;
                 let turn_id = turn.turn_id.clone();
+                let code_state = turn.code_mode_enabled().then(|| {
+                    let mut states = self.runtime.code_states.lock().unwrap();
+                    let existing = states.iter().position(|(id, _)| id == &self.session_id);
+                    let entry = existing
+                        .and_then(|index| states.remove(index))
+                        .unwrap_or_else(|| {
+                            (self.session_id.clone(), crate::code_mode::State::default())
+                        });
+                    let state = entry.1.clone();
+                    states.push_back(entry);
+                    if states.len() > 16 {
+                        states.pop_front();
+                    }
+                    state
+                });
                 let execution = turn.run(
                     stop,
                     live_events.clone(),
@@ -1449,6 +1470,7 @@ impl PendingTurn {
                     &self.runtime.questions,
                     self.runtime.mobile_attachments.as_ref(),
                     &goal_clock,
+                    code_state,
                 );
                 tokio::pin!(execution);
                 loop {

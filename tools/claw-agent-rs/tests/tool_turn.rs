@@ -5280,3 +5280,158 @@ async fn mail_never_starts_smtp_before_external_approval(desktop: bool) {
     );
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    let home = temp.path().join("agent");
+    std::fs::create_dir(&workspace).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for stage in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            assert_eq!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| tool["function"]["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["exec", "wait"]
+            );
+            let messages = body["messages"].as_array().unwrap();
+            let result = messages.last().unwrap()["content"].as_str().unwrap();
+            start_sse(&mut stream);
+            let next = match stage {
+                0 => Some((
+                    "exec",
+                    json!({
+                        "title":"Write and verify a fixture",
+                        "code":r#"
+                        const info = await tools.tool_describe({ name: 'write_file' });
+                        if (!info.tools[0].inputSchema.properties.path) throw new Error('missing schema');
+                        store('attempts', (load('attempts') ?? 0) + 1);
+                        await tools.write_file({path:'proof.txt',content:'exactly once'});
+                        notify('phase one');
+                        await new Promise(resolve => setTimeout(resolve, 20));
+                        const result = await tools.read_file({path:'proof.txt'});
+                        return result.text;
+                    "#,
+                        "yield_time_ms":5000
+                    }),
+                )),
+                1 => {
+                    assert!(result.contains("phase one"), "{result}");
+                    assert!(
+                        result.contains("Script running with cell ID cell_1"),
+                        "{result}"
+                    );
+                    Some(("wait", json!({"cell_id":"cell_1","yield_time_ms":5000})))
+                }
+                2 => {
+                    assert_eq!(result, "exactly once");
+                    None
+                }
+                3 => Some((
+                    "exec",
+                    json!({"title":"Check saved script state","code":"return {attempts:load('attempts')};"}),
+                )),
+                _ => {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(result).unwrap(),
+                        json!({"attempts":1})
+                    );
+                    None
+                }
+            };
+            if let Some((name, arguments)) = next {
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":format!("code-fixture-{stage}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}
+                ]},"finish_reason":"tool_calls"}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+
+    let runtime = Runtime::new(home.clone(), None);
+    let start = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":workspace,"codeMode":true,"approvalPolicy":"always",
+            "model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap();
+    let session = start["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(start["result"]["tools"], json!(["exec", "wait"]));
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = sender.send(event);
+    });
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Use the script"}),
+    );
+    let worker = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+    let approval = wait_event(&mut events, "approval/request").await;
+    assert!(!workspace.join("proof.txt").exists());
+    let accepted = dispatch(
+        &runtime,
+        "approval/respond",
+        json!({"id":approval["id"],"approved":true}),
+    )
+    .response
+    .unwrap();
+    assert_eq!(accepted["result"]["accepted"], true);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let resumed = dispatch(
+        &runtime,
+        "session/resume",
+        json!({"sessionId":session,"refresh":{"codeMode":true}}),
+    )
+    .response
+    .unwrap();
+    assert!(resumed["error"].is_null(), "{resumed}");
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Check retained state"}),
+    );
+    tokio::time::timeout(Duration::from_secs(5), turn.pending.unwrap().run(notify))
+        .await
+        .unwrap();
+    fixture.join().unwrap();
+
+    let reopened = Runtime::new(home, None);
+    let history = dispatch(&reopened, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let items = history["result"]["items"].as_array().unwrap();
+    for (tool, parent_tool) in [("write_file", "exec"), ("read_file", "wait")] {
+        let child = items.iter().find(|item| item["toolName"] == tool).unwrap();
+        let parent = items
+            .iter()
+            .find(|item| item["id"] == child["parentId"])
+            .unwrap();
+        assert_eq!(parent["toolName"], parent_tool);
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("proof.txt")).unwrap(),
+        "exactly once"
+    );
+}

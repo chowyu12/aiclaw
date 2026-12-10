@@ -225,7 +225,8 @@ fn tool_item(call: &ToolCall, result: Option<&Message>, index: usize, seq: i64) 
         "startedAt": saved.map(|item| &item["startedAt"]),
         "durationMs": saved.map(|item| &item["durationMs"]),
         "content": result.and_then(|response| response.output_content.as_ref()),
-        "summary": tool_summary(call), "seq": seq,
+        "summary": saved.and_then(|item| item["title"].as_str()).map_or_else(|| tool_summary(call), str::to_owned), "seq": seq,
+        "codeChildren": saved.and_then(|item| item.get("codeChildren")),
         "artifacts": artifacts(&call.name, output, result.and_then(|message| message.artifacts.as_deref())),
         "sources": sources(&call.name, output, result.and_then(|message| message.sources.as_deref())),
     }))
@@ -398,8 +399,13 @@ fn include_evidence(
     };
     let original_len = items.len();
     let mut timeline = Vec::with_capacity(original_len);
-    for entry in items {
-        let mut children = if entry["toolName"] == "exec" {
+    for mut entry in items {
+        let stored_children = entry
+            .as_object_mut()
+            .and_then(|item| item.remove("codeChildren"));
+        let mut children = if let Some(Value::Array(children)) = stored_children {
+            children
+        } else if entry["toolName"] == "exec" {
             match entry["callId"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => evidence("code-trace", id)?,
                 None => Vec::new(),
