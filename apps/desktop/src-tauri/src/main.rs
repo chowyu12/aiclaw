@@ -15,6 +15,8 @@ use tauri::{Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
+mod updater;
+
 const CONFIG_FIELDS: &[&str] = &[
     "providerId",
     "model",
@@ -651,6 +653,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let legacy_dir = app.path().config_dir()?.join("aiclaw");
+            app.manage(updater::Updates::new(legacy_dir.join("release-notes.json")));
             let preferences = app
                 .path()
                 .config_dir()?
@@ -700,6 +703,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
+            updater::desktop_update,
             desktop_preferences,
             desktop_groups,
             desktop_pick_directory,

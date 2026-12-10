@@ -12,6 +12,7 @@ type EventHandler = (payload: unknown) => void;
 type ScheduledTaskData = Omit<ScheduledTaskView, "describe">;
 
 const EVENTS = "aiclaw://agent-event";
+const UPDATE_PROGRESS = "aiclaw://update-progress";
 const emptyGroups: SessionGroupsView = { groups: [], assignments: {}, collapsed: {}, seenAt: {} };
 
 const rpc = <T>(method: string, params: unknown = {}) =>
@@ -70,6 +71,7 @@ export async function installTauriBridge(): Promise<void> {
   const approvalHandlers = new Set<EventHandler>();
   const questionHandlers = new Set<EventHandler>();
   const scheduleHandlers = new Set<EventHandler>();
+  const updateProgressHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
     if (payload.method === "approval/request" && payload.id) {
       const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
@@ -88,7 +90,12 @@ export async function installTauriBridge(): Promise<void> {
     }
     for (const handler of handlers) handler(payload);
   }, { target: "main" });
-  window.addEventListener("pagehide", () => { void Promise.resolve().then(unlisten).catch(() => undefined); }, { once: true });
+  const unlistenUpdate = await listen(UPDATE_PROGRESS, ({ payload }) => {
+    for (const handler of updateProgressHandlers) handler(payload);
+  }, { target: "main" });
+  window.addEventListener("pagehide", () => {
+    void Promise.allSettled([Promise.resolve().then(unlisten), Promise.resolve().then(unlistenUpdate)]);
+  }, { once: true });
 
   const namespaces: Partial<Record<keyof AiclawApi, object>> = {
     config: { read: () => readConfig(), write: readConfig },
@@ -271,6 +278,13 @@ export async function installTauriBridge(): Promise<void> {
     clipboard: {
       write: async (text: string) => { await navigator.clipboard.writeText(text); return true; },
     },
+    update: {
+      version: () => invoke("desktop_update", { action: "version" }),
+      check: () => invoke("desktop_update", { action: "check" }),
+      releases: () => invoke("desktop_update", { action: "releases" }),
+      install: () => invoke("desktop_update", { action: "install" }),
+      prepare: () => invoke("desktop_update", { action: "prepare" }),
+    },
     on: {
       agentEvent: (handler: EventHandler) => {
         handlers.add(handler);
@@ -290,7 +304,11 @@ export async function installTauriBridge(): Promise<void> {
         questionHandlers.add(handler);
         return () => questionHandlers.delete(handler);
       },
-      runtimeStatus: noopSubscription, updateProgress: noopSubscription, updateCheck: noopSubscription,
+      updateProgress: (handler: EventHandler) => {
+        updateProgressHandlers.add(handler);
+        return () => updateProgressHandlers.delete(handler);
+      },
+      runtimeStatus: noopSubscription, updateCheck: noopSubscription,
     },
   };
 

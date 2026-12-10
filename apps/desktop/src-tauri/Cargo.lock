@@ -80,7 +80,10 @@ name = "aiclaw-desktop"
 version = "0.1.0"
 dependencies = [
  "aiclaw-app-server",
+ "hex",
+ "reqwest",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

@@ -294,6 +294,7 @@ export interface UpdateStatusView {
   error: string;
   /** 这个平台能不能一键升级。Windows 上只能开发布页。 */
   canInstall: boolean;
+  autoPrepare?: boolean;
   /** 界面上那个按钮该写什么。平台不同，能做到的事也不同。 */
   installLabel?: string;
 }

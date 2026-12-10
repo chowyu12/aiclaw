@@ -234,7 +234,7 @@ function acceptUpdateStatus(status: UpdateStatusView): void {
   if (status.error && state.update?.hasUpdate) return;
   if (state.update?.latest !== status.latest || !status.hasUpdate) state.updateReady = false;
   state.update = status;
-  if (status.hasUpdate && status.canInstall) void actions.prepareUpdate();
+  if (status.hasUpdate && status.canInstall && status.autoPrepare !== false) void actions.prepareUpdate();
 }
 
 function persistSideSessions(): void {
@@ -1322,10 +1322,11 @@ export const actions = {
       const result = (await window.aiclaw.update.install()) as {
         started: boolean;
         detail: string;
+        exitPending?: boolean;
       };
-      if (!result.started) {
+      if (!result.started || result.exitPending === false) {
         state.updating = false;
-        state.error = result.detail;
+        if (!result.started) state.error = result.detail;
       }
     } catch (error) {
       state.updating = false;

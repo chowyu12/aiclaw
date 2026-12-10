@@ -55,6 +55,11 @@ jobs:
         env:
           BUNDLES: ${{ matrix.bundles }}
         run: npm run build:tauri -w @aiclaw/desktop -- --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked
+      - name: Verify native updater policy and downloads
+        shell: bash
+        run: |
+          cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --target "$TARGET" --features custom-protocol updater::tests
       - name: Verify and launch the application from the macOS disk image
         if: runner.os == 'macOS'
         shell: bash
@@ -63,11 +68,13 @@ jobs:
           version=$(node -p "require('./apps/desktop/package.json').version")
           arch="${TARGET%%-*}"
           if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
+          label="$arch"
+          if [[ "$arch" == x86_64 ]]; then label=x64; fi
           smoke_dir=$(mktemp -d)
           mkdir -p desktop-packages "$smoke_dir/image" "$smoke_dir/mount" "$smoke_dir/home"
           ditto "$BUNDLE_DIR/macos/AIClaw.app" "$smoke_dir/image/AIClaw.app"
           ln -s /Applications "$smoke_dir/image/Applications"
-          dmg="desktop-packages/AIClaw-v$version-mac-$arch.dmg"
+          dmg="desktop-packages/AIClaw-v$version-tauri-mac-$label.dmg"
           hdiutil create -quiet -volname AIClaw -format UDZO -srcfolder "$smoke_dir/image" "$dmg"
           hdiutil verify "$dmg"
           hdiutil attach -nobrowse -readonly -mountpoint "$smoke_dir/mount" "$dmg"
@@ -112,7 +119,8 @@ jobs:
             if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
           }
           New-Item -ItemType Directory desktop-packages | Out-Null
-          Copy-Item $installer.FullName desktop-packages
+          $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          Copy-Item $installer.FullName "desktop-packages/AIClaw-v$version-tauri-win-x64-setup.exe"
       - name: Verify Debian package and launch the AppImage
         if: runner.os == 'Linux'
         shell: bash
@@ -133,7 +141,8 @@ jobs:
             kill -0 "$pid"
           ' bash "${appimage[0]}"
           mkdir -p desktop-packages
-          cp "${deb[0]}" "${appimage[0]}" desktop-packages/
+          cp "${deb[0]}" "desktop-packages/AIClaw-v$version-tauri-linux-x64.deb"
+          cp "${appimage[0]}" "desktop-packages/AIClaw-v$version-tauri-linux-x64.AppImage"
       - uses: actions/upload-artifact@v4
         with:
           name: aiclaw-tauri-desktop-${{ matrix.platform }}

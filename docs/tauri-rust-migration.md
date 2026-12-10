@@ -24,6 +24,7 @@
 | CLI | 可通过 `make build-cli` 构建 Rust 版 `aiclaw`。沿用 CLI SQLite 会话、模型数据库及 `config.json`，支持终端交互、JSONL、会话查询续聊、审批和 Ctrl+C 中断 | 四平台发布包由独立 Rust 构建矩阵生成，保留 macOS 签名和 Release 校验清单。[四平台分支构建、测试与 ZIP 校验已通过](https://github.com/chowyu12/aiclaw/actions/runs/48604959195)。正式签名流程和外部 MCP 服务兼容仍需验收 |
 | 移动 | Android 和 iOS 的更新查询与下载地址选择已移到 Rust。启用 `rust-kernel` 可在移动端 Tauri 进程内运行 Rust Agent，复用原会话库，支持基本对话、停止、审批及会话快照。MCP 市场支持官方 Registry 和魔搭 MCP 广场的搜索与分页，支持配置 HTTPS 地址及请求头、测试和查看工具。Rust 复用旧版加密连接配置，并按启停状态挂载工具。文档读取复用 WebView 内旧版会话附件库，可分页并在停止时取消解析。音频附件可使用配置的听写模型转写，结果可用于后续对话。手机可导入本地 SKILL.md，Rust Agent 可读取已启用的技能。已有会话在下一次发送时应用最新启停设置。手机邮箱沿用旧版加密账号，支持分别测试 IMAP 和 SMTP。Agent 可查信、读信、保存附件、发信和回复，发信及回复需要确认收件人和正文。默认发布构建仍使用 Go 桥接 | 检查真机更新、会话恢复、MCP 市场、模型能力标记、附件和邮箱，验收真机技能导入，补齐原生音频输入和 Code Mode 后切换默认构建 |
 | 分发 | 迁移分支的 Tauri 桌面构建生成 macOS 双架构 DMG、Windows x64 NSIS 和 Linux x64 DEB、AppImage，构建内嵌 Rust 内核。沿用正式应用标识、版本号和图标，原 Tauri 预览版的偏好设置仍从原目录读取 | 各平台构建签名、现有安装升级、GitHub Release、OSS 校验清单与官网版本同步 |
+| 桌面更新 | Tauri 关于页显示包版本，沿用旧版更新日志缓存，查询官网和 GitHub 稳定版。只接受当前平台及架构的 Tauri 安装包，下载后核对大小和 SHA-256 再交给系统。Windows 启动 NSIS，macOS 打开 DMG，Linux 在文件管理器中显示安装包 | 正式源须提供已签名的 Tauri 安装包，验证旧安装的就地升级、macOS 自动替换和 Linux 安装 |
 
 ## 验证方式
 
