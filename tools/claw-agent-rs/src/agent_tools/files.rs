@@ -271,6 +271,10 @@ impl Workspace {
         Ok(metadata)
     }
 
+    pub(crate) fn open_binary_file(&self, raw: &str) -> Result<File, String> {
+        self.open_file(&self.file_path(raw)?)
+    }
+
     fn open_file(&self, relative: &Path) -> Result<File, String> {
         let (parent, name) = split(relative)?;
         let directory = self.open_dir(parent)?;
@@ -408,7 +412,7 @@ fn media_mime(extension: &str) -> Option<&'static str> {
     })
 }
 
-fn valid_media(extension: &str, bytes: &[u8]) -> bool {
+pub(crate) fn valid_media(extension: &str, bytes: &[u8]) -> bool {
     match extension {
         "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),

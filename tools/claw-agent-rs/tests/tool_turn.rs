@@ -2627,3 +2627,185 @@ async fn desktop_image_generation_uses_separate_role_and_persists_preview() {
     picture.join().unwrap();
     dialogue.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_speech() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    const WAV: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+s2ZsAAAAASUVORK5CYII=";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("agent");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for index in 0..6 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let (head, bytes) = http_fixture_raw_request(&stream).unwrap();
+            if index < 2 {
+                assert!(head.starts_with("POST /v1/audio/transcriptions HTTP"));
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer fixture-audio-secret")
+                );
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("content-type: multipart/form-data; boundary=")
+                );
+                assert!(bytes.windows(WAV.len()).any(|window| window == WAV));
+                assert!(String::from_utf8_lossy(&bytes).contains("stt-fixture"));
+                let text = if index == 0 {
+                    "typed into the draft"
+                } else {
+                    "speech from the attachment"
+                };
+                return_http(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    &[],
+                    &json!({"text":text}).to_string(),
+                );
+                continue;
+            }
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            if index == 3 {
+                assert!(head.starts_with("POST /v1/audio/speech HTTP"));
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer fixture-audio-secret")
+                );
+                assert_eq!(
+                    body,
+                    json!({"input":"Play this","model":"tts-fixture","response_format":"mp3","voice":"alloy"})
+                );
+                return_http(&mut stream, "200 OK", "audio/mpeg", &[], "ID3fixture-audio");
+                continue;
+            }
+            assert!(head.starts_with("POST /v1/chat/completions HTTP"));
+            assert!(!head.to_ascii_lowercase().contains("fixture-audio-secret"));
+            let messages = body["messages"].as_array().unwrap();
+            let user = messages.iter().find(|item| item["role"] == "user").unwrap();
+            assert!(
+                user["content"]
+                    .to_string()
+                    .contains("speech from the attachment")
+            );
+            assert!(user["content"].to_string().contains("image_url"));
+            if index == 4 {
+                assert!(messages.iter().any(|item| item["role"] == "tool"
+                    && item["content"].to_string().contains("generated/speech-")));
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            if index == 2 {
+                for event in [
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"speech","type":"function","function":{"name":"speak","arguments":"{\"text\":\"Play this\"}"}}]}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                ] {
+                    writeln!(stream, "data: {event}\n").unwrap();
+                }
+                writeln!(stream, "data: [DONE]\n").unwrap();
+            } else {
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+    let runtime = Runtime::new(home, Some(temp.path().join("app/aiclaw.db")));
+    runtime.set_desktop_policy("auto").unwrap();
+    let rpc = |method: &str, params: Value| {
+        let response = dispatch(&runtime, method, params).response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let provider = rpc(
+        "provider/create",
+        json!({
+            "name":"Audio fixture","type":"openai-compatible","baseUrl":url,
+            "apiKey":"fixture-audio-secret","enabled":true
+        }),
+    );
+    runtime.set_desktop_roles(Some(json!({
+        "stt":{"providerId":provider["id"],"model":"stt-fixture"},
+        "tts":{"providerId":provider["id"],"model":"tts-fixture"}
+    })));
+    assert!(runtime.stage_audio("fake.wav", "bm90IGF1ZGlv").is_err());
+    assert_eq!(
+        runtime.transcribe_voice(WAV.to_vec()).await.unwrap(),
+        "typed into the draft"
+    );
+    let token = runtime
+        .stage_audio("recording.wav", &STANDARD.encode(WAV))
+        .unwrap();
+    let session = rpc(
+        "session/start",
+        json!({
+            "workdir":workspace,"model":{"model":"dialogue","baseUrl":url,
+            "apiProtocol":"chat-completions","capabilities":{"vision":"supported"}}
+        }),
+    )["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":session,"text":"Read the voice message aloud","images":[PNG],"audioPaths":[token]
+        }),
+    );
+    assert!(turn.response.unwrap()["error"].is_null());
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |value| {
+        let _ = send.send(value);
+    });
+    let running = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
+    let approval = wait_event(&mut events, "approval/request").await;
+    assert_eq!(approval["params"]["title"], "用 tts-fixture 合成语音");
+    assert!(!workspace.join("generated").exists());
+    let reply = json!({"id":approval["id"],"result":{"approved":true}});
+    assert!(
+        runtime
+            .dispatch(reply.to_string().as_bytes())
+            .response
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut generated = std::fs::read_dir(workspace.join("generated")).unwrap();
+    let file = generated.next().unwrap().unwrap().file_name();
+    assert!(generated.next().is_none());
+    let media = rpc(
+        "files/media",
+        json!({"sessionId":session,"path":format!("generated/{}", file.to_string_lossy())}),
+    );
+    assert_eq!(media["kind"], "audio");
+    assert_eq!(
+        media["dataUrl"],
+        format!(
+            "data:audio/mpeg;base64,{}",
+            STANDARD.encode("ID3fixture-audio")
+        )
+    );
+    let next = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"What did I send?"}),
+    );
+    assert!(next.response.unwrap()["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(5), next.pending.unwrap().run(notify))
+        .await
+        .unwrap();
+    fixture.join().unwrap();
+}

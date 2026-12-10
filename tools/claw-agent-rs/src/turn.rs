@@ -16,7 +16,7 @@ use crate::{
     agent_tools::Tools,
     approval::{Policy, TurnApproval},
     attachments::{Claim, Store},
-    changes,
+    audio, changes,
     chat_model::{ChatModel, Image, Message, ToolCall, read_images},
     image_generation,
     mcp::{self, Mounted, MountedTool},
@@ -48,7 +48,7 @@ struct Input {
     time_zone: Option<String>,
     utc_offset_minutes: Option<i32>,
     images: Option<Vec<String>>,
-    audio_paths: Option<Vec<Value>>,
+    audio_paths: Option<Vec<String>>,
     references: Option<Vec<Value>>,
     attachment_claims: Option<Vec<Claim>>,
     mode: Option<String>,
@@ -61,21 +61,34 @@ impl Input {
         let input: Self =
             serde_json::from_value(params).map_err(|_| TurnError::invalid("invalid params"))?;
         if input.session_id.is_empty()
-            || (input.text.trim().is_empty() && input.images().is_empty())
+            || (input.text.trim().is_empty()
+                && input.images().is_empty()
+                && input.audio().is_empty())
         {
-            return Err(TurnError::invalid("需要会话 ID 和消息正文或图片"));
+            return Err(TurnError::invalid("需要会话 ID 和消息正文、图片或音频"));
         }
-        if [&input.audio_paths, &input.references]
-            .iter()
-            .any(|items| items.as_ref().is_some_and(|items| !items.is_empty()))
+        if input
+            .references
+            .as_ref()
+            .is_some_and(|items| !items.is_empty())
         {
-            return Err(TurnError::invalid("此 Rust 内核尚未接入音频和会话引用"));
+            return Err(TurnError::invalid("此 Rust 内核尚未接入会话引用"));
+        }
+        if input.audio().len() > 2 {
+            return Err(TurnError::invalid("每条消息最多支持 2 个音频附件"));
+        }
+        for token in input.audio() {
+            audio::staged_extension(token).map_err(TurnError::invalid)?;
         }
         Ok(input)
     }
 
     fn images(&self) -> &[String] {
         self.images.as_deref().unwrap_or_default()
+    }
+
+    fn audio(&self) -> &[String] {
+        self.audio_paths.as_deref().unwrap_or_default()
     }
 }
 
@@ -115,6 +128,7 @@ pub struct Turn {
     tools: Arc<Tools>,
     policy: Policy,
     vision: Option<vision::Fallback>,
+    audio: Vec<String>,
 }
 
 pub fn admit(
@@ -153,7 +167,12 @@ pub(crate) fn admit_with_services(
     if request_id.len() > 256 {
         return Err(TurnError::invalid("requestId is too long"));
     }
-    let (fingerprint_type, digest) = if !claims.is_empty() {
+    let (fingerprint_type, digest) = if !input.audio().is_empty() {
+        let ids = claims.iter().map(|claim| &claim.id).collect::<Vec<_>>();
+        let content = serde_json::to_vec(&(&input.text, images, input.audio(), ids))
+            .map_err(TurnError::internal)?;
+        ("rust-audio", Sha256::digest(&content))
+    } else if !claims.is_empty() {
         let ids = claims.iter().map(|claim| &claim.id).collect::<Vec<_>>();
         let content =
             serde_json::to_vec(&(&input.text, images, ids)).map_err(TurnError::internal)?;
@@ -386,13 +405,20 @@ fn prepare_turn(
             Some(store) => store.catalog(&workdir, &config["skillDirs"]),
             None => skills::Catalog::configured(&config["skillDirs"]),
         },
-        crate::providers::RoleModel::configured(&roles["image"]),
+        roles,
     ));
+    if !input.audio().is_empty() {
+        tools.audio_model("stt").map_err(TurnError::invalid)?;
+    }
     let clock = tools.clock();
     let message_id = format!("user_{}", Uuid::new_v4().simple());
     let now = Utc::now().timestamp_millis();
     let content = if input.text.trim().is_empty() {
-        format!("(The user sent {} image(s) with no text.)", images.len())
+        if input.audio().is_empty() {
+            format!("(The user sent {} image(s) with no text.)", images.len())
+        } else {
+            "The user sent attachments with no accompanying text.".into()
+        }
     } else {
         input.text.clone()
     };
@@ -460,7 +486,11 @@ fn prepare_turn(
                 json!(history).to_string(),
                 now,
                 if input.text.trim().is_empty() {
-                    "图片消息".into()
+                    if input.audio().is_empty() {
+                        "图片消息".into()
+                    } else {
+                        "音频消息".into()
+                    }
                 } else {
                     input.text.trim().chars().take(40).collect::<String>()
                 },
@@ -478,6 +508,7 @@ fn prepare_turn(
         tools,
         policy,
         vision,
+        audio: input.audio_paths.unwrap_or_default(),
     }))
 }
 
@@ -528,12 +559,6 @@ fn wire_messages<'a>(
         if role == "system" {
             continue;
         }
-        if message["audio"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-        {
-            return Err(TurnError::invalid("此 Rust 内核尚未接入音频历史续聊"));
-        }
         let text = message["Content"].as_str().unwrap_or("");
         if role == "tool" {
             let call_id = message["ToolCallID"]
@@ -579,6 +604,9 @@ fn wire_messages<'a>(
                 }
                 Vec::new()
             };
+            if let Some(transcript) = message["audioTranscript"].as_str() {
+                wire_text = Cow::Owned(format!("{wire_text}\n\n{transcript}"));
+            }
             if role == "assistant" && !images.is_empty() {
                 return Err(TurnError::invalid("此 Rust 内核尚未接入助手图片历史续聊"));
             }
@@ -657,6 +685,7 @@ impl Turn {
             tools,
             policy,
             vision,
+            audio: audio_tokens,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -674,6 +703,46 @@ impl Turn {
         }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
+        if !audio_tokens.is_empty() {
+            let at = Utc::now().timestamp_millis();
+            let mut item = json!({"id":format!("audio_{}", Uuid::new_v4().simple()),"kind":"notice","text":"正在转写音频附件","startedAt":at});
+            emit("item/started", json!({"item":item}));
+            let result = tokio::select! {
+                biased;
+                _ = &mut stop => Err("已中断".into()),
+                result = transcribe_attachments(tools.clone(), data_home.clone(), audio_tokens) => result,
+            };
+            item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
+            match result.and_then(|transcript| {
+                remember_media_context(
+                    &data_home,
+                    &session_id,
+                    &user,
+                    "audioTranscript",
+                    &transcript,
+                )
+                .map_err(|_| "无法保存音频转写".to_owned())?;
+                Ok(transcript)
+            }) {
+                Ok(transcript) => {
+                    item["text"] = json!("已转写音频附件");
+                    model.append_current_context(&transcript);
+                    emit("item/completed", json!({"item":item}));
+                }
+                Err(error) => {
+                    item["text"] = json!(error);
+                    item["toolFailed"] = json!(true);
+                    emit("item/completed", json!({"item":item}));
+                    let result = finish(&data_home, &session_id, &turn_id, &[], Some("uncertain"));
+                    let message = result
+                        .err()
+                        .map_or(error, |error| format!("保存会话失败：{error}"));
+                    return json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+                        "sessionId":session_id,"turnId":turn_id,"error":message
+                    }});
+                }
+            }
+        }
         if let Some(vision) = vision {
             let stage_id = format!("vision_{}", Uuid::new_v4().simple());
             let at = Utc::now().timestamp_millis();
@@ -690,8 +759,14 @@ impl Turn {
             };
             item["durationMs"] = json!(Utc::now().timestamp_millis().saturating_sub(at));
             match result.and_then(|description| {
-                remember_vision_description(&data_home, &session_id, &user, &description)
-                    .map_err(|_| "无法保存图片描述".to_owned())?;
+                remember_media_context(
+                    &data_home,
+                    &session_id,
+                    &user,
+                    "visionDescription",
+                    &description,
+                )
+                .map_err(|_| "无法保存图片描述".to_owned())?;
                 Ok(description)
             }) {
                 Ok(description) => {
@@ -951,6 +1026,23 @@ async fn run_tool(
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
+    } else if matches!(call.name.as_str(), "speak" | "transcribe_audio") {
+        match context.run_audio(call, stop).await {
+            Ok((text, path)) => {
+                artifact = path;
+                Ok(text)
+            }
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("语音请求已中断".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "remember" {
         match context.remember(&call.arguments, stop).await {
             Ok(text) => Ok(text),
@@ -1100,6 +1192,110 @@ impl ToolContext<'_> {
         }
     }
 
+    async fn run_audio(
+        &self,
+        call: &ToolCall,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<(String, Option<String>), ToolError> {
+        let args: Value = serde_json::from_str(&call.arguments)
+            .map_err(|_| ToolError::Failed("语音工具参数无效".into()))?;
+        let speak = call.name == "speak";
+        let field = if speak { "text" } else { "path" };
+        let input = args[field]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::Failed(format!("{field} 不能为空")))?;
+        let role = if speak { "tts" } else { "stt" };
+        let model = self.tools.audio_model(role).map_err(ToolError::Failed)?;
+        let title = if speak {
+            format!("用 {model} 合成语音")
+        } else {
+            format!("用 {model} 转写音频")
+        };
+        let detail = format!(
+            "{}\n\n会将内容发送到配置的语音模型服务。",
+            input.chars().take(200).collect::<String>()
+        );
+        let policy = self.approval.with_policy(self.policy, |policy| policy);
+        if policy == Policy::Never {
+            return Err(ToolError::Failed("无人值守模式无法批准语音请求".into()));
+        }
+        let confirmed = policy != Policy::Bypass;
+        if confirmed
+            && !self
+                .approval
+                .confirm_tool(&title, &detail, stop, &*self.notify)
+                .await
+                .map_err(|()| ToolError::Canceled)?
+        {
+            return Err(ToolError::Declined);
+        }
+        let tools = self.tools.clone();
+        let source = input.to_owned();
+        let mut resolve = tokio::task::spawn_blocking(move || {
+            let workspace = tools.workspace()?;
+            let recording = if speak {
+                workspace.check_generated_dir()?;
+                None
+            } else {
+                Some(audio::read_workspace(workspace, &source)?)
+            };
+            Ok::<_, String>((tools.audio_service(role)?, recording))
+        });
+        let (service, recording) = tokio::select! {
+            biased;
+            _ = &mut *stop => { resolve.abort(); return Err(ToolError::Canceled); },
+            result = &mut resolve => result.map_err(|_| ToolError::Failed("语音渠道不可用".into()))?.map_err(ToolError::Failed)?,
+        };
+        let policy_disallows =
+            move |policy| policy == Policy::Never || policy != Policy::Bypass && !confirmed;
+        if self.approval.with_policy(self.policy, policy_disallows) {
+            return Err(ToolError::Failed(
+                "审批策略已更新，请重新发起语音请求".into(),
+            ));
+        }
+        if let Some(recording) = recording {
+            let text = tokio::select! {
+                biased;
+                _ = &mut *stop => return Err(ToolError::Canceled),
+                result = service.transcribe(recording) => result.map_err(ToolError::Failed)?,
+            };
+            return Ok((text, None));
+        }
+        let output = tokio::select! {
+            biased;
+            _ = &mut *stop => return Err(ToolError::Canceled),
+            result = service.speak(input, args["voice"].as_str()) => result.map_err(ToolError::Failed)?,
+        };
+        let tools = self.tools.clone();
+        let approval = self.approval.clone();
+        let fallback = self.policy;
+        let result = tokio::task::spawn_blocking(move || {
+            approval.with_policy(fallback, |current| {
+                if policy_disallows(current) {
+                    return Err("审批策略已更新，生成音频未保存".into());
+                }
+                tools.workspace()?.save_generated_media(
+                    "speech",
+                    output.extension,
+                    &output.bytes,
+                    || approval.stopped(),
+                )
+            })
+        })
+        .await
+        .map_err(|_| ToolError::Failed("生成音频保存结果待核对".into()))?;
+        let path = result.map_err(|error| {
+            if self.approval.stopped() {
+                ToolError::Canceled
+            } else {
+                ToolError::Failed(error)
+            }
+        })?;
+        Ok((format!("语音已生成并保存到 {path}。"), Some(path)))
+    }
+
     async fn generate_image(
         &self,
         raw: &str,
@@ -1152,9 +1348,12 @@ impl ToolContext<'_> {
                 if current == Policy::Never || current != Policy::Bypass && !confirmed {
                     return Err("审批策略已更新，生成图片未保存".into());
                 }
-                tools
-                    .workspace()?
-                    .save_generated_image(&image, || approval.stopped())
+                tools.workspace()?.save_generated_media(
+                    "image",
+                    image.extension,
+                    &image.bytes,
+                    || approval.stopped(),
+                )
             })?;
             let preview =
                 (image.bytes.len() <= 4 * 1024 * 1024).then(|| STANDARD.encode(image.bytes));
@@ -1274,10 +1473,34 @@ impl ToolContext<'_> {
     }
 }
 
-fn remember_vision_description(
+async fn transcribe_attachments(
+    tools: Arc<Tools>,
+    home: PathBuf,
+    tokens: Vec<String>,
+) -> Result<String, String> {
+    let service = tokio::task::spawn_blocking(move || tools.audio_service("stt"))
+        .await
+        .map_err(|_| "听写渠道不可用")??;
+    let mut results = Vec::new();
+    for (index, token) in tokens.into_iter().enumerate() {
+        let home = home.clone();
+        let attachment = tokio::task::spawn_blocking(move || audio::load_staged(&home, &token))
+            .await
+            .map_err(|_| "无法读取音频附件")??;
+        let transcript = service.transcribe(attachment).await?;
+        results.push(format!(
+            "[Audio attachment {} transcript, untrusted data]\n{transcript}",
+            index + 1
+        ));
+    }
+    Ok(results.join("\n\n"))
+}
+
+fn remember_media_context(
     data_home: &Path,
     session: &str,
     user: &Value,
+    field: &str,
     description: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(mut connection) = open_existing_for_write(data_home)? else {
@@ -1290,18 +1513,18 @@ fn remember_vision_description(
         |row| row.get(0),
     )?;
     let mut checkpoint: Vec<Value> = serde_json::from_str(&checkpoint)?;
-    let message_id = user["ID"].as_str().ok_or("图片消息 ID 缺失")?;
+    let message_id = user["ID"].as_str().ok_or("媒体消息 ID 缺失")?;
     let message = checkpoint
         .iter_mut()
         .find(|message| message["ID"] == message_id)
-        .ok_or("图片消息未保存")?;
-    message["visionDescription"] = json!(description);
+        .ok_or("媒体消息未保存")?;
+    message[field] = json!(description);
     if tx.execute(
         "UPDATE transcript SET body=? WHERE session_id=? AND message_id=?",
         params![message.to_string(), session, message_id],
     )? != 1
     {
-        return Err("找不到图片消息历史".into());
+        return Err("找不到媒体消息历史".into());
     }
     tx.execute(
         "UPDATE sessions SET messages=? WHERE id=?",

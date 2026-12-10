@@ -87,7 +87,7 @@ watch(() => store.busy, () => void scrollToEnd());
 // Esc 或点 × 丢掉这段。听写走「配置 → 多模态」里的听写模型。
 
 const input = ref<HTMLTextAreaElement | null>(null);
-const voiceState = ref<"idle" | "recording" | "transcribing">("idle");
+const voiceState = ref<"idle" | "requesting" | "recording" | "transcribing">("idle");
 const voiceError = ref("");
 const voiceElapsed = ref(0);
 const voiceLevel = ref(0);
@@ -112,18 +112,29 @@ async function toggleVoice(): Promise<void> {
     voiceError.value = t("还没有配听写模型：到「配置 → 多模态」里给「听写」选一个模型。");
     return;
   }
-  const permission = (await window.aiclaw.voice.permission()) as string;
-  if (permission !== "granted") {
-    voiceError.value = t("没有麦克风权限：到「系统设置 → 隐私与安全性 → 麦克风」里打开 AIClaw，然后重新打开应用。");
+  const current = new VoiceRecorder();
+  recorder = current;
+  voiceSession = sessionId;
+  voiceState.value = "requesting";
+  try {
+    const permission = (await window.aiclaw.voice.permission()) as string;
+    if (recorder !== current) return;
+    if (permission !== "granted") {
+      voiceError.value = t("没有麦克风权限：到「系统设置 → 隐私与安全性 → 麦克风」里打开 AIClaw，然后重新打开应用。");
+      cancelVoice();
+      return;
+    }
+    await current.start();
+  } catch (error) {
+    current.cancel();
+    if (recorder === current) {
+      cancelVoice();
+      voiceError.value = t("打不开麦克风：{error}", { error: describeError(error) });
+    }
     return;
   }
-  recorder = new VoiceRecorder();
-  voiceSession = sessionId;
-  try {
-    await recorder.start();
-  } catch (error) {
-    recorder = null;
-    voiceError.value = t("打不开麦克风：{error}", { error: describeError(error) });
+  if (recorder !== current) {
+    current.cancel();
     return;
   }
   voiceState.value = "recording";
@@ -1345,7 +1356,7 @@ const forking = ref(false);
                 <button
                   class="mic"
                   :class="{ recording: voiceState === 'recording', busy: voiceState === 'transcribing', off: !sttReady }"
-                  :disabled="voiceState === 'transcribing'"
+                  :disabled="voiceState === 'transcribing' || voiceState === 'requesting'"
                   :title="voiceTitle"
                   :aria-label="voiceTitle"
                   @click="toggleVoice()"

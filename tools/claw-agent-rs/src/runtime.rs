@@ -14,7 +14,9 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, changes, mcp, memory, queue, search,
+    attachments, audio, changes, mcp, memory,
+    providers::RoleModel,
+    queue, search,
     session_search::Searches,
     skills,
     turn::{self, Admission, Turn, TurnError},
@@ -22,6 +24,7 @@ use crate::{
 
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 pub const MAX_ATTACHMENT_BYTES: usize = attachments::MAX_BYTES;
+pub const MAX_AUDIO_BYTES: usize = audio::MAX_AUDIO_BYTES;
 
 #[derive(Clone)]
 pub struct Runtime {
@@ -139,6 +142,27 @@ impl Runtime {
 
     pub fn set_desktop_roles(&self, roles: Option<Value>) {
         *self.desktop_roles.write().unwrap() = roles.filter(Value::is_object);
+    }
+
+    pub fn stage_audio(&self, name: &str, encoded: &str) -> Result<String, String> {
+        audio::stage(&self.data_home, name, audio::decode(encoded)?)
+    }
+
+    pub async fn transcribe_voice(&self, wav: Vec<u8>) -> Result<String, String> {
+        let recording = audio::Audio::validated(wav, "wav")?;
+        let model = self
+            .desktop_roles
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|roles| RoleModel::configured(&roles["stt"]))
+            .ok_or("未配置听写模型")?;
+        let database = self.app_db.clone().ok_or("模型渠道数据库不可用")?;
+        let service =
+            tokio::task::spawn_blocking(move || audio::Service::for_role(&model, &database))
+                .await
+                .map_err(|_| "语音渠道不可用")??;
+        service.transcribe(recording).await
     }
 
     fn turn_services(&self) -> turn::Services<'_> {

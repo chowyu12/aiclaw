@@ -96,6 +96,13 @@ export async function installTauriBridge(): Promise<void> {
       read: readGroups,
     },
     dialog: { pickDirectory: () => invoke<string | null>("desktop_pick_directory") },
+    voice: {
+      permission: async () => typeof navigator.mediaDevices?.getUserMedia === "function" ? "granted" : "denied",
+      transcribe: (wav: Uint8Array) => invoke<string>("desktop_transcribe_voice", wav),
+    },
+    audio: {
+      stage: (input: { name: string; data: string }) => invoke<string>("desktop_stage_audio", input),
+    },
     files: {
       listAttachments: async (sessionId: string) => {
         type Item = { id: string; name: string; size: number };

@@ -1,16 +1,15 @@
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::{Client, RequestBuilder};
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::providers::RoleModel;
+use crate::{
+    media_http::{download, http_client, is_dashscope, parse_url, receive},
+    providers::RoleModel,
+};
 
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4 + 128 * 1024;
@@ -187,8 +186,13 @@ impl Generator {
                 if let Some(encoded) = first["b64_json"].as_str().filter(|text| !text.is_empty()) {
                     decode(encoded)?
                 } else {
-                    self.download(first["url"].as_str().ok_or("图片服务没有返回图片")?)
-                        .await?
+                    download(
+                        &self.client,
+                        &self.endpoint,
+                        first["url"].as_str().ok_or("图片服务没有返回图片")?,
+                        MAX_IMAGE_BYTES,
+                    )
+                    .await?
                 }
             }
             Protocol::Gemini => {
@@ -223,7 +227,7 @@ impl Generator {
                     })
                     .find_map(|part| part["image"].as_str().filter(|url| !url.is_empty()))
                     .ok_or("百炼没有返回图片")?;
-                self.download(link).await?
+                download(&self.client, &self.endpoint, link, MAX_IMAGE_BYTES).await?
             }
         };
         let extension = match crate::chat_model::image_mime(&bytes) {
@@ -234,104 +238,6 @@ impl Generator {
         };
         Ok(Generated { bytes, extension })
     }
-
-    async fn download(&self, raw: &str) -> Result<Vec<u8>, String> {
-        let url = parse_url(raw)?;
-        if self.endpoint.origin() == url.origin() {
-            return receive(self.client.get(url), MAX_IMAGE_BYTES).await;
-        }
-        if url.scheme() != "https" {
-            return Err("跨站图片地址必须使用 HTTPS".into());
-        }
-        let host = url.host().ok_or("无效的图片地址")?;
-        let mut builder = http_client().no_proxy();
-        match host {
-            url::Host::Domain(domain) => {
-                let port = url.port_or_known_default().ok_or("无效的图片地址")?;
-                let addresses = tokio::net::lookup_host((domain, port))
-                    .await
-                    .map_err(|_| "无法解析图片服务域名")?
-                    .filter(|address| public_address(address.ip()))
-                    .collect::<Vec<SocketAddr>>();
-                if addresses.is_empty() {
-                    return Err("图片服务域名未解析到公网地址".into());
-                }
-                builder = builder.resolve_to_addrs(domain, &addresses);
-            }
-            url::Host::Ipv4(address) if public_address(address.into()) => {}
-            url::Host::Ipv6(address) if public_address(address.into()) => {}
-            _ => return Err("跨站图片地址必须指向公网".into()),
-        }
-        let client = builder.build().map_err(|_| "无法初始化图片下载连接")?;
-        receive(client.get(url), MAX_IMAGE_BYTES).await
-    }
-}
-
-fn http_client() -> reqwest::ClientBuilder {
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(15))
-}
-
-fn parse_url(raw: &str) -> Result<Url, String> {
-    let url = Url::parse(raw).map_err(|_| "图片服务地址无效")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("图片地址必须是无凭据和片段的 HTTP(S) 地址".into());
-    }
-    Ok(url)
-}
-
-fn is_dashscope(host: &str) -> bool {
-    matches!(
-        host,
-        "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"
-    ) || host.ends_with(".maas.aliyuncs.com")
-}
-
-fn public_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
-            a != 0
-                && a < 224
-                && !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && !(a == 100 && (64..=127).contains(&b))
-                && !(a == 198 && matches!(b, 18 | 19))
-        }
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return public_address(mapped.into());
-            }
-            let first = ip.segments()[0];
-            first & 0xe000 == 0x2000
-                && first != 0x2002
-                && !(first == 0x2001 && (ip.segments()[1] <= 0x01ff || ip.segments()[1] == 0x0db8))
-        }
-    }
-}
-
-async fn receive(request: RequestBuilder, limit: usize) -> Result<Vec<u8>, String> {
-    let mut response = request.send().await.map_err(|_| "无法连接图片服务")?;
-    if !response.status().is_success() {
-        return Err(format!("图片服务返回 HTTP {}", response.status().as_u16()));
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取图片服务响应")? {
-        if body.len().saturating_add(chunk.len()) > limit {
-            return Err("图片服务响应超过大小限制".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 fn decode(raw: &str) -> Result<Vec<u8>, String> {

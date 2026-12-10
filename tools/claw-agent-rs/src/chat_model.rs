@@ -291,6 +291,13 @@ impl ChatModel {
         } else if let Some(last) = turns.last_mut().filter(|item| item["role"] == "user") {
             if let Some(prior) = last["content"].as_str() {
                 last["content"] = json!(format!("{prior}\n\n{text}"));
+            } else if let Some(parts) = last["content"].as_array_mut() {
+                let kind = if self.protocol == Protocol::Responses {
+                    "input_text"
+                } else {
+                    "text"
+                };
+                parts.push(json!({"type":kind,"text":text}));
             }
         }
     }

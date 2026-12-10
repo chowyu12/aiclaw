@@ -183,26 +183,56 @@ async fn desktop_stage_attachment(
         .map(|(_, name)| name.into_owned())
         .ok_or("缺少附件名称")?;
     let session_id = header("x-aiclaw-session")?.to_owned();
-    let limit = aiclaw_app_server::runtime::MAX_ATTACHMENT_BYTES;
-    let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) if bytes.len() <= limit => bytes.clone(),
-        // Tauri's postMessage fallback serializes a typed array as JSON.
-        tauri::ipc::InvokeBody::Json(Value::Array(bytes)) if bytes.len() <= limit => bytes
-            .iter()
-            .map(|byte| byte.as_u64().and_then(|value| u8::try_from(value).ok()))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("附件上传内容无效")?,
-        tauri::ipc::InvokeBody::Raw(_) | tauri::ipc::InvokeBody::Json(Value::Array(_)) => {
-            return Err("附件超过 25 MiB".into());
-        }
-        _ => return Err("附件上传内容无效".into()),
-    };
+    let bytes = binary_body(
+        request.body(),
+        aiclaw_app_server::runtime::MAX_ATTACHMENT_BYTES,
+    )?;
     let runtime = host.runtime.clone();
     tauri::async_runtime::spawn_blocking(move || {
         runtime.stage_attachment(&session_id, &name, &bytes)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn binary_body(body: &tauri::ipc::InvokeBody, limit: usize) -> Result<Vec<u8>, String> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(bytes) if bytes.len() <= limit => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(Value::Array(bytes)) if bytes.len() <= limit => bytes
+            .iter()
+            .map(|byte| byte.as_u64().and_then(|value| u8::try_from(value).ok()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| "上传内容无效".into()),
+        tauri::ipc::InvokeBody::Raw(_) | tauri::ipc::InvokeBody::Json(Value::Array(_)) => {
+            Err(format!("上传内容超过 {} MiB", limit / (1024 * 1024)))
+        }
+        _ => Err("上传内容无效".into()),
+    }
+}
+
+#[tauri::command]
+async fn desktop_transcribe_voice(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    verify_window(&window)?;
+    let wav = binary_body(request.body(), aiclaw_app_server::runtime::MAX_AUDIO_BYTES)?;
+    host.runtime.transcribe_voice(wav).await
+}
+
+#[tauri::command]
+async fn desktop_stage_audio(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    name: String,
+    data: String,
+) -> Result<String, String> {
+    verify_window(&window)?;
+    let runtime = host.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.stage_audio(&name, &data))
+        .await
+        .map_err(|_| "无法保存音频附件")?
 }
 
 #[tauri::command]
@@ -477,6 +507,8 @@ fn main() {
             desktop_pick_directory,
             desktop_workspace_open,
             desktop_stage_attachment,
+            desktop_transcribe_voice,
+            desktop_stage_audio,
             desktop_open_skills,
             desktop_memory_import,
             desktop_save_attachment

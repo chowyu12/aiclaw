@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    attachments::Store, chat_model::ToolCall, image_generation, memory, providers::RoleModel,
-    search, skills,
+    attachments::Store, audio, chat_model::ToolCall, image_generation, memory,
+    providers::RoleModel, search, skills,
 };
 
 pub(crate) mod files;
@@ -30,7 +30,10 @@ pub(crate) struct Tools {
     search_db: Option<PathBuf>,
     skills: skills::Catalog,
     pub(crate) memory: memory::Access,
-    image: Option<(RoleModel, PathBuf)>,
+    app_db: Option<PathBuf>,
+    image: Option<RoleModel>,
+    stt: Option<RoleModel>,
+    tts: Option<RoleModel>,
 }
 
 impl Tools {
@@ -41,17 +44,19 @@ impl Tools {
         app_db: Option<&Path>,
         attachments: Option<(Store, String)>,
         skills: skills::Catalog,
-        image_role: Option<RoleModel>,
+        roles: &Value,
     ) -> Self {
         let workspace = Workspace::open(workdir, home, app_db);
-        let image = image_role.zip(app_db.map(Path::to_owned));
         Self {
             timezone,
             workspace,
             attachments,
             skills,
             memory: memory::Access::new(home, app_db, workdir),
-            image,
+            app_db: app_db.map(Path::to_owned),
+            image: app_db.and_then(|_| RoleModel::configured(&roles["image"])),
+            stt: app_db.and_then(|_| RoleModel::configured(&roles["stt"])),
+            tts: app_db.and_then(|_| RoleModel::configured(&roles["tts"])),
             search_db: app_db
                 .filter(|path| search::is_enabled(path))
                 .map(Path::to_owned),
@@ -113,6 +118,14 @@ impl Tools {
                 json!({"path":{"type":"string"},"content":{"type":"string"}}), &["path", "content"]));
             tools.push(definition("edit_file", "Replace one exact occurrence of old_text in a UTF-8 workspace file. Approval follows the session policy.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}), &["path", "old_text", "new_text"]));
+            if self.stt.is_some() {
+                tools.push(definition("transcribe_audio", "Transcribe a recording in the selected workspace using the configured speech-to-text model.",
+                    json!({"path":{"type":"string"}}), &["path"]));
+            }
+            if self.tts.is_some() {
+                tools.push(definition("speak", "Generate playable audio in the workspace using the configured speech model. Use only when the user asks to hear text or generate speech.",
+                    json!({"text":{"type":"string"},"voice":{"type":"string"}}), &["text"]));
+            }
         }
         if self.image.is_some() && self.workspace.is_some() {
             tools.push(definition(
@@ -139,14 +152,32 @@ impl Tools {
         self.workspace()?;
         self.image
             .as_ref()
-            .map(|(role, _)| role.model.as_str())
+            .map(|role| role.model.as_str())
             .ok_or_else(|| "未配置画图模型".into())
     }
 
     pub(crate) fn image_generator(&self) -> Result<image_generation::Generator, String> {
         self.workspace()?.check_generated_dir()?;
-        let (role, database) = self.image.as_ref().ok_or("未配置画图模型")?;
+        let role = self.image.as_ref().ok_or("未配置画图模型")?;
+        let database = self.app_db.as_deref().ok_or("模型渠道数据库不可用")?;
         image_generation::Generator::for_role(role, database)
+    }
+
+    fn audio_role(&self, kind: &str) -> Result<&RoleModel, String> {
+        if kind == "stt" {
+            self.stt.as_ref().ok_or_else(|| "未配置听写模型".into())
+        } else {
+            self.tts.as_ref().ok_or_else(|| "未配置朗读模型".into())
+        }
+    }
+
+    pub(crate) fn audio_model(&self, kind: &str) -> Result<&str, String> {
+        Ok(&self.audio_role(kind)?.model)
+    }
+
+    pub(crate) fn audio_service(&self, kind: &str) -> Result<audio::Service, String> {
+        let database = self.app_db.as_deref().ok_or("模型渠道数据库不可用")?;
+        audio::Service::for_role(self.audio_role(kind)?, database)
     }
 
     pub(crate) fn memory_date(&self) -> String {

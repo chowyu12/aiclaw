@@ -172,26 +172,27 @@ impl Workspace {
         self.write_parent(parent, false, || false).map(|_| ())
     }
 
-    pub(crate) fn save_generated_image(
+    pub(crate) fn save_generated_media(
         &self,
-        image: &crate::image_generation::Generated,
+        kind: &str,
+        extension: &str,
+        bytes: &[u8],
         stopped: impl Fn() -> bool,
     ) -> Result<String, String> {
         if stopped() {
             return Err("已中断".into());
         }
         let name = format!(
-            "image-{}-{}.{}",
+            "{kind}-{}-{}.{extension}",
             chrono::Utc::now().format("%Y%m%d-%H%M%S"),
-            uuid::Uuid::new_v4().simple(),
-            image.extension
+            uuid::Uuid::new_v4().simple()
         );
         let relative = format!("generated/{name}");
         let (parent, name) = path_parts(self.relative(&relative)?)?;
         let directory = self
             .write_parent(parent, true, &stopped)?
             .ok_or("无法打开生成目录")?;
-        let temporary = format!(".aiclaw-image-{}.tmp", uuid::Uuid::new_v4().simple());
+        let temporary = format!(".aiclaw-{kind}-{}.tmp", uuid::Uuid::new_v4().simple());
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -201,18 +202,18 @@ impl Workspace {
         options.mode(0o644);
         let mut file = directory
             .open_with(&temporary, &options)
-            .map_err(|_| "无法创建图片暂存文件")?;
+            .map_err(|_| "无法创建媒体暂存文件")?;
         let result = (|| {
-            file.write_all(&image.bytes)
+            file.write_all(bytes)
                 .and_then(|_| file.sync_all())
-                .map_err(|_| "无法保存生成图片")?;
+                .map_err(|_| "无法保存生成的媒体文件")?;
             drop(file);
             if stopped() {
                 return Err("已中断".into());
             }
             directory
                 .hard_link(&temporary, &directory, name)
-                .map_err(|_| "无法写入生成图片")?;
+                .map_err(|_| "无法写入生成的媒体文件")?;
             Ok::<(), String>(())
         })();
         let _ = directory.remove_file(&temporary);
