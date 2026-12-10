@@ -26,7 +26,13 @@ CREATE TABLE IF NOT EXISTS rust_wechat_receipts (
     id INTEGER PRIMARY KEY, connection_id TEXT NOT NULL, bot_key TEXT NOT NULL, event_key TEXT NOT NULL,
     UNIQUE(connection_id, bot_key, event_key)
 );
-CREATE INDEX IF NOT EXISTS idx_rust_wechat_receipts_conn ON rust_wechat_receipts(connection_id,id);";
+CREATE INDEX IF NOT EXISTS idx_rust_wechat_receipts_conn ON rust_wechat_receipts(connection_id,id);
+CREATE TABLE IF NOT EXISTS rust_channel_receipts (
+    id INTEGER PRIMARY KEY, connection_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+    account_key TEXT NOT NULL, event_key TEXT NOT NULL,
+    UNIQUE(connection_id, channel_id, account_key, event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_rust_channel_receipts_conn ON rust_channel_receipts(connection_id, channel_id, id);";
 
 pub(super) fn ensure(db: &Connection) -> Result<(), String> {
     let error = |_| ERROR;
