@@ -420,9 +420,11 @@ impl Runtime {
         line: &[u8],
     ) -> Option<impl Future<Output = Value> + Send + 'static> {
         let frame = serde_json::from_slice::<Value>(line).ok()?;
-        if frame["method"] != "provider/models" {
-            return None;
-        }
+        let auto_mark = match frame["method"].as_str()? {
+            "provider/models" => false,
+            "provider/autoMark" => true,
+            _ => return None,
+        };
         let id = frame
             .get("id")
             .filter(|id| id.is_i64() || id.is_string())?
@@ -433,7 +435,12 @@ impl Runtime {
             let Some(provider) = provider_id else {
                 return failure(&id, -32602, "无效的模型服务 ID");
             };
-            match crate::providers::fetch(app_db, provider).await {
+            let result = if auto_mark {
+                crate::providers::auto_mark(app_db, provider).await
+            } else {
+                crate::providers::fetch(app_db, provider).await
+            };
+            match result {
                 Ok(result) => reply(&id, result),
                 Err(message) => failure(&id, -32603, &message),
             }

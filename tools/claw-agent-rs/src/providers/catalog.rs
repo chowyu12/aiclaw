@@ -145,34 +145,11 @@ fn cache(
         .map_err(sql_failure)?
         .ok_or_else(changed)?;
     let current_key = open_credential(path, &current.stored_key).map_err(|_| changed())?;
-    if current.revision != previous.revision
-        || current.base_url != previous.base_url
-        || current.kind != previous.kind
-        || current.manual != previous.manual
-        || current.api_protocol != previous.api_protocol
-        || !current.enabled
-        || current.overrides != previous.overrides
-        || current.capabilities != previous.capabilities
-        || current.metadata != previous.metadata
-        || current_key != request.credential
-    {
+    if current != previous || current_key != request.credential {
         return Err(changed());
     }
     mutations::ensure_columns(&tx)?;
-    let identity = current.catalog_identity(&current_key);
-    let reusable = current.metadata["profile"] == current.profile()
-        && current.metadata["baseUrl"] == current.base_url
-        && current.metadata["identity"]
-            .as_str()
-            .is_none_or(|value| value.is_empty() || value == identity);
-    let mut metadata = if reusable {
-        current.metadata.clone()
-    } else {
-        json!({})
-    };
-    metadata["identity"] = json!(identity);
-    metadata["profile"] = json!(current.profile());
-    metadata["baseUrl"] = json!(current.base_url);
+    let mut metadata = current.catalog_metadata(&current_key);
     metadata["models"] = json!(caps);
     metadata["fetchedAt"] = json!(Utc::now().timestamp_millis());
     tx.execute(

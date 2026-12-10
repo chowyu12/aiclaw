@@ -427,21 +427,23 @@ fn merge_models(entries: Vec<String>) -> Vec<String> {
     }
     models
         .into_iter()
-        .map(|(mut name, context, roles)| {
-            let roles = ROLES
-                .into_iter()
-                .zip(roles)
-                .filter_map(|(role, enabled)| enabled.then_some(role))
-                .collect::<Vec<_>>();
-            if !roles.is_empty() {
-                name.push('#');
-                name.push_str(&roles.join(","));
-            }
-            if context > 0 {
-                name.push('@');
-                name.push_str(&context.to_string());
-            }
-            name
-        })
+        .map(|(name, context, roles)| format_model(name, context, roles))
         .collect()
+}
+
+pub(super) fn format_model(mut name: String, context: u64, roles: [bool; 4]) -> String {
+    let roles = ROLES
+        .into_iter()
+        .zip(roles)
+        .filter_map(|(role, enabled)| enabled.then_some(role))
+        .collect::<Vec<_>>();
+    if !roles.is_empty() {
+        name.push('#');
+        name.push_str(&roles.join(","));
+    }
+    if context > 0 {
+        name.push('@');
+        name.push_str(&context.to_string());
+    }
+    name
 }

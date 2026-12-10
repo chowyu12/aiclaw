@@ -7,11 +7,14 @@ use url::Url;
 
 mod catalog;
 mod mutations;
+mod public_catalog;
 pub(crate) use catalog::fetch;
 pub(crate) use mutations::{create, delete, update};
+pub(crate) use public_catalog::auto_mark;
 
 use crate::credentials::open_credential;
 
+#[derive(PartialEq)]
 struct Provider {
     id: i64,
     revision: i64,
@@ -381,6 +384,24 @@ impl Provider {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    fn catalog_metadata(&self, key: &str) -> Value {
+        let identity = self.catalog_identity(key);
+        let reusable = self.metadata["profile"] == self.profile()
+            && self.metadata["baseUrl"] == self.base_url
+            && self.metadata["identity"]
+                .as_str()
+                .is_none_or(|value| value.is_empty() || value == identity);
+        let mut metadata = if reusable {
+            self.metadata.clone()
+        } else {
+            json!({})
+        };
+        metadata["identity"] = json!(identity);
+        metadata["profile"] = json!(self.profile());
+        metadata["baseUrl"] = json!(self.base_url);
+        metadata
     }
 
     fn public_view(&self, path: &Path) -> Value {

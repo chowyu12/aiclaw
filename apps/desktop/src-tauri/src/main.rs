@@ -52,6 +52,7 @@ async fn desktop_rpc(
         "initialize"
             | "provider/list"
             | "provider/models"
+            | "provider/autoMark"
             | "provider/create"
             | "provider/update"
             | "provider/delete"
