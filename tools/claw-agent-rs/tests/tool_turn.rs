@@ -2245,6 +2245,104 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
 }
 
 #[tokio::test]
+async fn mobile_imported_skills_follow_settings_in_an_existing_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("private");
+    let imported = home.join("skills/skill-local");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&imported).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(
+        imported.join("SKILL.md"),
+        "---\nname: mobile-report\ndescription: Format the report\n---\nUse the mobile report format.\n",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for phase in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            let system = messages[0]["content"].as_str().unwrap();
+            let has_load = body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| tool["function"]["name"] == "load_skill");
+            assert_eq!(system.contains("Format the report"), phase < 2);
+            assert_eq!(has_load, phase < 2);
+            start_sse(&mut stream);
+            if phase == 0 {
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{
+                        "tool_calls":[{"index":0,"id":"imported-skill","type":"function","function":{
+                            "name":"load_skill","arguments":"{\"name\":\"mobile-report\"}"
+                        }}]
+                    }}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                if phase == 1 {
+                    assert!(messages.iter().any(|message| {
+                        message["role"] == "tool"
+                            && message["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains("Use the mobile report format.")
+                    }));
+                }
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+    let runtime = Runtime::new(home.clone(), None).with_protected_paths(vec![home]);
+    let start = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":workspace, "model":{"model":"fixture","baseUrl":base_url},
+            "skillDirs":[imported],
+        }),
+    )
+    .response
+    .unwrap();
+    let session = start["result"]["sessionId"].as_str().unwrap();
+    for (phase, text) in ["Use the report skill", "The skill is now off"]
+        .into_iter()
+        .enumerate()
+    {
+        if phase == 1 {
+            let resume = dispatch(
+                &runtime,
+                "session/resume",
+                json!({
+                    "sessionId":session,"refresh":{"skillDirs":[]}
+                }),
+            )
+            .response
+            .unwrap();
+            assert!(resume["error"].is_null(), "{resume}");
+        }
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":text}),
+        );
+        let response = turn.response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            turn.pending.unwrap().run(Arc::new(|_| {})),
+        )
+        .await
+        .unwrap();
+    }
+    fixture.join().unwrap();
+}
+
+#[tokio::test]
 async fn desktop_memory_updates_prompt_and_protects_global_writes() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("old-desktop/agent-home");
