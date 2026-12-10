@@ -63,6 +63,27 @@ impl Tools {
         }
     }
 
+    pub(crate) fn with_protected_paths(mut self, additional: &[PathBuf]) -> Self {
+        if let Some(workspace) = self.workspace.as_mut() {
+            workspace
+                .protected
+                .extend(additional.iter().filter_map(|path| {
+                    std::fs::canonicalize(path).ok().or_else(|| {
+                        let parent = std::fs::canonicalize(path.parent()?).ok()?;
+                        Some(parent.join(path.file_name()?))
+                    })
+                }));
+            if workspace
+                .protected
+                .iter()
+                .any(|path| under(&workspace.root, path))
+            {
+                self.workspace = None;
+            }
+        }
+        self
+    }
+
     pub(crate) fn clock(&self) -> String {
         jiff::Timestamp::now()
             .to_zoned(self.timezone.clone())

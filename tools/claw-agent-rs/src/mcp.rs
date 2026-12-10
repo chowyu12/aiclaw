@@ -71,6 +71,7 @@ struct Catalog {
 #[derive(Clone)]
 pub(crate) struct Config {
     path: PathBuf,
+    cli: bool,
     writer: Arc<Mutex<()>>,
     pool: Arc<Mutex<Pool>>,
     oauth: oauth::Manager,
@@ -108,9 +109,17 @@ impl Config {
     pub(crate) fn new(path: PathBuf, oauth_path: PathBuf) -> Self {
         Self {
             path,
+            cli: false,
             oauth: oauth::Manager::new(oauth_path),
             writer: Arc::new(Mutex::new(())),
             pool: Arc::new(Mutex::new(Pool::default())),
+        }
+    }
+
+    pub(crate) fn cli(path: PathBuf, oauth_path: PathBuf) -> Self {
+        Self {
+            cli: true,
+            ..Self::new(path, oauth_path)
         }
     }
 
@@ -132,6 +141,38 @@ impl Config {
             .map_err(|_| "无法读取 MCP 服务配置")?;
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err("MCP 服务配置太大".into());
+        }
+        if self.cli {
+            let config: Value = serde_json::from_slice(&bytes).map_err(|_| "CLI 配置格式无效")?;
+            let Some(servers) = config
+                .get("mcpServers")
+                .filter(|servers| !servers.is_null())
+            else {
+                return Ok(Vec::new());
+            };
+            let servers = servers.as_object().ok_or("MCP 服务配置格式无效")?;
+            if servers.len() > MAX_SERVERS {
+                return Err("MCP 服务数量超出限制".into());
+            }
+            return servers
+                .iter()
+                .map(|(name, server)| {
+                    let mut row = server.as_object().cloned().ok_or("MCP 服务配置格式无效")?;
+                    let transport = if server["url"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                    {
+                        "http"
+                    } else {
+                        "stdio"
+                    };
+                    row.insert("id".into(), json!(name));
+                    row.insert("label".into(), json!(name));
+                    row.insert("transport".into(), json!(transport));
+                    row.entry("enabled").or_insert(json!(true));
+                    Ok(Value::Object(row))
+                })
+                .collect();
         }
         serde_json::from_slice(&bytes).map_err(|_| "MCP 服务配置格式无效".into())
     }
@@ -879,4 +920,39 @@ fn function_name(id: &str, label: &str, name: &str, raw_name: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     format!("mcp__{}__{}_{suffix}", slug(label, 17), slug(name, 25))
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn cli_reads_legacy_http_and_stdio_server_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        fs::write(&path, json!({
+            "model":"fixture",
+            "mcpServers":{
+                "docs":{"url":"https://example.test/mcp","headers":{"X-Custom":"value"}},
+                "local":{"command":"fixture-program","args":["--stdio"],"env":{"EXAMPLE":"yes"}},
+                "disabled":{"url":"https://disabled.test/mcp","enabled":false}
+            }
+        }).to_string()).unwrap();
+        let config = Config::cli(path, directory.path().join("oauth.enc"));
+        let rows = config.read().unwrap();
+        let (servers, errors) = enabled_servers(&rows);
+        assert!(errors.is_empty());
+        assert_eq!(servers.len(), 2);
+        let http = servers
+            .iter()
+            .find(|(server, _)| server.id == "docs")
+            .unwrap();
+        assert_eq!(http.0.headers["X-Custom"], "value");
+        let local = servers
+            .iter()
+            .find(|(server, _)| server.id == "local")
+            .unwrap();
+        assert_eq!(local.0.args, ["--stdio"]);
+        assert_eq!(local.0.env["EXAMPLE"], "yes");
+    }
 }

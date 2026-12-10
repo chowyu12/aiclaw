@@ -42,6 +42,7 @@ pub struct Runtime {
     searches: Searches,
     skills: Option<skills::Store>,
     desktop_roles: Arc<RwLock<Option<Value>>>,
+    protected_paths: Vec<PathBuf>,
 }
 
 struct ActiveTurn {
@@ -101,6 +102,7 @@ impl Runtime {
             searches: Searches::default(),
             skills: None,
             desktop_roles: Arc::new(RwLock::new(None)),
+            protected_paths: Vec::new(),
         }
     }
 
@@ -253,6 +255,16 @@ impl Runtime {
         Ok(dir)
     }
 
+    pub fn with_protected_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.protected_paths = paths;
+        self
+    }
+
+    pub fn with_cli_mcp_config(mut self, path: PathBuf) -> Self {
+        self.mcp = Some(mcp::Config::cli(path, self.data_home.join("mcp-oauth.enc")));
+        self
+    }
+
     pub fn with_mcp_config(mut self, path: PathBuf) -> Self {
         let dir = self
             .app_db
@@ -328,6 +340,7 @@ impl Runtime {
             desktop_roles: self.desktop_roles.read().unwrap().clone(),
             user_input: self.user_input.load(Ordering::Acquire),
             schedules: self.schedules.as_ref(),
+            protected_paths: &self.protected_paths,
         }
     }
 

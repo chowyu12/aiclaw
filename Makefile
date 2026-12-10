@@ -60,8 +60,11 @@ build-go: $(AGENT_BIN) ## 编译 claw-agent
 
 .PHONY: build-cli
 CLI_VERSION = $(shell node -p "(process.env.GITHUB_REF_NAME || '').match(/^v([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)$$/)?.[1] || require('./package.json').version")
-build-cli: ## 构建可独立运行的 AIClaw CLI
-	CGO_ENABLED=0 go build -trimpath -ldflags '-X main.version=$(CLI_VERSION)' -o build/cli/aiclaw$(shell go env GOEXE) ./tools/claw-agent
+CLI_EXE = aiclaw$(shell node -p "process.platform === 'win32' ? '.exe' : ''")
+build-cli: ## 构建可独立运行的 Rust AIClaw CLI
+	AICLAW_VERSION='$(CLI_VERSION)' cargo build --locked --release --manifest-path tools/claw-agent-rs/Cargo.toml --bin aiclaw
+	mkdir -p build/cli
+	cp "$${CARGO_TARGET_DIR:-tools/claw-agent-rs/target}/release/$(CLI_EXE)" "build/cli/$(CLI_EXE)"
 
 # CGO_ENABLED=0 是硬要求，不是优化：开了 cgo 就没法交叉编译（一台 Linux 上
 # 出四个平台的包），还要求每台构建机装好 C 工具链。两个 SQLite 库都是纯 Go

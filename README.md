@@ -212,7 +212,7 @@ docs/                   Design docs; read docs/agent-loop.md before touching the
 
 ## Terminal CLI
 
-Download an `AIClaw-CLI-v<version>-<platform>.zip` from [GitHub Releases](https://github.com/chowyu12/aiclaw/releases). Pick `darwin-arm64` for Apple Silicon, `darwin-x64` for Intel Macs, `windows-x64` for Windows, or `linux-x64` for Linux. Verify the ZIP against `SHA256SUMS.txt`, extract it, and place `aiclaw` (`aiclaw.exe` on Windows) in a directory on your PATH. Run `aiclaw --version` to check the installation. To build from source, run `make build-cli` and find the executable in `build/cli/`.
+Download an `AIClaw-CLI-v<version>-<platform>.zip` from [GitHub Releases](https://github.com/chowyu12/aiclaw/releases). Pick `darwin-arm64` for Apple Silicon, `darwin-x64` for Intel Macs, `windows-x64` for Windows, or `linux-x64` for Linux. Verify the ZIP against `SHA256SUMS.txt`, extract it, and place `aiclaw` (`aiclaw.exe` on Windows) in a directory on your PATH. Run `aiclaw --version` to check the installation. To build the Rust CLI from source, install the Rust toolchain and run `make build-cli`. The executable is in `build/cli/`.
 
 CLI model providers, default model, and session history are independent of the desktop app. Set `AICLAW_LLM_KEY` to your API key, then register a provider and use its ID to select a model.
 

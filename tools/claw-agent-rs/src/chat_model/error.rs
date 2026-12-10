@@ -17,6 +17,7 @@ enum Kind {
 pub(crate) struct ModelError {
     kind: Kind,
     message: String,
+    code: Option<&'static str>,
 }
 
 impl ModelError {
@@ -24,6 +25,7 @@ impl ModelError {
         Self {
             kind: Kind::Transient(Duration::ZERO),
             message: message.into(),
+            code: None,
         }
     }
 
@@ -39,7 +41,12 @@ impl ModelError {
         Self {
             kind: Kind::Context,
             message: CONTEXT_OVERFLOW.into(),
+            code: None,
         }
+    }
+
+    pub(crate) fn code(&self) -> Option<&'static str> {
+        self.code
     }
 
     pub(crate) fn is_context(&self) -> bool {
@@ -109,7 +116,11 @@ impl ModelError {
             ),
         ] {
             if codes.contains(&code) {
-                return message.into();
+                return Self {
+                    kind: Kind::Permanent,
+                    message: message.into(),
+                    code: Some(code),
+                };
             }
         }
         let quota_exhausted = codes.iter().any(|code| {
@@ -188,7 +199,11 @@ impl ModelError {
         };
         // Provider diagnostics can echo submitted messages or credentials.
         // Only the HTTP status and recognized categories reach the interface.
-        Self { kind, message }
+        Self {
+            kind,
+            message,
+            code: None,
+        }
     }
 }
 
@@ -203,6 +218,7 @@ impl From<String> for ModelError {
         Self {
             kind: Kind::Permanent,
             message,
+            code: None,
         }
     }
 }

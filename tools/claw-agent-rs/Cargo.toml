@@ -14,7 +14,7 @@ regex = "1"
 rmcp = { version = "3.13", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
 subtle = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-util", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-util", "net", "time", "signal"] }
 tokio-util = "0.7"
 jiff = "0.2"
 sha2 = "0.11"

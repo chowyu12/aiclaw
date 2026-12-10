@@ -328,6 +328,7 @@ pub(crate) struct Services<'a> {
     pub(crate) desktop_roles: Option<Value>,
     pub(crate) user_input: bool,
     pub(crate) schedules: Option<&'a schedule::Store>,
+    pub(crate) protected_paths: &'a [PathBuf],
 }
 
 pub(crate) fn admit_with_services(
@@ -917,6 +918,7 @@ fn session_tools(
         },
         services.desktop_roles.as_ref().unwrap_or(&config["roles"]),
     )
+    .with_protected_paths(services.protected_paths)
 }
 
 fn tool_definitions(
@@ -1170,6 +1172,7 @@ impl Turn {
         let mut sequence = 0;
         let mut reply_bytes = 0;
         let mut final_result = Ok(());
+        let mut error_code = None;
         let mut last_revision = None;
         let mut stalls = 0;
         let mut compactions = 0;
@@ -1310,6 +1313,7 @@ impl Turn {
                 sequence += 1;
                 attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
             };
+            error_code = result.as_ref().err().and_then(ModelError::code);
             let result = result.map_err(String::from);
             let model_usage = attempt.usage;
             let oversized = attempt.oversized;
@@ -1503,6 +1507,9 @@ impl Turn {
         let mut params = json!({"sessionId":session_id,"turnId":turn_id,"usage":turn_tokens});
         if let Err(error) = final_result {
             params["error"] = json!(error);
+            if let Some(code) = error_code {
+                params["errorCode"] = json!(code);
+            }
         }
         json!({"jsonrpc":"2.0","method":"turn/completed","params":params})
     }

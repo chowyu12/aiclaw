@@ -135,7 +135,7 @@ Linux 保持下载 ZIP 的方式。Windows 安装包目前未签名，系统可�
 
 ## 终端 CLI
 
-在 [GitHub Releases](https://github.com/chowyu12/aiclaw/releases) 下载 `AIClaw-CLI-v<版本>-<平台>.zip`。Apple Silicon Mac 选 `darwin-arm64`，Intel Mac 选 `darwin-x64`，Windows 选 `windows-x64`，Linux 选 `linux-x64`。用 `SHA256SUMS.txt` 校验下载包，解压后把 `aiclaw`（Windows 为 `aiclaw.exe`）放到 PATH 中的目录，再运行 `aiclaw --version` 检查安装。从源码构建可用 `make build-cli`，产物在 `build/cli/`。
+在 [GitHub Releases](https://github.com/chowyu12/aiclaw/releases) 下载 `AIClaw-CLI-v<版本>-<平台>.zip`。Apple Silicon Mac 选 `darwin-arm64`，Intel Mac 选 `darwin-x64`，Windows 选 `windows-x64`，Linux 选 `linux-x64`。用 `SHA256SUMS.txt` 校验下载包，解压后把 `aiclaw`（Windows 为 `aiclaw.exe`）放到 PATH 中的目录，再运行 `aiclaw --version` 检查安装。从源码构建 Rust CLI 时，先安装 Rust 工具链，再运行 `make build-cli`。产物在 `build/cli/`。
 
 CLI 的供应商、默认模型和会话历史独立于桌面版。先将 API Key 设置到环境变量 `AICLAW_LLM_KEY`，再添加供应商，用返回的供应商 ID 选择模型。
 
