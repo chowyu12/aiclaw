@@ -388,7 +388,7 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
             json!({"sessionId":session,"requestId":"first","text":user_text,"images":["changed"]}),
         );
         assert!(
-            next()["error"]["message"]
+            until(&|event| event["id"] == 21)["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("requestId already used")
@@ -510,7 +510,7 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
         "session/history",
         json!({"sessionId":session}),
     );
-    let history = next();
+    let history = until(&|event| event["id"] == 8);
     assert_eq!(history["result"]["items"][5]["text"], "部分");
     if let Some(db) = &provider_db {
         db.execute("UPDATE providers SET enabled=0 WHERE id=1", [])
@@ -522,7 +522,7 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
             json!({"sessionId":session,"requestId":"disabled","text":"continue"}),
         );
         assert!(
-            next()["error"]["message"]
+            until(&|event| event["id"] == 12)["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("已停用")
@@ -540,9 +540,272 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
         assert!(!text.contains("continue"));
     }
     rpc(&mut input, 9, "shutdown", json!({}));
-    assert_eq!(next()["id"], 9);
+    until(&|event| event["id"] == 9);
     drop(input);
     assert!(child.wait().unwrap().success());
     stdout_reader.join().unwrap();
     fixture.join().unwrap();
+}
+
+#[tokio::test]
+async fn queue_edits_advances_steers_and_recovers_without_replaying_paused_input() {
+    use aiclaw_app_server::runtime::Runtime;
+    use std::sync::Arc;
+
+    let store = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (release_first, first_ready) = mpsc::channel();
+    let fixture = thread::spawn(move || {
+        for index in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut size = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; size.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            requests_tx
+                .send(serde_json::from_slice::<Value>(&body).unwrap())
+                .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            if index == 0 {
+                first_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            if matches!(index, 1 | 3) {
+                write!(
+                    stream,
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\n"
+                )
+                .unwrap();
+                stream.flush().unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            } else {
+                write!(stream, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"answer\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n").unwrap();
+                stream.flush().unwrap();
+            }
+        }
+    });
+
+    let runtime = Runtime::new(store.path().to_owned(), None);
+    let dispatch = |runtime: &Runtime, method: &str, params: Value| {
+        runtime.dispatch(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+                .to_string()
+                .as_bytes(),
+        )
+    };
+    let start = dispatch(
+        &runtime,
+        "session/start",
+        json!({"model":{"model":"fixture","baseUrl":base_url}}),
+    );
+    let session = start.response.unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let submit = |request: &str, text: &str| {
+        let mut params =
+            json!({"sessionId":session,"requestId":request,"text":text,"mode":"queue"});
+        if request == "second" {
+            params["images"] = json!([PNG]);
+        }
+        dispatch(&runtime, "turn/start", params)
+    };
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = events_tx.send(event);
+    });
+    let first = submit("first", "first");
+    let task = tokio::spawn(first.pending.unwrap().run(notify.clone()));
+    assert_request(&mut requests, "first").await;
+    let second = submit("second", "original").response.unwrap()["result"].clone();
+    assert_eq!(second["queued"], true);
+    assert_eq!(
+        submit("second", "original").response.unwrap()["result"],
+        second
+    );
+    assert_eq!(
+        submit("third", "third").response.unwrap()["result"]["queued"],
+        true
+    );
+    assert_eq!(
+        submit("priority", "priority").response.unwrap()["result"]["queued"],
+        true
+    );
+    assert_eq!(
+        submit("paused", "paused").response.unwrap()["result"]["queued"],
+        true
+    );
+    assert_eq!(
+        submit("remove", "remove").response.unwrap()["result"]["queued"],
+        true
+    );
+    let work = |runtime: &Runtime| {
+        dispatch(runtime, "session/work", json!({"sessionId":session}))
+            .response
+            .unwrap()["result"]
+            .clone()
+    };
+    let edit = |expected: &str| {
+        dispatch(&runtime, "session/queueEdit", json!({"sessionId":session,"requestId":"second","text":"edited","expectedText":expected})).response.unwrap()
+    };
+    assert!(edit("stale")["error"].is_object());
+    assert_eq!(edit("original")["result"]["edited"], true);
+    assert_eq!(
+        work(&runtime)["queuedRequestIds"],
+        json!(["second", "third", "priority", "paused", "remove"])
+    );
+    assert_eq!(
+        submit("second", "original").response.unwrap()["result"],
+        second
+    );
+    assert!(submit("second", "edited").response.unwrap()["error"].is_object());
+    release_first.send(()).unwrap();
+    assert_request(&mut requests, "edited").await;
+    wait_for_partial(&mut events).await;
+    let recover = |runtime: &Runtime, request_id: &str, action: &str| {
+        dispatch(
+            runtime,
+            "session/recover",
+            json!({"sessionId":session,"requestId":request_id,"action":action}),
+        )
+    };
+    let steer = recover(&runtime, "priority", "steer").response.unwrap();
+    assert_eq!(steer["result"]["queued"], true);
+    assert_request(&mut requests, "priority").await;
+    assert_request(&mut requests, "third").await;
+    wait_for_partial(&mut events).await;
+    let id = dispatch(&runtime, "session/resume", json!({"sessionId":session}))
+        .response
+        .unwrap()["result"]["turnId"]
+        .clone();
+    assert_eq!(
+        dispatch(
+            &runtime,
+            "turn/interrupt",
+            json!({"sessionId":session,"turnId":second["turnId"]})
+        )
+        .response
+        .unwrap()["result"]["interrupted"],
+        false
+    );
+    assert_eq!(
+        dispatch(
+            &runtime,
+            "turn/interrupt",
+            json!({"sessionId":session,"turnId":id})
+        )
+        .response
+        .unwrap()["result"]["interrupted"],
+        true
+    );
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requests.try_recv().is_err());
+    assert_eq!(work(&runtime)["queuedRequestIds"], json!([]));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| event["method"] == "session/queueUpdated")
+    );
+
+    let db = rusqlite::Connection::open(store.path().join("sessions.db")).unwrap();
+    db.execute(
+        "UPDATE submissions SET state='running' WHERE request_id='first'",
+        [],
+    )
+    .unwrap();
+    let reopened = Runtime::new(store.path().to_owned(), None);
+    let pending = work(&reopened)["pending"].as_array().unwrap().clone();
+    assert!(
+        pending
+            .iter()
+            .any(|item| item["requestId"] == "first" && item["state"] == "uncertain")
+    );
+    assert!(
+        pending
+            .iter()
+            .any(|item| item["requestId"] == "paused" && item["state"] == "queued")
+    );
+    assert!(recover(&reopened, "paused", "resume").response.unwrap()["error"].is_object());
+    assert_eq!(
+        recover(&reopened, "first", "dismiss").response.unwrap()["result"]["dismissed"],
+        true
+    );
+    assert_eq!(
+        recover(&reopened, "remove", "dismiss").response.unwrap()["result"]["dismissed"],
+        true
+    );
+    let resumed = recover(&reopened, "paused", "resume");
+    assert!(recover(&reopened, "paused", "resume").response.unwrap()["error"].is_object());
+    let task = tokio::spawn(resumed.pending.unwrap().run(notify));
+    assert_request(&mut requests, "paused").await;
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.join().unwrap();
+    let history = dispatch(&reopened, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let texts: Vec<_> = history["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "userMessage")
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["first", "edited", "priority", "third", "paused"]);
+}
+
+async fn assert_request(
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    expected: &str,
+) {
+    let body = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+    let text = if expected == "edited" {
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+        content[0]["text"].as_str().unwrap()
+    } else {
+        content.as_str().unwrap()
+    };
+    assert!(text.ends_with(&format!("\n\n{expected}")));
+}
+
+async fn wait_for_partial(events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event["method"] == "item/delta" && event["params"]["delta"] == "partial" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
 }

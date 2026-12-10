@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -9,7 +9,8 @@ use tokio::sync::oneshot;
 
 use crate::{
     app_server::handle_frame,
-    turn::{self, Admission, Turn},
+    queue,
+    turn::{self, Admission, Turn, TurnError},
 };
 
 type Notify = Arc<dyn Fn(Value) + Send + Sync>;
@@ -25,6 +26,20 @@ pub struct Runtime {
 struct ActiveTurn {
     turn_id: String,
     cancel: Option<oneshot::Sender<()>>,
+    scheduled: VecDeque<String>,
+    steering: Option<String>,
+}
+
+impl ActiveTurn {
+    fn stop(&mut self) -> bool {
+        self.scheduled.clear();
+        let steering = self.steering.take().is_some();
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+            return true;
+        }
+        steering
+    }
 }
 
 pub struct PendingTurn {
@@ -38,6 +53,7 @@ pub struct Dispatch {
     pub response: Option<Value>,
     pub shutdown: bool,
     pub pending: Option<PendingTurn>,
+    pub queue_changed: Option<String>,
 }
 
 impl Runtime {
@@ -51,10 +67,9 @@ impl Runtime {
     }
 
     pub fn interrupt_all(&self) {
+        let _admission = self.admission.lock().unwrap();
         for turn in self.active.lock().unwrap().values_mut() {
-            if let Some(cancel) = turn.cancel.take() {
-                let _ = cancel.send(());
-            }
+            turn.stop();
         }
     }
 
@@ -94,17 +109,32 @@ impl Runtime {
             match method {
                 "turn/start" => return self.start_turn(id, params.clone(), session),
                 "turn/interrupt" => {
+                    let _admission = self.admission.lock().unwrap();
                     let scope = params["turnId"].as_str().unwrap_or("");
-                    let interrupted = self
-                        .active
-                        .lock()
-                        .unwrap()
+                    let mut active = self.active.lock().unwrap();
+                    let interrupted = active
                         .get_mut(session)
                         .filter(|turn| scope.is_empty() || scope == turn.turn_id)
-                        .and_then(|turn| turn.cancel.take())
-                        .is_some_and(|cancel| cancel.send(()).is_ok());
-                    return answer(reply(id, json!({"interrupted":interrupted})));
+                        .is_some_and(ActiveTurn::stop);
+                    let mut dispatch = answer(reply(id, json!({"interrupted":interrupted})));
+                    if interrupted {
+                        dispatch.queue_changed = Some(session.into());
+                    }
+                    return dispatch;
                 }
+                "session/work" => {
+                    let _admission = self.admission.lock().unwrap();
+                    return queue_result(id, self.queue_snapshot(session), None);
+                }
+                "session/queueEdit" => {
+                    let _admission = self.admission.lock().unwrap();
+                    return queue_result(
+                        id,
+                        queue::edit(&self.data_home, session, params),
+                        Some(session),
+                    );
+                }
+                "session/recover" => return self.recover(id, session, params),
                 "session/archive" => {
                     let _admission = self.admission.lock().unwrap();
                     if !self.active.lock().unwrap().is_empty() {
@@ -153,6 +183,131 @@ impl Runtime {
             response,
             shutdown,
             pending: None,
+            queue_changed: None,
+        }
+    }
+
+    fn queue_snapshot(&self, session: &str) -> Result<Value, TurnError> {
+        if session.is_empty() {
+            return Err(TurnError::invalid("需要会话 ID"));
+        }
+        let active = self.active.lock().unwrap();
+        let turn = active.get(session);
+        let scheduled: Vec<_> = turn
+            .into_iter()
+            .flat_map(|turn| {
+                turn.steering
+                    .iter()
+                    .chain(&turn.scheduled)
+                    .map(String::as_str)
+            })
+            .collect();
+        queue::snapshot(
+            &self.data_home,
+            session,
+            turn.map(|turn| turn.turn_id.as_str()),
+            &scheduled,
+        )
+    }
+
+    /// Fetch a fresh snapshot only after the caller has written its response.
+    pub fn notify_queue(&self, session: &str, notify: &dyn Fn(Value)) {
+        let _admission = self.admission.lock().unwrap();
+        self.emit_queue(session, notify);
+    }
+
+    fn emit_queue(&self, session: &str, notify: &dyn Fn(Value)) {
+        if let Ok(params) = self.queue_snapshot(session) {
+            notify(json!({"jsonrpc":"2.0","method":"session/queueUpdated","params":params}));
+        }
+    }
+
+    fn reserve(&self, turn: &Turn, scheduled: VecDeque<String>) -> oneshot::Receiver<()> {
+        let (cancel, stop) = oneshot::channel();
+        self.active.lock().unwrap().insert(
+            turn.session_id.clone(),
+            ActiveTurn {
+                turn_id: turn.turn_id.clone(),
+                cancel: Some(cancel),
+                scheduled,
+                steering: None,
+            },
+        );
+        stop
+    }
+
+    fn launch(&self, id: &Value, turn: Box<Turn>, changed: bool) -> Dispatch {
+        let stop = self.reserve(&turn, VecDeque::new());
+        let session_id = turn.session_id.clone();
+        Dispatch {
+            response: Some(reply(id, json!({"turnId":turn.turn_id}))),
+            shutdown: false,
+            queue_changed: changed.then(|| session_id.clone()),
+            pending: Some(PendingTurn {
+                turn: Some(turn),
+                stop: Some(stop),
+                runtime: self.clone(),
+                session_id,
+            }),
+        }
+    }
+
+    fn recover(&self, id: &Value, session: &str, params: &Value) -> Dispatch {
+        let _admission = self.admission.lock().unwrap();
+        let request = match queue::request_id(params) {
+            Ok(request) => request,
+            Err(error) => return queue_result(id, Err(error), None),
+        };
+        match params["action"].as_str() {
+            Some("dismiss") => {
+                let mut active = self.active.lock().unwrap();
+                let turn = active.get_mut(session);
+                let result = queue::dismiss(
+                    &self.data_home,
+                    session,
+                    request,
+                    turn.as_ref().map(|turn| turn.turn_id.as_str()),
+                );
+                if result.is_ok()
+                    && let Some(turn) = turn
+                {
+                    turn.scheduled.retain(|id| id != request);
+                    if turn.steering.as_deref() == Some(request) {
+                        turn.stop();
+                    }
+                }
+                queue_result(id, result, Some(session))
+            }
+            Some("resume" | "steer") if !self.active.lock().unwrap().contains_key(session) => {
+                match turn::claim(&self.data_home, self.app_db.as_deref(), session, request) {
+                    Ok(turn) => self.launch(id, turn, true),
+                    Err(error) => queue_result(id, Err(error), None),
+                }
+            }
+            Some("steer") => {
+                let turn_id = match queue::queued_turn(&self.data_home, session, request) {
+                    Ok(turn_id) => turn_id,
+                    Err(error) => return queue_result(id, Err(error), None),
+                };
+                let mut active = self.active.lock().unwrap();
+                let running = active
+                    .get_mut(session)
+                    .expect("admission holds the active turn");
+                if let Some(cancel) = running.cancel.take() {
+                    running.scheduled.retain(|id| id != request);
+                    running.steering = Some(request.into());
+                    let _ = cancel.send(());
+                } else if running.steering.as_deref() != Some(request) {
+                    return answer(failure(id, -32602, "请等待当前轮次结束"));
+                }
+                queue_result(
+                    id,
+                    Ok(json!({"turnId":turn_id,"queued":true})),
+                    Some(session),
+                )
+            }
+            Some("resume") => answer(failure(id, -32602, "请等待当前轮次结束")),
+            _ => answer(failure(id, -32602, "无效的队列操作")),
         }
     }
 
@@ -167,28 +322,22 @@ impl Runtime {
                 }
                 answer(reply(id, result))
             }
-            Ok(Admission::Start(turn)) => {
-                let (cancel, stop) = oneshot::channel();
-                let session_id = turn.session_id.clone();
-                let response = reply(id, json!({"turnId":turn.turn_id}));
-                self.active.lock().unwrap().insert(
-                    session_id.clone(),
-                    ActiveTurn {
-                        turn_id: turn.turn_id.clone(),
-                        cancel: Some(cancel),
-                    },
-                );
-                Dispatch {
-                    response: Some(response),
-                    shutdown: false,
-                    pending: Some(PendingTurn {
-                        turn: Some(turn),
-                        stop: Some(stop),
-                        runtime: self.clone(),
-                        session_id,
-                    }),
+            Ok(Admission::Queued {
+                turn_id,
+                request_id,
+            }) => {
+                let mut active = self.active.lock().unwrap();
+                let running = active
+                    .get_mut(session)
+                    .expect("admission holds the active turn");
+                if running.cancel.is_some() || running.steering.is_some() {
+                    running.scheduled.push_back(request_id);
                 }
+                let mut dispatch = answer(reply(id, json!({"turnId":turn_id,"queued":true})));
+                dispatch.queue_changed = Some(session.into());
+                dispatch
             }
+            Ok(Admission::Start(turn)) => self.launch(id, turn, false),
             Err(error) => answer(failure(id, error.code, &error.message)),
         }
     }
@@ -197,23 +346,53 @@ impl Runtime {
 impl PendingTurn {
     /// The host can send its RPC acknowledgement before starting the event stream.
     pub async fn run(mut self, notify: Notify) {
-        let turn = self.turn.take().expect("unstarted turn");
-        let stop = self.stop.take().expect("unstarted turn cancellation");
-        let runtime = self.runtime.clone();
-        let session = self.session_id.clone();
-        turn.run(
-            stop,
-            Arc::new(move |event| {
-                if event["method"] == "turn/completed" {
-                    let mut active = runtime.active.lock().unwrap();
-                    notify(event);
-                    active.remove(&session);
-                } else {
-                    notify(event);
+        let mut turn = self.turn.take().expect("unstarted turn");
+        let mut stop = self.stop.take().expect("unstarted turn cancellation");
+        loop {
+            let completed = turn.run(stop, notify.clone()).await;
+            let runtime = self.runtime.clone();
+            let session = self.session_id.clone();
+            let notify = notify.clone();
+            let next = tokio::task::spawn_blocking(move || {
+                let _admission = runtime.admission.lock().unwrap();
+                let mut active = runtime
+                    .active
+                    .lock()
+                    .unwrap()
+                    .remove(&session)
+                    .expect("finishing active turn");
+                let successful = completed["params"]["error"].is_null();
+                let interrupted = completed["params"]["error"] == "已中断";
+                notify(completed);
+                let had_scheduled = !active.scheduled.is_empty() || active.steering.is_some();
+                let candidate = match active.steering.take() {
+                    Some(request) if successful || interrupted => Some(request),
+                    None if successful => active.scheduled.pop_front(),
+                    _ => None,
+                };
+                let next = candidate.and_then(|request| {
+                    let turn = turn::claim(
+                        &runtime.data_home,
+                        runtime.app_db.as_deref(),
+                        &session,
+                        &request,
+                    )
+                    .ok()?;
+                    let stop = runtime.reserve(&turn, active.scheduled);
+                    Some((turn, stop))
+                });
+                if had_scheduled || !successful {
+                    runtime.emit_queue(&session, &*notify);
                 }
-            }),
-        )
-        .await;
+                next
+            })
+            .await
+            .expect("advance queue task");
+            let Some(next) = next else {
+                break;
+            };
+            (turn, stop) = next;
+        }
     }
 }
 
@@ -222,6 +401,7 @@ impl Drop for PendingTurn {
         if let Some(turn) = self.turn.take() {
             // Transport disappeared between durable admission and acknowledgement.
             // Retain the user's text and expose the unfinished submission for recovery.
+            let _admission = self.runtime.admission.lock().unwrap();
             turn.abandon();
             self.runtime.active.lock().unwrap().remove(&self.session_id);
         }
@@ -233,6 +413,18 @@ fn answer(response: Value) -> Dispatch {
         response: Some(response),
         shutdown: false,
         pending: None,
+        queue_changed: None,
+    }
+}
+
+fn queue_result(id: &Value, result: Result<Value, TurnError>, changed: Option<&str>) -> Dispatch {
+    match result {
+        Ok(result) => {
+            let mut dispatch = answer(reply(id, result));
+            dispatch.queue_changed = changed.map(str::to_owned);
+            dispatch
+        }
+        Err(error) => answer(failure(id, error.code, &error.message)),
     }
 }
 

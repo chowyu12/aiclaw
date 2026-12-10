@@ -3,6 +3,7 @@ mod chat_model;
 mod credentials;
 pub mod history;
 mod providers;
+mod queue;
 mod reasoning;
 pub mod runtime;
 mod session;

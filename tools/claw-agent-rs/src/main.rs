@@ -88,6 +88,11 @@ fn serve(
             if let Some(response) = dispatch.response {
                 write_frame(&writer, &response)?;
             }
+            if let Some(session) = dispatch.queue_changed {
+                runtime.notify_queue(&session, &|event| {
+                    let _ = write_frame(&writer, &event);
+                });
+            }
             if let Some(pending) = dispatch.pending {
                 let output = Arc::clone(&writer);
                 tasks.push(executor.spawn(pending.run(Arc::new(move |event| {

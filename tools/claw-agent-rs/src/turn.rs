@@ -4,7 +4,7 @@ use std::{
 };
 
 use chrono::Utc;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,6 +39,38 @@ struct Input {
     audio_paths: Option<Vec<Value>>,
     references: Option<Vec<Value>>,
     attachment_claims: Option<Vec<Value>>,
+    mode: Option<String>,
+    #[serde(default)]
+    idle_only: bool,
+}
+
+impl Input {
+    fn parse(params: Value) -> Result<Self, TurnError> {
+        let input: Self =
+            serde_json::from_value(params).map_err(|_| TurnError::invalid("invalid params"))?;
+        if input.session_id.is_empty()
+            || (input.text.trim().is_empty() && input.images().is_empty())
+        {
+            return Err(TurnError::invalid("需要会话 ID 和消息正文或图片"));
+        }
+        if [
+            &input.audio_paths,
+            &input.references,
+            &input.attachment_claims,
+        ]
+        .iter()
+        .any(|items| items.as_ref().is_some_and(|items| !items.is_empty()))
+        {
+            return Err(TurnError::invalid(
+                "此 Rust 内核尚未接入文档、音频和会话引用",
+            ));
+        }
+        Ok(input)
+    }
+
+    fn images(&self) -> &[String] {
+        self.images.as_deref().unwrap_or_default()
+    }
 }
 
 pub struct TurnError {
@@ -47,13 +79,13 @@ pub struct TurnError {
 }
 
 impl TurnError {
-    fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self {
             code: -32602,
             message: message.into(),
         }
     }
-    fn internal(error: impl ToString) -> Self {
+    pub(crate) fn internal(error: impl ToString) -> Self {
         Self {
             code: -32603,
             message: error.to_string(),
@@ -63,6 +95,7 @@ impl TurnError {
 
 pub enum Admission {
     Replay { turn_id: String, queued: bool },
+    Queued { turn_id: String, request_id: String },
     Start(Box<Turn>),
 }
 
@@ -78,30 +111,16 @@ pub struct Turn {
 pub fn admit(
     data_home: &Path,
     app_db: Option<&Path>,
-    params: Value,
+    mut payload: Value,
     busy: bool,
 ) -> Result<Admission, TurnError> {
-    let input: Input =
-        serde_json::from_value(params.clone()).map_err(|_| TurnError::invalid("invalid params"))?;
-    let images = input.images.as_deref().unwrap_or_default();
-    if input.session_id.is_empty() || (input.text.trim().is_empty() && images.is_empty()) {
-        return Err(TurnError::invalid("需要会话 ID 和消息正文或图片"));
-    }
-    if [
-        &input.audio_paths,
-        &input.references,
-        &input.attachment_claims,
-    ]
-    .iter()
-    .any(|items| items.as_ref().is_some_and(|items| !items.is_empty()))
-    {
-        return Err(TurnError::invalid(
-            "此 Rust 内核尚未接入文档、音频和会话引用",
-        ));
-    }
+    let input = Input::parse(payload.clone())?;
+    let images = input.images();
     let request_id = input
         .request_id
+        .as_deref()
         .filter(|id| !id.is_empty())
+        .map(str::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     if request_id.len() > 256 {
         return Err(TurnError::invalid("requestId is too long"));
@@ -119,13 +138,8 @@ pub fn admit(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
-    let Some(mut connection) = open_existing_for_write(data_home).map_err(TurnError::internal)?
-    else {
-        return Err(TurnError::invalid("会话不存在"));
-    };
-    connection
-        .execute_batch(WORK_SCHEMA)
-        .map_err(TurnError::internal)?;
+    payload["requestId"] = json!(request_id);
+    let mut connection = submission_db(data_home)?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(TurnError::internal)?;
@@ -145,34 +159,139 @@ pub fn admit(
             queued: state == "queued",
         });
     }
-    if busy {
-        return Err(TurnError::invalid("会话仍在执行，等待完成后再发送"));
+    if input.idle_only {
+        let unfinished: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM submissions WHERE session_id=? AND state IN ('queued','running','uncertain'))",
+            [&input.session_id], |row| row.get(0),
+        ).map_err(TurnError::internal)?;
+        if busy || unfinished {
+            return Err(TurnError::invalid("请先处理运行中、待发送或待核对的消息"));
+        }
     }
+    let queued = busy && input.mode.as_deref() == Some("queue");
+    if busy && !queued {
+        return Err(TurnError::invalid("会话仍在执行，请选择排队发送"));
+    }
+    if !queued {
+        ensure_no_running(&transaction, &input.session_id)?;
+    } else {
+        read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
+        active_session(&transaction, &input.session_id)?;
+    }
+    let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+    transaction
+        .execute(
+            "INSERT INTO submissions VALUES (?,?,?,?,?,?,?)",
+            params![
+                input.session_id,
+                request_id,
+                fingerprint,
+                turn_id,
+                if queued { "queued" } else { "running" },
+                payload.to_string(),
+                Utc::now().timestamp_millis()
+            ],
+        )
+        .map_err(TurnError::internal)?;
+    let admission = if queued {
+        Admission::Queued {
+            turn_id,
+            request_id,
+        }
+    } else {
+        Admission::Start(prepare_turn(
+            &transaction,
+            data_home,
+            app_db,
+            input,
+            &request_id,
+            turn_id,
+        )?)
+    };
+    transaction.commit().map_err(TurnError::internal)?;
+    Ok(admission)
+}
+
+pub(crate) fn submission_db(data_home: &Path) -> Result<Connection, TurnError> {
+    let connection = open_existing_for_write(data_home)
+        .map_err(TurnError::internal)?
+        .ok_or_else(|| TurnError::invalid("会话不存在"))?;
+    connection
+        .execute_batch(WORK_SCHEMA)
+        .map_err(TurnError::internal)?;
+    Ok(connection)
+}
+
+fn ensure_no_running(transaction: &Transaction<'_>, session: &str) -> Result<(), TurnError> {
     let running: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM submissions WHERE session_id = ? AND state = 'running')",
-            [&input.session_id],
+            [session],
             |row| row.get(0),
         )
         .map_err(TurnError::internal)?;
     if running {
         return Err(TurnError::invalid("该会话有待核对的运行记录，请先恢复会话"));
     }
+    Ok(())
+}
 
+fn active_session(
+    transaction: &Transaction<'_>,
+    session: &str,
+) -> Result<(String, String), TurnError> {
     let query = if has_column(&transaction, "archived_at").map_err(TurnError::internal)? {
         "SELECT config,messages FROM sessions WHERE id = ? AND archived_at = 0"
     } else {
         "SELECT config,messages FROM sessions WHERE id = ?"
     };
-    let Some((config, checkpoint)) = transaction
-        .query_row(query, [&input.session_id], |row| {
+    transaction
+        .query_row(query, [session], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .optional()
         .map_err(TurnError::internal)?
-    else {
-        return Err(TurnError::invalid("会话已归档或不存在"));
-    };
+        .ok_or_else(|| TurnError::invalid("会话已归档或不存在"))
+}
+
+pub(crate) fn claim(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    session: &str,
+    request_id: &str,
+) -> Result<Box<Turn>, TurnError> {
+    let mut connection = submission_db(data_home)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(TurnError::internal)?;
+    ensure_no_running(&transaction, session)?;
+    let (turn_id, payload): (String, String) = transaction.query_row(
+        "SELECT turn_id,payload FROM submissions WHERE session_id=? AND request_id=? AND state='queued'",
+        params![session, request_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(TurnError::internal)?
+     .ok_or_else(|| TurnError::invalid("消息已离开队列"))?;
+    let mut payload: Value = serde_json::from_str(&payload).map_err(TurnError::internal)?;
+    payload["sessionId"] = json!(session);
+    let input = Input::parse(payload)?;
+    let turn = prepare_turn(&transaction, data_home, app_db, input, request_id, turn_id)?;
+    transaction.execute(
+        "UPDATE submissions SET state='running' WHERE session_id=? AND request_id=? AND state='queued'",
+        params![session, request_id],
+    ).map_err(TurnError::internal)?;
+    transaction.commit().map_err(TurnError::internal)?;
+    Ok(turn)
+}
+
+fn prepare_turn(
+    transaction: &Transaction<'_>,
+    data_home: &Path,
+    app_db: Option<&Path>,
+    input: Input,
+    request_id: &str,
+    turn_id: String,
+) -> Result<Box<Turn>, TurnError> {
+    let (config, checkpoint) = active_session(transaction, &input.session_id)?;
+    let images = input.images();
     let config: Value = serde_json::from_str(&config).map_err(TurnError::internal)?;
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
@@ -252,30 +371,14 @@ pub fn admit(
             ],
         )
         .map_err(TurnError::internal)?;
-    let turn_id = format!("turn_{}", Uuid::new_v4().simple());
-    transaction
-        .execute(
-            "INSERT INTO submissions VALUES (?,?,?,?,?,?,?)",
-            params![
-                input.session_id,
-                request_id,
-                fingerprint,
-                turn_id,
-                "running",
-                params.to_string(),
-                now
-            ],
-        )
-        .map_err(TurnError::internal)?;
-    transaction.commit().map_err(TurnError::internal)?;
-    Ok(Admission::Start(Box::new(Turn {
+    Ok(Box::new(Turn {
         data_home: data_home.to_owned(),
         session_id: input.session_id,
         turn_id,
         model_name: config["model"]["model"].as_str().unwrap_or("").into(),
         model,
         user,
-    })))
+    }))
 }
 
 fn request_time(zone: Option<&str>, offset: Option<i32>) -> String {
@@ -379,7 +482,7 @@ impl Turn {
         );
     }
 
-    pub async fn run(self, mut stop: oneshot::Receiver<()>, notify: Notify) {
+    pub async fn run(self, mut stop: oneshot::Receiver<()>, notify: Notify) -> Value {
         let Self {
             session_id,
             turn_id,
@@ -449,13 +552,11 @@ impl Turn {
         let final_result = persisted
             .map_err(|err| format!("保存会话失败：{err}"))
             .and(result);
-        emit(
-            "turn/completed",
-            match final_result {
-                Ok(()) => json!({}),
-                Err(error) => json!({"error":error}),
-            },
-        );
+        let mut params = json!({"sessionId":session_id,"turnId":turn_id});
+        if let Err(error) = final_result {
+            params["error"] = json!(error);
+        }
+        json!({"jsonrpc":"2.0","method":"turn/completed","params":params})
     }
 }
 

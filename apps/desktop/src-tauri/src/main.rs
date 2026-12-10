@@ -53,6 +53,9 @@ async fn desktop_rpc(
             | "session/configure"
             | "session/rename"
             | "session/archive"
+            | "session/work"
+            | "session/queueEdit"
+            | "session/recover"
             | "turn/start"
             | "turn/interrupt"
     ) {
@@ -63,10 +66,18 @@ async fn desktop_rpc(
     if let Some(catalog) = runtime.model_catalog_request(request.as_bytes()) {
         return decode_rpc_response(catalog.await);
     }
-    let dispatch =
-        tauri::async_runtime::spawn_blocking(move || runtime.dispatch(request.as_bytes()))
-            .await
-            .map_err(|error| error.to_string())?;
+    let events = window.clone();
+    let dispatch = tauri::async_runtime::spawn_blocking(move || {
+        let dispatch = runtime.dispatch(request.as_bytes());
+        if let Some(session) = &dispatch.queue_changed {
+            runtime.notify_queue(session, &|event| {
+                let _ = events.emit_to(events.label(), "aiclaw://agent-event", &event);
+            });
+        }
+        dispatch
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     let response = decode_rpc_response(dispatch.response.ok_or("内核未返回响应")?)?;
     if let Some(pending) = dispatch.pending {
         tauri::async_runtime::spawn(pending.run(Arc::new(move |event| {

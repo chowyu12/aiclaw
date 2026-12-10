@@ -91,6 +91,11 @@ export async function installTauriBridge(): Promise<void> {
       archive: async (sessionId: string, archived: boolean) => (
         await rpc<{ sessions: string[] }>("session/archive", { sessionId, archived })
       ).sessions,
+      work: (sessionId: string) => rpc("session/work", { sessionId }),
+      editQueued: (sessionId: string, requestId: string, text: string, expectedText: string) =>
+        rpc("session/queueEdit", { sessionId, requestId, text, expectedText }),
+      recover: (sessionId: string, requestId: string, action: "resume" | "dismiss" | "steer") =>
+        rpc("session/recover", { sessionId, requestId, action }),
       configure: ({ sessionId, ...model }: { sessionId: string; providerId: number; model: string; contextWindow: number; reasoningEffort?: string }) =>
         rpc("session/configure", { sessionId, model }),
       reasoning: async (sessionId: string, reasoningEffort: string) =>
