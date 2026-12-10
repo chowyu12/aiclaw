@@ -23,6 +23,7 @@ mod socket;
 mod stream_inbox;
 pub(crate) mod telegram;
 mod wechat;
+mod wecom;
 mod workers;
 pub(crate) use bindings::Route;
 
@@ -186,7 +187,7 @@ impl Store {
                 "uuid":plugin.uuid,"pluginId":bundle.id(),"name":bundle.name(),
                 "description":bundle.manifest["description"],"version":bundle.manifest["version"],
                 "source":"builtin","enabled":plugin.enabled,"permissions":bundle.manifest["permissions"],
-                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk"|"feishu"),"textOnly":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk"|"feishu")
+                "connections":connections,"missingConfig":missing,"skills":0,"mcp":0,"tools":0,"channels":1,"transportAvailable":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk"|"feishu"|"wecom"),"textOnly":matches!(bundle.channel(),"telegram"|"wechat"|"dingtalk"|"feishu"|"wecom")
             }))
         }).collect()
     }
@@ -284,7 +285,7 @@ impl Store {
                 }
                 if !matches!(
                     plugin.bundle.channel(),
-                    "telegram" | "wechat" | "dingtalk" | "feishu"
+                    "telegram" | "wechat" | "dingtalk" | "feishu" | "wecom"
                 ) {
                     return Err("此渠道的消息收发正在迁移".into());
                 }
