@@ -18,12 +18,14 @@ use crate::{
     chat_model::ToolCall,
     image_generation, mail, memory,
     providers::RoleModel,
-    search, skills,
+    search, skills, vision,
 };
 
 pub(crate) mod files;
 mod search_files;
+mod view_image;
 mod write;
+pub(crate) use view_image::ViewedImage;
 pub(crate) use write::WritePlan;
 
 const MAX_READ: usize = 64 * 1024;
@@ -39,6 +41,7 @@ pub(crate) struct Tools {
     pub(crate) memory: memory::Access,
     app_db: Option<PathBuf>,
     image: Option<RoleModel>,
+    vision: Option<vision::Fallback>,
     stt: Option<RoleModel>,
     tts: Option<RoleModel>,
     pub(crate) mailbox: Option<mail::Mailbox>,
@@ -64,6 +67,7 @@ impl Tools {
             memory: memory::Access::new(home, app_db, workdir),
             app_db: app_db.map(Path::to_owned),
             image: app_db.and_then(|_| RoleModel::configured(&roles["image"])),
+            vision: vision::Fallback::configured(app_db, &roles["vision"]),
             stt: app_db.and_then(|_| RoleModel::configured(&roles["stt"])),
             tts: app_db.and_then(|_| RoleModel::configured(&roles["tts"])),
             mailbox: None,
@@ -217,12 +221,23 @@ impl Tools {
         if user_input {
             tools.push(crate::question::definition());
         }
+        if self.workspace.is_some() {
+            tools.push(view_image::declaration());
+        }
         tools
     }
 
     pub(crate) async fn search_web(&self, arguments: &str) -> Result<String, String> {
         let path = self.search_db.as_deref().ok_or("此会话未启用联网搜索")?;
         search::execute(path, arguments).await
+    }
+
+    pub(crate) fn vision(&self) -> Option<&vision::Fallback> {
+        self.vision.as_ref()
+    }
+
+    pub(crate) fn view_image(&self, arguments: &str) -> Result<ViewedImage, String> {
+        view_image::read(self.workspace()?, arguments)
     }
 
     pub(crate) fn image_model(&self) -> Result<&str, String> {

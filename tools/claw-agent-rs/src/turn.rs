@@ -688,6 +688,7 @@ fn prepare_turn(
         tool_definitions(&tools, user_input, services.schedules.is_some(), policy),
     )
     .map_err(TurnError::invalid)?;
+    model.set_tool_previews(direct_images);
     model.request_reasoning_summary(&config["reasoningSummary"]);
     // Older databases contain only a checkpoint. Seed the complete transcript
     // once before appending the first Rust turn so history does not lose it.
@@ -804,7 +805,7 @@ fn wire_messages<'a>(
         text: Cow::Borrowed(instructions),
         images: Vec::new(),
     }];
-    let mut previews = replay_tool_previews(history, model);
+    let mut previews = replay_tool_previews(history, model, direct_images);
     for (index, message) in history.iter().enumerate() {
         if let Some(images) = previews.remove(&index) {
             messages.push(tool_preview_message(images));
@@ -1258,6 +1259,7 @@ impl Turn {
             session_id: &session_id,
             active_thread,
             questions: user_input.then_some(questions),
+            direct_images: checkpoint.direct_images,
             attachments,
             schedules,
             goal_clock,
@@ -1544,6 +1546,7 @@ impl Turn {
                     outputs.push(tool.output);
                     accounting.extend(tool.usage);
                     accounting.extend(tool.child_usage);
+                    turn_tokens.add(tool.extra_tokens);
                     if previews.len() < 2 {
                         previews.extend(tool.previews.into_iter().take(2 - previews.len()));
                     }
@@ -1748,6 +1751,7 @@ struct ToolResult {
     previews: Vec<String>,
     usage: Option<usage::Event>,
     child_usage: Vec<usage::Event>,
+    extra_tokens: Tokens,
 }
 
 async fn run_tool(
@@ -1880,6 +1884,22 @@ async fn run_tool(
                 Err("已中断".into())
             }
             Err(ToolError::Failed(error)) => Err(error),
+        }
+    } else if call.name == "view_image" {
+        match context
+            .view_workspace_image(&call.arguments, &mut evidence, stop)
+            .await
+        {
+            Ok(text) => Ok(text),
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+            Err(ToolError::Declined) => {
+                unreachable!("workspace image reads do not request approval")
+            }
         }
     } else if call.name == "generate_image" {
         match context.generate_image(&call.arguments, stop).await {
@@ -2132,6 +2152,7 @@ async fn run_tool(
         previews: evidence.previews,
         usage,
         child_usage: evidence.accounting,
+        extra_tokens: evidence.extra_tokens,
     }
 }
 
@@ -2142,6 +2163,7 @@ struct ToolContext<'a> {
     session_id: &'a str,
     active_thread: ActiveThread,
     questions: Option<&'a Questions>,
+    direct_images: bool,
     attachments: Option<&'a MobileAttachments>,
     schedules: Option<schedule::Store>,
     goal_clock: &'a goal::Clock,
@@ -2167,6 +2189,7 @@ impl CodeContext {
 struct CodeEvidence {
     children: Vec<Value>,
     accounting: Vec<usage::Event>,
+    extra_tokens: Tokens,
     previews: Vec<String>,
     artifacts: Vec<String>,
     content: Vec<Value>,
@@ -2308,8 +2331,13 @@ async fn run_code(
                             json!(format!("{}…", &text[..text.floor_char_boundary(8192)]));
                     }
                 }
+                if let Some(content) = tool.record.get("outputContent") {
+                    child_evidence["content"] = content.clone();
+                }
                 evidence.children.push(child_evidence);
                 evidence.accounting.extend(tool.usage);
+                evidence.accounting.extend(tool.child_usage);
+                evidence.extra_tokens.add(tool.extra_tokens);
                 if evidence.previews.len() < 2 {
                     evidence
                         .previews
@@ -2433,6 +2461,85 @@ async fn collect_code_media(
 }
 
 impl ToolContext<'_> {
+    async fn view_workspace_image(
+        &self,
+        arguments: &str,
+        evidence: &mut CodeEvidence,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let fallback = if self.direct_images {
+            None
+        } else {
+            Some(self.tools.vision().ok_or_else(|| {
+                ToolError::Failed("当前模型不能接收图片，请配置独立看图模型".into())
+            })?)
+        };
+        let tools = self.tools.clone();
+        let arguments = arguments.to_owned();
+        let mut job = tokio::task::spawn_blocking(move || tools.view_image(&arguments));
+        let image = tokio::select! {
+            biased;
+            _ = &mut *stop => { job.abort(); return Err(ToolError::Canceled); }
+            result = &mut job => result
+                .map_err(|_| ToolError::Failed("无法读取工作区图片".into()))?
+                .map_err(ToolError::Failed)?,
+        };
+        let note = format!("已读取 {}（{}）。", image.path, image.description);
+        evidence.content.push(json!({
+            "type":"image",
+            "url":format!("data:image/jpeg;base64,{}", image.base64),
+            "hint":image.path
+        }));
+        let Some(fallback) = fallback else {
+            evidence.previews.push(image.base64);
+            return Ok(format!("{note}图片随本次工具结果发送。"));
+        };
+
+        let at = Utc::now().timestamp_millis();
+        let started = Instant::now();
+        let mut usage = TokenUsage::default();
+        let images = [Value::String(image.base64)];
+        let result = tokio::select! {
+            biased;
+            _ = &mut *stop => Err(ToolError::Canceled),
+            result = fallback.describe(&images, &mut usage) => result.map_err(ToolError::Failed),
+        };
+        evidence.extra_tokens.add(usage.tokens());
+        evidence.accounting.push(usage::Event {
+            at,
+            operation: usage::Operation::Model {
+                name: fallback.model().into(),
+                tokens: usage.tokens(),
+            },
+            detail: "vision".into(),
+            failed: result.is_err(),
+            duration_ms: started.elapsed().as_millis() as i64,
+        });
+        if self.goal_clock.active() {
+            let state = self
+                .goal_clock
+                .account(
+                    self.data_home,
+                    self.session_id,
+                    usage.budget_tokens(),
+                    true,
+                    true,
+                )
+                .map_err(|error| ToolError::Failed(error.message))?;
+            if let Some(goal) = state {
+                (self.notify)(json!({
+                    "jsonrpc":"2.0","method":"session/workUpdated","params":{"sessionId":self.session_id,"goal":goal}
+                }));
+                if result.is_ok()
+                    && let Some(reason) = goal.limit_message()
+                {
+                    return Err(ToolError::Failed(reason.into()));
+                }
+            }
+        }
+        result.map(|description| format!("{note}\n{description}"))
+    }
+
     async fn save_code_media(
         &self,
         kind: &'static str,

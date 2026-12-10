@@ -5945,3 +5945,191 @@ async fn code_mode_emits_mcp_images_and_approved_media_that_survives_reopening()
     }
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn view_image_bounds_workspace_files_and_routes_to_supported_vision_models() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageEncoder, Rgb, codecs::png::PngEncoder};
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let (width, height) = (2048, 512);
+    let rgba = image::ImageBuffer::from_pixel(width, height, Rgb([30u8, 90, 160]));
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    std::fs::write(workspace.join("screen.png"), &png).unwrap();
+    std::fs::write(temp.path().join("outside.png"), &png).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        temp.path().join("outside.png"),
+        workspace.join("linked.png"),
+    )
+    .unwrap();
+
+    fn preview(messages: &[Value]) -> Option<Vec<u8>> {
+        let url = messages.iter().find_map(|message| {
+            message["content"]
+                .as_array()?
+                .iter()
+                .find_map(|part| part["image_url"]["url"].as_str())
+        })?;
+        let value = url.strip_prefix("data:image/jpeg;base64,").unwrap();
+        Some(STANDARD.decode(value).unwrap())
+    }
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vision = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", model.local_addr().unwrap());
+    let vision_base = format!("http://{}/v1", vision.local_addr().unwrap());
+    let visual_fixture = thread::spawn(move || {
+        let (mut stream, _) = vision.accept().unwrap();
+        let request = request_body(&stream);
+        assert_eq!(request["model"], "vision");
+        let jpeg = preview(request["messages"].as_array().unwrap()).unwrap();
+        let image = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((image.width(), image.height()), (1568, 392));
+        start_sse(&mut stream);
+        send_event(
+            &mut stream,
+            json!({
+                "choices":[{"delta":{"content":"Blue benchmark screenshot"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}
+            }),
+        );
+        write!(stream, "data: [DONE]\n\n").unwrap();
+    });
+    let main_fixture = thread::spawn(move || {
+        for step in 0..5 {
+            let (mut stream, _) = model.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "view_image")
+            );
+            start_sse(&mut stream);
+            if [0, 1, 3].contains(&step) {
+                if step == 1 {
+                    let results: Vec<_> = messages
+                        .iter()
+                        .filter(|message| message["role"] == "tool")
+                        .collect();
+                    assert!(
+                        results.iter().all(|message| message["content"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("错误："))
+                    );
+                    assert!(preview(messages).is_none());
+                }
+                let paths = if step == 0 {
+                    if cfg!(unix) {
+                        vec!["../outside.png", "linked.png"]
+                    } else {
+                        vec!["../outside.png"]
+                    }
+                } else {
+                    vec!["screen.png"]
+                };
+                let calls: Vec<_> = paths.into_iter().enumerate().map(|(index, path)| json!({
+                    "index":index,"id":format!("view-{step}-{index}"),"type":"function",
+                    "function":{"name":"view_image","arguments":json!({"path":path}).to_string()}
+                })).collect();
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                let result = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "tool")
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    result.contains("原图 2048×512") && result.contains("预览 1568×392"),
+                    "{result}"
+                );
+                if step == 2 {
+                    let jpeg = preview(messages).unwrap();
+                    assert_eq!(&jpeg[..3], [0xff, 0xd8, 0xff]);
+                    assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), 1568);
+                } else {
+                    assert!(preview(messages).is_none());
+                    assert!(result.contains("Blue benchmark screenshot"), "{result}");
+                }
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+    });
+
+    let home = temp.path().join("agent");
+    let runtime = Runtime::new(home.clone(), Some(temp.path().join("config/aiclaw.db")));
+    let configured = dispatch(
+        &runtime,
+        "provider/create",
+        json!({
+            "name":"Vision fixture","type":"openai-compatible","baseUrl":vision_base,
+            "apiKey":"fixture","enabled":true
+        }),
+    )
+    .response
+    .unwrap();
+    assert!(configured["error"].is_null(), "{configured}");
+    runtime.set_desktop_roles(Some(json!({
+        "vision":{"providerId":configured["result"]["id"],"model":"vision"}
+    })));
+    for capability in ["supported", "unsupported"] {
+        let session = dispatch(&runtime, "session/start", json!({
+            "workdir":workspace, "model":{"model":capability,"baseUrl":base,"capabilities":{"vision":capability}}
+        })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"Check the existing screenshot"}),
+        );
+        assert!(turn.response.unwrap()["error"].is_null());
+        let job = tokio::spawn(turn.pending.unwrap().run(Arc::new(move |event| {
+            let _ = sender.send(event);
+        })));
+        let completed = wait_event(&mut events, "turn/completed").await;
+        assert!(completed["params"]["error"].is_null(), "{completed}");
+        if capability == "unsupported" {
+            assert_eq!(completed["params"]["usage"]["totalTokens"], 33);
+        }
+        tokio::time::timeout(Duration::from_secs(6), job)
+            .await
+            .unwrap()
+            .unwrap();
+        let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
+            .response
+            .unwrap();
+        let media = history["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|item| {
+                (item["toolName"] == "view_image")
+                    .then_some(item["content"].as_array())
+                    .flatten()
+            })
+            .unwrap();
+        assert_eq!(media[0]["hint"], "screen.png");
+        assert!(
+            media[0]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,")
+        );
+    }
+    main_fixture.join().unwrap();
+    visual_fixture.join().unwrap();
+}

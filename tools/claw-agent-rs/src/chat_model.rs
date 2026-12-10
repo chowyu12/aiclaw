@@ -498,6 +498,10 @@ impl ChatModel {
         }
     }
 
+    pub(crate) fn set_tool_previews(&mut self, enabled: bool) {
+        self.generated_preview_bytes = enabled.then_some(0);
+    }
+
     pub(crate) fn attach_generated_preview(&mut self, encoded: &str) {
         let Some(total) = &mut self.generated_preview_bytes else {
             return;

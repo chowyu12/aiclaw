@@ -51,9 +51,10 @@ pub(crate) fn is_legacy_tool_preview(message: &Value) -> bool {
 pub(crate) fn replay_tool_previews<'a>(
     history: &'a [Value],
     model: &Value,
+    direct_images: bool,
 ) -> HashMap<usize, Vec<Image<'a>>> {
     let mut previews = HashMap::<_, Vec<_>>::new();
-    if model["capabilities"]["vision"] != "supported" {
+    if !direct_images {
         return previews;
     }
     let mut position = history.len();
@@ -70,6 +71,13 @@ pub(crate) fn replay_tool_previews<'a>(
                 .as_array()
                 .into_iter()
                 .flatten()
+                .chain(
+                    message["sampling"]["codeChildren"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|child| child["content"].as_array().into_iter().flatten()),
+                )
                 .filter_map(tool_image_data)
                 .collect::<Vec<_>>()
         } else {
@@ -201,7 +209,7 @@ mod tests {
             json!({"Role":"tool","outputContent":[picture,{"type":"audio","url":"data:audio/wav;base64,AA=="},{"type":"image","url":"https://example.invalid/image.png"}]}),
         ];
         let supported = json!({"capabilities":{"vision":"supported"}});
-        let previews = replay_tool_previews(&history, &supported);
+        let previews = replay_tool_previews(&history, &supported, true);
         assert_eq!(
             previews[&2]
                 .iter()
@@ -217,7 +225,7 @@ mod tests {
             ["image/gif", "image/png"]
         );
         let gemini = json!({"apiProtocol":"gemini","capabilities":{"vision":"supported"}});
-        let previews = replay_tool_previews(&history, &gemini);
+        let previews = replay_tool_previews(&history, &gemini, true);
         assert_eq!(
             previews[&6]
                 .iter()
@@ -226,8 +234,12 @@ mod tests {
             ["image/png"]
         );
         assert!(
-            replay_tool_previews(&history, &json!({"capabilities":{"vision":"unsupported"}}))
-                .is_empty()
+            replay_tool_previews(
+                &history,
+                &json!({"capabilities":{"vision":"unsupported"}}),
+                false
+            )
+            .is_empty()
         );
     }
 }
