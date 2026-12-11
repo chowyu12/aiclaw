@@ -395,6 +395,8 @@ impl Desktop {
             "uuid":uuid,"pluginId":ID,"source":"builtin","name":"Computer Use",
             "description":if !self.supports_tree() && !self.supports_capture() {
                 "读取当前 Windows 桌面中同一用户的应用窗口列表。"
+            } else if !self.supports_tree() {
+                "读取当前桌面应用窗口列表，并截取指定窗口。"
             } else if self.supports_capture() {
                 "读取本机窗口列表和辅助功能内容，截取指定窗口，并检查系统权限。"
             } else {
@@ -404,6 +406,8 @@ impl Desktop {
                 json!(["computer.observe","computer.elements"])
             } else if !self.supports_tree() && !self.supports_capture() {
                 json!(["computer.listWindows"])
+            } else if !self.supports_tree() {
+                json!(["computer.listWindows","computer.captureWindow"])
             } else {
                 json!(["computer.observe"])
             },"skills":0,"mcp":0,

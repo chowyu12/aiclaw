@@ -45,6 +45,7 @@ function connectionGuide(plugin: PluginRow) {
 const PERMISSION_LABELS: Record<string, () => string> = {
   "computer.elements": () => t("点击和填写指定窗口的元素"),
   "computer.listWindows": () => t("读取桌面应用窗口列表"),
+  "computer.captureWindow": () => t("截取指定窗口"),
   "computer.observe": () => t("读取窗口列表、窗口内容和系统权限状态"),
   "computer.control": () => t("操作屏幕（截屏、鼠标、键盘）"),
   "filesystem.read": () => t("读文件"),

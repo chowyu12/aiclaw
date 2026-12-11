@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,10 @@ use windows::{
     core::{BOOL, PWSTR},
 };
 
+#[path = "windows_capture.rs"]
+mod capture;
+pub(crate) use capture::capture_worker_command;
+
 const MAX_WINDOWS: usize = 80;
 const MAX_VISITED: usize = 2048;
 
@@ -37,12 +41,24 @@ impl ComputerHost for Desktop {
         false
     }
 
+    fn supports_capture(&self) -> bool {
+        true
+    }
+
+    fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
+        Box::pin(async move {
+            let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+            let program = std::env::current_exe().map_err(|_| "无法定位截图工作进程")?;
+            capture::run(&program, target.pid, target.window_id, target.max_dimension).await
+        })
+    }
+
     fn observe(&self, action: Action) -> Observation<'_> {
         Box::pin(async move {
             match action {
                 Action::Permissions => Ok(json!({
                     "platform":"windows","windowEnumeration":"currentInteractiveDesktop",
-                    "accessibility":null,"screenRecording":null
+                    "accessibility":null,"screenRecording":null,"windowCapture":true
                 })),
                 Action::Windows { app, pid } => {
                     let permit = self
@@ -61,7 +77,7 @@ impl ComputerHost for Desktop {
                     .await
                     .map_err(|_| "Windows 窗口列表读取失败".to_owned())?
                 }
-                _ => Err("当前 Windows 后端仅支持列出窗口和查询能力".into()),
+                _ => Err("当前 Windows 后端无法读取或操作窗口元素".into()),
             }
         })
     }
@@ -295,6 +311,7 @@ mod tests {
             "Add-Type -AssemblyName System.Windows.Forms; \
              $form = New-Object System.Windows.Forms.Form; \
              $form.Text = '{TITLE}'; \
+             $form.BackColor = [System.Drawing.Color]::FromArgb(23, 145, 76); \
              [System.Windows.Forms.Application]::Run($form)"
         );
         let mut fixture = Fixture(
@@ -315,19 +332,20 @@ mod tests {
         let pid = fixture.0.id();
         let cancel = CancellationToken::new();
         let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
+        let window_id = loop {
             let output = windows(Some("PowerShell".into()), Some(pid), &cancel).unwrap();
             let rows = output["windows"].as_array().unwrap();
             if let Some(row) = rows.iter().find(|row| row["title"] == TITLE) {
                 assert_eq!(row["pid"], pid);
-                assert!(row["window_id"].as_u64().unwrap() > 0);
+                let window_id = row["window_id"].as_u64().unwrap() as u32;
+                assert!(window_id > 0);
                 assert!(rows.iter().all(|row| row["pid"] == pid));
-                break;
+                break window_id;
             }
             assert!(fixture.0.try_wait().unwrap().is_none(), "fixture exited");
             assert!(Instant::now() < deadline, "fixture window was not found");
             thread::sleep(Duration::from_millis(100));
-        }
+        };
         assert_eq!(
             windows(Some("unmatched-application".into()), Some(pid), &cancel).unwrap()["windows"],
             json!([])
@@ -338,5 +356,25 @@ mod tests {
         );
         cancel.cancel();
         assert!(windows(None, Some(pid), &cancel).is_err());
+
+        if let Some(program) = std::env::var_os("AICLAW_WINDOWS_CAPTURE_PROGRAM") {
+            let program = Path::new(&program);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let bytes = runtime
+                .block_on(capture::run(program, pid, window_id, 240))
+                .unwrap();
+            let screenshot = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            assert!(screenshot.width().max(screenshot.height()) <= 240);
+            let center = screenshot.get_pixel(screenshot.width() / 2, screenshot.height() / 2);
+            assert_eq!(center.0, [23, 145, 76]);
+            assert!(
+                runtime
+                    .block_on(capture::run(program, pid + 1, window_id, 240))
+                    .is_err()
+            );
+        }
     }
 }

@@ -793,6 +793,10 @@ fn desktop_open_skills(
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = computer::capture_worker_command() {
+        std::process::exit(code);
+    }
     if let Some(result) = aiclaw_app_server::code_mode_worker_command() {
         if result.is_err() {
             std::process::exit(1);
