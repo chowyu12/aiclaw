@@ -16,6 +16,7 @@
     "active": true,
     "resources": { "../../browser-extension/": "browser-extension/" },
     "icon": ["../assets/icon.png", "../assets/icon.ico", "../assets/icon.icns"],
-    "macOS": { "infoPlist": "Info.plist", "minimumSystemVersion": "13.0" }
+    "macOS": { "infoPlist": "Info.plist", "minimumSystemVersion": "13.0" },
+    "windows": { "nsis": { "installMode": "currentUser", "installerHooks": "installer-hooks.nsh" } }
   }
 }

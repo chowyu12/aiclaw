@@ -26,6 +26,7 @@ on:
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
       - 'scripts/smoke-tauri-mac-upgrade.mjs'
+      - 'scripts/smoke-tauri-windows-upgrade.ps1'
       - 'scripts/verify-tauri-candidate.py'
       - '.github/workflows/tauri-desktop.yml'
 
@@ -182,9 +183,13 @@ jobs:
         run: |
           $installer = Get-ChildItem "$env:BUNDLE_DIR/nsis" -Filter '*-setup.exe' | Select-Object -First 1
           if (!$installer -or $installer.Length -eq 0) { throw 'NSIS installer missing' }
-          $destination = Join-Path $env:RUNNER_TEMP 'AIClawDesktopSmoke'
-          $setup = Start-Process $installer.FullName -ArgumentList '/S', "/D=$destination" -Wait -PassThru
-          if ($setup.ExitCode -ne 0) { throw "NSIS installer failed with $($setup.ExitCode)" }
+          $destination = Join-Path $env:RUNNER_TEMP 'AIClaw Desktop Smoke'
+          if ($env:SIGNED_CANDIDATE -eq "true") {
+            ./scripts/smoke-tauri-windows-upgrade.ps1 -Installer $installer.FullName -Destination $destination
+          } else {
+            $setup = Start-Process $installer.FullName -ArgumentList "/S /D=$destination" -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw "NSIS installer failed with $($setup.ExitCode)" }
+          }
           $executable = Join-Path $destination 'aiclaw-desktop.exe'
           if (!(Test-Path $executable)) { throw 'Installed executable missing' }
           node scripts/smoke-tauri-code-worker.mjs $executable
