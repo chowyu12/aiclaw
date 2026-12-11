@@ -24,6 +24,7 @@ mod computer;
 #[cfg(windows)]
 #[path = "computer/windows.rs"]
 mod computer;
+mod groups;
 mod stop_shortcut;
 mod updater;
 
@@ -568,11 +569,32 @@ fn desktop_policy(value: Option<&Value>) -> &str {
 }
 
 #[tauri::command]
-fn desktop_groups(window: WebviewWindow, host: State<'_, DesktopHost>) -> Result<Value, String> {
+fn desktop_groups(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    request: Option<Value>,
+) -> Result<Value, String> {
     verify_window(&window)?;
-    Ok(Value::Object(read_object(
-        &host.legacy_dir.join("session-groups.json"),
-    )?))
+    let _guard = host.config_write.lock().map_err(|_| "无法读取会话分组")?;
+    let path = host.legacy_dir.join("session-groups.json");
+    let mut saved = groups::normalize(read_object(&path)?);
+    if let Some(request) = request {
+        let sessions = if groups::adopt_workspace(&saved, &request).is_some() {
+            let dispatch = host.runtime.dispatch(
+                br#"{"jsonrpc":"2.0","id":1,"method":"session/list","params":{}}"#,
+            );
+            let result = decode_rpc_response(dispatch.response.ok_or("无法读取会话列表")?)?;
+            result["sessions"]
+                .as_array()
+                .ok_or("无法读取会话列表")?
+                .clone()
+        } else {
+            Vec::new()
+        };
+        groups::apply(&mut saved, &request, &sessions)?;
+        write_preferences(&path, saved.as_object().unwrap())?;
+    }
+    Ok(saved)
 }
 
 fn update_session_groups(
@@ -609,13 +631,7 @@ fn update_session_groups(
         }
     }
     if changed {
-        let mut temp =
-            tempfile::NamedTempFile::new_in(&host.legacy_dir).map_err(|error| error.to_string())?;
-        serde_json::to_writer_pretty(&mut temp, &groups).map_err(|error| error.to_string())?;
-        temp.as_file()
-            .sync_all()
-            .map_err(|error| error.to_string())?;
-        temp.persist(path).map_err(|error| error.to_string())?;
+        write_preferences(&path, &groups)?;
     }
     Ok(())
 }

@@ -5,6 +5,7 @@ import { fileLanguage, type TextFilePreview } from "../shared/file-preview";
 import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, QuestionAnswer, QuestionPayload, SessionGroupsView, SessionStartView, UsageSummaryView } from "../shared/types";
 import type { AiclawApi } from "../preload/index.cts";
 import { describeRule, type ScheduledTaskInput, type ScheduledTaskView } from "../shared/schedule";
+import { normalizeProject, type ProjectInput } from "../shared/projects";
 import { t } from "./i18n";
 
 type Unsubscribe = () => void;
@@ -36,6 +37,9 @@ const readGroups = async (): Promise<SessionGroupsView> => ({
   ...emptyGroups,
   ...await invoke<Partial<SessionGroupsView>>("desktop_groups"),
 });
+
+const editGroups = (action: string, params: object = {}) =>
+  invoke<SessionGroupsView>("desktop_groups", { request: { ...params, action } });
 
 function noopSubscription(): Unsubscribe {
   return () => undefined;
@@ -130,6 +134,11 @@ export async function installTauriBridge(): Promise<void> {
     },
     groups: {
       read: readGroups,
+      saveProject: (input: ProjectInput) => editGroups("saveProject", normalizeProject(input)),
+      create: (name: string) => editGroups("create", { name: name.trim() || t("新分组") }),
+      rename: (input: { groupId: string; name: string }) => editGroups("rename", input),
+      remove: (groupId: string) => editGroups("remove", { groupId }),
+      collapse: (groupId: string, collapsed: boolean) => editGroups("collapse", { groupId, collapsed }),
     },
     dialog: { pickDirectory: () => invoke<string | null>("desktop_pick_directory") },
     voice: {
@@ -174,6 +183,7 @@ export async function installTauriBridge(): Promise<void> {
       previewLayout: async () => undefined,
     },
     session: {
+      assign: (input: { sessionId: string; groupId: string | null }) => editGroups("assign", input),
       start: async (input?: { workspace?: string }) => {
         const config = await readConfig();
         return view(await rpc("session/start", {

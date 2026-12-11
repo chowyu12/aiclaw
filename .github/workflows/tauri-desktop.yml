@@ -180,6 +180,12 @@ jobs:
           bash apps/desktop/src-tauri/src/updater-macos.sh prepare \
             "$BUNDLE_DIR/macos/AIClaw.app" "$stage" "$dmg" "$version" "$arch"
           codesign --verify --deep --strict "$stage/new.app"
+      - name: Verify desktop project adoption and group state
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --target "$TARGET" --features custom-protocol desktop_groups_adopt_sessions_and_preserve_existing_project_membership
       - name: Verify in-place upgrade using the published Electron updater
         if: runner.os == 'macOS' && inputs.signed_candidate
         shell: bash
