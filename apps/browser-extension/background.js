@@ -90,7 +90,7 @@ async function connect() {
       scheduleReconnect();
       return;
     }
-    const conn = { ws, token: pairToken, nonce: "", authed: false, selfClosed: 0, tauriTabs: new Map() };
+    const conn = { ws, token: pairToken, nonce: "", authed: false, selfClosed: 0, tauriTabs: new Map(), managedDownloads: new Map() };
     socket = ws;
     current = conn;
     ws.onopen = () => {
@@ -107,6 +107,9 @@ async function connect() {
       if (pairing && pairing.ws === ws) void endPairing("配对中途连接断开了，稍后会自动重试。");
       for (const [owner, created] of conn.tauriTabs) {
         void created.then(() => queueCleanup(owner)).catch(() => {});
+      }
+      for (const watchId of conn.managedDownloads.keys()) {
+        void cancelDownload(conn.managedDownloads, watchId);
       }
       void onClosed(conn.selfClosed || event.code, Boolean(pairToken), conn.selfClosed !== 0);
     };
@@ -256,7 +259,7 @@ async function onMessage(conn, raw) {
   if (typeof message.id !== "number" || typeof message.op !== "string") return;
   try {
     const args = message.args ?? {};
-    const operation = handle(message.op, args);
+    const operation = handle(message.op, args, conn);
     const owner = args.owner;
     const tauriOwned = typeof owner === "string" && /^aiclaw-tauri:[a-f0-9]{32}$/.test(owner);
     if (tauriOwned && message.op === "tabs.create") {
@@ -337,7 +340,7 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
 
 // ---------- 操作 ----------
 
-async function handle(op, args) {
+async function handle(op, args, conn) {
   switch (op) {
     case "tabs.list":
       return listTabs();
@@ -354,11 +357,21 @@ async function handle(op, args) {
     case "tabs.opener":
       return getOpener(args.tabId);
     case "downloads.start":
-      return startDownload(args.watchId, args.tabId, args.url);
+      return startDownload(downloadWatches, args);
     case "downloads.status":
-      return downloadStatus(args.watchId);
+      return downloadStatus(downloadWatches, args.watchId);
     case "downloads.release":
       downloadWatches.delete(args.watchId);
+      return {};
+    case "downloads.managedStart":
+      if (conn.managedDownloads.size >= 16) throw new Error("Too many active downloads");
+      return startDownload(conn.managedDownloads, args, true);
+    case "downloads.managedStatus":
+      return downloadStatus(conn.managedDownloads, args.watchId);
+    case "downloads.managedCancel":
+      return cancelDownload(conn.managedDownloads, args.watchId);
+    case "downloads.managedRelease":
+      conn.managedDownloads.delete(args.watchId);
       return {};
     case "cdp":
       return cdp(args.tabId, args.method, args.params ?? {});
@@ -404,33 +417,52 @@ async function getOpener(tabId) {
 
 const downloadWatches = new Map();
 
-async function startDownload(watchId, tabId, url) {
+async function startDownload(watches, { watchId, tabId, url, pageUrl }, managed = false) {
   if (typeof watchId !== "string" || !watchId || !Number.isInteger(tabId)) throw new Error("Invalid download request");
-  if (downloadWatches.has(watchId)) throw new Error("Download request already exists");
+  if (watches.has(watchId)) throw new Error("Download request already exists");
   const target = assertWebURL(url);
+  if (managed) {
+    const address = new URL(target);
+    if (address.username || address.password || typeof pageUrl !== "string") throw new Error("Invalid download URL");
+  }
   const watch = { since: Date.now(), id: null };
-  downloadWatches.set(watchId, watch);
+  watches.set(watchId, watch);
   try {
-    assertWebURL((await getTab(tabId)).url);
-    if (downloadWatches.get(watchId) !== watch) throw new Error("Download request cancelled");
+    const currentURL = assertWebURL((await getTab(tabId)).url);
+    if (managed && new URL(currentURL).href !== pageUrl) throw new Error("The page changed");
+    if (watches.get(watchId) !== watch) throw new Error("Download request cancelled");
     watch.id = await chrome.downloads.download({ url: target, conflictAction: "uniquify" });
+    // A cancellation may arrive while Chromium is still acknowledging the start.
+    if (managed && watches.get(watchId) !== watch) await stopDownload(watch.id);
     return {};
   } catch (error) {
-    if (downloadWatches.get(watchId) === watch) downloadWatches.delete(watchId);
+    if (watches.get(watchId) === watch) watches.delete(watchId);
     throw error;
   }
 }
 
-async function downloadStatus(watchId) {
-  const watch = downloadWatches.get(watchId);
+async function downloadStatus(watches, watchId) {
+  const watch = watches.get(watchId);
   if (!watch) throw new Error("Download observation expired");
   if (watch.id === null) return { state: "pending" };
   const [item] = await chrome.downloads.search({ id: watch.id });
   if (!item || item.state === "in_progress") return { state: "pending" };
   if (item.state === "interrupted") return { state: item.error === "USER_CANCELED" ? "cancelled" : "interrupted" };
   return item.state === "complete" && item.exists && item.filename
-    ? { state: "complete", path: item.filename }
+    ? { state: "complete", path: item.filename, size: item.fileSize }
     : { state: "interrupted" };
+}
+
+async function stopDownload(id) {
+  // A completion can race with cancellation. Preserve the file if Chrome already finished.
+  await chrome.downloads.cancel(id).catch(() => {});
+}
+
+async function cancelDownload(watches, watchId) {
+  const watch = watches.get(watchId);
+  watches.delete(watchId);
+  if (watch && watch.id !== null) await stopDownload(watch.id);
+  return {};
 }
 
 function assertWebURL(url) {
@@ -588,6 +620,12 @@ setInterval(() => {
   const now = Date.now();
   for (const [id, watch] of downloadWatches) {
     if (now - watch.since > 60_000) downloadWatches.delete(id);
+  }
+  const managed = current?.managedDownloads;
+  if (managed) {
+    for (const [id, watch] of managed) {
+      if (now - watch.since > 75_000) void cancelDownload(managed, id);
+    }
   }
   for (const [tabId, at] of attached) {
     if (now - at > IDLE_DETACH_MS) void detach(tabId);

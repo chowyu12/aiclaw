@@ -222,6 +222,51 @@ async fn native_extension_actions_and_cleanup() {
     assert!(keyed.contains("At top"));
     let png = sessions.capture(&bridge, "existing").await.unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 100);
+    let downloads =
+        std::path::PathBuf::from(std::env::var_os("AICLAW_BROWSER_FIXTURE_DOWNLOADS").unwrap());
+    let download_link = number(&keyed, "a Download report");
+    let mut completed = Vec::new();
+    for _ in 0..2 {
+        let result = action("existing", Action::Download(download_link))
+            .await
+            .unwrap();
+        let receipt: Value = serde_json::from_str(result.lines().last().unwrap()).unwrap();
+        let path = std::path::PathBuf::from(receipt["path"].as_str().unwrap());
+        assert_eq!(path.parent().unwrap(), downloads);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "AIClaw receipt fixture\n"
+        );
+        completed.push(path);
+    }
+    assert_ne!(completed[0], completed[1]);
+    assert_eq!(
+        std::fs::read_to_string(downloads.join("receipt.txt")).unwrap(),
+        "Existing file"
+    );
+    let failing = action(
+        "existing",
+        Action::Download(number(&keyed, "a Broken download")),
+    )
+    .await;
+    assert!(failing.unwrap_err().contains("下载"));
+    let stopping = async {
+        let snapshot = action("parallel", Action::Snapshot).await.unwrap();
+        action(
+            "parallel",
+            Action::Download(number(&snapshot, "a Slow download")),
+        )
+        .await
+    };
+    {
+        tokio::pin!(stopping);
+        tokio::select! {
+            result = &mut stopping => panic!("download should still be pending: {result:?}"),
+            () = wait_for_download_part(&downloads, true) => {}
+        }
+    }
+    wait_for_download_part(&downloads, false).await;
+    assert!(!downloads.join("slow.txt").exists());
     sessions.close("parallel");
 
     let premature = action(
@@ -287,8 +332,44 @@ async fn native_extension_actions_and_cleanup() {
     action("disconnect", Action::Navigate(second))
         .await
         .unwrap();
+    action("disconnect-download", Action::Tabs).await.unwrap();
+    let snapshot = action("disconnect-download", Action::UseTab(existing))
+        .await
+        .unwrap();
+    let slow = action(
+        "disconnect-download",
+        Action::Download(number(&snapshot, "a Slow download")),
+    );
+    tokio::pin!(slow);
+    tokio::select! {
+        result = &mut slow => panic!("download should still be pending: {result:?}"),
+        () = wait_for_download_part(&downloads, true) => {}
+    }
     println!("EXTENSION_FIXTURE_DISCONNECT");
     bridge.configure(None);
+    assert!(slow.await.is_err());
     ready(&bridge, |state| state["listening"] == false).await;
+    wait_for_download_part(&downloads, false).await;
+    assert!(!downloads.join("slow.txt").exists());
     worker.abort();
+}
+
+async fn wait_for_download_part(directory: &std::path::Path, expected: bool) {
+    time::timeout(Duration::from_secs(12), async {
+        loop {
+            let found = std::fs::read_dir(directory).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "crdownload")
+            });
+            if found == expected {
+                return;
+            }
+            time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

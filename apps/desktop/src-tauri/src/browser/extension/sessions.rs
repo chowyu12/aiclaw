@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::{sync::Mutex as AsyncMutex, time};
 use tokio_util::sync::CancellationToken;
 
-use super::{Bridge, Peer, random_hex};
+use super::{Bridge, Peer, download, random_hex};
 use crate::browser::{
     DOM_SCRIPT, MAX_CONTROLS, NAVIGATION_START_TIMEOUT, PAGE_TIMEOUT, condition_request,
     element_request, format_snapshot, verification_result,
@@ -132,6 +132,25 @@ impl Sessions {
                 scope
                     .perform(id, start(), json!({"kind":"scroll_by","dy":dy}))
                     .await
+            }
+            Action::Download(index) => {
+                let document = scope.document(id, scope.tab_url(id).await?).await?;
+                let value = document
+                    .evaluate(&json!({"kind":"download_link","index":index}))
+                    .await?;
+                if let Some(error) = value["error"].as_str() {
+                    return Err(error.into());
+                }
+                let url = value["url"]
+                    .as_str()
+                    .and_then(|url| url::Url::parse(url).ok())
+                    .filter(web_address)
+                    .ok_or("下载链接无效")?;
+                tokio::select! {
+                    biased;
+                    _ = scope.stopped.cancelled() => Err("浏览器会话已停止".into()),
+                    result = download::save(&scope.peer, id, document.url, url) => result,
+                }
             }
             Action::Check(condition) => scope.check(id, start(), condition).await,
             Action::Batch { steps, expect } => scope.batch(id, start(), steps, expect).await,

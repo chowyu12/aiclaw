@@ -126,7 +126,7 @@ pub(crate) fn definitions(writes: bool, capture: bool, extension: bool) -> Vec<V
                 json!({"index":index,"value":{"type":"string","maxLength":2048}}), &["index","value"]),
         ]);
     }
-    if writes && !extension {
+    if writes {
         definitions.push(definition("browser_download", "Download a direct HTTP(S) link from the latest snapshot using the current browser session. Returns the verified saved path. After a timeout verify the download state before retrying.",
             json!({"index":{"type":"integer","minimum":1}}), &["index"]));
     }

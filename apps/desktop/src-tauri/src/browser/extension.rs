@@ -28,6 +28,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod download;
 mod sessions;
 pub(super) use sessions::Sessions;
 
