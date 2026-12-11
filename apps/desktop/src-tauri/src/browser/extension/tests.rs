@@ -114,8 +114,8 @@ async fn rejects_web_origins_pairs_reuses_legacy_token_and_serves_tabs() {
 // must serve two pages with the titles and contents below.
 #[tokio::test]
 #[ignore = "requires an isolated Chrome or Edge profile and local fixture server"]
-async fn native_extension_navigation_and_cleanup() {
-    use aiclaw_app_server::browser::Action;
+async fn native_extension_actions_and_cleanup() {
+    use aiclaw_app_server::browser::{Action, Condition, ConditionTarget, ElementAction, Step};
 
     let fixture = std::env::var("AICLAW_BROWSER_FIXTURE").unwrap();
     let first = url::Url::parse(&fixture).unwrap();
@@ -161,6 +161,97 @@ async fn native_extension_navigation_and_cleanup() {
     let extracted = action("existing", Action::Extract).await.unwrap();
     assert!(extracted.contains("First fixture body"));
     assert!(!extracted.contains("可操作元素"));
+
+    action("parallel", Action::Tabs).await.unwrap();
+    action("parallel", Action::UseTab(existing)).await.unwrap();
+    let number = |text: &str, control: &str| {
+        text.lines()
+            .find_map(|line| {
+                let (index, label) = line.strip_prefix('[')?.split_once("] ")?;
+                (label == control || label.starts_with(&format!("{control}（")))
+                    .then(|| index.parse::<u64>().unwrap())
+            })
+            .unwrap()
+    };
+    let choose = |index, operation| Action::Element { index, operation };
+    let run = action(
+        "existing",
+        Action::Batch {
+            steps: vec![
+                Step {
+                    index: number(&adopted, "input/text Name"),
+                    operation: ElementAction::Type {
+                        text: "Edge fixture".into(),
+                        submit: false,
+                    },
+                },
+                Step {
+                    index: number(&adopted, "select Color"),
+                    operation: ElementAction::Select("blue".into()),
+                },
+                Step {
+                    index: 1,
+                    operation: ElementAction::Click,
+                },
+            ],
+            expect: Some(Condition {
+                target: ConditionTarget::Text {
+                    selector: Some("#result".into()),
+                    value: "Edge fixture blue".into(),
+                },
+                timeout: Duration::from_secs(2),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(run.contains("已执行 3 步") && run.contains("Edge fixture blue"));
+    assert!(
+        action("existing", choose(1, ElementAction::Click))
+            .await
+            .is_err()
+    );
+    let clickable = number(&run, "button Inspect");
+    let clicked = action("existing", choose(clickable, ElementAction::Click))
+        .await
+        .unwrap();
+    assert!(clicked.contains("Clicked twice"));
+    let jumped = action("existing", Action::Scroll(2000)).await.unwrap();
+    assert!(jumped.contains("Scrolled down"));
+    let keyed = action("existing", Action::Key("Home")).await.unwrap();
+    assert!(keyed.contains("At top"));
+    let png = sessions.capture(&bridge, "existing").await.unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 100);
+    sessions.close("parallel");
+
+    let premature = action(
+        "existing",
+        Action::Batch {
+            steps: vec![
+                Step {
+                    index: number(&keyed, "a Go to second"),
+                    operation: ElementAction::Click,
+                },
+                Step {
+                    index: number(&keyed, "button Inspect"),
+                    operation: ElementAction::Click,
+                },
+            ],
+            expect: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(premature.contains("前 0 步已执行") && premature.contains("打开链接"));
+    let fresh = action("existing", Action::Snapshot).await.unwrap();
+    let opened = action(
+        "existing",
+        choose(number(&fresh, "a Go to second"), ElementAction::Click),
+    )
+    .await
+    .unwrap();
+    assert!(opened.contains("Second fixture body"));
+    action("existing", Action::Back).await.unwrap();
 
     let moved = action("existing", Action::Navigate(second.clone()))
         .await

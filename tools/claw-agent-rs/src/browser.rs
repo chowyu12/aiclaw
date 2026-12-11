@@ -81,28 +81,13 @@ pub(crate) fn definitions(writes: bool, capture: bool, extension: bool) -> Vec<V
             &[],
         ));
         if writes {
-            definitions.extend([
-                definition(
-                    "browser_use_tab",
-                    "Take control of an existing HTTP(S) tab the user asked you to use. Pass its ID from browser_tabs.",
-                    json!({"tabId":{"type":"integer","minimum":1}}),
-                    &["tabId"],
-                ),
-                definition(
-                    "browser_navigate",
-                    "Open an HTTP(S) URL in the current browser tab, or open a new AIClaw tab when there is no selected tab.",
-                    json!({"url":{"type":"string"}}),
-                    &["url"],
-                ),
-                definition(
-                    "browser_back",
-                    "Go back one page in the current browser tab.",
-                    empty,
-                    &[],
-                ),
-            ]);
+            definitions.push(definition(
+                "browser_use_tab",
+                "Take control of an existing HTTP(S) tab the user asked you to use. Pass its ID from browser_tabs.",
+                json!({"tabId":{"type":"integer","minimum":1}}),
+                &["tabId"],
+            ));
         }
-        return definitions;
     }
     if capture {
         definitions.push(definition(
@@ -117,13 +102,13 @@ pub(crate) fn definitions(writes: bool, capture: bool, extension: bool) -> Vec<V
         definitions.extend([
             definition(
                 "browser_navigate",
-                "Open an HTTP(S) URL in this conversation's browser window and read the page.",
+                "Open an HTTP(S) URL in the current browser page, or open a new one for this conversation.",
                 json!({"url":{"type":"string"}}),
                 &["url"],
             ),
             definition(
                 "browser_back",
-                "Go back one page in this conversation's browser window.",
+                "Go back one page in this conversation's browser.",
                 empty,
                 &[],
             ),
@@ -135,13 +120,15 @@ pub(crate) fn definitions(writes: bool, capture: bool, extension: bool) -> Vec<V
             ),
             definition("browser_click", "Click a numbered control from the latest snapshot.",
                 json!({"index":index}), &["index"]),
-            definition("browser_download", "Download a direct HTTP(S) link from the latest snapshot using the current browser session. Returns the verified saved path. After a timeout verify the download state before retrying.",
-                json!({"index":index}), &["index"]),
             definition("browser_type", "Replace a numbered input's text. Pass submit=true to submit its form.",
                 json!({"index":index,"text":{"type":"string","maxLength":16384},"submit":{"type":"boolean"}}), &["index","text"]),
             definition("browser_select", "Choose an option by its exact value or visible label.",
                 json!({"index":index,"value":{"type":"string","maxLength":2048}}), &["index","value"]),
         ]);
+    }
+    if writes && !extension {
+        definitions.push(definition("browser_download", "Download a direct HTTP(S) link from the latest snapshot using the current browser session. Returns the verified saved path. After a timeout verify the download state before retrying.",
+            json!({"index":{"type":"integer","minimum":1}}), &["index"]));
     }
     definitions.extend(workflow::definitions(writes));
     definitions

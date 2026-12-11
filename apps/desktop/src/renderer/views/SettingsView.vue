@@ -575,7 +575,7 @@ async function purge(): Promise<void> {
       </label>
       <div v-if="store.config.browser && bridge?.extensionManualSetup" class="field backend">
         <template v-if="store.config.browserBackend === 'extension'">
-          <p class="guide-lead">{{ t("连接后，AIClaw 可以打开网页，或在你确认后读取 Chrome／Edge 中已有的标签页。") }}</p>
+          <p class="guide-lead">{{ t("连接后，AIClaw 可以打开网页、填写表单和截图。使用 Chrome／Edge 中已有的标签页需要按当前审批策略确认。") }}</p>
           <p v-if="bridge.browser" class="bridge-status ok"><span class="dot" />{{ t("已连接 {browser}", { browser: bridge.browser }) }}</p>
           <p v-if="bridge.error" class="bridge-status bad"><span class="dot" />{{ bridge.error }}</p>
           <div v-if="bridge.pairingCode" class="pairing">

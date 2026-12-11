@@ -88,6 +88,7 @@ name = "aiclaw-desktop"
 version = "0.1.0"
 dependencies = [
  "aiclaw-app-server",
+ "base64 0.23.1",
  "block2",
  "cairo-rs",
  "futures-util",

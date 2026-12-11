@@ -4,15 +4,20 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
-use aiclaw_app_server::browser::{Action, web_address};
+use aiclaw_app_server::browser::{Action, Condition, ConditionTarget, Step, web_address};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::{sync::Mutex as AsyncMutex, time};
 use tokio_util::sync::CancellationToken;
 
 use super::{Bridge, Peer, random_hex};
-use crate::browser::{DOM_SCRIPT, MAX_CONTROLS, format_snapshot};
+use crate::browser::{
+    DOM_SCRIPT, MAX_CONTROLS, NAVIGATION_START_TIMEOUT, PAGE_TIMEOUT, condition_request,
+    element_request, format_snapshot, verification_result,
+};
 
 #[derive(Default)]
 pub(in crate::browser) struct Sessions {
@@ -25,6 +30,13 @@ struct Session {
     selected: AsyncMutex<Option<u64>>,
     listed: Mutex<HashMap<u64, String>>,
     stopped: CancellationToken,
+}
+
+struct Document<'a> {
+    session: &'a Session,
+    tab: u64,
+    url: url::Url,
+    context: u64,
 }
 
 impl Sessions {
@@ -101,22 +113,49 @@ impl Sessions {
             return Ok(snapshot);
         }
         let id = selected.ok_or("请先打开网页或选择一个标签页")?;
+        let start = || next_control.fetch_add(MAX_CONTROLS, Ordering::Relaxed);
         match action {
-            Action::Snapshot => {
+            Action::Snapshot => scope.read(id, Some(start())).await,
+            Action::Extract => scope.read(id, None).await,
+            Action::Back => scope.back(id, start()).await,
+            Action::Element { index, operation } => {
                 scope
-                    .read(
-                        id,
-                        Some(next_control.fetch_add(MAX_CONTROLS, Ordering::Relaxed)),
-                    )
+                    .perform(id, start(), element_request(index, operation, false))
                     .await
             }
-            Action::Extract => scope.read(id, None).await,
-            Action::Back => {
-                let start = next_control.fetch_add(MAX_CONTROLS, Ordering::Relaxed);
-                scope.back(id, start).await
+            Action::Key(key) => {
+                scope
+                    .perform(id, start(), json!({"kind":"key","key":key}))
+                    .await
             }
+            Action::Scroll(dy) => {
+                scope
+                    .perform(id, start(), json!({"kind":"scroll_by","dy":dy}))
+                    .await
+            }
+            Action::Check(condition) => scope.check(id, start(), condition).await,
+            Action::Batch { steps, expect } => scope.batch(id, start(), steps, expect).await,
             _ => Err("当前扩展模式还不支持此网页操作".into()),
         }
+    }
+
+    pub(in crate::browser) async fn capture(
+        &self,
+        bridge: &Bridge,
+        session: &str,
+    ) -> Result<Vec<u8>, String> {
+        let peer = bridge.peer()?;
+        let scope = self
+            .active
+            .lock()
+            .unwrap()
+            .get(session)
+            .filter(|scope| scope.peer.id == peer.id)
+            .cloned()
+            .ok_or("请先打开网页或选择标签页")?;
+        let selected = scope.selected.lock().await;
+        let id = selected.ok_or("请先打开网页或选择标签页")?;
+        scope.screenshot(id).await
     }
 
     pub(in crate::browser) fn close(&self, session: &str) {
@@ -165,6 +204,157 @@ impl Session {
         }
         *selected = Some(id);
         self.read_at(id, Some(start), tab_url(&tab)?).await
+    }
+
+    async fn perform(&self, id: u64, start: u64, request: Value) -> Result<String, String> {
+        let page = self.document(id, self.tab_url(id).await?).await?;
+        page.apply(request).await?;
+        self.settle_snapshot(id, start)
+            .await
+            .map_err(|error| format!("操作已执行，结果待核对。{error}"))
+    }
+
+    async fn settle_snapshot(&self, id: u64, start: u64) -> Result<String, String> {
+        self.wait_after_action(id).await?;
+        self.read(id, Some(start)).await
+    }
+
+    async fn wait_after_action(&self, id: u64) -> Result<(), String> {
+        time::sleep(NAVIGATION_START_TIMEOUT).await;
+        time::timeout(PAGE_TIMEOUT, async {
+            loop {
+                if self.stopped.is_cancelled() {
+                    return Err("浏览器会话已停止".into());
+                }
+                let tab = self.peer.request("tabs.get", json!({"tabId":id})).await?;
+                if tab["status"] == "complete" {
+                    return Ok(());
+                }
+                time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| "网页加载超时，请核对页面后再操作".to_owned())?
+    }
+
+    async fn check(&self, id: u64, start: u64, condition: Condition) -> Result<String, String> {
+        let request = condition_request(condition.target);
+        let deadline = time::Instant::now() + condition.timeout;
+        let mut evidence = None;
+        loop {
+            let probe = async {
+                let tab = self.peer.request("tabs.get", json!({"tabId":id})).await?;
+                if tab["status"] != "complete" {
+                    return Ok(None);
+                }
+                let url = tab_url(&tab)?;
+                let result = async {
+                    let document = self.document(id, url.clone()).await?;
+                    document.evaluate(&request).await
+                }
+                .await;
+                match result {
+                    Ok(value) => observed(&value),
+                    Err(error) if self.tab_url(id).await? == url => Err(error),
+                    Err(_) => Ok(None),
+                }
+            };
+            match time::timeout_at(deadline, probe).await {
+                Ok(Ok(None)) => {}
+                Ok(result) => {
+                    evidence = result?;
+                    break;
+                }
+                Err(_) => break,
+            }
+            if !wait_until(deadline).await {
+                break;
+            }
+        }
+        verification_result(evidence, self.read(id, Some(start)).await?)
+    }
+
+    async fn batch(
+        &self,
+        id: u64,
+        start: u64,
+        steps: Vec<Step>,
+        expect: Option<Condition>,
+    ) -> Result<String, String> {
+        let document = self.document(id, self.tab_url(id).await?).await?;
+        if let Some(selector) = expect
+            .as_ref()
+            .and_then(|condition| match &condition.target {
+                ConditionTarget::Visible(selector)
+                | ConditionTarget::Enabled(selector)
+                | ConditionTarget::Text {
+                    selector: Some(selector),
+                    ..
+                } => Some(selector),
+                _ => None,
+            })
+        {
+            document
+                .apply(json!({"kind":"validate","selector":selector}))
+                .await?;
+        }
+        let total = steps.len();
+        for (number, step) in steps.into_iter().enumerate() {
+            let request = element_request(step.index, step.operation, number + 1 < total);
+            let result = async {
+                document.wait_control(step.index).await?;
+                document.apply(request).await
+            }
+            .await;
+            if let Err(error) = result {
+                let snapshot = self.read(id, Some(start)).await.unwrap_or_default();
+                return Err(format!(
+                    "批量操作停在第 {} 步，前 {number} 步已执行。{error}。请核对页面再决定后续操作。\n\n{snapshot}",
+                    number + 1,
+                ));
+            }
+        }
+        let result = async {
+            self.wait_after_action(id).await?;
+            if let Some(condition) = expect {
+                self.check(id, start, condition).await
+            } else {
+                self.read(id, Some(start)).await
+            }
+        }
+        .await;
+        result
+            .map(|snapshot| format!("已执行 {total} 步\n{snapshot}"))
+            .map_err(|error| format!("已执行 {total} 步，结果待核对。{error}"))
+    }
+
+    async fn screenshot(&self, id: u64) -> Result<Vec<u8>, String> {
+        let url = self.tab_url(id).await?;
+        let frame = self.main_frame(id).await?;
+        let loader = frame["loaderId"].as_str().ok_or("浏览器未返回页面标识")?;
+        let image = self
+            .cdp(
+                id,
+                "Page.captureScreenshot",
+                json!({"format":"png","captureBeyondViewport":false}),
+            )
+            .await
+            .map_err(|_| "浏览器无法截取当前视口，请先将标签页切到前台")?;
+        if self.main_frame(id).await?["loaderId"].as_str() != Some(loader)
+            || self.tab_url(id).await? != url
+        {
+            return Err("截图时页面已变化，请重新截图".into());
+        }
+        let data = image["data"].as_str().ok_or("浏览器未返回截图")?;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        if data.len() > MAX_BYTES.div_ceil(3) * 4 {
+            return Err("浏览器截图超过 16 MiB".into());
+        }
+        let bytes = STANDARD.decode(data).map_err(|_| "浏览器截图数据无效")?;
+        if bytes.len() > MAX_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("浏览器未返回有效 PNG 截图".into());
+        }
+        Ok(bytes)
     }
 
     async fn back(&self, id: u64, start: u64) -> Result<String, String> {
@@ -218,42 +408,44 @@ impl Session {
     }
 
     async fn read_at(&self, id: u64, first: Option<u64>, url: url::Url) -> Result<String, String> {
-        let tree = self.cdp(id, "Page.getFrameTree", json!({})).await?;
-        let frame = &tree["frameTree"]["frame"];
+        let document = self.document(id, url).await?;
+        let request = match first {
+            Some(first) => json!({"kind":"snapshot","first":first,"limit":MAX_CONTROLS}),
+            None => json!({"kind":"extract"}),
+        };
+        let value = document.evaluate(&request).await?;
+        if value["url"].as_str() != Some(document.url.as_str())
+            || self.tab_url(id).await? != document.url
+        {
+            return Err("页面已变化，请重新读取当前网页".into());
+        }
+        format_snapshot(value, &document.url)
+    }
+
+    async fn document(&self, id: u64, url: url::Url) -> Result<Document<'_>, String> {
+        let frame = self.main_frame(id).await?;
         let frame_id = frame["id"].as_str().ok_or("浏览器未返回主页面")?;
         let world = self
             .cdp(
                 id,
                 "Page.createIsolatedWorld",
-                json!({"frameId":frame_id,"worldName":"AIClaw Browser"}),
+                json!({"frameId":frame_id,"worldName":self.owner}),
             )
             .await?;
         let context = world["executionContextId"]
             .as_u64()
             .ok_or("无法创建网页读取环境")?;
-        let request = match first {
-            Some(first) => json!({"kind":"snapshot","first":first,"limit":MAX_CONTROLS}),
-            None => json!({"kind":"extract"}),
-        };
-        let expected = json!(url.as_str());
-        let expression = format!("location.href === {expected} ? ({DOM_SCRIPT})({request}) : null");
-        let result = self
-            .cdp(
-                id,
-                "Runtime.evaluate",
-                json!({
-                    "contextId":context,"expression":expression,"returnByValue":true,"silent":true
-                }),
-            )
-            .await?;
-        let value = &result["result"]["value"];
-        if value["url"].as_str() != Some(url.as_str()) || self.tab_url(id).await? != url {
-            return Err("页面已变化，请重新读取当前网页".into());
-        }
-        if value.to_string().len() > 128 * 1024 {
-            return Err("页面返回内容过长".into());
-        }
-        format_snapshot(value.clone(), &url)
+        Ok(Document {
+            session: self,
+            tab: id,
+            url,
+            context,
+        })
+    }
+
+    async fn main_frame(&self, id: u64) -> Result<Value, String> {
+        let tree = self.cdp(id, "Page.getFrameTree", json!({})).await?;
+        Ok(tree["frameTree"]["frame"].clone())
     }
 
     async fn cdp(&self, tab: u64, method: &'static str, params: Value) -> Result<Value, String> {
@@ -264,6 +456,65 @@ impl Session {
             .request("cdp", json!({"tabId":tab,"method":method,"params":params}))
             .await
     }
+}
+
+impl Document<'_> {
+    async fn evaluate(&self, request: &Value) -> Result<Value, String> {
+        let expected = json!(self.url.as_str());
+        let expression = format!("location.href === {expected} ? ({DOM_SCRIPT})({request}) : null");
+        let result = self.session.cdp(self.tab, "Runtime.evaluate", json!({
+            "contextId":self.context,"expression":expression,"returnByValue":true,"silent":true
+        })).await?;
+        let value = &result["result"]["value"];
+        if !value.is_object() {
+            return Err("页面已变化或网页未返回结果，请重新读取当前网页".into());
+        }
+        if value.to_string().len() > 128 * 1024 {
+            return Err("页面返回内容过长".into());
+        }
+        Ok(value.clone())
+    }
+
+    async fn apply(&self, request: Value) -> Result<(), String> {
+        let value = self.evaluate(&request).await?;
+        match (value["ok"].as_bool(), value["error"].as_str()) {
+            (Some(true), _) => Ok(()),
+            (_, Some(error)) => Err(error.into()),
+            _ => Err("操作结果待核对，请先重新读取页面".into()),
+        }
+    }
+
+    async fn wait_control(&self, index: u64) -> Result<(), String> {
+        let deadline = time::Instant::now() + Duration::from_millis(1200);
+        let request = json!({"kind":"ready","index":index});
+        while let Ok(value) = time::timeout_at(deadline, self.evaluate(&request)).await {
+            if observed(&value?)?.is_some() {
+                return Ok(());
+            }
+            if !wait_until(deadline).await {
+                break;
+            }
+        }
+        Err("原来的元素未进入可操作状态".into())
+    }
+}
+
+fn observed(value: &Value) -> Result<Option<String>, String> {
+    if let Some(error) = value["error"].as_str() {
+        return Err(error.into());
+    }
+    Ok(value["match"]
+        .as_str()
+        .map(|evidence| evidence.chars().take(560).collect()))
+}
+
+async fn wait_until(deadline: time::Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(time::Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    time::sleep(remaining.min(Duration::from_millis(100))).await;
+    true
 }
 
 fn tab_url(tab: &Value) -> Result<url::Url, String> {

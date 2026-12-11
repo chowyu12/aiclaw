@@ -219,8 +219,8 @@ impl BrowserHost for DesktopBrowser {
     }
 
     fn supports_capture(&self) -> bool {
-        !self.extension.selected()
-            && cfg!(any(
+        self.extension.selected()
+            || cfg!(any(
                 target_os = "macos",
                 target_os = "windows",
                 target_os = "linux"
@@ -229,7 +229,13 @@ impl BrowserHost for DesktopBrowser {
 
     fn capture<'a>(&'a self, session: &'a str) -> BrowserCapture<'a> {
         Box::pin(async move {
-            if !self.enabled.load(Ordering::Acquire) || self.extension.selected() {
+            if self.extension.selected() {
+                return self
+                    .extension_sessions
+                    .capture(&self.extension, session)
+                    .await;
+            }
+            if !self.enabled.load(Ordering::Acquire) {
                 return Err("浏览器已停用".into());
             }
             let page = self.existing(session).ok_or("请先打开一个网页")?;
@@ -311,28 +317,10 @@ impl Page {
     }
 
     async fn check(&self, condition: Condition) -> Result<String, String> {
-        let request = match condition.target {
-            ConditionTarget::Visible(selector) => {
-                json!({"kind":"check","match":"visible","selector":selector})
-            }
-            ConditionTarget::Enabled(selector) => {
-                json!({"kind":"check","match":"enabled","selector":selector})
-            }
-            ConditionTarget::Text { selector, value } => {
-                json!({"kind":"check","match":"text_contains","selector":selector,"value":value})
-            }
-            ConditionTarget::Url(value) => {
-                json!({"kind":"check","match":"url_contains","value":value})
-            }
-        };
+        let request = condition_request(condition.target);
         let evidence = self.observe(request, condition.timeout).await?;
         let snapshot = self.read(false).await?;
-        match evidence {
-            Some(evidence) => Ok(format!(
-                "Verification matched（已匹配）\n{evidence}\n\n{snapshot}"
-            )),
-            None => Err(format!("等待结束，条件未匹配\n\n{snapshot}")),
-        }
+        verification_result(evidence, snapshot)
     }
 
     async fn observe(&self, request: Value, timeout: Duration) -> Result<Option<String>, String> {
@@ -473,6 +461,32 @@ fn format_snapshot(value: Value, url: &url::Url) -> Result<String, String> {
     snapshot.push_str("\n\n");
     snapshot.push_str(text);
     Ok(snapshot)
+}
+
+fn condition_request(target: ConditionTarget) -> Value {
+    match target {
+        ConditionTarget::Visible(selector) => {
+            json!({"kind":"check","match":"visible","selector":selector})
+        }
+        ConditionTarget::Enabled(selector) => {
+            json!({"kind":"check","match":"enabled","selector":selector})
+        }
+        ConditionTarget::Text { selector, value } => {
+            json!({"kind":"check","match":"text_contains","selector":selector,"value":value})
+        }
+        ConditionTarget::Url(value) => {
+            json!({"kind":"check","match":"url_contains","value":value})
+        }
+    }
+}
+
+fn verification_result(evidence: Option<String>, snapshot: String) -> Result<String, String> {
+    match evidence {
+        Some(evidence) => Ok(format!(
+            "Verification matched（已匹配）\n{evidence}\n\n{snapshot}"
+        )),
+        None => Err(format!("等待结束，条件未匹配\n\n{snapshot}")),
+    }
 }
 
 fn element_request(index: u64, operation: ElementAction, keep_snapshot: bool) -> Value {

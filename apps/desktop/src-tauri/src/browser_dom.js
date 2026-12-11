@@ -61,6 +61,12 @@
     return {};
   }
 
+  if (request.kind === "scroll_by") {
+    window.scrollBy({ top: request.dy, behavior: "instant" });
+    document[snapshotKey] = undefined;
+    return { ok: true };
+  }
+
   if (request.kind === "key") {
     const shifted = request.key === "Shift+Tab";
     const key = shifted ? "Tab" : request.key === "Space" ? " " : request.key;
