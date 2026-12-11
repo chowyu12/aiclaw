@@ -348,7 +348,7 @@ fn walk(bus: &Connection, root: &Object, query: &WindowQuery, deadline: Instant)
             (
                 clipped(accessible.get_property("Name").unwrap_or_default()),
                 clipped(accessible.get_property("AccessibleId").unwrap_or_default()),
-                read_text(bus, &node),
+                read_text(bus, &node, &accessible),
             )
         };
         let frame = extents(bus, &node).map(|(x, y, width, height)| {
@@ -403,7 +403,12 @@ fn state(states: &[u32], state: u32) -> bool {
         .is_some_and(|bits| bits & (1 << (state % 32)) != 0)
 }
 
-fn read_text(bus: &Connection, node: &Object) -> String {
+fn read_text(bus: &Connection, node: &Object, accessible: &Proxy<'_>) -> String {
+    // Older ATK bridges can abort when a client queries Text on a non-text widget.
+    let interfaces: Vec<String> = accessible.call("GetInterfaces", &()).unwrap_or_default();
+    if !interfaces.iter().any(|interface| interface == TEXT) {
+        return String::new();
+    }
     let Some(text) = proxy(bus, node, TEXT) else {
         return String::new();
     };
