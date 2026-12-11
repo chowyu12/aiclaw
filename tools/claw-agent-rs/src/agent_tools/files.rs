@@ -94,7 +94,7 @@ pub(crate) fn open_target(
     Ok((absolute, safe_association))
 }
 
-fn session_workspace(
+pub(crate) fn session_workspace(
     home: &Path,
     app_db: Option<&Path>,
     session: &str,

@@ -23,6 +23,8 @@ use crate::{
 };
 
 pub(crate) mod files;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) mod git_review;
 mod search_files;
 pub(crate) mod view_image;
 mod write;

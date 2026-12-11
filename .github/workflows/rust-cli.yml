@@ -72,6 +72,12 @@ jobs:
         run: |
           cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
             --target "$CLI_TARGET" --test tool_turn code_mode_resumes_cells_and_uses_normal_approval_and_history
+      - name: Verify read-only workspace Git review
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+            --target "$CLI_TARGET" --lib workspace_git_review_bounds_diffs_and_disables_filters
       - name: Build, package, and verify the extracted CLI
         shell: bash
         run: |

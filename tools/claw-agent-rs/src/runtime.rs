@@ -463,6 +463,21 @@ impl Runtime {
         files::open_target(&self.data_home, self.app_db.as_deref(), session, path)
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub async fn workspace_git(&self, session: String, request: Value) -> Result<Value, String> {
+        let home = self.data_home.clone();
+        let app_db = self.app_db.clone();
+        let workspace = tokio::task::spawn_blocking(move || {
+            files::session_workspace(&home, app_db.as_deref(), &session)
+        })
+        .await
+        .map_err(|_| "无法读取会话工作区")??;
+        match workspace {
+            Some(workspace) => crate::agent_tools::git_review::review(workspace, &request).await,
+            None => Ok(json!({"kind":"no-repo"})),
+        }
+    }
+
     /// Stop running turns only while they are using or awaiting approval for a computer tool.
     pub fn interrupt_computer(&self) -> Vec<String> {
         self.active

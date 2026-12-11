@@ -372,6 +372,17 @@ async fn desktop_workspace_open(
 }
 
 #[tauri::command]
+async fn desktop_workspace_git(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    session_id: String,
+    request: Value,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    host.runtime.workspace_git(session_id, request).await
+}
+
+#[tauri::command]
 fn desktop_preferences(
     window: WebviewWindow,
     host: State<'_, DesktopHost>,
@@ -934,6 +945,7 @@ fn main() {
             desktop_groups,
             desktop_pick_directory,
             desktop_workspace_open,
+            desktop_workspace_git,
             desktop_stage_attachment,
             desktop_transcribe_voice,
             desktop_stage_audio,
