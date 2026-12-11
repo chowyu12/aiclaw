@@ -11,7 +11,7 @@ use std::{
 use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -25,6 +25,8 @@ use x11rb::{
 mod accessibility;
 #[path = "linux_capture.rs"]
 mod capture;
+#[path = "element_snapshots.rs"]
+mod element_snapshots;
 #[path = "worker.rs"]
 mod worker;
 
@@ -33,12 +35,18 @@ const MAX_WINDOWS: usize = 80;
 const MAX_VISITED: usize = 1024;
 const MAX_REQUEST: u64 = 4096;
 
-pub(crate) struct Desktop(Semaphore);
+pub(crate) struct Desktop {
+    native: Semaphore,
+    elements: Mutex<accessibility::Snapshots>,
+}
 
 impl Desktop {
     pub(crate) fn new() -> io::Result<Self> {
         display().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
-        Ok(Self(Semaphore::new(1)))
+        Ok(Self {
+            native: Semaphore::new(1),
+            elements: Mutex::default(),
+        })
     }
 }
 
@@ -47,15 +55,27 @@ impl ComputerHost for Desktop {
         true
     }
 
+    fn supports_elements(&self) -> bool {
+        true
+    }
+
     fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
         Box::pin(async move {
-            let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+            let _permit = self
+                .native
+                .acquire()
+                .await
+                .map_err(|_| "电脑操作服务已关闭")?;
             let program = std::env::current_exe().map_err(|_| "无法定位 X11 截图工作进程")?;
             capture::run(&program, target.pid, target.window_id, target.max_dimension).await
         })
     }
 
     fn observe(&self, action: Action) -> Observation<'_> {
+        self.observe_in("", action)
+    }
+
+    fn observe_in<'a>(&'a self, session: &'a str, action: Action) -> Observation<'a> {
         Box::pin(async move {
             match action {
                 Action::Permissions => Ok(json!({
@@ -63,17 +83,45 @@ impl ComputerHost for Desktop {
                     "accessibility":null,"screenRecording":null,"windowCapture":true,"windowTree":true
                 })),
                 Action::Windows { app, pid } => {
-                    let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+                    let _permit = self
+                        .native
+                        .acquire()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
                     let program = std::env::current_exe().map_err(|_| "无法定位 X11 工作进程")?;
                     run(&program, Filters { app, pid }).await
                 }
                 Action::WindowState(target) => {
-                    let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+                    let _permit = self
+                        .native
+                        .acquire()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
                     let program =
                         std::env::current_exe().map_err(|_| "无法定位辅助功能工作进程")?;
-                    accessibility::run(&program, &target).await
+                    let snapshot = accessibility::read(&program, &target).await?;
+                    self.elements.lock().await.remember(
+                        session,
+                        target.pid,
+                        target.window_id,
+                        snapshot,
+                    )
                 }
-                _ => Err("当前 Linux 后端无法操作窗口元素".into()),
+                Action::Element(target, operation) => {
+                    let _permit = self
+                        .native
+                        .acquire()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
+                    let program =
+                        std::env::current_exe().map_err(|_| "无法定位辅助功能工作进程")?;
+                    let command = self
+                        .elements
+                        .lock()
+                        .await
+                        .take(session, target, operation)?;
+                    accessibility::apply(&program, command).await
+                }
             }
         })
     }
@@ -374,6 +422,7 @@ fn title(connection: &RustConnection, window: Window, atoms: &Atoms) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aiclaw_app_server::computer::{ElementOperation, ElementTarget};
     use std::{
         process::{Child, Command, Stdio},
         thread,
@@ -580,6 +629,9 @@ for title, value, position in [
     password.set_visibility(False)
     password.set_text("secret fixture password")
     box.pack_start(password, False, False, 0)
+    button = Gtk.Button(label="Click AT-SPI fixture")
+    button.connect("clicked", lambda _button, owner=win: owner.set_title("Clicked AT-SPI fixture"))
+    box.pack_start(button, False, False, 0)
     win.show_all()
     windows.append(win)
 Gtk.main()
@@ -620,8 +672,8 @@ Gtk.main()
                     "pid":pid,"window_id":id,"timeout_ms":3500
                 }))
                 .unwrap();
-                match runtime.block_on(accessibility::run(program, &query)) {
-                    Ok(value) => break (id, value),
+                match runtime.block_on(accessibility::read(program, &query)) {
+                    Ok(value) => break (id, value.state),
                     Err(error) if Instant::now() >= deadline => {
                         panic!("AT-SPI tree unavailable: {error}")
                     }
@@ -643,7 +695,17 @@ Gtk.main()
         }))
         .unwrap();
         let filtered = runtime
-            .block_on(accessibility::run(program, &query))
+            .block_on(accessibility::read(program, &query))
+            .unwrap();
+        let mut snapshots = accessibility::Snapshots::default();
+        let filtered = snapshots
+            .remember("primary", pid, id as u32, filtered)
+            .unwrap();
+        let previous = runtime
+            .block_on(accessibility::read(program, &query))
+            .unwrap();
+        let previous = snapshots
+            .remember("before-change", pid, id as u32, previous)
             .unwrap();
         let rows = filtered["elements"].as_array().unwrap();
         let match_row = rows
@@ -656,12 +718,118 @@ Gtk.main()
         );
         let stale = WindowQuery {
             pid: pid + 1,
+            query: None,
             ..query
         };
         assert!(
             runtime
-                .block_on(accessibility::run(program, &stale))
+                .block_on(accessibility::read(program, &stale))
                 .is_err()
         );
+        let target = |row: &Value| ElementTarget {
+            pid,
+            window_id: id as u32,
+            token: row["element_token"].as_str().unwrap().into(),
+        };
+        assert!(
+            snapshots
+                .take("unrelated", target(match_row), ElementOperation::Click)
+                .is_err()
+        );
+        let write = snapshots
+            .take(
+                "primary",
+                target(match_row),
+                ElementOperation::SetValue("Updated GTK fixture".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(accessibility::apply(program, write))
+                .unwrap()["verified"],
+            true
+        );
+        assert!(
+            snapshots
+                .take(
+                    "primary",
+                    target(match_row),
+                    ElementOperation::SetValue("Replay".into())
+                )
+                .is_err()
+        );
+        let before = previous["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["value"] == "readable fixture value")
+            .unwrap();
+        let write_from_old_snapshot = snapshots
+            .take(
+                "before-change",
+                target(before),
+                ElementOperation::SetValue("Overwrite".into()),
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .block_on(accessibility::apply(program, write_from_old_snapshot))
+                .is_err()
+        );
+        let complete = WindowQuery {
+            pid,
+            query: None,
+            ..stale
+        };
+        let updated = runtime
+            .block_on(accessibility::read(program, &complete))
+            .unwrap();
+        let updated = snapshots
+            .remember("primary", pid, id as u32, updated)
+            .unwrap();
+        let elements = updated["elements"].as_array().unwrap();
+        assert!(
+            elements
+                .iter()
+                .any(|row| row["value"] == "Updated GTK fixture")
+        );
+        let button = elements
+            .iter()
+            .find(|row| row["label"] == "Click AT-SPI fixture")
+            .unwrap();
+        let click = snapshots
+            .take("primary", target(button), ElementOperation::Click)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(accessibility::apply(program, click))
+                .unwrap()["dispatched"],
+            true
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let windows = runtime
+                .block_on(run(
+                    program,
+                    Filters {
+                        app: None,
+                        pid: Some(pid),
+                    },
+                ))
+                .unwrap();
+            if windows["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["title"] == "Clicked AT-SPI fixture")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture did not receive the click"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }

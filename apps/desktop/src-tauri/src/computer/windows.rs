@@ -25,6 +25,8 @@ use windows::{
 mod accessibility;
 #[path = "windows_capture.rs"]
 mod capture;
+#[path = "element_snapshots.rs"]
+mod element_snapshots;
 #[path = "worker.rs"]
 mod worker;
 

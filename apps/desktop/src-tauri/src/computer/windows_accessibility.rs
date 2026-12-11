@@ -30,7 +30,9 @@ use super::{target_thread, target_window, worker};
 
 #[path = "windows_elements.rs"]
 mod elements;
-pub(super) use elements::Snapshots;
+use super::element_snapshots::{Bound, Command};
+pub(super) type Snapshots = super::element_snapshots::Snapshots<elements::Binding>;
+pub(super) type Snapshot = super::element_snapshots::Snapshot<elements::Binding>;
 
 const WORKER: &str = "--aiclaw-windows-accessibility-worker";
 const MAX_REQUEST: u64 = 24 * 1024;
@@ -40,13 +42,7 @@ const MAX_FIELD_CHARS: usize = 512;
 #[derive(Serialize, Deserialize)]
 enum Request<Q> {
     Read(Q),
-    Apply(elements::Command),
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Snapshot {
-    pub(super) state: Value,
-    bindings: Vec<elements::Binding>,
+    Apply(Command<elements::Binding>),
 }
 
 pub(super) async fn read(program: &Path, query: &WindowQuery) -> Result<Snapshot, String> {
@@ -54,7 +50,10 @@ pub(super) async fn read(program: &Path, query: &WindowQuery) -> Result<Snapshot
     exchange(program, &Request::Read(query), budget).await
 }
 
-pub(super) async fn apply(program: &Path, command: elements::Command) -> Result<Value, String> {
+pub(super) async fn apply(
+    program: &Path,
+    command: Command<elements::Binding>,
+) -> Result<Value, String> {
     exchange::<Value, WindowQuery>(program, &Request::Apply(command), Duration::from_secs(7))
         .await
         .map_err(|error| {
@@ -369,7 +368,7 @@ impl<'a> Walk<'a> {
         self,
         root_id: Option<&[i32]>,
         thread: u32,
-    ) -> (Vec<Value>, Vec<elements::Binding>) {
+    ) -> (Vec<Value>, Vec<Bound<elements::Binding>>) {
         let mut included: Vec<bool> = self.rows.iter().map(|row| row.matched).collect();
         for (index, row) in self.rows.iter().enumerate().rev() {
             if included[index]
@@ -385,11 +384,15 @@ impl<'a> Walk<'a> {
                 continue;
             }
             if let (Some(descriptor), Some(root_id)) = (row.binding, root_id) {
-                bindings.push(elements::Binding {
+                bindings.push(Bound {
                     index: index + 1,
-                    descriptor,
-                    root: root_id.to_vec(),
-                    thread,
+                    click: descriptor.click,
+                    edit: descriptor.baseline.is_some(),
+                    data: elements::Binding {
+                        descriptor,
+                        root: root_id.to_vec(),
+                        thread,
+                    },
                 });
             }
             rows.push(row.data);

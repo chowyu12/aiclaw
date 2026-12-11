@@ -77,7 +77,7 @@ jobs:
         run: |
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol updater::tests
-      - name: Verify Windows native window discovery, capture, and accessibility
+      - name: Verify Windows native window discovery, capture, and element actions
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -93,7 +93,7 @@ jobs:
           XDG_SESSION_TYPE=x11 xvfb-run --auto-servernum cargo test --locked --release \
             --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$TARGET" \
             --features custom-protocol verifies_x11_window_discovery_and_capture -- --ignored
-      - name: Verify Linux native accessibility window scope
+      - name: Verify Linux native accessibility scope and element actions
         if: runner.os == 'Linux'
         shell: bash
         run: |

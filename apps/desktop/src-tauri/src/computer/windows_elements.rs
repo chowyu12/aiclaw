@@ -1,10 +1,9 @@
 use std::{
-    collections::VecDeque,
     ptr::NonNull,
     time::{Duration, Instant},
 };
 
-use aiclaw_app_server::computer::{ElementOperation, ElementTarget, WindowQuery};
+use aiclaw_app_server::computer::WindowQuery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,11 +26,11 @@ use windows::{
     core::BSTR,
 };
 
-use super::{Apartment, Snapshot, Walk, automation, root_matches, target_thread, target_window};
+use super::super::element_snapshots::{Command, Operation};
+use super::{Apartment, Walk, automation, root_matches, target_thread, target_window};
 
 const STALE: &str = "窗口或元素已变化，或元素编号已失效，请重新读取窗口";
 const UNCERTAIN: &str = "Windows 未确认操作结果，请重新读取窗口核对";
-const SNAPSHOT_LIFETIME: Duration = Duration::from_secs(120);
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct Fingerprint {
@@ -45,133 +44,15 @@ struct Fingerprint {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Descriptor {
     fingerprint: Fingerprint,
-    click: bool,
-    baseline: Option<[u8; 32]>,
+    pub(super) click: bool,
+    pub(super) baseline: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Binding {
-    pub(super) index: usize,
+pub(crate) struct Binding {
     pub(super) root: Vec<i32>,
     pub(super) thread: u32,
     pub(super) descriptor: Descriptor,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Command {
-    pid: u32,
-    window_id: u32,
-    binding: Binding,
-    operation: Operation,
-}
-
-#[derive(Serialize, Deserialize)]
-enum Operation {
-    Click,
-    SetValue(String),
-}
-
-struct Entry {
-    session: String,
-    pid: u32,
-    window_id: u32,
-    token: String,
-    bindings: Vec<Binding>,
-    created: Instant,
-}
-
-#[derive(Default)]
-pub(crate) struct Snapshots(VecDeque<Entry>);
-
-impl Snapshots {
-    pub(crate) fn remember(
-        &mut self,
-        session: &str,
-        pid: u32,
-        window_id: u32,
-        mut snapshot: Snapshot,
-    ) -> Result<Value, String> {
-        if session.is_empty() {
-            return Ok(snapshot.state);
-        }
-        self.0.retain(|entry| {
-            entry.session != session && entry.created.elapsed() < SNAPSHOT_LIFETIME
-        });
-        if snapshot.bindings.is_empty() {
-            return Ok(snapshot.state);
-        }
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "无法生成 Windows 窗口快照编号")?;
-        let token = hex::encode(nonce);
-        if let Some(rows) = snapshot.state["elements"].as_array_mut() {
-            for row in rows {
-                if let Some(binding) = snapshot
-                    .bindings
-                    .iter()
-                    .find(|binding| row["element_index"] == binding.index)
-                {
-                    row["element_token"] = json!(format!("{token}:{}", binding.index));
-                    row["can_click"] = json!(binding.descriptor.click);
-                    row["can_set_value"] = json!(binding.descriptor.baseline.is_some());
-                }
-            }
-        }
-        snapshot.state["snapshot_id"] = json!(token);
-        if self.0.len() >= 12 {
-            self.0.pop_front();
-        }
-        self.0.push_back(Entry {
-            session: session.into(),
-            pid,
-            window_id,
-            token,
-            bindings: snapshot.bindings,
-            created: Instant::now(),
-        });
-        Ok(snapshot.state)
-    }
-
-    pub(crate) fn take(
-        &mut self,
-        session: &str,
-        target: ElementTarget,
-        operation: ElementOperation,
-    ) -> Result<Command, String> {
-        self.0
-            .retain(|entry| entry.created.elapsed() < SNAPSHOT_LIFETIME);
-        let (id, index) = target.token.split_once(':').ok_or(STALE)?;
-        let index = index.parse::<usize>().map_err(|_| STALE)?;
-        let position = self
-            .0
-            .iter()
-            .position(|entry| {
-                entry.session == session
-                    && entry.token == id
-                    && entry.pid == target.pid
-                    && entry.window_id == target.window_id
-            })
-            .ok_or(STALE)?;
-        // A snapshot permits one attempted operation, including a worker that times out.
-        let entry = self.0.remove(position).ok_or(STALE)?;
-        let binding = entry
-            .bindings
-            .into_iter()
-            .find(|binding| binding.index == index)
-            .ok_or(STALE)?;
-        let operation = match operation {
-            ElementOperation::Click if binding.descriptor.click => Operation::Click,
-            ElementOperation::SetValue(value) if binding.descriptor.baseline.is_some() => {
-                Operation::SetValue(value)
-            }
-            _ => return Err("当前元素不支持此操作".into()),
-        };
-        Ok(Command {
-            pid: target.pid,
-            window_id: target.window_id,
-            binding,
-            operation,
-        })
-    }
 }
 
 struct RuntimeArray(NonNull<SAFEARRAY>);
@@ -301,7 +182,7 @@ fn still_in_tree(
     false
 }
 
-pub(super) fn execute(parent: u32, request: Command) -> Result<Value, &'static str> {
+pub(super) fn execute(parent: u32, request: Command<Binding>) -> Result<Value, &'static str> {
     if let Operation::SetValue(value) = &request.operation
         && (value.chars().count() > 2048
             || value.len() > 8192
