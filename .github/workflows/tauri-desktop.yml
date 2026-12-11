@@ -166,6 +166,20 @@ jobs:
             sleep 1
           done
           test "$(sqlite3 "$db" "SELECT json_extract(body,'$.status') FROM work_state")" = paused
+      - name: Verify the signed macOS update before replacement
+        if: runner.os == 'macOS' && inputs.signed_candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          arch=x86_64
+          label=x64
+          if [[ "$TARGET" == aarch64-* ]]; then arch=arm64; label=arm64; fi
+          stage=$(mktemp -d)
+          dmg="desktop-packages/AIClaw-v$version-tauri-mac-$label.dmg"
+          bash apps/desktop/src-tauri/src/updater-macos.sh prepare \
+            "$BUNDLE_DIR/macos/AIClaw.app" "$stage" "$dmg" "$version" "$arch"
+          codesign --verify --deep --strict "$stage/new.app"
       - name: Verify in-place upgrade using the published Electron updater
         if: runner.os == 'macOS' && inputs.signed_candidate
         shell: bash

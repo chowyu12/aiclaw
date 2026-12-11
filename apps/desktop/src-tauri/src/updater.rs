@@ -435,6 +435,77 @@ async fn download(
     Ok(path)
 }
 
+#[cfg(target_os = "macos")]
+fn replace_macos_application(path: &Path, version: &str, log_dir: &Path) -> Result<bool, String> {
+    use std::{
+        fs::OpenOptions,
+        os::unix::{fs::OpenOptionsExt, process::CommandExt},
+        process::{Command, Stdio},
+    };
+
+    const SCRIPT: &str = include_str!("updater-macos.sh");
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let Some(bundle) = executable.ancestors().nth(3).filter(|bundle| {
+        bundle
+            .extension()
+            .is_some_and(|extension| extension == "app")
+            && executable.ends_with("Contents/MacOS/AIClaw")
+    }) else {
+        return Ok(false);
+    };
+    let Some(parent) = bundle.parent() else {
+        return Ok(false);
+    };
+    let stage = match tempfile::Builder::new()
+        .prefix(".aiclaw-update-")
+        .tempdir_in(parent)
+    {
+        Ok(stage) => stage,
+        Err(_) => return Ok(false),
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let output = Command::new("/bin/bash")
+        .args(["-c", SCRIPT, "aiclaw-macos-updater", "prepare"])
+        .arg(bundle)
+        .arg(stage.path())
+        .arg(path)
+        .args([version, arch])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.code() == Some(78) {
+        return Ok(false);
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "无法验证 macOS 更新包：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(log_dir.join("update-install.log"))
+        .map_err(|error| error.to_string())?;
+    Command::new("/bin/bash")
+        .args(["-c", SCRIPT, "aiclaw-macos-updater", "replace"])
+        .arg(bundle)
+        .arg(stage.path())
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(|error| error.to_string())?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    stage.keep();
+    Ok(true)
+}
+
 #[tauri::command]
 pub(crate) async fn desktop_update(
     window: WebviewWindow,
@@ -484,7 +555,7 @@ pub(crate) async fn desktop_update(
                 .app_cache_dir()
                 .map_err(|e| e.to_string())?
                 .join("updates")
-                .join(latest);
+                .join(&latest);
             let path = download(&client, &package, directory, &window).await?;
             #[cfg(target_os = "linux")]
             {
@@ -496,17 +567,35 @@ pub(crate) async fn desktop_update(
                 }
                 tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| e.to_string())?;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            let replace = {
+                let image = path.clone();
+                let log_dir = window
+                    .path()
+                    .app_cache_dir()
+                    .map_err(|error| error.to_string())?;
+                tauri::async_runtime::spawn_blocking(move || {
+                    replace_macos_application(&image, &latest, &log_dir)
+                })
+                .await
+                .map_err(|error| error.to_string())??
+            };
+            #[cfg(target_os = "macos")]
+            if !replace {
+                tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())?;
-            #[cfg(target_os = "windows")]
-            {
+            #[cfg(not(target_os = "macos"))]
+            let replace = cfg!(target_os = "windows");
+            if replace {
                 let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     app.exit(0);
                 });
             }
-            Ok(json!({"started":true,"exitPending":cfg!(target_os = "windows"),"detail":""}))
+            Ok(json!({"started":true,"exitPending":replace,"detail":""}))
         }
         _ => Err("未知更新操作".into()),
     }
