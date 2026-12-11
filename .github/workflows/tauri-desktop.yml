@@ -25,6 +25,7 @@ on:
       - 'tools/claw-agent-rs/**'
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
+      - 'scripts/verify-tauri-candidate.py'
       - '.github/workflows/tauri-desktop.yml'
 
 permissions:
@@ -189,7 +190,15 @@ jobs:
           Copy-Item $installer.FullName "desktop-packages/AIClaw-v$version-tauri-win-x64-setup.exe"
           if ($env:SIGNED_CANDIDATE -eq "true") {
             Copy-Item $installer.FullName "desktop-packages/AIClaw-v$version-win-x64-setup.exe"
-            Compress-Archive -Path $executable -DestinationPath "desktop-packages/AIClaw-v$version-win-x64.zip"
+            $extension = Join-Path $destination 'browser-extension'
+            if (!(Test-Path (Join-Path $extension 'manifest.json'))) { throw 'Installed browser extension missing' }
+            $zip = "desktop-packages/AIClaw-v$version-win-x64.zip"
+            Compress-Archive -Path @($executable, $extension) -DestinationPath $zip
+            $portable = Join-Path $env:RUNNER_TEMP 'AIClawPortableSmoke'
+            Expand-Archive -Path $zip -DestinationPath $portable
+            if (!(Test-Path (Join-Path $portable 'browser-extension/manifest.json'))) { throw 'Portable browser extension missing' }
+            node scripts/smoke-tauri-code-worker.mjs (Join-Path $portable 'aiclaw-desktop.exe')
+            if ($LASTEXITCODE -ne 0) { throw "Portable Code Mode worker failed ($LASTEXITCODE)" }
           }
       - name: Verify Debian package and launch the AppImage
         if: runner.os == 'Linux'
@@ -221,4 +230,26 @@ jobs:
         with:
           name: aiclaw-tauri-desktop-${{ matrix.platform }}
           path: desktop-packages/*
+          if-no-files-found: error
+  verify-candidate:
+    name: Verify combined desktop release candidate
+    if: inputs.signed_candidate
+    needs: desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: aiclaw-tauri-desktop-*
+          merge-multiple: true
+          path: desktop-candidate
+      - name: Verify packages and produce checksums
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("apps/desktop/package.json"))["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          python3 scripts/verify-tauri-candidate.py desktop-candidate "$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiclaw-tauri-desktop-candidate
+          path: desktop-candidate/*
           if-no-files-found: error

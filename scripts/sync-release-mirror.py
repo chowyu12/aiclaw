@@ -51,7 +51,10 @@ def release_requirements(tag, names):
     common.update(f"AIClaw-CLI-{tag}-{platform}.zip"
                   for platform in ("darwin-arm64", "darwin-x64", "windows-x64", "linux-x64"))
     native = desktop_names(tag, {*NATIVE_DESKTOP.values(), NATIVE_LINUX_DEB})
-    return common | (native if names & native else desktop_names(tag, LEGACY_DESKTOP))
+    # Installed Electron versions download the legacy names even after we switch
+    # the website and Tauri updater to the native installers.
+    legacy = desktop_names(tag, LEGACY_DESKTOP)
+    return common | legacy | (native if names & native else set())
 
 
 def manifest(release):

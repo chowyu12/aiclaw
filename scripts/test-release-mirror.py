@@ -44,11 +44,12 @@ class MirrorTest(unittest.TestCase):
         raw = release(tag, tauri=True)
         native = [asset for asset in raw["assets"] if "-tauri-" in asset["name"]]
         self.assertEqual(len(native), 5)
-        self.assertEqual(len(m["manifest"](raw)["assets"]), 12)
         legacy = [asset for asset in release(tag)["assets"] if asset not in raw["assets"]]
+        with self.assertRaisesRegex(ValueError, "mac-arm64.zip"):
+            m["manifest"](raw)
         bridge = dict(raw, assets=raw["assets"] + legacy)
         self.assertEqual(len(m["manifest"](bridge)["assets"]), 17)
-        for missing in native:
+        for missing in native + legacy:
             with self.assertRaisesRegex(ValueError, re.escape(missing["name"])):
                 m["manifest"](dict(bridge, assets=[asset for asset in bridge["assets"] if asset != missing]))
         with self.assertRaisesRegex(ValueError, "duplicated"):

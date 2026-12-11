@@ -10,6 +10,11 @@ on:
       - 'scripts/mac-signing.mjs'
       - '.github/workflows/release.yml'
   workflow_dispatch:
+    inputs:
+      tauri_signed_candidate:
+        description: Verify signed Tauri desktop packages without publishing a release
+        type: boolean
+        default: false
 permissions:
   contents: write
 env:
@@ -17,8 +22,19 @@ env:
   NODE_VERSION: "22"
 
 jobs:
+  tauri-candidate:
+    if: github.event_name == 'workflow_dispatch' && inputs.tauri_signed_candidate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tauri-desktop.yml
+    with:
+      signed_candidate: true
+    secrets:
+      AICLAW_MAC_SIGNING_P12_BASE64: ${{ secrets.AICLAW_MAC_SIGNING_P12_BASE64 }}
+      AICLAW_MAC_SIGNING_PASSWORD: ${{ secrets.AICLAW_MAC_SIGNING_PASSWORD }}
+
   test:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: "!inputs.tauri_signed_candidate && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +83,7 @@ jobs:
           xvfb-run --auto-servernum npm run smoke:desktop
 
   computer-contract:
+    if: github.event_name != 'workflow_dispatch' || !inputs.tauri_signed_candidate
     name: Embedded Cua Driver
     runs-on: macos-latest
     timeout-minutes: 15
@@ -85,7 +102,7 @@ jobs:
       - run: npx --no-install electron scripts/smoke-computer.cjs
 
   package-cli:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: "!inputs.tauri_signed_candidate && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
     permissions:
       contents: read
     uses: ./.github/workflows/rust-cli.yml
@@ -125,7 +142,7 @@ jobs:
           if-no-files-found: error
 
   package:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: "!inputs.tauri_signed_candidate && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
     # Each target stages its checksum-pinned upstream executable and SDK library.
     runs-on: ubuntu-latest
     steps:
@@ -223,12 +240,12 @@ jobs:
           if-no-files-found: error
 
   mobile:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.tauri_signed_candidate
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.tauri_signed_candidate
     needs: [test, computer-contract, package-cli, mac-sign, windows-installer, mobile]
     runs-on: ubuntu-latest
     steps:
