@@ -25,7 +25,7 @@ use windows::{
 mod accessibility;
 #[path = "windows_capture.rs"]
 mod capture;
-#[path = "windows_worker.rs"]
+#[path = "worker.rs"]
 mod worker;
 
 pub(crate) fn worker_command() -> Option<i32> {

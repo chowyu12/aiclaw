@@ -394,7 +394,7 @@ impl Desktop {
         Ok(json!({
             "uuid":uuid,"pluginId":ID,"source":"builtin","name":"Computer Use",
             "description":if !self.supports_tree() && !self.supports_capture() {
-                "读取当前 Windows 桌面中同一用户的应用窗口列表。"
+                "读取当前桌面中同一用户的应用窗口列表。"
             } else if !self.supports_tree() {
                 "读取当前桌面应用窗口列表，并截取指定窗口。"
             } else if self.supports_capture() {

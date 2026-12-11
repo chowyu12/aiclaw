@@ -1,0 +1,448 @@
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    time::Duration,
+};
+
+use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        res::{self, ClientIdMask, ClientIdSpec},
+        xproto::{Atom, AtomEnum, ConnectionExt, MapState, Window, WindowClass},
+    },
+    rust_connection::RustConnection,
+};
+
+#[path = "worker.rs"]
+mod worker;
+
+const WORKER: &str = "--aiclaw-x11-windows-worker";
+const MAX_WINDOWS: usize = 80;
+const MAX_VISITED: usize = 1024;
+const MAX_REQUEST: u64 = 4096;
+
+pub(crate) struct Desktop(Semaphore);
+
+impl Desktop {
+    pub(crate) fn new() -> io::Result<Self> {
+        display().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
+        Ok(Self(Semaphore::new(1)))
+    }
+}
+
+impl ComputerHost for Desktop {
+    fn supports_tree(&self) -> bool {
+        false
+    }
+
+    fn observe(&self, action: Action) -> Observation<'_> {
+        Box::pin(async move {
+            match action {
+                Action::Permissions => Ok(json!({
+                    "platform":"linux","windowEnumeration":"localX11",
+                    "accessibility":null,"screenRecording":null
+                })),
+                Action::Windows { app, pid } => {
+                    let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+                    let program = std::env::current_exe().map_err(|_| "无法定位 X11 工作进程")?;
+                    run(&program, Filters { app, pid }).await
+                }
+                _ => Err("当前 Linux 后端无法读取内容或操作窗口元素".into()),
+            }
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Filters {
+    app: Option<String>,
+    pid: Option<u32>,
+}
+
+async fn run(program: &Path, filters: Filters) -> Result<Value, String> {
+    let payload = serde_json::to_vec(&filters).map_err(|_| "无法准备 X11 窗口查询参数")?;
+    let data = worker::exchange(
+        program,
+        &[WORKER.into(), std::process::id().to_string()],
+        Some(&payload),
+        512 * 1024,
+        Duration::from_secs(5),
+    )
+    .await?;
+    serde_json::from_slice(&data).map_err(|_| "X11 工作进程返回了无效的窗口列表".into())
+}
+
+pub(crate) fn worker_command() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(WORKER)) {
+        return None;
+    }
+    let parent = args
+        .next()
+        .and_then(|arg| arg.to_str()?.parse::<u32>().ok());
+    let result = match parent {
+        Some(parent) if parent != 0 && args.next().is_none() => read_filters()
+            .and_then(|filters| windows(parent, filters))
+            .and_then(|result| serde_json::to_vec(&result).map_err(|_| "无法编码 X11 窗口列表")),
+        _ => Err("X11 窗口查询参数无效"),
+    };
+    Some(worker::reply(result))
+}
+
+fn read_filters() -> Result<Filters, &'static str> {
+    let invalid = "X11 窗口查询参数无效";
+    let mut input = Vec::new();
+    io::stdin()
+        .take(MAX_REQUEST + 1)
+        .read_to_end(&mut input)
+        .map_err(|_| invalid)?;
+    if input.len() as u64 > MAX_REQUEST {
+        return Err(invalid);
+    }
+    let filters: Filters = serde_json::from_slice(&input).map_err(|_| invalid)?;
+    if filters
+        .pid
+        .is_some_and(|pid| pid == 0 || pid > i32::MAX as u32)
+        || filters.app.as_ref().is_some_and(|app| {
+            app.trim().is_empty() || app.chars().count() > 200 || app.chars().any(char::is_control)
+        })
+    {
+        return Err(invalid);
+    }
+    Ok(filters)
+}
+
+fn display() -> Result<String, &'static str> {
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    if session.eq_ignore_ascii_case("wayland")
+        || !session.eq_ignore_ascii_case("x11") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+    {
+        return Err("Wayland 会话尚不支持原生窗口发现");
+    }
+    std::env::var("DISPLAY")
+        .ok()
+        .filter(|display| local_display(display))
+        .ok_or("当前会话未提供本地 X11 显示")
+}
+
+fn local_display(display: &str) -> bool {
+    let Some(number) = display
+        .strip_prefix(':')
+        .or_else(|| display.strip_prefix("unix:"))
+    else {
+        return false;
+    };
+    let (display, screen) = number.split_once('.').map_or((number, "0"), |pair| pair);
+    [display, screen].iter().all(|number| {
+        !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && number.parse::<u16>().is_ok()
+    })
+}
+
+struct Atoms {
+    stacking: Atom,
+    clients: Atom,
+    title: Atom,
+    utf8: Atom,
+}
+
+impl Atoms {
+    fn load(connection: &RustConnection) -> Option<Self> {
+        let intern =
+            |name: &[u8]| Some(connection.intern_atom(true, name).ok()?.reply().ok()?.atom);
+        Some(Self {
+            stacking: intern(b"_NET_CLIENT_LIST_STACKING")?,
+            clients: intern(b"_NET_CLIENT_LIST")?,
+            title: intern(b"_NET_WM_NAME")?,
+            utf8: intern(b"UTF8_STRING")?,
+        })
+    }
+}
+
+fn windows(parent: u32, filters: Filters) -> Result<Value, &'static str> {
+    let display = display()?;
+    let (connection, screen) =
+        x11rb::connect(Some(&display)).map_err(|_| "无法连接本地 X11 显示")?;
+    let version = res::query_version(&connection, 1, 2)
+        .ok()
+        .and_then(|request| request.reply().ok())
+        .ok_or("X11 未提供可校验的窗口进程归属")?;
+    if (version.server_major, version.server_minor) < (1, 2) {
+        return Err("当前 X11 Resource 扩展无法校验窗口的所属进程");
+    }
+    let root = connection
+        .setup()
+        .roots
+        .get(screen)
+        .ok_or("X11 屏幕不可读取")?
+        .root;
+    let atoms = Atoms::load(&connection).ok_or("X11 窗口属性不可读取")?;
+    let uid = fs::metadata("/proc/self")
+        .map_err(|_| "无法校验当前 Linux 用户")?
+        .uid();
+    let (candidates, too_many) = candidates(&connection, root, &atoms)?;
+    let app_filter = filters.app.as_deref().map(str::trim).map(str::to_lowercase);
+    let worker_pid = std::process::id();
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut truncated = too_many || candidates.len() > MAX_VISITED;
+    for window in candidates.into_iter().take(MAX_VISITED) {
+        if !seen.insert(window) {
+            continue;
+        }
+        let Some(pid) = owner_pid(&connection, window).filter(|pid| {
+            *pid != parent
+                && *pid != worker_pid
+                && filters.pid.is_none_or(|expected| expected == *pid)
+        }) else {
+            continue;
+        };
+        let Some(app) = app_name(pid, uid) else {
+            continue;
+        };
+        if app_filter
+            .as_ref()
+            .is_some_and(|filter| !app.to_lowercase().contains(filter))
+        {
+            continue;
+        }
+        let Ok(attributes) = connection
+            .get_window_attributes(window)
+            .map_err(|_| "无法发送 X11 窗口查询")?
+            .reply()
+        else {
+            continue;
+        };
+        if attributes.class != WindowClass::INPUT_OUTPUT || attributes.override_redirect {
+            continue;
+        }
+        let Some(title) = title(&connection, window, &atoms) else {
+            continue;
+        };
+        if owner_pid(&connection, window) != Some(pid) {
+            continue;
+        }
+        if rows.len() == MAX_WINDOWS {
+            truncated = true;
+            break;
+        }
+        rows.push(json!({
+            "pid":pid,"window_id":window,"app":app,"title":title,
+            "onscreen":attributes.map_state == MapState::VIEWABLE
+        }));
+    }
+    Ok(json!({"windows":rows,"truncated":truncated}))
+}
+
+fn candidates(
+    connection: &RustConnection,
+    root: Window,
+    atoms: &Atoms,
+) -> Result<(Vec<Window>, bool), &'static str> {
+    let failed = "无法读取 X11 顶层窗口";
+    for atom in [atoms.stacking, atoms.clients]
+        .into_iter()
+        .filter(|atom| *atom != 0)
+    {
+        let property = connection
+            .get_property(false, root, atom, AtomEnum::WINDOW, 0, MAX_VISITED as u32)
+            .map_err(|_| failed)?
+            .reply()
+            .map_err(|_| failed)?;
+        if property.type_ == u32::from(AtomEnum::WINDOW)
+            && let Some(ids) = property.value32()
+        {
+            let mut windows: Vec<_> = ids.collect();
+            windows.reverse();
+            windows.retain(|id| *id != 0 && *id != root);
+            return Ok((windows, property.bytes_after > 0));
+        }
+    }
+    // Without an EWMH window manager (for example Xvfb), only consider root children.
+    let mut windows = connection
+        .query_tree(root)
+        .map_err(|_| failed)?
+        .reply()
+        .map_err(|_| failed)?
+        .children;
+    windows.reverse();
+    Ok((windows, false))
+}
+
+fn owner_pid(connection: &RustConnection, window: Window) -> Option<u32> {
+    let ids = res::query_client_ids(
+        connection,
+        &[ClientIdSpec {
+            client: window,
+            mask: ClientIdMask::LOCAL_CLIENT_PID,
+        }],
+    )
+    .ok()?
+    .reply()
+    .ok()?
+    .ids;
+    ids.into_iter().find_map(|id| {
+        let pid = *id.value.first()?;
+        (id.spec.mask == ClientIdMask::LOCAL_CLIENT_PID && pid > 0 && pid <= i32::MAX as u32)
+            .then_some(pid)
+    })
+}
+
+fn app_name(pid: u32, uid: u32) -> Option<String> {
+    let process = format!("/proc/{pid}");
+    if fs::metadata(&process).ok()?.uid() != uid {
+        return None;
+    }
+    let exe = fs::read_link(Path::new(&process).join("exe")).ok()?;
+    let name = exe.file_name()?.to_str()?;
+    if ["aiclaw", "AIClaw", "aiclaw-desktop", "claw-agent"].contains(&name) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn title(connection: &RustConnection, window: Window, atoms: &Atoms) -> Option<String> {
+    let property = |name: Atom, kind: Atom| {
+        let value = connection
+            .get_property(false, window, name, kind, 0, 256)
+            .ok()?
+            .reply()
+            .ok()?;
+        (value.type_ == kind && value.format == 8 && !value.value.is_empty()).then_some(value.value)
+    };
+    let title = if atoms.title != 0
+        && atoms.utf8 != 0
+        && let Some(utf8) = property(atoms.title, atoms.utf8)
+    {
+        String::from_utf8_lossy(&utf8).into_owned()
+    } else {
+        let title = property(AtomEnum::WM_NAME.into(), AtomEnum::STRING.into())?;
+        title.into_iter().map(char::from).collect()
+    };
+    let title: String = title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(256)
+        .collect();
+    (!title.trim().is_empty()).then_some(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        process::{Child, Command, Stdio},
+        thread,
+        time::Instant,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    #[test]
+    fn uses_only_local_x11_displays() {
+        for display in [":0", "unix:19", ":13.2"] {
+            assert!(local_display(display), "{display}");
+        }
+        for display in [
+            "",
+            "localhost:0",
+            "192.0.2.1:3",
+            ":1.2.3",
+            "unix:/path:0",
+            ":+1",
+        ] {
+            assert!(!local_display(display), "{display}");
+        }
+    }
+
+    struct Fixture(Child);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Xvfb, xmessage, and the built desktop executable"]
+    fn enumerates_x11_fixture_and_verifies_server_owner() {
+        const TITLE: &str = "AIClaw X11 Window Fixture";
+        let program = std::env::var_os("AICLAW_LINUX_COMPUTER_PROGRAM").unwrap();
+        let program = Path::new(&program);
+        let mut fixture = Fixture(
+            Command::new("xmessage")
+                .args(["-title", TITLE, "-buttons", "Close", "X11 test window"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pid = fixture.0.id();
+        let query = |pid, app: &str| {
+            runtime
+                .block_on(run(
+                    program,
+                    Filters {
+                        pid: Some(pid),
+                        app: Some(app.into()),
+                    },
+                ))
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let id = loop {
+            let output = query(pid, "XMessage");
+            let rows = output["windows"].as_array().unwrap();
+            if let Some(row) = rows.iter().find(|row| row["title"] == TITLE) {
+                assert_eq!(row["pid"], pid);
+                assert_eq!(row["onscreen"], true);
+                break row["window_id"].as_u64().unwrap() as u32;
+            }
+            assert!(fixture.0.try_wait().unwrap().is_none(), "fixture exited");
+            assert!(Instant::now() < deadline, "fixture not listed: {output}");
+            thread::sleep(Duration::from_millis(100));
+        };
+        let (connection, _) = x11rb::connect(None).unwrap();
+        let spoofed_pid = pid + 1;
+        let wm_pid = connection
+            .intern_atom(false, b"_NET_WM_PID")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        connection
+            .change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                id,
+                wm_pid,
+                AtomEnum::CARDINAL,
+                &[spoofed_pid],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(query(pid, "xmessage")["windows"][0]["window_id"], id);
+        assert!(
+            query(spoofed_pid, "xmessage")["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["window_id"] != id)
+        );
+        assert_eq!(query(pid, "different-program")["windows"], json!([]));
+    }
+}

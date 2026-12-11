@@ -16,6 +16,9 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 mod browser;
+#[cfg(target_os = "linux")]
+#[path = "computer/linux.rs"]
+mod computer;
 #[cfg(target_os = "macos")]
 mod computer;
 #[cfg(windows)]
@@ -793,7 +796,7 @@ fn desktop_open_skills(
 }
 
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(code) = computer::worker_command() {
         std::process::exit(code);
     }
@@ -843,7 +846,7 @@ fn main() {
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             let runtime = match computer::Desktop::new() {
                 Ok(computer) => runtime.with_computer(Arc::new(computer)),
                 Err(error) => {
