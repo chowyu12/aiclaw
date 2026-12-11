@@ -105,6 +105,7 @@ dependencies = [
  "objc2-web-kit",
  "reqwest",
  "ring",
+ "serde",
  "serde_json",
  "sha2",
  "tauri",

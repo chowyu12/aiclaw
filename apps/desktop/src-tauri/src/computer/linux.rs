@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -21,6 +21,8 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+#[path = "linux_capture.rs"]
+mod capture;
 #[path = "worker.rs"]
 mod worker;
 
@@ -43,12 +45,24 @@ impl ComputerHost for Desktop {
         false
     }
 
+    fn supports_capture(&self) -> bool {
+        true
+    }
+
+    fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
+        Box::pin(async move {
+            let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+            let program = std::env::current_exe().map_err(|_| "无法定位 X11 截图工作进程")?;
+            capture::run(&program, target.pid, target.window_id, target.max_dimension).await
+        })
+    }
+
     fn observe(&self, action: Action) -> Observation<'_> {
         Box::pin(async move {
             match action {
                 Action::Permissions => Ok(json!({
                     "platform":"linux","windowEnumeration":"localX11",
-                    "accessibility":null,"screenRecording":null
+                    "accessibility":null,"screenRecording":null,"windowCapture":true
                 })),
                 Action::Windows { app, pid } => {
                     let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
@@ -83,7 +97,11 @@ async fn run(program: &Path, filters: Filters) -> Result<Value, String> {
 
 pub(crate) fn worker_command() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(WORKER)) {
+    let flag = args.next()?;
+    if flag == OsStr::new(capture::WORKER) {
+        return Some(capture::worker_command(args));
+    }
+    if flag != OsStr::new(WORKER) {
         return None;
     }
     let parent = args
@@ -169,7 +187,7 @@ impl Atoms {
     }
 }
 
-fn windows(parent: u32, filters: Filters) -> Result<Value, &'static str> {
+fn connect() -> Result<(RustConnection, Window), &'static str> {
     let display = display()?;
     let (connection, screen) =
         x11rb::connect(Some(&display)).map_err(|_| "无法连接本地 X11 显示")?;
@@ -186,10 +204,19 @@ fn windows(parent: u32, filters: Filters) -> Result<Value, &'static str> {
         .get(screen)
         .ok_or("X11 屏幕不可读取")?
         .root;
+    Ok((connection, root))
+}
+
+fn current_uid() -> Result<u32, &'static str> {
+    fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid())
+        .map_err(|_| "无法校验当前 Linux 用户")
+}
+
+fn windows(parent: u32, filters: Filters) -> Result<Value, &'static str> {
+    let (connection, root) = connect()?;
     let atoms = Atoms::load(&connection).ok_or("X11 窗口属性不可读取")?;
-    let uid = fs::metadata("/proc/self")
-        .map_err(|_| "无法校验当前 Linux 用户")?
-        .uid();
+    let uid = current_uid()?;
     let (candidates, too_many) = candidates(&connection, root, &atoms)?;
     let app_filter = filters.app.as_deref().map(str::trim).map(str::to_lowercase);
     let worker_pid = std::process::id();
@@ -375,13 +402,23 @@ mod tests {
 
     #[test]
     #[ignore = "requires Xvfb, xmessage, and the built desktop executable"]
-    fn enumerates_x11_fixture_and_verifies_server_owner() {
+    fn verifies_x11_window_discovery_and_capture() {
         const TITLE: &str = "AIClaw X11 Window Fixture";
         let program = std::env::var_os("AICLAW_LINUX_COMPUTER_PROGRAM").unwrap();
         let program = Path::new(&program);
         let mut fixture = Fixture(
             Command::new("xmessage")
-                .args(["-title", TITLE, "-buttons", "Close", "X11 test window"])
+                .args([
+                    "-title",
+                    TITLE,
+                    "-geometry",
+                    "320x180+40+50",
+                    "-bg",
+                    "#26724a",
+                    "-buttons",
+                    "Close",
+                    "X11 test window",
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()
@@ -444,5 +481,68 @@ mod tests {
                 .all(|row| row["window_id"] != id)
         );
         assert_eq!(query(pid, "different-program")["windows"], json!([]));
+        let capture_window = |owner| runtime.block_on(capture::run(program, owner, id, 160));
+        let first = image::load_from_memory(&capture_window(pid).unwrap())
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(first.width().max(first.height()), 160);
+        assert!(first.pixels().any(|pixel| pixel.0 == [38, 114, 74]));
+        assert!(capture_window(spoofed_pid).is_err());
+
+        // Hold the target backing storage while drawing a separate red window over it.
+        use x11rb::protocol::{
+            composite::{self, Redirect},
+            xproto::{ConfigureWindowAux, CreateWindowAux, StackMode},
+        };
+        let bounds = connection.get_geometry(id).unwrap().reply().unwrap();
+        composite::query_version(&connection, 0, 4)
+            .unwrap()
+            .reply()
+            .unwrap();
+        composite::redirect_window(&connection, id, Redirect::AUTOMATIC)
+            .unwrap()
+            .check()
+            .unwrap();
+        let overlay = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                overlay,
+                bounds.root,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0x00ff_0000),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        connection.map_window(overlay).unwrap().check().unwrap();
+        connection
+            .configure_window(
+                overlay,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            connection
+                .get_window_attributes(overlay)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .map_state,
+            MapState::VIEWABLE
+        );
+        let covered = image::load_from_memory(&capture_window(pid).unwrap())
+            .unwrap()
+            .into_rgb8();
+        assert!(covered.pixels().any(|pixel| pixel.0 == [38, 114, 74]));
+        assert!(covered.pixels().all(|pixel| pixel.0 != [255, 0, 0]));
     }
 }
