@@ -123,6 +123,7 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]

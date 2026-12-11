@@ -21,6 +21,8 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+#[path = "linux_accessibility.rs"]
+mod accessibility;
 #[path = "linux_capture.rs"]
 mod capture;
 #[path = "worker.rs"]
@@ -41,10 +43,6 @@ impl Desktop {
 }
 
 impl ComputerHost for Desktop {
-    fn supports_tree(&self) -> bool {
-        false
-    }
-
     fn supports_capture(&self) -> bool {
         true
     }
@@ -62,14 +60,20 @@ impl ComputerHost for Desktop {
             match action {
                 Action::Permissions => Ok(json!({
                     "platform":"linux","windowEnumeration":"localX11",
-                    "accessibility":null,"screenRecording":null,"windowCapture":true
+                    "accessibility":null,"screenRecording":null,"windowCapture":true,"windowTree":true
                 })),
                 Action::Windows { app, pid } => {
                     let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
                     let program = std::env::current_exe().map_err(|_| "无法定位 X11 工作进程")?;
                     run(&program, Filters { app, pid }).await
                 }
-                _ => Err("当前 Linux 后端无法读取内容或操作窗口元素".into()),
+                Action::WindowState(target) => {
+                    let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+                    let program =
+                        std::env::current_exe().map_err(|_| "无法定位辅助功能工作进程")?;
+                    accessibility::run(&program, &target).await
+                }
+                _ => Err("当前 Linux 后端无法操作窗口元素".into()),
             }
         })
     }
@@ -100,6 +104,9 @@ pub(crate) fn worker_command() -> Option<i32> {
     let flag = args.next()?;
     if flag == OsStr::new(capture::WORKER) {
         return Some(capture::worker_command(args));
+    }
+    if flag == OsStr::new(accessibility::WORKER) {
+        return Some(accessibility::worker_command(args));
     }
     if flag != OsStr::new(WORKER) {
         return None;
@@ -544,5 +551,117 @@ mod tests {
             .into_rgb8();
         assert!(covered.pixels().any(|pixel| pixel.0 == [38, 114, 74]));
         assert!(covered.pixels().all(|pixel| pixel.0 != [255, 0, 0]));
+    }
+
+    #[test]
+    #[ignore = "requires Xvfb, GTK 3, a D-Bus session, and the built desktop executable"]
+    fn reads_only_the_selected_x11_accessibility_tree() {
+        let program = std::env::var_os("AICLAW_LINUX_COMPUTER_PROGRAM").unwrap();
+        let program = Path::new(&program);
+        let fixture_source = r#"
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+windows = []
+for title, value, position in [
+    ("AIClaw AT-SPI Target", "readable fixture value", (40, 50)),
+    ("AIClaw AT-SPI Other", "different window text", (450, 50)),
+]:
+    win = Gtk.Window(title=title)
+    win.move(*position)
+    win.set_default_size(320, 180)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    win.add(box)
+    entry = Gtk.Entry()
+    entry.set_text(value)
+    entry.get_accessible().set_name("Fixture input")
+    box.pack_start(entry, False, False, 0)
+    password = Gtk.Entry()
+    password.set_visibility(False)
+    password.set_text("secret fixture password")
+    box.pack_start(password, False, False, 0)
+    win.show_all()
+    windows.append(win)
+Gtk.main()
+"#;
+        let mut fixture = Fixture(
+            Command::new("/usr/bin/python3")
+                .args(["-c", fixture_source])
+                .env_remove("NO_AT_BRIDGE")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = fixture.0.id();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let (id, readable) = loop {
+            let rows = runtime
+                .block_on(run(
+                    program,
+                    Filters {
+                        app: None,
+                        pid: Some(pid),
+                    },
+                ))
+                .unwrap();
+            if let Some(row) = rows["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["title"] == "AIClaw AT-SPI Target")
+            {
+                let id = row["window_id"].as_u64().unwrap();
+                let query: WindowQuery = serde_json::from_value(json!({
+                    "pid":pid,"window_id":id,"timeout_ms":3500
+                }))
+                .unwrap();
+                match runtime.block_on(accessibility::run(program, &query)) {
+                    Ok(value) => break (id, value),
+                    Err(error) if Instant::now() >= deadline => {
+                        panic!("AT-SPI tree unavailable: {error}")
+                    }
+                    Err(_) => {}
+                }
+            }
+            assert!(fixture.0.try_wait().unwrap().is_none(), "fixture exited");
+            assert!(
+                Instant::now() < deadline,
+                "GTK fixture window not found: {rows}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(readable["pid"], pid);
+        assert!(!readable.to_string().contains("secret fixture password"));
+        assert!(!readable.to_string().contains("different window text"));
+        let query: WindowQuery = serde_json::from_value(json!({
+            "pid":pid,"window_id":id,"timeout_ms":3500,"query":"READABLE FIXTURE VALUE"
+        }))
+        .unwrap();
+        let filtered = runtime
+            .block_on(accessibility::run(program, &query))
+            .unwrap();
+        let rows = filtered["elements"].as_array().unwrap();
+        let match_row = rows
+            .iter()
+            .find(|row| row["value"] == "readable fixture value")
+            .unwrap_or_else(|| panic!("fixture text missing: {readable}"));
+        assert!(
+            rows.iter()
+                .any(|row| row["element_index"] == match_row["parent_index"])
+        );
+        let stale = WindowQuery {
+            pid: pid + 1,
+            ..query
+        };
+        assert!(
+            runtime
+                .block_on(accessibility::run(program, &stale))
+                .is_err()
+        );
     }
 }
