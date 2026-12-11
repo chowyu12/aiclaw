@@ -44,6 +44,7 @@ function connectionGuide(plugin: PluginRow) {
 /** 权限名给人看的说法。表在内核那边（internal/skills 的常量），这里只做翻译。 */
 const PERMISSION_LABELS: Record<string, () => string> = {
   "computer.elements": () => t("点击和填写指定窗口的元素"),
+  "computer.listWindows": () => t("读取桌面应用窗口列表"),
   "computer.observe": () => t("读取窗口列表、窗口内容和系统权限状态"),
   "computer.control": () => t("操作屏幕（截屏、鼠标、键盘）"),
   "filesystem.read": () => t("读文件"),

@@ -18,6 +18,9 @@ use tauri_plugin_notification::NotificationExt;
 mod browser;
 #[cfg(target_os = "macos")]
 mod computer;
+#[cfg(windows)]
+#[path = "computer/windows.rs"]
+mod computer;
 mod stop_shortcut;
 mod updater;
 
@@ -836,7 +839,7 @@ fn main() {
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             let runtime = match computer::Desktop::new() {
                 Ok(computer) => runtime.with_computer(Arc::new(computer)),
                 Err(error) => {

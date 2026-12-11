@@ -1080,6 +1080,7 @@ fn tool_definitions(
     {
         definitions.extend(computer::definitions(
             host.supports_capture(),
+            host.supports_tree(),
             host.supports_elements(),
         ));
     }

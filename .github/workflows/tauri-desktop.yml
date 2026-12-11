@@ -77,6 +77,12 @@ jobs:
         run: |
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol updater::tests
+      - name: Verify Windows native window enumeration
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --target "$TARGET" --features custom-protocol enumerates_fixture_on_current_windows_desktop
       - name: Sign the macOS candidate with the pinned release identity
         if: runner.os == 'macOS' && inputs.signed_candidate
         shell: bash
