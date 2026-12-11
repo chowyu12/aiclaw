@@ -52,6 +52,8 @@ const MAX_MODEL_RETRIES: u32 = 4;
 const UNCOLLECTED_CODE_CELLS: &str =
     "轮次结束时仍有 Code Mode 脚本在运行。脚本已停止，请核对已执行的操作后再继续。";
 const GOAL_CHECKPOINT_SAMPLES: u64 = 64;
+const ENGLISH_REPLY: &str = "The user's interface language is English. Reply in English by default; if the user writes in another language, reply in that language.";
+const CHINESE_REPLY: &str = "Reply in Simplified Chinese by default; if the user writes in another language, reply in that language.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,6 +336,12 @@ pub fn admit(
     admit_with_services(data_home, app_db, Services::default(), payload, busy)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DesktopChatPreferences {
+    pub(crate) code_mode: bool,
+    pub(crate) english: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Services<'a> {
     pub(crate) attachments: Option<&'a Store>,
@@ -342,6 +350,7 @@ pub(crate) struct Services<'a> {
     pub(crate) mobile_workspace_media: bool,
     pub(crate) skills: Option<&'a skills::Store>,
     pub(crate) desktop_roles: Option<Value>,
+    pub(crate) desktop_chat_preferences: Option<DesktopChatPreferences>,
     pub(crate) user_input: bool,
     pub(crate) schedules: Option<&'a schedule::Store>,
     pub(crate) protected_paths: &'a [PathBuf],
@@ -696,7 +705,10 @@ fn prepare_turn(
             "You are replying in an external chat. Use only this conversation. Current local time: {clock}."
         )
     } else {
-        session_instructions(&history, &config, &clock)
+        let english = services
+            .desktop_chat_preferences
+            .map_or(config["locale"] == "en", |preferences| preferences.english);
+        session_instructions(&history, &config, &clock, english)
     };
     if !text_only {
         instructions.push_str(&tools.memory.instructions());
@@ -823,7 +835,12 @@ fn prepare_turn(
         user_input,
         mcp_servers: config["mcpServers"].clone(),
         schedules: services.schedules.cloned(),
-        code_mode: !text_only && config["codeMode"] == true,
+        code_mode: !text_only
+            && services
+                .desktop_chat_preferences
+                .map_or(config["codeMode"] == true, |preferences| {
+                    preferences.code_mode
+                }),
         external_text: text_only,
         external_tools,
     }))
@@ -841,7 +858,7 @@ fn device_zone(zone: Option<&str>, offset: Option<i32>) -> jiff::tz::TimeZone {
         .unwrap_or_else(jiff::tz::TimeZone::system)
 }
 
-fn session_instructions(history: &[Value], config: &Value, clock: &str) -> String {
+fn session_instructions(history: &[Value], config: &Value, clock: &str, english: bool) -> String {
     let saved = history
         .first()
         .filter(|entry| entry["Role"] == "system")
@@ -849,8 +866,29 @@ fn session_instructions(history: &[Value], config: &Value, clock: &str) -> Strin
     let configured = config["instructions"].as_str().unwrap_or("");
     let (instructions, custom) =
         memory::without_legacy_memory(saved.unwrap_or(configured), configured);
+    let instructions = if saved.is_some() {
+        // Older sessions kept the generated interface language in their system prompt.
+        Cow::Owned(
+            instructions
+                .split_inclusive('\n')
+                .filter(|line| {
+                    !matches!(
+                        line.trim_end_matches(['\r', '\n']),
+                        ENGLISH_REPLY | CHINESE_REPLY
+                    )
+                })
+                .collect::<String>(),
+        )
+    } else {
+        Cow::Borrowed(instructions)
+    };
+    let reply_language = if english {
+        ENGLISH_REPLY
+    } else {
+        CHINESE_REPLY
+    };
     format!(
-        "{instructions}\n{custom}\nCurrent local time for this request: {clock}. Use this date for today, relative dates and scheduled events. Earlier dates in the conversation are historical."
+        "{instructions}\n{custom}\n{reply_language}\nCurrent local time for this request: {clock}. Use this date for today, relative dates and scheduled events. Earlier dates in the conversation are historical."
     )
 }
 

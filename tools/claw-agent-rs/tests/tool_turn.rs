@@ -6140,6 +6140,11 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
                 ["exec", "wait", "read_tool_output"]
             );
             let messages = body["messages"].as_array().unwrap();
+            if stage >= 9 {
+                let instructions = messages[0]["content"].as_str().unwrap();
+                assert!(instructions.contains("Reply in English by default"));
+                assert!(!instructions.contains("Reply in Simplified Chinese by default"));
+            }
             let result = messages.last().unwrap()["content"].as_str().unwrap();
             start_sse(&mut stream);
             let next = match stage {
@@ -6317,11 +6322,12 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
     let reopened = Runtime::new(home, None).with_code_worker(std::path::PathBuf::from(env!(
         "CARGO_BIN_EXE_aiclaw-app-server"
     )));
+    reopened.set_desktop_chat_preferences(true, true);
     assert!(
         dispatch(
             &reopened,
             "session/resume",
-            json!({"sessionId":session,"refresh":{"codeMode":true}}),
+            json!({"sessionId":session,"refresh":{"codeMode":false,"locale":"zh-CN"}}),
         )
         .response
         .unwrap()["error"]

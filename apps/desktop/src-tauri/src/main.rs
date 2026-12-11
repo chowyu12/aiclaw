@@ -37,6 +37,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "font",
     "fontSize",
     "language",
+    "codeMode",
     "profile",
     "roles",
     "browser",
@@ -395,7 +396,7 @@ fn desktop_preferences(
                 "providerId" | "contextWindow" | "fontSize" => value.is_u64(),
                 "roles" => valid_roles(value),
                 "profile" => matches!(value.as_str(), Some("auto" | "always" | "bypass")),
-                "browser" => value.is_boolean(),
+                "browser" | "codeMode" => value.is_boolean(),
                 "browserBackend" => matches!(value.as_str(), Some("builtin" | "extension")),
                 _ => value.is_string(),
             };
@@ -420,6 +421,10 @@ fn desktop_preferences(
             .get("roles")
             .filter(|roles| valid_roles(roles))
             .cloned(),
+    );
+    host.runtime.set_desktop_chat_preferences(
+        legacy.get("codeMode").and_then(Value::as_bool).unwrap_or(false),
+        legacy.get("language").and_then(Value::as_str) != Some("zh-CN"),
     );
     Ok(Value::Object(legacy))
 }
@@ -868,17 +873,20 @@ fn main() {
                 _ => "always",
             };
             runtime.set_desktop_policy(policy)?;
-            let roles = preferences_config
-                .as_ref()
-                .ok()
-                .and_then(|config| config.get("roles"))
-                .or_else(|| {
-                    legacy_config
-                        .as_ref()
-                        .ok()
-                        .and_then(|config| config.get("roles"))
-                });
-            runtime.set_desktop_roles(roles.filter(|roles| valid_roles(roles)).cloned());
+            let preference = |key: &str| {
+                preferences_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|config| config.get(key))
+                    .or_else(|| legacy_config.as_ref().ok().and_then(|config| config.get(key)))
+            };
+            runtime.set_desktop_roles(
+                preference("roles").filter(|roles| valid_roles(roles)).cloned(),
+            );
+            runtime.set_desktop_chat_preferences(
+                preference("codeMode").and_then(Value::as_bool).unwrap_or(false),
+                preference("language").and_then(Value::as_str) != Some("zh-CN"),
+            );
             let channel_runtime = runtime.clone();
             let channel_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {

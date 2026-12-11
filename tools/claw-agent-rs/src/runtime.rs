@@ -55,6 +55,7 @@ pub struct Runtime {
     searches: Searches,
     skills: Option<skills::Store>,
     desktop_roles: Arc<RwLock<Option<Value>>>,
+    desktop_chat_preferences: Arc<RwLock<Option<turn::DesktopChatPreferences>>>,
     protected_paths: Vec<PathBuf>,
     timeline: Timeline,
 }
@@ -126,6 +127,7 @@ impl Runtime {
             searches: Searches::default(),
             skills: None,
             desktop_roles: Arc::new(RwLock::new(None)),
+            desktop_chat_preferences: Arc::new(RwLock::new(None)),
             protected_paths: Vec::new(),
             timeline: Timeline::default(),
         }
@@ -400,6 +402,11 @@ impl Runtime {
         *self.desktop_roles.write().unwrap() = roles.filter(Value::is_object);
     }
 
+    pub fn set_desktop_chat_preferences(&self, code_mode: bool, english: bool) {
+        *self.desktop_chat_preferences.write().unwrap() =
+            Some(turn::DesktopChatPreferences { code_mode, english });
+    }
+
     pub fn stage_audio(&self, name: &str, encoded: &str) -> Result<String, String> {
         audio::stage(&self.data_home, name, audio::decode(encoded)?)
     }
@@ -429,6 +436,7 @@ impl Runtime {
             mobile_workspace_media: self.mobile_attachments.is_some(),
             skills: self.skills.as_ref(),
             desktop_roles: self.desktop_roles.read().unwrap().clone(),
+            desktop_chat_preferences: *self.desktop_chat_preferences.read().unwrap(),
             user_input: self.user_input.load(Ordering::Acquire),
             schedules: self.schedules.as_ref(),
             protected_paths: &self.protected_paths,
