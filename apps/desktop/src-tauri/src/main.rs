@@ -18,6 +18,7 @@ use tauri_plugin_notification::NotificationExt;
 mod browser;
 #[cfg(target_os = "macos")]
 mod computer;
+mod stop_shortcut;
 mod updater;
 
 const CONFIG_FIELDS: &[&str] = &[
@@ -47,6 +48,7 @@ struct DesktopHost {
     config_write: Mutex<()>,
     default_workspace: PathBuf,
     exiting: AtomicBool,
+    stop_shortcut_registered: bool,
 }
 
 #[tauri::command]
@@ -870,6 +872,7 @@ fn main() {
                     }))
                     .await;
             });
+            let stop_shortcut_registered = stop_shortcut::install(app.handle(), runtime.clone());
             app.manage(DesktopHost {
                 runtime,
                 browser,
@@ -878,6 +881,7 @@ fn main() {
                 config_write: Mutex::new(()),
                 default_workspace,
                 exiting: AtomicBool::new(false),
+                stop_shortcut_registered,
             });
             tauri::async_runtime::spawn(poll_schedules(app.handle().clone()));
             Ok(())
@@ -903,7 +907,9 @@ fn main() {
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let host = app.state::<DesktopHost>();
-                host.exiting.store(true, Ordering::Release);
+                if !host.exiting.swap(true, Ordering::AcqRel) && host.stop_shortcut_registered {
+                    stop_shortcut::unregister(app);
+                }
                 host.runtime.interrupt_all();
                 host.browser.configure(false);
                 host.browser.extension.configure(None);

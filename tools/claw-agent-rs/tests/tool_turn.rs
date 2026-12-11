@@ -7487,3 +7487,167 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
     assert_eq!(list()["enabled"], false);
     model.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_stop_only_interrupts_active_computer_tools() {
+    use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Desktop {
+        entered: tokio::sync::Notify,
+        dropped: AtomicBool,
+    }
+    struct Active<'a>(&'a AtomicBool);
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    impl ComputerHost for Desktop {
+        fn observe<'a>(&'a self, _action: Action) -> Observation<'a> {
+            Box::pin(async move {
+                let _active = Active(&self.dropped);
+                self.entered.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.local_addr().unwrap());
+    let (normal_started, normal_seen) = tokio::sync::oneshot::channel();
+    let (finish_normal, wait_normal) = std::sync::mpsc::channel();
+    let model = thread::spawn(move || {
+        let (mut normal, _) = server.accept().unwrap();
+        assert!(
+            request_body(&normal)
+                .to_string()
+                .contains("ordinary active request")
+        );
+        normal_started.send(()).unwrap();
+        let normal = thread::spawn(move || {
+            wait_normal.recv_timeout(Duration::from_secs(10)).unwrap();
+            start_sse(&mut normal);
+            send_answer(&mut normal, Protocol::Chat);
+        });
+        for index in 0..2 {
+            let (mut computer, _) = server.accept().unwrap();
+            assert!(
+                request_body(&computer)
+                    .to_string()
+                    .contains("computer_list_windows")
+            );
+            start_sse(&mut computer);
+            send_event(
+                &mut computer,
+                json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":format!("window-{index}"),"type":"function",
+                "function":{"name":"computer_list_windows","arguments":"{}"}
+            }]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(computer, "data: [DONE]\n\n").unwrap();
+        }
+        normal.join().unwrap();
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let host = Arc::new(Desktop {
+        entered: tokio::sync::Notify::new(),
+        dropped: AtomicBool::new(false),
+    });
+    let runtime = Runtime::new(home.path().join("agent"), Some(home.path().join("app.db")))
+        .with_desktop_mail()
+        .with_computer(host.clone());
+    let plugins = dispatch(&runtime, "plugin/list", json!({}))
+        .response
+        .unwrap();
+    let plugin = plugins["result"]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["pluginId"] == "aiclaw.computer-use")
+        .unwrap();
+    assert_eq!(
+        dispatch(
+            &runtime,
+            "plugin/toggle",
+            json!({"uuid":plugin["uuid"],"enabled":true})
+        )
+        .response
+        .unwrap()["result"]["ok"],
+        true
+    );
+    let new_session = || {
+        dispatch(
+            &runtime,
+            "session/start",
+            json!({"model":{"model":"fixture","baseUrl":base}}),
+        )
+        .response
+        .unwrap()["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let normal_id = new_session();
+    let computer_id = new_session();
+    let start = |session: &str, text: &str| {
+        dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":text}),
+        )
+        .pending
+        .unwrap()
+    };
+    let (events, mut computer_events) = tokio::sync::mpsc::unbounded_channel();
+    let relay = Arc::new(move |event| {
+        let _ = events.send(event);
+    });
+    let normal = tokio::spawn(start(&normal_id, "ordinary active request").run(Arc::new(|_| {})));
+    tokio::time::timeout(Duration::from_secs(5), normal_seen)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.interrupt_computer().is_empty());
+
+    for approve in [false, true] {
+        let turn = tokio::spawn(start(&computer_id, "List desktop windows").run(relay.clone()));
+        let approval = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_event(&mut computer_events, "approval/request"),
+        )
+        .await
+        .unwrap();
+        if approve {
+            assert_eq!(
+                dispatch(
+                    &runtime,
+                    "approval/respond",
+                    json!({"id":approval["id"],"approved":true})
+                )
+                .response
+                .unwrap()["result"]["accepted"],
+                true
+            );
+            tokio::time::timeout(Duration::from_secs(5), host.entered.notified())
+                .await
+                .unwrap();
+        }
+        assert_eq!(runtime.interrupt_computer(), [computer_id.clone()]);
+        tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.dropped.load(Ordering::Acquire), approve);
+        assert!(!normal.is_finished());
+        assert!(runtime.interrupt_computer().is_empty());
+    }
+
+    finish_normal.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), normal)
+        .await
+        .unwrap()
+        .unwrap();
+    model.join().unwrap();
+}

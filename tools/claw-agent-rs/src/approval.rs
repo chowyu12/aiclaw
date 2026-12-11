@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::host_request::{Requests, WaitError};
@@ -57,23 +57,39 @@ impl Approvals {
 pub(crate) struct TurnApproval {
     approvals: Approvals,
     stopped: Arc<AtomicBool>,
+    computer_actions: Arc<AtomicUsize>,
     pub(crate) session: String,
     pub(crate) turn: String,
+}
+
+pub(crate) struct ComputerAction<'a>(&'a AtomicUsize);
+
+impl Drop for ComputerAction<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl TurnApproval {
     pub(crate) fn new(
         approvals: Approvals,
         stopped: Arc<AtomicBool>,
+        computer_actions: Arc<AtomicUsize>,
         session: String,
         turn: String,
     ) -> Self {
         Self {
             approvals,
             stopped,
+            computer_actions,
             session,
             turn,
         }
+    }
+
+    pub(crate) fn begin_computer_action(&self) -> ComputerAction<'_> {
+        self.computer_actions.fetch_add(1, Ordering::AcqRel);
+        ComputerAction(&self.computer_actions)
     }
 
     pub(crate) fn stopped(&self) -> bool {

@@ -2737,6 +2737,7 @@ impl ToolContext<'_> {
         if !host.enabled() {
             return Err(ToolError::Failed("电脑操作插件已停用".into()));
         }
+        let _activity = self.approval.begin_computer_action();
         if !self
             .approval
             .confirm_tool("读取电脑状态", &action.detail(), stop, &*self.notify)

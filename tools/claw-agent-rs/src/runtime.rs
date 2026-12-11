@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -65,6 +65,7 @@ struct ActiveTurn {
     scheduled: VecDeque<String>,
     steering: Option<String>,
     stopped: Arc<AtomicBool>,
+    computer_actions: Arc<AtomicUsize>,
     retired: Arc<AtomicBool>,
     goal_clock: Arc<goal::Clock>,
 }
@@ -452,6 +453,22 @@ impl Runtime {
         path: &str,
     ) -> Result<(PathBuf, bool), String> {
         files::open_target(&self.data_home, self.app_db.as_deref(), session, path)
+    }
+
+    /// Stop running turns only while they are using or awaiting approval for a computer tool.
+    pub fn interrupt_computer(&self) -> Vec<String> {
+        self.active
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|(session, turn)| {
+                if turn.computer_actions.load(Ordering::Acquire) > 0 && turn.stop() {
+                    Some(session.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn interrupt_all(&self) {
@@ -1467,6 +1484,7 @@ impl Runtime {
                 scheduled,
                 steering: None,
                 stopped: Arc::new(AtomicBool::new(false)),
+                computer_actions: Arc::default(),
                 retired: Arc::new(AtomicBool::new(false)),
                 goal_clock: Arc::default(),
             },
@@ -1614,18 +1632,20 @@ impl PendingTurn {
         let mut turn = self.turn.take().expect("unstarted turn");
         let mut stop = self.stop.take().expect("unstarted turn cancellation");
         loop {
-            let (stopped, retired, goal_clock) = {
+            let (stopped, retired, goal_clock, computer_actions) = {
                 let active = self.runtime.active.lock().unwrap();
                 let current = active.get(&self.session_id).expect("active turn");
                 (
                     current.stopped.clone(),
                     current.retired.clone(),
                     current.goal_clock.clone(),
+                    current.computer_actions.clone(),
                 )
             };
             let approval = Arc::new(TurnApproval::new(
                 self.runtime.approvals.clone(),
                 stopped,
+                computer_actions,
                 self.session_id.clone(),
                 turn.turn_id.clone(),
             ));
