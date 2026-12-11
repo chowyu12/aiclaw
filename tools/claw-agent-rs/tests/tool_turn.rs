@@ -7284,16 +7284,13 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
     impl ComputerHost for Desktop {
         fn observe<'a>(&'a self, action: Action) -> Observation<'a> {
             Box::pin(async move {
-                let Action::Windows {
-                    app: Some(app),
-                    pid: Some(pid),
-                } = action
-                else {
+                let Action::WindowState(target) = action else {
                     panic!("unexpected computer request");
                 };
-                assert_eq!((app.as_str(), pid), ("Fixture", 123));
+                assert_eq!((target.pid, target.window_id), (123, 456));
+                assert_eq!(target.query.as_deref(), Some("fixture"));
                 self.0.fetch_add(1, Ordering::Relaxed);
-                Ok(json!({"windows":[{"pid":123,"window_id":456,"title":"Fixture document"}]}))
+                Ok(json!({"elements":[{"role":"AXStaticText","value":"Fixture document"}]}))
             })
         }
     }
@@ -7348,23 +7345,33 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
         for index in 0..4 {
             let (mut stream, _) = server.accept().unwrap();
             let body = request_body(&stream);
-            assert!(
-                body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|tool| tool["function"]["name"] == "computer_list_windows")
-            );
+            for tool_name in ["computer_list_windows", "computer_get_window_state"] {
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == tool_name)
+                );
+            }
             start_sse(&mut stream);
             if index % 2 == 1 {
                 assert_eq!(body.to_string().contains("Fixture document"), index == 3);
                 send_answer(&mut stream, Protocol::Chat);
             } else {
+                let (name, arguments) = if index == 0 {
+                    ("computer_list_windows", json!({"app":"Fixture","pid":123}))
+                } else {
+                    (
+                        "computer_get_window_state",
+                        json!({"pid":123,"window_id":456,"query":"fixture"}),
+                    )
+                };
                 send_event(
                     &mut stream,
                     json!({"choices":[{"delta":{"tool_calls":[{"index":0,
                     "id":format!("computer-{index}"),"type":"function",
-                    "function":{"name":"computer_list_windows","arguments":"{\"app\":\"Fixture\",\"pid\":123}"}
+                    "function":{"name":name,"arguments":arguments.to_string()}
                 }]},"finish_reason":"tool_calls"}]}),
                 );
                 write!(stream, "data: [DONE]\n\n").unwrap();

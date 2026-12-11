@@ -8,6 +8,9 @@ use objc2_core_graphics::{
     kCGWindowOwnerPID,
 };
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+mod accessibility;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -19,6 +22,8 @@ pub(crate) struct Desktop;
 impl ComputerHost for Desktop {
     fn observe<'a>(&'a self, action: Action) -> Observation<'a> {
         Box::pin(async move {
+            let cancel = CancellationToken::new();
+            let _stop_on_drop = cancel.clone().drop_guard();
             tokio::task::spawn_blocking(move || match action {
                 Action::Permissions => {
                     // Reports this process's accessibility grant without requesting one.
@@ -26,6 +31,7 @@ impl ComputerHost for Desktop {
                     Ok(json!({"accessibility":accessibility,
                         "screenRecording":CGPreflightScreenCaptureAccess()}))
                 }
+                Action::WindowState(query) => accessibility::read(query, &cancel),
                 Action::Windows { app, pid } => windows(app.as_deref(), pid),
             })
             .await
@@ -145,6 +151,37 @@ mod tests {
             permissions["accessibility"].is_boolean()
                 && permissions["screenRecording"].is_boolean()
         );
+        let request = |target_pid, id| {
+            Action::WindowState(
+                serde_json::from_value(json!({
+                    "pid":target_pid,"window_id":id,"query":"Fixture Input|before"
+                }))
+                .unwrap(),
+            )
+        };
+        let stale = Desktop
+            .observe(request(pid + 1, expected))
+            .await
+            .unwrap_err();
+        assert!(stale.contains("重新列出窗口"));
+        let result = Desktop.observe(request(pid, expected)).await;
+        if std::env::var_os("AICLAW_COMPUTER_EXPECT_CONTENT").is_some() {
+            let read = result.unwrap();
+            let rows = read["elements"].as_array().unwrap();
+            assert_eq!(read["window_id"], expected);
+            assert!(rows.iter().any(|row| row["value"] == "before"));
+            assert!(!rows.iter().any(|row| row["label"] == "Commit Fixture"));
+            println!("Read and filtered the controlled window's accessibility tree.");
+        } else if permissions["accessibility"] == false {
+            assert!(result.unwrap_err().contains("未授予"));
+            println!("Confirmed accessibility permission refusal in this process.");
+        } else if let Err(error) = result {
+            assert!(
+                error.contains("无法将指定窗口与辅助功能界面对应"),
+                "{error}"
+            );
+            println!("Confirmed safe refusal when macOS cannot map the controlled window.");
+        }
         assert!(
             windows(Some("fixture-owner-that-does-not-exist"), Some(pid)).unwrap()["windows"]
                 .as_array()
