@@ -25,6 +25,7 @@ on:
       - 'tools/claw-agent-rs/**'
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
+      - 'scripts/smoke-tauri-mac-upgrade.mjs'
       - 'scripts/verify-tauri-candidate.py'
       - '.github/workflows/tauri-desktop.yml'
 
@@ -164,6 +165,17 @@ jobs:
             sleep 1
           done
           test "$(sqlite3 "$db" "SELECT json_extract(body,'$.status') FROM work_state")" = paused
+      - name: Verify in-place upgrade using the published Electron updater
+        if: runner.os == 'macOS' && inputs.signed_candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin refs/tags/v3.15.18
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = cacca1a6f3f7617682101794a5d5237063f89f4b
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          label=arm64
+          if [[ "$TARGET" == x86_64-* ]]; then label=x64; fi
+          node scripts/smoke-tauri-mac-upgrade.mjs "desktop-packages/AIClaw-v$version-mac-$label.zip" "$version"
       - name: Verify Windows installer and installed application
         if: runner.os == 'Windows'
         shell: pwsh
