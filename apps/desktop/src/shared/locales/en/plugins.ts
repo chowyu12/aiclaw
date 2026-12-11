@@ -14,6 +14,7 @@ export const plugins: Record<string, string> = {
   "触发回答；你放行之后它才能用。放行时选择模型与审批模式，默认无人值守；全部放行仅对当前外部会话生效。": "trigger an answer until you authorize it. Choose a model and approval mode; unattended is the default, and full access applies only to this external conversation.",
 
   // ---------- 插件页：权限与可放开的工具 ----------
+  "点击和填写指定窗口的元素": "Click and fill elements in a selected window",
   "读取窗口列表、窗口内容和系统权限状态": "Read window lists, window contents, and permission status",
   "读取本机窗口列表和辅助功能内容，截取指定窗口，并检查系统权限。": "Read window lists and accessibility contents, take screenshots of selected windows, and check system permissions.",
   "读取本机窗口列表、指定窗口的辅助功能内容，以及系统权限状态。": "Read the window list and a selected window’s accessibility contents, and check system permissions.",

@@ -837,7 +837,13 @@ fn main() {
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
             #[cfg(target_os = "macos")]
-            let runtime = runtime.with_computer(Arc::new(computer::Desktop));
+            let runtime = match computer::Desktop::new() {
+                Ok(computer) => runtime.with_computer(Arc::new(computer)),
+                Err(error) => {
+                    eprintln!("电脑操作服务启动失败：{error}");
+                    runtime
+                }
+            };
             let mut preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
             if let (Ok(config), Ok(legacy)) = (&mut preferences_config, &legacy_config) {

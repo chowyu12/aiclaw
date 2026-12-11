@@ -1078,7 +1078,10 @@ fn tool_definitions(
     if policy != Policy::Never
         && let Some(host) = tools.computer.as_ref().filter(|host| host.enabled())
     {
-        definitions.extend(computer::definitions(host.supports_capture()));
+        definitions.extend(computer::definitions(
+            host.supports_capture(),
+            host.supports_elements(),
+        ));
     }
     definitions.push(tool_output::definition());
     if policy != Policy::Never {
@@ -2738,9 +2741,14 @@ impl ToolContext<'_> {
             return Err(ToolError::Failed("电脑操作插件已停用".into()));
         }
         let _activity = self.approval.begin_computer_action();
+        let title = if matches!(action, computer::Action::Element(..)) {
+            "操作电脑窗口"
+        } else {
+            "读取电脑状态"
+        };
         if !self
             .approval
-            .confirm_tool("读取电脑状态", &action.detail(), stop, &*self.notify)
+            .confirm_tool(title, &action.detail(), stop, &*self.notify)
             .await
             .map_err(|()| ToolError::Canceled)?
             || self
@@ -2768,7 +2776,7 @@ impl ToolContext<'_> {
                 match tokio::select! {
                     biased;
                     _ = &mut *stop => return Err(ToolError::Canceled),
-                    result = host.observe(action) => result,
+                    result = host.observe(self.session_id, action) => result,
                 } {
                     Ok(tree) => tree.to_string(),
                     Err(error) if host.enabled() => format!("辅助功能树不可用。{error}"),
@@ -2788,7 +2796,7 @@ impl ToolContext<'_> {
         tokio::select! {
             biased;
             _ = stop => Err(ToolError::Canceled),
-            result = host.observe(action) => result.map(|value| value.to_string()).map_err(ToolError::Failed),
+            result = host.observe(self.session_id, action) => result.map(|value| value.to_string()).map_err(ToolError::Failed),
         }
     }
 

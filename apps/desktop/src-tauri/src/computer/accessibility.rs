@@ -2,10 +2,12 @@ use std::{
     collections::HashSet,
     ffi::c_void,
     ptr::{self, NonNull},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use aiclaw_app_server::computer::WindowQuery;
+mod elements;
+pub(super) use elements::State;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFGetTypeID, CFNumber, CFRange, CFRetained, CFString, CFType, CGPoint,
     CGRect, CGSize,
@@ -74,28 +76,20 @@ pub(super) struct Window {
     pub(super) sharing: Option<i64>,
 }
 
-pub(super) fn read(query: WindowQuery, cancel: &CancellationToken) -> Result<Value, String> {
-    let target = quartz_window(query.pid, query.window_id)?;
-    if !unsafe { super::AXIsProcessTrusted() } {
-        return Err("未授予 AIClaw 辅助功能权限，请在系统设置中授权后重试".into());
-    }
-    let deadline = Instant::now() + Duration::from_millis(query.timeout_ms);
-    let application = NonNull::new(unsafe { AXUIElementCreateApplication(query.pid as i32) })
+fn application(pid: u32) -> Result<Element, String> {
+    let application = NonNull::new(unsafe { AXUIElementCreateApplication(pid as i32) })
         .map(|app| unsafe { CFRetained::from_raw(app) })
         .ok_or("目标进程未提供辅助功能接口")?;
     set_timeout(&application);
-    let root = resolve(&application, &target, deadline, cancel)?;
-    let (rows, visited, truncated) = walk(root, &query, deadline, cancel)?;
-    if !unsafe { super::AXIsProcessTrusted() } {
-        return Err("辅助功能权限已变更".into());
+    Ok(application)
+}
+
+fn permission() -> Result<(), String> {
+    if unsafe { super::AXIsProcessTrusted() } {
+        Ok(())
+    } else {
+        Err("未授予 AIClaw 辅助功能权限，请在系统设置中授权后重试".into())
     }
-    if quartz_window(query.pid, query.window_id)? != target {
-        return Err("读取时窗口已变化，请重新列出窗口".into());
-    }
-    Ok(json!({
-        "pid":query.pid,"window_id":query.window_id,"title":target.title,
-        "elements":rows,"nodes_visited":visited,"truncated":truncated
-    }))
 }
 
 pub(super) fn quartz_window(pid: u32, id: u32) -> Result<Window, String> {
@@ -152,11 +146,19 @@ fn resolve(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Element, String> {
-    let (windows, overflow) = collection(app, "AXWindows", MAX_WINDOWS)?;
+    let (mut windows, overflow) = collection(app, "AXWindows", MAX_WINDOWS)?;
     if overflow {
         return Err("目标应用的窗口太多，无法唯一核对指定窗口".into());
     }
-    let fields = keys(&["AXPosition", "AXSize", "AXTitle"]);
+    for name in ["AXMainWindow", "AXFocusedWindow"] {
+        if let Some(window) = attribute(app, name)
+            && CFGetTypeID(Some(&*window)) == unsafe { AXUIElementGetTypeID() }
+            && !windows.contains(&window)
+        {
+            windows.push(window);
+        }
+    }
+    let fields = keys(&["AXPosition", "AXSize", "AXTitle", "AXRole"]);
     let mut matched = None;
     for window in windows {
         if cancel.is_cancelled() || Instant::now() >= deadline {
@@ -164,6 +166,9 @@ fn resolve(
         }
         set_timeout(&window);
         let info = attributes(&window, &fields)?;
+        if info.get(3).and_then(text).as_deref() != Some("AXWindow") {
+            continue;
+        }
         let (Some(position), Some(size)) = (info.get(0), info.get(1)) else {
             continue;
         };
@@ -196,6 +201,7 @@ struct Row {
     parent: Option<usize>,
     data: Value,
     matches: bool,
+    binding: Option<elements::Binding>,
 }
 
 fn walk(
@@ -203,8 +209,8 @@ fn walk(
     query: &WindowQuery,
     deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<(Vec<Value>, usize, bool), String> {
-    let fields = keys(&["AXRole", "AXSubrole", "AXTitle", "AXDescription"]);
+) -> Result<(Vec<Row>, usize, bool), String> {
+    let fields = elements::identity_fields();
     let terms: Vec<_> = query
         .query
         .as_deref()
@@ -238,28 +244,22 @@ fn walk(
                 continue;
             }
         };
-        let Some(role) = info.get(0).and_then(text) else {
+        let Some(identity) = elements::Identity::from_attributes(&info) else {
             continue;
         };
+        let (role, label) = (&identity.role, &identity.label);
         if depth > 0 && role == "AXWindow" {
             continue;
         }
-        let subrole = info.get(1).and_then(text).unwrap_or_default();
-        let label = info
-            .get(2)
-            .and_then(text)
-            .filter(|s| !s.is_empty())
-            .or_else(|| info.get(3).and_then(text))
-            .unwrap_or_default();
-        let value = if subrole == "AXSecureTextField" || Instant::now() >= deadline {
-            String::new()
+        let raw_value = if identity.secure() || Instant::now() >= deadline {
+            None
         } else {
             attribute(&element, "AXValue")
-                .and_then(text)
-                .unwrap_or_default()
         };
+        let value = raw_value.clone().and_then(text).unwrap_or_default();
+        let binding = elements::Binding::new(&element, &identity, raw_value);
         let matches = terms.is_empty()
-            || [&role, &label, &value].iter().any(|field| {
+            || [role, label, &value].iter().any(|field| {
                 let field = field.to_lowercase();
                 terms.iter().any(|term| field.contains(term))
             });
@@ -267,6 +267,7 @@ fn walk(
         rows.push(Row {
             parent,
             matches,
+            binding,
             data: json!({
                 "element_index":index+1,"parent_index":parent.map(|parent| parent+1),
                 "role":role,"label":label,"value":value,"depth":depth
@@ -299,7 +300,7 @@ fn walk(
     Ok((matching_rows(rows), visited, truncated))
 }
 
-fn matching_rows(rows: Vec<Row>) -> Vec<Value> {
+fn matching_rows(rows: Vec<Row>) -> Vec<Row> {
     let mut included: Vec<_> = rows.iter().map(|row| row.matches).collect();
     for index in (0..rows.len()).rev() {
         if included[index]
@@ -310,7 +311,7 @@ fn matching_rows(rows: Vec<Row>) -> Vec<Value> {
     }
     rows.into_iter()
         .zip(included)
-        .filter_map(|(row, include)| include.then_some(row.data))
+        .filter_map(|(row, include)| include.then_some(row))
         .collect()
 }
 
@@ -442,6 +443,7 @@ mod tests {
             parent,
             data: json!({"element_index":index}),
             matches,
+            binding: None,
         };
         let rows = vec![
             row(1, None, false),
@@ -450,7 +452,10 @@ mod tests {
             row(4, Some(2), true),
             row(5, Some(3), false),
         ];
-        let results = matching_rows(rows);
+        let results: Vec<_> = matching_rows(rows)
+            .into_iter()
+            .map(|row| row.data)
+            .collect();
         assert_eq!(
             results,
             [

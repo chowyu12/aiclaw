@@ -8,6 +8,7 @@ use objc2_core_graphics::{
     kCGWindowOwnerPID,
 };
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 mod accessibility;
@@ -18,11 +19,59 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
-pub(crate) struct Desktop;
+pub(crate) struct Desktop(mpsc::Sender<Request>);
+
+struct Request {
+    session: String,
+    action: Action,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<Result<Value, String>>,
+}
+
+impl Desktop {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        let (send, mut receive) = mpsc::channel::<Request>(8);
+        // Keep native AX elements and snapshots on a single worker.
+        std::thread::Builder::new()
+            .name("aiclaw-accessibility".into())
+            .spawn(move || {
+                let mut state = accessibility::State::default();
+                while let Some(Request {
+                    session,
+                    action,
+                    cancel,
+                    reply,
+                }) = receive.blocking_recv()
+                {
+                    if cancel.is_cancelled() || reply.is_closed() {
+                        continue;
+                    }
+                    let result = match action {
+                        Action::Permissions => {
+                            let accessibility = unsafe { AXIsProcessTrusted() };
+                            Ok(json!({"accessibility":accessibility,
+                            "screenRecording":CGPreflightScreenCaptureAccess()}))
+                        }
+                        Action::WindowState(query) => state.read(&session, query, &cancel),
+                        Action::Element(target, operation) => {
+                            state.apply(&session, target, operation, &cancel)
+                        }
+                        Action::Windows { app, pid } => windows(app.as_deref(), pid),
+                    };
+                    let _ = reply.send(result);
+                }
+            })?;
+        Ok(Self(send))
+    }
+}
 
 impl ComputerHost for Desktop {
     fn supports_capture(&self) -> bool {
         screenshot::available()
+    }
+
+    fn supports_elements(&self) -> bool {
+        true
     }
 
     fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
@@ -34,21 +83,23 @@ impl ComputerHost for Desktop {
     }
 
     fn observe<'a>(&'a self, action: Action) -> Observation<'a> {
+        self.observe_in("", action)
+    }
+
+    fn observe_in<'a>(&'a self, session: &'a str, action: Action) -> Observation<'a> {
         Box::pin(async move {
             let cancel = CancellationToken::new();
             let _stop_on_drop = cancel.clone().drop_guard();
-            tokio::task::spawn_blocking(move || match action {
-                Action::Permissions => {
-                    // Reports this process's accessibility grant without requesting one.
-                    let accessibility = unsafe { AXIsProcessTrusted() };
-                    Ok(json!({"accessibility":accessibility,
-                        "screenRecording":CGPreflightScreenCaptureAccess()}))
-                }
-                Action::WindowState(query) => accessibility::read(query, &cancel),
-                Action::Windows { app, pid } => windows(app.as_deref(), pid),
-            })
-            .await
-            .map_err(|_| "读取电脑状态失败")?
+            let (reply, result) = oneshot::channel();
+            self.0
+                .try_send(Request {
+                    session: session.into(),
+                    action,
+                    cancel,
+                    reply,
+                })
+                .map_err(|_| "电脑操作服务忙或已关闭")?;
+            result.await.map_err(|_| "电脑操作服务已关闭".to_owned())?
         })
     }
 }
@@ -145,7 +196,8 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let result = Desktop
+        let desktop = Desktop::new().unwrap();
+        let result = desktop
             .observe(Action::Windows {
                 app: None,
                 pid: Some(pid),
@@ -159,7 +211,7 @@ mod tests {
                 .all(|window| window["pid"] == pid && window["window_id"].as_u64().unwrap() > 0)
         );
         assert!(result["screenRecording"].is_boolean());
-        let permissions = Desktop.observe(Action::Permissions).await.unwrap();
+        let permissions = desktop.observe(Action::Permissions).await.unwrap();
         assert!(
             permissions["accessibility"].is_boolean()
                 && permissions["screenRecording"].is_boolean()
@@ -172,12 +224,12 @@ mod tests {
                 .unwrap(),
             )
         };
-        let stale = Desktop
+        let stale = desktop
             .observe(request(pid + 1, expected))
             .await
             .unwrap_err();
         assert!(stale.contains("重新列出窗口"));
-        let result = Desktop.observe(request(pid, expected)).await;
+        let result = desktop.observe(request(pid, expected)).await;
         if std::env::var_os("AICLAW_COMPUTER_EXPECT_CONTENT").is_some() {
             let read = result.unwrap();
             let rows = read["elements"].as_array().unwrap();
