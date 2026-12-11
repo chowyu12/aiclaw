@@ -10,6 +10,7 @@ mod chat_model;
 mod code_mode;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use code_mode::worker_command as code_mode_worker_command;
+pub mod computer;
 mod context;
 mod credentials;
 mod desktop_plugins;

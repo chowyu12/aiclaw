@@ -23,7 +23,7 @@ use crate::{
         ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
         ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
     },
-    code_mode, context, goal,
+    code_mode, computer, context, goal,
     history::thread,
     host_request::WaitError,
     image_generation, mail,
@@ -347,6 +347,7 @@ pub(crate) struct Services<'a> {
     pub(crate) protected_paths: &'a [PathBuf],
     pub(crate) external_text: bool,
     pub(crate) browser: Option<&'a Arc<dyn browser::BrowserHost>>,
+    pub(crate) computer: Option<&'a computer::Desktop>,
 }
 
 pub(crate) fn admit_with_services(
@@ -1055,6 +1056,7 @@ fn session_tools(
     .with_protected_paths(services.protected_paths);
     if !services.external_text && !session.starts_with("c_") {
         tools.browser = services.browser.filter(|host| host.enabled()).cloned();
+        tools.computer = services.computer.filter(|host| host.enabled()).cloned();
     }
     tools
 }
@@ -1072,6 +1074,14 @@ fn tool_definitions(
             host.supports_capture(),
             host.extension_selected(),
         ));
+    }
+    if policy != Policy::Never
+        && tools
+            .computer
+            .as_ref()
+            .is_some_and(computer::Desktop::enabled)
+    {
+        definitions.extend(computer::definitions());
     }
     definitions.push(tool_output::definition());
     if policy != Policy::Never {
@@ -2061,6 +2071,22 @@ async fn run_tool(
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
+    } else if let Some(action) = computer::parse(&call.name, &call.arguments)
+        && let Some(host) = &context.tools.computer
+    {
+        match context.run_computer(host, action, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝读取电脑状态".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已停止读取电脑状态".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "web_search" {
         tokio::select! {
             biased;
@@ -2694,6 +2720,43 @@ async fn collect_code_media(
 }
 
 impl ToolContext<'_> {
+    async fn run_computer(
+        &self,
+        host: &computer::Desktop,
+        action: Result<computer::Action, String>,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let action = action.map_err(ToolError::Failed)?;
+        if self
+            .approval
+            .with_policy(self.policy, |policy| policy == Policy::Never)
+        {
+            return Err(ToolError::Declined);
+        }
+        if !host.enabled() {
+            return Err(ToolError::Failed("电脑操作插件已停用".into()));
+        }
+        if !self
+            .approval
+            .confirm_tool("读取电脑状态", &action.detail(), stop, &*self.notify)
+            .await
+            .map_err(|()| ToolError::Canceled)?
+            || self
+                .approval
+                .with_policy(self.policy, |policy| policy == Policy::Never)
+        {
+            return Err(ToolError::Declined);
+        }
+        if self.approval.stopped() {
+            return Err(ToolError::Canceled);
+        }
+        tokio::select! {
+            biased;
+            _ = stop => Err(ToolError::Canceled),
+            result = host.observe(action) => result.map(|value| value.to_string()).map_err(ToolError::Failed),
+        }
+    }
+
     async fn run_browser(
         &self,
         action: Result<browser::Action, String>,

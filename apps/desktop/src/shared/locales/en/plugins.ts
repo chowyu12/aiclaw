@@ -14,6 +14,8 @@ export const plugins: Record<string, string> = {
   "触发回答；你放行之后它才能用。放行时选择模型与审批模式，默认无人值守；全部放行仅对当前外部会话生效。": "trigger an answer until you authorize it. Choose a model and approval mode; unattended is the default, and full access applies only to this external conversation.",
 
   // ---------- 插件页：权限与可放开的工具 ----------
+  "读取窗口列表和系统权限状态": "Read the window list and permission status",
+  "读取本机窗口列表，以及辅助功能和屏幕录制权限状态。": "Read this computer’s window list and check its Accessibility and Screen Recording permissions.",
   "操作屏幕（截屏、鼠标、键盘）": "Control the screen (screenshots, mouse, keyboard)",
   "读文件": "Read files",
   "写文件": "Write files",

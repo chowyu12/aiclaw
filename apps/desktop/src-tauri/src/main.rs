@@ -16,6 +16,8 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 mod browser;
+#[cfg(target_os = "macos")]
+mod computer;
 mod updater;
 
 const CONFIG_FIELDS: &[&str] = &[
@@ -832,6 +834,8 @@ fn main() {
                 .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
+            #[cfg(target_os = "macos")]
+            let runtime = runtime.with_computer(Arc::new(computer::Desktop));
             let mut preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
             if let (Ok(config), Ok(legacy)) = (&mut preferences_config, &legacy_config) {

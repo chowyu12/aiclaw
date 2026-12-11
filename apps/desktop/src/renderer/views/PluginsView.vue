@@ -43,6 +43,7 @@ function connectionGuide(plugin: PluginRow) {
 
 /** 权限名给人看的说法。表在内核那边（internal/skills 的常量），这里只做翻译。 */
 const PERMISSION_LABELS: Record<string, () => string> = {
+  "computer.observe": () => t("读取窗口列表和系统权限状态"),
   "computer.control": () => t("操作屏幕（截屏、鼠标、键盘）"),
   "filesystem.read": () => t("读文件"),
   "filesystem.write": () => t("写文件"),
@@ -538,7 +539,7 @@ async function pollWeChat(): Promise<void> {
                 {{ labelOf(permission) }}<code>{{ permission }}</code>
               </li>
             </ul>
-            <p v-if="isComputerUse(plugin)" class="note warn">
+            <p v-if="isComputerUse(plugin) && plugin.permissions.includes('computer.control')" class="note warn">
               {{ t("使用 Cua Driver 优先在后台操作指定窗口。后台不支持时会自动临时切到前台执行，并在适合时恢复原窗口。独立 AIClaw 光标标记操作位置，可随时暂停或停止。macOS 使用 AIClaw 已有的辅助功能和屏幕录制权限。") }}
             </p>
           </div>

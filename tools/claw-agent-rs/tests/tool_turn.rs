@@ -7274,3 +7274,153 @@ async fn desktop_browser_navigates_after_approval_captures_images_and_closes_on_
     assert_eq!(*browser.closed.lock().unwrap(), [session]);
     model.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval() {
+    use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Desktop(AtomicUsize);
+    impl ComputerHost for Desktop {
+        fn observe<'a>(&'a self, action: Action) -> Observation<'a> {
+            Box::pin(async move {
+                let Action::Windows {
+                    app: Some(app),
+                    pid: Some(pid),
+                } = action
+                else {
+                    panic!("unexpected computer request");
+                };
+                assert_eq!((app.as_str(), pid), ("Fixture", 123));
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"windows":[{"pid":123,"window_id":456,"title":"Fixture document"}]}))
+            })
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join("app.db");
+    let host = Arc::new(Desktop(AtomicUsize::new(0)));
+    let runtime = Runtime::new(home.path().join("agent"), Some(database.clone()))
+        .with_desktop_mail()
+        .with_computer(host.clone());
+    let list = || {
+        dispatch(&runtime, "plugin/list", json!({}))
+            .response
+            .unwrap()["result"]["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin["pluginId"] == "aiclaw.computer-use")
+            .unwrap()
+            .clone()
+    };
+    let toggle = |uuid: &Value, enabled| {
+        assert_eq!(
+            dispatch(
+                &runtime,
+                "plugin/toggle",
+                json!({"uuid":uuid,"enabled":enabled})
+            )
+            .response
+            .unwrap()["result"]["ok"],
+            true
+        );
+    };
+    let plugin = list();
+    assert_eq!(plugin["enabled"], false);
+    toggle(&plugin["uuid"], true);
+
+    // Old databases may use a different record UUID. Keep the original row identity.
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute(
+        "UPDATE plugins SET uuid='saved-computer-id' WHERE plugin_id='aiclaw.computer-use'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(list()["uuid"], "saved-computer-id");
+    assert_eq!(list()["enabled"], true);
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", server.local_addr().unwrap());
+    let model = thread::spawn(move || {
+        for index in 0..4 {
+            let (mut stream, _) = server.accept().unwrap();
+            let body = request_body(&stream);
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "computer_list_windows")
+            );
+            start_sse(&mut stream);
+            if index % 2 == 1 {
+                assert_eq!(body.to_string().contains("Fixture document"), index == 3);
+                send_answer(&mut stream, Protocol::Chat);
+            } else {
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,
+                    "id":format!("computer-{index}"),"type":"function",
+                    "function":{"name":"computer_list_windows","arguments":"{\"app\":\"Fixture\",\"pid\":123}"}
+                }]},"finish_reason":"tool_calls"}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            }
+        }
+    });
+    let session = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        let _ = sender.send(event);
+    });
+
+    for (sequence, approved) in [false, true].into_iter().enumerate() {
+        let turn = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":format!("查看窗口 {sequence}")}),
+        )
+        .pending
+        .unwrap();
+        let pending = tokio::spawn(turn.run(notify.clone()));
+        let approval = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_event(&mut events, "approval/request"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(host.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            dispatch(
+                &runtime,
+                "approval/respond",
+                json!({"id":approval["id"],"approved":approved})
+            )
+            .response
+            .unwrap()["result"]["accepted"],
+            true
+        );
+        tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+    toggle(&list()["uuid"], false);
+    assert_eq!(list()["enabled"], false);
+    model.join().unwrap();
+}

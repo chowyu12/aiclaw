@@ -38,6 +38,7 @@ pub(crate) struct Tools {
     attachments: Option<(Store, String)>,
     host_attachments: bool,
     pub(crate) browser: Option<Arc<dyn crate::browser::BrowserHost>>,
+    pub(crate) computer: Option<crate::computer::Desktop>,
     search_db: Option<PathBuf>,
     skills: skills::Catalog,
     pub(crate) skill_tools: skills::executable::Tools,
@@ -67,6 +68,7 @@ impl Tools {
             attachments,
             host_attachments: false,
             browser: None,
+            computer: None,
             skill_tools: app_db
                 .map(|db| skills::executable::Tools::discover(db, &skills))
                 .unwrap_or_default(),

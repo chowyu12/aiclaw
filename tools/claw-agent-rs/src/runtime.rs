@@ -14,7 +14,8 @@ use crate::{
     agent_tools::files,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
-    attachments, audio, changes, channels, context, desktop_plugins, goal, mail, mcp, memory,
+    attachments, audio, changes, channels, computer, context, desktop_plugins, goal, mail, mcp,
+    memory,
     providers::RoleModel,
     question::{Answer, Questions},
     queue, schedule, search,
@@ -39,6 +40,7 @@ pub struct Runtime {
     mail: Option<mail::Settings>,
     desktop_mail: Option<mail::Desktop>,
     browser: Option<Arc<dyn crate::browser::BrowserHost>>,
+    computer: Option<computer::Desktop>,
     channels: Option<channels::Store>,
     external_text: bool,
     mcp: Option<mcp::Config>,
@@ -108,6 +110,7 @@ impl Runtime {
             mail: None,
             desktop_mail: None,
             browser: None,
+            computer: None,
             channels: None,
             external_text: false,
             mcp: None,
@@ -177,6 +180,14 @@ impl Runtime {
 
     pub fn with_attachment_root(mut self, root: PathBuf) -> Self {
         self.attachments = Some(attachments::Store::new(root));
+        self
+    }
+
+    pub fn with_computer(mut self, host: Arc<dyn computer::ComputerHost>) -> Self {
+        self.computer = self
+            .app_db
+            .clone()
+            .map(|db| computer::Desktop::new(db, host));
         self
     }
 
@@ -280,6 +291,7 @@ impl Runtime {
             store.bind(&run, &session, "")?;
             let mut scheduled_runtime = self.clone();
             scheduled_runtime.browser = None;
+            scheduled_runtime.computer = None;
             let mut dispatch = scheduled_runtime.dispatch_schedule_request(
                 "turn/start",
                 json!({
@@ -421,6 +433,7 @@ impl Runtime {
             protected_paths: &self.protected_paths,
             external_text: self.external_text,
             browser: self.browser.as_ref(),
+            computer: self.computer.as_ref(),
         }
     }
 
@@ -881,12 +894,23 @@ impl Runtime {
                                     if let Some(channels) = &self.channels {
                                         plugins.extend(channels.views()?);
                                     }
+                                    if let Some(computer) = &self.computer {
+                                        plugins.push(computer.view()?);
+                                    }
                                     plugins.extend(desktop_plugins::Installed::read(db)?.list());
                                 }
                                 Ok(result)
                             }
-                            "plugin/contributions" => Ok(desktop_plugins::Installed::read(db)?
-                                .contributions(mail.mailbox().is_some())),
+                            "plugin/contributions" => {
+                                let mut contributions = desktop_plugins::Installed::read(db)?
+                                    .contributions(mail.mailbox().is_some());
+                                contributions["computerUse"] = json!(
+                                    self.computer
+                                        .as_ref()
+                                        .is_some_and(computer::Desktop::enabled)
+                                );
+                                Ok(contributions)
+                            }
                             "plugin/install" => {
                                 let path = params["path"].as_str().ok_or("缺少插件目录")?;
                                 desktop_plugins::install(db, Path::new(path))
@@ -903,6 +927,12 @@ impl Runtime {
                                 let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
                                 let enabled =
                                     params["enabled"].as_bool().ok_or("缺少插件启停状态")?;
+                                if let Some(computer) = &self.computer
+                                    && computer.owns(uuid)?
+                                {
+                                    computer.toggle(uuid, enabled)?;
+                                    return Ok(json!({"ok":true}));
+                                }
                                 if let Some(channels) = &self.channels
                                     && channels.toggle(uuid, enabled)?
                                 {
@@ -920,6 +950,11 @@ impl Runtime {
                             "plugin/config" => {
                                 let uuid = params["uuid"].as_str().ok_or("缺少插件 ID")?;
                                 let connection = params["connectionId"].as_str().unwrap_or("");
+                                if let Some(computer) = &self.computer
+                                    && computer.owns(uuid)?
+                                {
+                                    return Ok(json!({"fields":[]}));
+                                }
                                 if let Some(channels) = &self.channels
                                     && let Some(fields) = channels.fields(uuid, connection)?
                                 {
