@@ -12,7 +12,7 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowName,
-    kCGWindowNumber, kCGWindowOwnerPID,
+    kCGWindowNumber, kCGWindowOwnerPID, kCGWindowSharingState,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -67,10 +67,11 @@ unsafe extern "C" {
     -> bool;
 }
 
-#[derive(PartialEq)]
-struct Window {
+#[derive(Clone, PartialEq)]
+pub(super) struct Window {
     bounds: CGRect,
     title: String,
+    pub(super) sharing: Option<i64>,
 }
 
 pub(super) fn read(query: WindowQuery, cancel: &CancellationToken) -> Result<Value, String> {
@@ -97,7 +98,7 @@ pub(super) fn read(query: WindowQuery, cancel: &CancellationToken) -> Result<Val
     }))
 }
 
-fn quartz_window(pid: u32, id: u32) -> Result<Window, String> {
+pub(super) fn quartz_window(pid: u32, id: u32) -> Result<Window, String> {
     let missing = "目标进程的窗口已关闭或不可读取，请重新列出窗口";
     let records = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionIncludingWindow | CGWindowListOption::ExcludeDesktopElements,
@@ -136,7 +137,11 @@ fn quartz_window(pid: u32, id: u32) -> Result<Window, String> {
             return Err(missing.into());
         }
         let title = entry.get(name).and_then(text).unwrap_or_default();
-        return Ok(Window { bounds, title });
+        return Ok(Window {
+            bounds,
+            title,
+            sharing: integer(unsafe { kCGWindowSharingState }),
+        });
     }
     Err(missing.into())
 }

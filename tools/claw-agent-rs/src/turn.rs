@@ -1076,12 +1076,9 @@ fn tool_definitions(
         ));
     }
     if policy != Policy::Never
-        && tools
-            .computer
-            .as_ref()
-            .is_some_and(computer::Desktop::enabled)
+        && let Some(host) = tools.computer.as_ref().filter(|host| host.enabled())
     {
-        definitions.extend(computer::definitions());
+        definitions.extend(computer::definitions(host.supports_capture()));
     }
     definitions.push(tool_output::definition());
     if policy != Policy::Never {
@@ -2074,7 +2071,10 @@ async fn run_tool(
     } else if let Some(action) = computer::parse(&call.name, &call.arguments)
         && let Some(host) = &context.tools.computer
     {
-        match context.run_computer(host, action, stop).await {
+        match context
+            .run_computer(host, action, &mut evidence, stop)
+            .await
+        {
             Ok(text) => Ok(text),
             Err(ToolError::Declined) => {
                 outcome = Some("declined");
@@ -2724,6 +2724,7 @@ impl ToolContext<'_> {
         &self,
         host: &computer::Desktop,
         action: Result<computer::Action, String>,
+        evidence: &mut CodeEvidence,
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<String, ToolError> {
         let action = action.map_err(ToolError::Failed)?;
@@ -2749,6 +2750,39 @@ impl ToolContext<'_> {
         }
         if self.approval.stopped() {
             return Err(ToolError::Canceled);
+        }
+        if let computer::Action::WindowState(target) = &action
+            && target.include_screenshot
+        {
+            if !host.supports_capture() {
+                return Err(ToolError::Failed("当前系统无法截取指定窗口".into()));
+            }
+            let fallback = self.image_fallback()?;
+            let bytes = tokio::select! {
+                biased;
+                _ = &mut *stop => return Err(ToolError::Canceled),
+                result = host.capture(target) => result.map_err(ToolError::Failed)?,
+            };
+            let tree = if target.include_accessibility_tree {
+                match tokio::select! {
+                    biased;
+                    _ = &mut *stop => return Err(ToolError::Canceled),
+                    result = host.observe(action) => result,
+                } {
+                    Ok(tree) => tree.to_string(),
+                    Err(error) if host.enabled() => format!("辅助功能树不可用。{error}"),
+                    Err(error) => return Err(ToolError::Failed(error)),
+                }
+            } else {
+                json!({"pid":target.pid,"window_id":target.window_id}).to_string()
+            };
+            if !host.enabled() {
+                return Err(ToolError::Failed("电脑操作插件已停用".into()));
+            }
+            let image = self
+                .show_capture(bytes, "桌面窗口截图", fallback, evidence, stop)
+                .await?;
+            return Ok(format!("{tree}\n{image}"));
         }
         tokio::select! {
             biased;
@@ -2811,25 +2845,9 @@ impl ToolContext<'_> {
                 }
                 result = host.capture(self.session_id) => result.map_err(ToolError::Failed)?,
             };
-            let mut preview = tokio::task::spawn_blocking(move || {
-                use base64::{Engine, engine::general_purpose::STANDARD};
-                if bytes.len() > 16 * 1024 * 1024 {
-                    return Err("浏览器截图超过 16 MiB".into());
-                }
-                let (jpeg, description) = crate::agent_tools::view_image::preview(&bytes)?;
-                Ok(crate::agent_tools::ViewedImage {
-                    path: "浏览器截图".into(),
-                    base64: STANDARD.encode(jpeg),
-                    description,
-                })
-            });
-            let image = tokio::select! {
-                biased;
-                _ = &mut *stop => { preview.abort(); return Err(ToolError::Canceled); }
-                result = &mut preview => result.map_err(|_| ToolError::Failed("无法生成浏览器截图预览".into()))?
-                    .map_err(ToolError::Failed)?,
-            };
-            return self.show_image(image, fallback, evidence, stop).await;
+            return self
+                .show_capture(bytes, "浏览器截图", fallback, evidence, stop)
+                .await;
         }
         tokio::select! {
             biased;
@@ -2839,6 +2857,35 @@ impl ToolContext<'_> {
             }
             result = host.action(self.session_id, action) => result.map_err(ToolError::Failed),
         }
+    }
+
+    async fn show_capture(
+        &self,
+        bytes: Vec<u8>,
+        label: &'static str,
+        fallback: Option<&vision::Fallback>,
+        evidence: &mut CodeEvidence,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let mut preview = tokio::task::spawn_blocking(move || {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err(format!("{label}超过 16 MiB"));
+            }
+            let (jpeg, description) = crate::agent_tools::view_image::preview(&bytes)?;
+            Ok(crate::agent_tools::ViewedImage {
+                path: label.into(),
+                base64: STANDARD.encode(jpeg),
+                description,
+            })
+        });
+        let image = tokio::select! {
+            biased;
+            _ = &mut *stop => {preview.abort(); return Err(ToolError::Canceled);}
+            result = &mut preview => result.map_err(|_| ToolError::Failed(format!("无法生成{label}预览")))?
+                .map_err(ToolError::Failed)?,
+        };
+        self.show_image(image, fallback, evidence, stop).await
     }
 
     async fn view_workspace_image(

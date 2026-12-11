@@ -7277,11 +7277,34 @@ async fn desktop_browser_navigates_after_approval_captures_images_and_closes_on_
 
 #[tokio::test]
 async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval() {
-    use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+    use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
+    use image::{ImageEncoder, codecs::png::PngEncoder};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Desktop(AtomicUsize);
+    struct Desktop(AtomicUsize, AtomicUsize);
     impl ComputerHost for Desktop {
+        fn supports_capture(&self) -> bool {
+            true
+        }
+
+        fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
+            Box::pin(async move {
+                assert_eq!((target.pid, target.window_id), (123, 456));
+                assert!(!target.include_accessibility_tree && target.include_screenshot);
+                self.1.fetch_add(1, Ordering::Relaxed);
+                let mut png = Vec::new();
+                PngEncoder::new(&mut png)
+                    .write_image(
+                        &[30, 180, 70].repeat(12),
+                        4,
+                        3,
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .unwrap();
+                Ok(png)
+            })
+        }
+
         fn observe<'a>(&'a self, action: Action) -> Observation<'a> {
             Box::pin(async move {
                 let Action::WindowState(target) = action else {
@@ -7297,7 +7320,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
 
     let home = tempfile::tempdir().unwrap();
     let database = home.path().join("app.db");
-    let host = Arc::new(Desktop(AtomicUsize::new(0)));
+    let host = Arc::new(Desktop(AtomicUsize::new(0), AtomicUsize::new(0)));
     let runtime = Runtime::new(home.path().join("agent"), Some(database.clone()))
         .with_desktop_mail()
         .with_computer(host.clone());
@@ -7342,7 +7365,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", server.local_addr().unwrap());
     let model = thread::spawn(move || {
-        for index in 0..4 {
+        for index in 0..6 {
             let (mut stream, _) = server.accept().unwrap();
             let body = request_body(&stream);
             for tool_name in ["computer_list_windows", "computer_get_window_state"] {
@@ -7356,16 +7379,34 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
             }
             start_sse(&mut stream);
             if index % 2 == 1 {
-                assert_eq!(body.to_string().contains("Fixture document"), index == 3);
+                let tools = body["messages"].as_array().unwrap();
+                if index == 3 {
+                    assert!(body.to_string().contains("Fixture document"));
+                }
+                if index == 5 {
+                    assert!(tools.iter().any(|message| {
+                        message["content"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part["image_url"]["url"]
+                                    .as_str()
+                                    .is_some_and(|url| url.starts_with("data:image/jpeg;base64,"))
+                            })
+                        })
+                    }));
+                }
                 send_answer(&mut stream, Protocol::Chat);
             } else {
-                let (name, arguments) = if index == 0 {
-                    ("computer_list_windows", json!({"app":"Fixture","pid":123}))
-                } else {
-                    (
+                let (name, arguments) = match index {
+                    0 => ("computer_list_windows", json!({"app":"Fixture","pid":123})),
+                    2 => (
                         "computer_get_window_state",
                         json!({"pid":123,"window_id":456,"query":"fixture"}),
-                    )
+                    ),
+                    _ => (
+                        "computer_get_window_state",
+                        json!({"pid":123,"window_id":456,
+                        "include_screenshot":true,"include_accessibility_tree":false}),
+                    ),
                 };
                 send_event(
                     &mut stream,
@@ -7382,7 +7423,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
         &runtime,
         "session/start",
         json!({
-            "approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":base_url}
+            "approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":base_url,"capabilities":{"vision":"supported"}}
         }),
     )
     .response
@@ -7395,7 +7436,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
         let _ = sender.send(event);
     });
 
-    for (sequence, approved) in [false, true].into_iter().enumerate() {
+    for (sequence, approved) in [false, true, true].into_iter().enumerate() {
         let turn = dispatch(
             &runtime,
             "turn/start",
@@ -7410,7 +7451,8 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
         )
         .await
         .unwrap();
-        assert_eq!(host.0.load(Ordering::Relaxed), 0);
+        assert_eq!(host.0.load(Ordering::Relaxed), usize::from(sequence == 2));
+        assert_eq!(host.1.load(Ordering::Relaxed), 0);
         assert_eq!(
             dispatch(
                 &runtime,
@@ -7427,6 +7469,20 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
             .unwrap();
     }
     assert_eq!(host.0.load(Ordering::Relaxed), 1);
+    assert_eq!(host.1.load(Ordering::Relaxed), 1);
+    let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert!(
+        history["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item["toolName"] == "computer_get_window_state"
+                    && item["content"][0]["hint"] == "桌面窗口截图"
+            })
+    );
     toggle(&list()["uuid"], false);
     assert_eq!(list()["enabled"], false);
     model.join().unwrap();

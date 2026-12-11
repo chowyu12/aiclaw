@@ -1,4 +1,4 @@
-use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 mod accessibility;
+mod screenshot;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -20,6 +21,18 @@ unsafe extern "C" {
 pub(crate) struct Desktop;
 
 impl ComputerHost for Desktop {
+    fn supports_capture(&self) -> bool {
+        screenshot::available()
+    }
+
+    fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
+        Box::pin(screenshot::capture(
+            target.pid,
+            target.window_id,
+            target.max_dimension,
+        ))
+    }
+
     fn observe<'a>(&'a self, action: Action) -> Observation<'a> {
         Box::pin(async move {
             let cancel = CancellationToken::new();
