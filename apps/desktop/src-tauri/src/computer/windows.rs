@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 
 use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
@@ -35,11 +35,17 @@ pub(crate) fn worker_command() -> Option<i32> {
 const MAX_WINDOWS: usize = 80;
 const MAX_VISITED: usize = 2048;
 
-pub(crate) struct Desktop(Arc<Semaphore>);
+pub(crate) struct Desktop {
+    native: Arc<Semaphore>,
+    elements: Mutex<accessibility::Snapshots>,
+}
 
 impl Desktop {
     pub(crate) fn new() -> std::io::Result<Self> {
-        Ok(Self(Arc::new(Semaphore::new(1))))
+        Ok(Self {
+            native: Arc::new(Semaphore::new(1)),
+            elements: Mutex::default(),
+        })
     }
 }
 
@@ -48,15 +54,27 @@ impl ComputerHost for Desktop {
         true
     }
 
+    fn supports_elements(&self) -> bool {
+        true
+    }
+
     fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
         Box::pin(async move {
-            let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+            let _permit = self
+                .native
+                .acquire()
+                .await
+                .map_err(|_| "电脑操作服务已关闭")?;
             let program = std::env::current_exe().map_err(|_| "无法定位截图工作进程")?;
             capture::run(&program, target.pid, target.window_id, target.max_dimension).await
         })
     }
 
     fn observe(&self, action: Action) -> Observation<'_> {
+        self.observe_in("", action)
+    }
+
+    fn observe_in<'a>(&'a self, session: &'a str, action: Action) -> Observation<'a> {
         Box::pin(async move {
             match action {
                 Action::Permissions => Ok(json!({
@@ -65,7 +83,7 @@ impl ComputerHost for Desktop {
                 })),
                 Action::Windows { app, pid } => {
                     let permit = self
-                        .0
+                        .native
                         .clone()
                         .acquire_owned()
                         .await
@@ -81,12 +99,36 @@ impl ComputerHost for Desktop {
                     .map_err(|_| "Windows 窗口列表读取失败".to_owned())?
                 }
                 Action::WindowState(target) => {
-                    let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+                    let _permit = self
+                        .native
+                        .acquire()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
                     let program =
                         std::env::current_exe().map_err(|_| "无法定位辅助功能工作进程")?;
-                    accessibility::run(&program, &target).await
+                    let snapshot = accessibility::read(&program, &target).await?;
+                    self.elements.lock().await.remember(
+                        session,
+                        target.pid,
+                        target.window_id,
+                        snapshot,
+                    )
                 }
-                _ => Err("当前 Windows 后端无法操作窗口元素".into()),
+                Action::Element(target, operation) => {
+                    let _permit = self
+                        .native
+                        .acquire()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
+                    let program =
+                        std::env::current_exe().map_err(|_| "无法定位辅助功能工作进程")?;
+                    let command = self
+                        .elements
+                        .lock()
+                        .await
+                        .take(session, target, operation)?;
+                    accessibility::apply(&program, command).await
+                }
             }
         })
     }
@@ -321,6 +363,7 @@ fn windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aiclaw_app_server::computer::{ElementOperation, ElementTarget};
     use std::{
         process::{Child, Command, Stdio},
         thread,
@@ -351,6 +394,10 @@ mod tests {
              $password.UseSystemPasswordChar = $true; \
              $password.Text = 'Fixture Password Must Stay Private'; \
              $password.Top = 42; $password.Left = 12; $form.Controls.Add($password); \
+             $button = New-Object System.Windows.Forms.Button; \
+             $button.Text = 'Click Fixture'; \
+             $button.Top = 72; $button.Left = 12; $form.Controls.Add($button); \
+             $button.Add_Click({{ param($sender, $eventArgs); $sender.FindForm().Text = 'Clicked fixture' }}); \
              [System.Windows.Forms.Application]::Run($form)"
         );
         let mut fixture = Fixture(
@@ -420,9 +467,16 @@ mod tests {
                 }))
                 .unwrap()
             };
-            let tree = runtime
-                .block_on(accessibility::run(program, &query(pid, None)))
-                .unwrap();
+            let mut snapshots = accessibility::Snapshots::default();
+            let mut read = |session, search| {
+                let snapshot = runtime
+                    .block_on(accessibility::read(program, &query(pid, search)))
+                    .unwrap();
+                snapshots
+                    .remember(session, pid, window_id, snapshot)
+                    .unwrap()
+            };
+            let tree = read("primary", None);
             assert_eq!(tree["pid"], pid);
             assert_eq!(tree["window_id"], window_id);
             assert!(
@@ -430,12 +484,7 @@ mod tests {
                     .to_string()
                     .contains("Fixture Password Must Stay Private")
             );
-            let filtered = runtime
-                .block_on(accessibility::run(
-                    program,
-                    &query(pid, Some("readable fixture value")),
-                ))
-                .unwrap();
+            let filtered = read("primary", Some("readable fixture value"));
             let rows = filtered["elements"].as_array().unwrap();
             let matching = rows
                 .iter()
@@ -443,11 +492,113 @@ mod tests {
                 .unwrap_or_else(|| panic!("fixture value missing: {tree}"));
             let parent = &matching["parent_index"];
             assert!(rows.iter().any(|row| &row["element_index"] == parent));
+            let other_tree = read("before-change", Some("readable fixture value"));
             assert!(
                 runtime
-                    .block_on(accessibility::run(program, &query(pid + 1, None)))
+                    .block_on(accessibility::read(program, &query(pid + 1, None)))
                     .is_err()
             );
+            let target = |row: &Value| ElementTarget {
+                pid,
+                window_id,
+                token: row["element_token"].as_str().unwrap().into(),
+            };
+            let stale = other_tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["value"] == "Readable Fixture Value")
+                .unwrap();
+            assert!(
+                snapshots
+                    .take("unrelated", target(matching), ElementOperation::Click)
+                    .is_err()
+            );
+            let fill = snapshots
+                .take(
+                    "primary",
+                    target(matching),
+                    ElementOperation::SetValue("Updated fixture".into()),
+                )
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .block_on(accessibility::apply(program, fill))
+                    .unwrap()["verified"],
+                true
+            );
+            assert!(
+                snapshots
+                    .take(
+                        "primary",
+                        target(matching),
+                        ElementOperation::SetValue("Replay".into())
+                    )
+                    .is_err()
+            );
+            let stale = snapshots
+                .take(
+                    "before-change",
+                    target(stale),
+                    ElementOperation::SetValue("Overwrite".into()),
+                )
+                .unwrap();
+            assert!(
+                runtime
+                    .block_on(accessibility::apply(program, stale))
+                    .is_err()
+            );
+            let after_stale = runtime
+                .block_on(accessibility::read(
+                    program,
+                    &query(pid, Some("Updated fixture")),
+                ))
+                .unwrap();
+            assert!(
+                after_stale.state["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["value"] == "Updated fixture")
+            );
+            let latest = runtime
+                .block_on(accessibility::read(
+                    program,
+                    &query(pid, Some("Click Fixture")),
+                ))
+                .unwrap();
+            let latest = snapshots
+                .remember("primary", pid, window_id, latest)
+                .unwrap();
+            let button = latest["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["label"] == "Click Fixture")
+                .unwrap();
+            let click = snapshots
+                .take("primary", target(button), ElementOperation::Click)
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .block_on(accessibility::apply(program, click))
+                    .unwrap()["dispatched"],
+                true
+            );
+            let end = Instant::now() + Duration::from_secs(3);
+            loop {
+                let observed = windows(None, Some(pid), &CancellationToken::new()).unwrap();
+                if observed["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["title"] == "Clicked fixture")
+                {
+                    break;
+                }
+                assert!(Instant::now() < end, "fixture did not receive the click");
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }

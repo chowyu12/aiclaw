@@ -196,7 +196,7 @@ pub(crate) fn definitions(screenshots: bool, tree: bool, elements: bool) -> Vec<
             "element_token":{"type":"string","description":"An element token from this conversation's latest window state."}
         });
         tools.push(json!({"name":"computer_click",
-            "description":"Press one supported accessibility element in the selected macOS window. Read the window again before taking another action.",
+            "description":"Press one supported accessibility element in the selected desktop window. Read the window again before taking another action.",
             "parameters":{"type":"object","properties":fields,"required":["pid","window_id","element_token"],"additionalProperties":false}}));
         let mut fields = fields;
         fields["value"] = json!({"type":"string","maxLength":2048,"description":"The complete replacement text, including an empty string to clear the field."});
