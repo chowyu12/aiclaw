@@ -14,16 +14,23 @@ use windows::{
             PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            IsWindowVisible,
+            EnumWindows, GA_ROOT, GetAncestor, GetWindowRect, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
         },
     },
     core::{BOOL, PWSTR},
 };
 
+#[path = "windows_accessibility.rs"]
+mod accessibility;
 #[path = "windows_capture.rs"]
 mod capture;
-pub(crate) use capture::capture_worker_command;
+#[path = "windows_worker.rs"]
+mod worker;
+
+pub(crate) fn worker_command() -> Option<i32> {
+    capture::capture_worker_command().or_else(accessibility::accessibility_worker_command)
+}
 
 const MAX_WINDOWS: usize = 80;
 const MAX_VISITED: usize = 2048;
@@ -37,10 +44,6 @@ impl Desktop {
 }
 
 impl ComputerHost for Desktop {
-    fn supports_tree(&self) -> bool {
-        false
-    }
-
     fn supports_capture(&self) -> bool {
         true
     }
@@ -58,7 +61,7 @@ impl ComputerHost for Desktop {
             match action {
                 Action::Permissions => Ok(json!({
                     "platform":"windows","windowEnumeration":"currentInteractiveDesktop",
-                    "accessibility":null,"screenRecording":null,"windowCapture":true
+                    "accessibility":null,"screenRecording":null,"windowCapture":true,"windowTree":true
                 })),
                 Action::Windows { app, pid } => {
                     let permit = self
@@ -77,7 +80,13 @@ impl ComputerHost for Desktop {
                     .await
                     .map_err(|_| "Windows 窗口列表读取失败".to_owned())?
                 }
-                _ => Err("当前 Windows 后端无法读取或操作窗口元素".into()),
+                Action::WindowState(target) => {
+                    let _permit = self.0.acquire().await.map_err(|_| "电脑操作服务已关闭")?;
+                    let program =
+                        std::env::current_exe().map_err(|_| "无法定位辅助功能工作进程")?;
+                    accessibility::run(&program, &target).await
+                }
+                _ => Err("当前 Windows 后端无法操作窗口元素".into()),
             }
         })
     }
@@ -149,6 +158,29 @@ fn application_name(pid: u32, current_user: &TokenBuffer) -> Option<String> {
         return None;
     }
     Some(name.to_owned())
+}
+
+fn target_thread(window: HWND, pid: u32) -> Option<u32> {
+    let mut owner = 0;
+    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+    (thread != 0
+        && owner == pid
+        && unsafe { GetAncestor(window, GA_ROOT) } == window
+        && unsafe { IsWindowVisible(window) }.as_bool())
+    .then_some(thread)
+}
+
+fn target_window(parent: u32, pid: u32, id: u32) -> Result<(HWND, u32), &'static str> {
+    if parent == 0 || pid == 0 || pid == parent || pid == std::process::id() || id == 0 {
+        return Err("Windows 目标窗口参数无效");
+    }
+    // Windows sign-extends the window handle's lower 32 bits across callers.
+    let window = HWND((id as i32 as isize) as *mut _);
+    let mut user = TokenBuffer::default();
+    token_user(unsafe { GetCurrentProcess() }, &mut user).ok_or("无法确定当前 Windows 用户")?;
+    application_name(pid, &user).ok_or("该进程不属于当前用户或不可读取")?;
+    let thread = target_thread(window, pid).ok_or("窗口与进程不匹配，请重新列出窗口")?;
+    Ok((window, thread))
 }
 
 struct Enumeration<'a> {
@@ -312,6 +344,13 @@ mod tests {
              $form = New-Object System.Windows.Forms.Form; \
              $form.Text = '{TITLE}'; \
              $form.BackColor = [System.Drawing.Color]::FromArgb(23, 145, 76); \
+             $edit = New-Object System.Windows.Forms.TextBox; \
+             $edit.Text = 'Readable Fixture Value'; \
+             $edit.Top = 12; $edit.Left = 12; $form.Controls.Add($edit); \
+             $password = New-Object System.Windows.Forms.TextBox; \
+             $password.UseSystemPasswordChar = $true; \
+             $password.Text = 'Fixture Password Must Stay Private'; \
+             $password.Top = 42; $password.Left = 12; $form.Controls.Add($password); \
              [System.Windows.Forms.Application]::Run($form)"
         );
         let mut fixture = Fixture(
@@ -357,7 +396,7 @@ mod tests {
         cancel.cancel();
         assert!(windows(None, Some(pid), &cancel).is_err());
 
-        if let Some(program) = std::env::var_os("AICLAW_WINDOWS_CAPTURE_PROGRAM") {
+        if let Some(program) = std::env::var_os("AICLAW_WINDOWS_COMPUTER_PROGRAM") {
             let program = Path::new(&program);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -373,6 +412,40 @@ mod tests {
             assert!(
                 runtime
                     .block_on(capture::run(program, pid + 1, window_id, 240))
+                    .is_err()
+            );
+            let query = |target_pid, search: Option<&str>| {
+                serde_json::from_value::<WindowQuery>(json!({
+                    "pid":target_pid,"window_id":window_id,"timeout_ms":4000,"query":search
+                }))
+                .unwrap()
+            };
+            let tree = runtime
+                .block_on(accessibility::run(program, &query(pid, None)))
+                .unwrap();
+            assert_eq!(tree["pid"], pid);
+            assert_eq!(tree["window_id"], window_id);
+            assert!(
+                !tree
+                    .to_string()
+                    .contains("Fixture Password Must Stay Private")
+            );
+            let filtered = runtime
+                .block_on(accessibility::run(
+                    program,
+                    &query(pid, Some("readable fixture value")),
+                ))
+                .unwrap();
+            let rows = filtered["elements"].as_array().unwrap();
+            let matching = rows
+                .iter()
+                .find(|row| row["value"] == "Readable Fixture Value")
+                .unwrap_or_else(|| panic!("fixture value missing: {tree}"));
+            let parent = &matching["parent_index"];
+            assert!(rows.iter().any(|row| &row["element_index"] == parent));
+            assert!(
+                runtime
+                    .block_on(accessibility::run(program, &query(pid + 1, None)))
                     .is_err()
             );
         }

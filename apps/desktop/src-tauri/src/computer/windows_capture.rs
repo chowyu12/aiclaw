@@ -1,7 +1,6 @@
-use std::{ffi::OsStr, io::Write, path::Path, process::Stdio, time::Duration};
+use std::{ffi::OsStr, path::Path, time::Duration};
 
 use image::{ExtendedColorType, ImageEncoder, RgbImage, codecs::png::PngEncoder};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use windows::Win32::{
     Foundation::{HWND, RECT},
     Graphics::{
@@ -12,23 +11,20 @@ use windows::Win32::{
         },
     },
     Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-    System::Threading::GetCurrentProcess,
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
         WindowsAndMessaging::{
-            GA_ROOT, GWL_EXSTYLE, GetAncestor, GetWindowDisplayAffinity, GetWindowLongW,
-            GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WDA_NONE,
-            WS_EX_LAYERED,
+            GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, IsIconic,
+            WDA_NONE, WS_EX_LAYERED,
         },
     },
 };
 
-use super::{TokenBuffer, application_name, token_user};
+use super::{target_thread, target_window, worker};
 
 const WORKER: &str = "--aiclaw-windows-capture-worker";
 const MAX_OUTPUT: u64 = 15 * 1024 * 1024;
 const MAX_PIXELS: u32 = 16 * 1024 * 1024;
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
 pub(super) async fn run(
@@ -37,61 +33,24 @@ pub(super) async fn run(
     id: u32,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(program)
-        .args([
+    let output = worker::exchange(
+        program,
+        &[
             WORKER.to_owned(),
             std::process::id().to_string(),
             pid.to_string(),
             id.to_string(),
             limit.to_string(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "无法启动 Windows 截图工作进程")?;
-    let mut output = Vec::new();
-    let stdout = child.stdout.take().ok_or("无法读取 Windows 截图结果")?;
-    let result = timeout(Duration::from_secs(8), async {
-        stdout
-            .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut output)
-            .await
-            .map_err(|_| "无法读取 Windows 截图数据")?;
-        if output.len() as u64 > MAX_OUTPUT {
-            return Err("Windows 截图数据超出上限");
-        }
-        let status = child.wait().await.map_err(|_| "Windows 截图进程异常")?;
-        if !status.success() {
-            return Err("Windows 截图进程未正常结束");
-        }
-        Ok(())
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            let _ = child.kill().await;
-            return Err(error.into());
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err("Windows 窗口截图超时".into());
-        }
+        ],
+        None,
+        MAX_OUTPUT,
+        Duration::from_secs(8),
+    )
+    .await?;
+    if !output.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Windows 截图进程返回了无效的图像".into());
     }
-    match output.first() {
-        Some(0) if output.get(1..9) == Some(b"\x89PNG\r\n\x1a\n") => {
-            output.remove(0);
-            Ok(output)
-        }
-        Some(1) => Err(String::from_utf8_lossy(&output[1..])
-            .chars()
-            .take(240)
-            .collect()),
-        _ => Err("Windows 截图进程返回了无效的图像".into()),
-    }
+    Ok(output)
 }
 
 pub(crate) fn capture_worker_command() -> Option<i32> {
@@ -110,16 +69,7 @@ pub(crate) fn capture_worker_command() -> Option<i32> {
         }
         _ => Err("Windows 截图参数无效"),
     };
-    let mut output = std::io::stdout().lock();
-    let written = match result {
-        Ok(image) => output
-            .write_all(&[0])
-            .and_then(|_| output.write_all(&image)),
-        Err(error) => output
-            .write_all(&[1])
-            .and_then(|_| output.write_all(error.as_bytes())),
-    };
-    Some(i32::from(written.and_then(|_| output.flush()).is_err()))
+    Some(worker::reply(result))
 }
 
 #[derive(PartialEq, Eq)]
@@ -129,14 +79,8 @@ struct Identity {
 }
 
 fn window_identity(window: HWND, pid: u32) -> Option<Identity> {
-    let mut owner = 0;
-    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-    if thread == 0
-        || owner != pid
-        || unsafe { GetAncestor(window, GA_ROOT) } != window
-        || !unsafe { IsWindowVisible(window) }.as_bool()
-        || unsafe { IsIconic(window) }.as_bool()
-    {
+    let thread = target_thread(window, pid)?;
+    if unsafe { IsIconic(window) }.as_bool() {
         return None;
     }
     let mut cloaked = 0_u32;
@@ -169,23 +113,15 @@ fn window_identity(window: HWND, pid: u32) -> Option<Identity> {
 }
 
 fn render(parent: u32, pid: u32, id: u32, limit: u32) -> Result<Vec<u8>, &'static str> {
-    if parent == 0
-        || pid == 0
-        || pid == parent
-        || pid == std::process::id()
-        || id == 0
-        || !(1..=2048).contains(&limit)
-    {
-        return Err("Windows 截图参数无效");
+    if !(1..=2048).contains(&limit) {
+        return Err("Windows 截图尺寸参数无效");
     }
-    // The catalog carries the lower 32 bits of HWND. Windows sign-extends them.
-    let window = HWND((id as i32 as isize) as *mut _);
+    let (window, thread) = target_window(parent, pid, id)?;
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let mut user = TokenBuffer::default();
-    token_user(unsafe { GetCurrentProcess() }, &mut user).ok_or("无法确定当前 Windows 用户")?;
-    application_name(pid, &user).ok_or("该进程不属于当前用户或无法截图")?;
     let unavailable = "Windows 窗口已变化、不可见或禁止截图，请重新列出窗口";
-    let target = window_identity(window, pid).ok_or(unavailable)?;
+    let target = window_identity(window, pid)
+        .filter(|identity| identity.thread == thread)
+        .ok_or(unavailable)?;
     let [left, top, right, bottom] = target.bounds;
     let width = right.saturating_sub(left);
     let height = bottom.saturating_sub(top);
