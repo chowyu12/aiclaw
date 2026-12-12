@@ -235,8 +235,13 @@ dest="${dest_dir}/${APP_NAME}.app"
 
 # Stage on the destination filesystem before replacing the existing app.
 stage=$(mktemp -d "$dest_dir/.aiclaw-install.XXXXXXXX")
-/bin/cp -ac "$app_src" "$stage/${APP_NAME}.app"
-bundle_executable "$stage/${APP_NAME}.app" >/dev/null || die "The staged application is incomplete."
+staged_app="$stage/${APP_NAME}.app"
+if ! /bin/cp -ac "$app_src" "$staged_app" 2>/dev/null; then
+  # A mounted DMG or a separate filesystem cannot always clone files.
+  staged_app="$stage/copied.app"
+  /usr/bin/ditto "$app_src" "$staged_app"
+fi
+bundle_executable "$staged_app" >/dev/null || die "The staged application is incomplete."
 
 installed_processes() {
   local executable="$1" pid command directory
@@ -269,7 +274,7 @@ say "Installing to ${dest}..."
 if [ -e "$dest" ] || [ -L "$dest" ]; then
   mv "$dest" "$stage/previous.app"
 fi
-mv "$stage/${APP_NAME}.app" "$dest"
+mv "$staged_app" "$dest"
 
 # 用 /usr/bin/xattr 而不是 xattr：装过 Homebrew 的机器上 xattr 可能指向一个
 # 跟着旧 Python 一起坏掉的版本，写全路径省得排查。
