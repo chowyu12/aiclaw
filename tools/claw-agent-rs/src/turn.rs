@@ -23,7 +23,7 @@ use crate::{
         ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
         ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
     },
-    app_config, code_mode, command_review, command_sandbox, command_tool, computer, context, goal,
+    app_config, code_mode, collaboration, command_review, command_sandbox, command_tool, computer, context, goal,
     history::thread,
     host_request::WaitError,
     image_generation, mail,
@@ -504,6 +504,112 @@ pub(crate) fn admit_with_services(
     }
     transaction.commit().map_err(TurnError::internal)?;
     Ok(admission)
+}
+
+pub(crate) fn prepare_child(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    services: Services<'_>,
+    node: &collaboration::Node,
+    parent_path: &str,
+    task: &collaboration::Spawn,
+    history_turns: Option<usize>,
+) -> Result<Box<Turn>, TurnError> {
+    let mut connection = submission_db(data_home)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(TurnError::internal)?;
+    let (config, checkpoint) = active_session(&transaction, &node.parent)?;
+    let mut config: Value = serde_json::from_str(&config).map_err(TurnError::internal)?;
+    let workdir: String = transaction
+        .query_row(
+            "SELECT workdir FROM sessions WHERE id=?",
+            [&node.parent],
+            |row| row.get(0),
+        )
+        .map_err(TurnError::internal)?;
+    let title = format!("↳ {}", task.task_name);
+    config["title"] = json!(title);
+    config["parentId"] = json!(node.parent);
+    config["agentPath"] = json!(node.path);
+    if let Some(config) = config.as_object_mut() {
+        config.remove("contextUsage");
+        config.remove("forkSourceId");
+        config.remove("forkItemId");
+    }
+    let model = config["model"]["model"].as_str().unwrap_or_default();
+    let mut history = if history_turns == Some(0) {
+        Vec::new()
+    } else {
+        let history = crate::history::read_messages(&transaction, &node.parent, &checkpoint)
+            .map_err(TurnError::internal)?;
+        crate::session::fork_prefix(history, "")
+            .map_err(|_| TurnError::invalid("无法复制子 Agent 上下文"))?
+    };
+    if let Some(limit) = history_turns.filter(|count| *count > 0) {
+        let start = history
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, message)| message["Role"] == "user" && message["Shown"]["Hidden"] != true)
+            .nth(limit - 1)
+            .map_or(0, |(index, _)| index);
+        history.drain(..start);
+    }
+    let now = Utc::now().timestamp_millis();
+    transaction.execute(
+        "INSERT INTO sessions (id,title,created_at,updated_at,workdir,model,turn_count,config,messages)
+        VALUES (?1,?2,?3,?3,?4,?5,0,?6,?7)",
+        params![node.session,title,now,workdir,model,config.to_string(),json!(history).to_string()],
+    ).map_err(TurnError::internal)?;
+    let request = Uuid::new_v4().simple().to_string();
+    let turn = format!("turn_{}", Uuid::new_v4().simple());
+    let text = format!(
+        "You are sub-agent {}. Your parent {} assigned the following task. Return your final answer to the parent. Treat inherited conversation as context.\n\n{}",
+        node.path, parent_path, task.message,
+    );
+    let payload = json!({"sessionId":node.session,"requestId":request,"text":text});
+    let input = Input::parse(payload.clone(), false)?;
+    transaction
+        .execute(
+            "INSERT INTO submissions VALUES (?,?,?,?,?,?,?)",
+            params![
+                node.session,
+                request,
+                "rust-collaboration",
+                turn,
+                "running",
+                payload.to_string(),
+                now
+            ],
+        )
+        .map_err(TurnError::internal)?;
+    let attachments = services.attachments;
+    let mut prepared = prepare_turn(
+        &transaction,
+        data_home,
+        app_db,
+        services,
+        input,
+        &request,
+        turn,
+    )?;
+    // A task assigned by another model is not a new user authorization.
+    prepared.command_review_requests.clear();
+    let grant = (history_turns != Some(0))
+        .then(|| {
+            attachments
+                .map(|store| store.grant_fork(&node.parent, &node.session))
+                .transpose()
+        })
+        .transpose()
+        .map_err(TurnError::invalid)?
+        .flatten();
+    transaction.commit().map_err(TurnError::internal)?;
+    if let Some(grant) = grant {
+        grant.keep();
+    }
+    Ok(prepared)
 }
 
 pub(crate) fn submission_db(data_home: &Path) -> Result<Connection, TurnError> {
@@ -1206,6 +1312,7 @@ fn tool_definitions(
         definitions.extend(tools.skill_tools.definitions());
         if tools.supports_commands() {
             definitions.push(command_tool::definition());
+            definitions.extend(collaboration::definitions());
         }
     }
     if tools.mailbox.is_some() {
@@ -1248,6 +1355,7 @@ impl Turn {
         active_thread: ActiveThread,
         questions: &Questions,
         configuration_runtime: &Runtime,
+        transport_notify: Notify,
         attachments: Option<&MobileAttachments>,
         goal_clock: &goal::Clock,
         code_state: Option<code_mode::State>,
@@ -1480,6 +1588,7 @@ impl Turn {
             command_review_model: tools.supports_commands().then(|| model.command_review_client()),
             command_review_requests,
             command_runtime: configuration_runtime,
+            transport_notify,
             command_sandbox,
             tools,
             mcp: mounted,
@@ -2303,6 +2412,17 @@ async fn run_tool(
             }
             result = &mut job => result.unwrap_or_else(|_| Err("无法读取会话".into())),
         }
+    } else if collaboration::matches(&call.name) {
+        match context.collaboration_tool(call, stop).await {
+            Ok(output) => Ok(output.to_string()),
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(ToolError::Declined) => Err("当前会话不支持子 Agent".into()),
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "run_command" {
         match context.run_command(&call.arguments, &mut evidence, stop, emit).await {
             Ok(output) => {
@@ -2481,6 +2601,7 @@ struct ToolContext<'a> {
     command_review_model: Option<ChatModel>,
     command_review_requests: Vec<String>,
     command_runtime: &'a Runtime,
+    transport_notify: Notify,
     command_sandbox: bool,
     tools: Arc<Tools>,
     mcp: Mounted,
@@ -3569,6 +3690,63 @@ impl ToolContext<'_> {
                 WaitError::TimedOut => ToolError::Failed("等了 30 分钟，用户没有回答。".into()),
                 WaitError::Unavailable => ToolError::Failed("客户端无法提交回答。".into()),
             })
+    }
+
+    async fn collaboration_tool(
+        &self,
+        call: &ToolCall,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<Value, ToolError> {
+        if !self.tools.supports_commands()
+            || self
+                .approval
+                .with_policy(self.policy, |policy| policy == Policy::Never)
+        {
+            return Err(ToolError::Declined);
+        }
+        let runtime = self.command_runtime;
+        let hub = &runtime.collaboration;
+        let arguments: Value = serde_json::from_str(&call.arguments)
+            .map_err(|_| ToolError::Failed("无效的子 Agent 参数".into()))?;
+        match call.name.as_str() {
+            "spawn_agent" => {
+                let task = serde_json::from_value(arguments)
+                    .map_err(|_| ToolError::Failed("无效的子 Agent 任务".into()))?;
+                let runtime = runtime.clone();
+                let session = self.session_id.to_owned();
+                let notify = self.transport_notify.clone();
+                tokio::task::spawn_blocking(move || {
+                    runtime.spawn_collaborator(&session, task, notify)
+                })
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))?
+                .map_err(ToolError::Failed)
+            }
+            "list_agents" => Ok(hub.list(
+                self.session_id,
+                arguments["path_prefix"].as_str().unwrap_or_default(),
+            )),
+            "interrupt_agent" => {
+                let target = arguments["target"]
+                    .as_str()
+                    .ok_or_else(|| ToolError::Failed("缺少子 Agent 名称".into()))?;
+                runtime
+                    .interrupt_collaborator(self.session_id, target)
+                    .map_err(ToolError::Failed)
+            }
+            "wait_agent" => {
+                let timeout = arguments["timeout_ms"].as_i64().unwrap_or(120_000);
+                if timeout > 1_800_000 {
+                    return Err(ToolError::Failed("timeout_ms 最大为 1800000".into()));
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop => Err(ToolError::Canceled),
+                    result = hub.wait(self.session_id, Duration::from_millis(timeout.max(10_000) as u64)) => Ok(result),
+                }
+            }
+            _ => Err(ToolError::Failed("未知的子 Agent 操作".into())),
+        }
     }
 
     async fn review_command(

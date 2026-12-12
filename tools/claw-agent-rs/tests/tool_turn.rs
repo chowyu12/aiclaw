@@ -870,6 +870,188 @@ async fn tracked_writes_obey_approval_stop_and_undo() {
 }
 
 #[tokio::test]
+async fn desktop_subagent_turns_are_persisted_and_return_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let body = request_body(&stream);
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "spawn_agent")
+        );
+        let reply_tool = |stream: &mut TcpStream, id: &str, name: &str, args: Value| {
+            start_sse(stream);
+            send_event(
+                stream,
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,
+                "type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+        };
+        reply_tool(
+            &mut stream,
+            "spawn",
+            "spawn_agent",
+            json!({
+                "task_name":"research","message":"Produce the fixture result","fork_turns":"none"
+            }),
+        );
+        drop(stream);
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            if last["role"] == "tool" {
+                assert!(last["content"].as_str().unwrap().contains("/root/research"));
+                reply_tool(&mut stream, "wait", "wait_agent", json!({}));
+            } else {
+                assert!(
+                    last["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Produce the fixture result")
+                );
+                assert!(!body.to_string().contains("Parent-only fixture"));
+                start_sse(&mut stream);
+                send_answer(&mut stream, Protocol::Chat);
+            }
+        }
+        let (mut stream, _) = listener.accept().unwrap();
+        let body = request_body(&stream);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let wait: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+        assert_eq!(wait["results"][0]["agent_path"], "/root/research");
+        assert_eq!(wait["results"][0]["status"], "completed");
+        assert_eq!(wait["results"][0]["answer"], "verified answer");
+        start_sse(&mut stream);
+        send_answer(&mut stream, Protocol::Chat);
+    });
+
+    let runtime = Runtime::new(temp.path().to_owned(), None).with_desktop_configuration();
+    let item = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap();
+    let root = item["result"]["sessionId"].as_str().unwrap();
+    let pending = dispatch(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":root,"text":"Use a sub-agent. Parent-only fixture."
+        }),
+    )
+    .pending
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(12), pending.run(Arc::new(|_| {})))
+        .await
+        .unwrap();
+    provider.join().unwrap();
+
+    let sessions = dispatch(&runtime, "session/list", json!({}))
+        .response
+        .unwrap();
+    let rows = sessions["result"]["sessions"].as_array().unwrap();
+    let child = rows.iter().find(|row| row["parentId"] == root).unwrap();
+    assert_eq!(child["title"], "↳ research");
+}
+
+#[tokio::test]
+async fn desktop_stopping_a_parent_interrupts_its_running_subagent() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (ready, running) = tokio::sync::oneshot::channel();
+    let provider = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        request_body(&stream);
+        start_sse(&mut stream);
+        send_event(
+            &mut stream,
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"spawn","type":"function",
+                "function":{"name":"spawn_agent","arguments":r#"{"task_name":"slow","message":"Wait for the fixture"}"#}}]},"finish_reason":"tool_calls"}]}),
+        );
+        write!(stream, "data: [DONE]\n\n").unwrap();
+        drop(stream);
+
+        let mut child = None;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            start_sse(&mut stream);
+            if last["role"] == "tool" {
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"wait","type":"function",
+                        "function":{"name":"wait_agent","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else {
+                assert!(
+                    last["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Wait for the fixture")
+                );
+                child = Some(stream);
+            }
+        }
+        ready.send(()).unwrap();
+        assert_model_request_closed(&mut child.unwrap());
+    });
+
+    let runtime = Runtime::new(temp.path().to_owned(), None).with_desktop_configuration();
+    let item = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap();
+    let root = item["result"]["sessionId"].as_str().unwrap();
+    let pending = dispatch(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":root,"text":"Start a sub-agent then wait."
+        }),
+    )
+    .pending
+    .unwrap();
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let work = tokio::spawn(pending.run(Arc::new(move |event| {
+        let _ = send.send(event);
+    })));
+    tokio::time::timeout(Duration::from_secs(8), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let stop = dispatch(&runtime, "turn/interrupt", json!({"sessionId":root}))
+        .response
+        .unwrap();
+    assert_eq!(stop["result"]["interrupted"], true);
+    for _ in 0..2 {
+        let stopped = wait_event(&mut events, "turn/completed").await;
+        assert_eq!(stopped["params"]["error"], "已中断");
+    }
+    work.await.unwrap();
+    provider.join().unwrap();
+}
+
+#[tokio::test]
 async fn desktop_model_command_requires_approval_and_returns_shell_output() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");

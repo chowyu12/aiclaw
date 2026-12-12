@@ -115,7 +115,7 @@ pub(crate) fn fork(
     Ok(json!({"sessionId":id}))
 }
 
-fn prefix(messages: Vec<Value>, item: &str) -> SessionResult<Vec<Value>> {
+pub(crate) fn prefix(messages: Vec<Value>, item: &str) -> SessionResult<Vec<Value>> {
     let mut limit = messages.len();
     if !item.is_empty() {
         let (index, message) = messages

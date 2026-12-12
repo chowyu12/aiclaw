@@ -15,7 +15,7 @@ use crate::{
     app_config,
     app_server::handle_frame,
     approval::{Approvals, ComputerActivities, Policy, TurnApproval},
-    attachments, audio, changes, channels, computer, context, desktop_plugins, goal, mail, mcp,
+    attachments, audio, changes, channels, collaboration, computer, context, desktop_plugins, goal, mail, mcp,
     memory,
     providers::RoleModel,
     question::{Answer, Questions},
@@ -48,6 +48,7 @@ pub struct Runtime {
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     code_worker: Option<PathBuf>,
     pub(crate) shells: Arc<shell_sessions::Pool>,
+    pub(crate) collaboration: Arc<collaboration::Hub>,
     desktop_command_sandbox: Arc<RwLock<Option<bool>>>,
     code_states: Arc<Mutex<VecDeque<(String, crate::code_mode::State)>>>,
     admission: Arc<Mutex<()>>,
@@ -125,6 +126,7 @@ impl Runtime {
             active: Arc::new(Mutex::new(HashMap::new())),
             code_worker: None,
             shells: Arc::default(),
+            collaboration: Arc::default(),
             desktop_command_sandbox: Arc::default(),
             code_states: Arc::new(Mutex::new(VecDeque::new())),
             admission: Arc::new(Mutex::new(())),
@@ -1482,6 +1484,14 @@ impl Runtime {
                         .get_mut(session)
                         .filter(|turn| scope.is_empty() || scope == turn.turn_id)
                         .is_some_and(ActiveTurn::stop);
+                    let matches_scope = scope.is_empty()
+                        || active.get(session).is_some_and(|turn| turn.turn_id == scope);
+                    let mut interrupted = interrupted;
+                    if matches_scope {
+                        for child in self.collaboration.descendants(session) {
+                            interrupted |= active.get_mut(&child).is_some_and(ActiveTurn::stop);
+                        }
+                    }
                     let mut dispatch = answer(reply(id, json!({"interrupted":interrupted})));
                     if interrupted {
                         dispatch.queue_changed = Some(session.into());
@@ -1733,12 +1743,99 @@ impl Runtime {
             }
         }
         self.timeline.forget(sessions);
+        self.collaboration.retire(sessions);
         self.shells.retire(sessions);
         if let Some(mcp) = &self.mcp {
             for session in sessions {
                 mcp.close(Some(session));
             }
         }
+    }
+
+    pub(crate) fn spawn_collaborator(
+        &self,
+        session: &str,
+        task: collaboration::Spawn,
+        notify: Notify,
+    ) -> Result<Value, String> {
+        let history_turns = task.history_turns()?;
+        let _admission = self.admission.lock().unwrap();
+        let running = self
+            .active
+            .lock()
+            .unwrap()
+            .get(session)
+            .is_some_and(|active| {
+                !active.stopped.load(Ordering::Acquire) && !active.retired.load(Ordering::Acquire)
+            });
+        if !running {
+            return Err("当前轮次已停止".into());
+        }
+        let node = self.collaboration.reserve(session, &task.task_name)?;
+        let prepared = turn::prepare_child(
+            &self.data_home,
+            self.app_db.as_deref(),
+            self.turn_services(),
+            &node,
+            &self.collaboration.path(session),
+            &task,
+            history_turns,
+        );
+        let turn = match prepared {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.collaboration
+                    .retire(std::slice::from_ref(&node.session));
+                return Err(error.message);
+            }
+        };
+        let turn_id = turn.turn_id.clone();
+        let pending = self
+            .launch(&Value::Null, turn, false)
+            .pending
+            .expect("child turn admitted");
+        let hub = self.collaboration.clone();
+        let child = node.session.clone();
+        let answer = Mutex::new(String::new());
+        let relay: Notify = Arc::new(move |event| {
+            let params = &event["params"];
+            if params["sessionId"] == child && params["turnId"] == turn_id {
+                if event["method"] == "item/completed"
+                    && params["item"]["kind"] == "agentMessage"
+                    && let Some(text) = params["item"]["text"]
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                {
+                    *answer.lock().unwrap() = text.to_owned();
+                }
+                if event["method"] == "turn/completed" {
+                    hub.complete(&child, params["error"].as_str(), &answer.lock().unwrap());
+                }
+            }
+            notify(event);
+        });
+        let execution: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(pending.run(relay));
+        tokio::spawn(execution);
+        Ok(json!({"task_name":node.path,"nickname":task.task_name,"sessionId":node.session}))
+    }
+
+    pub(crate) fn interrupt_collaborator(
+        &self,
+        session: &str,
+        target: &str,
+    ) -> Result<Value, String> {
+        let _admission = self.admission.lock().unwrap();
+        let node = self.collaboration.target(session, target)?;
+        let mut active = self.active.lock().unwrap();
+        for id in std::iter::once(node.session.clone())
+            .chain(self.collaboration.descendants(&node.session))
+        {
+            if let Some(turn) = active.get_mut(&id) {
+                turn.stop();
+            }
+        }
+        Ok(collaboration::Hub::previous_status(&node))
     }
 
     fn reserve(&self, turn: &Turn, scheduled: VecDeque<String>) -> oneshot::Receiver<()> {
@@ -1970,6 +2067,7 @@ impl PendingTurn {
                     }),
                     &self.runtime.questions,
                     &self.runtime,
+                    notify.clone(),
                     self.runtime.mobile_attachments.as_ref(),
                     &goal_clock,
                     code_state,

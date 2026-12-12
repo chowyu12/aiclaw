@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::session_store::{has_column, open_existing_for_write};
 
 mod fork;
-pub(crate) use fork::fork;
+pub(crate) use fork::{fork, prefix as fork_prefix};
 
 const SESSION_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
