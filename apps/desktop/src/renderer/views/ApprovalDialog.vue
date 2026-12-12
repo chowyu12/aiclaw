@@ -36,7 +36,11 @@ function kindLabel(kind: ApprovalPayload["kind"]): string {
  * 对不上，之后就不看了。
  */
 function kindWarning(kind: ApprovalPayload["kind"]): string {
-  if (kind === "exec") return t("这会直接在你的电脑上执行，不受沙箱限制。");
+  if (kind === "exec") {
+    return props.request.sandboxed
+      ? t("此命令将在 macOS 沙箱内执行，写入范围由当前 Shell 的授权决定。")
+      : t("这会直接在你的电脑上执行，不受沙箱限制。");
+  }
   if (kind === "write") return t("这会写入你电脑上的文件。");
   return t("这个工具可能会改变外部系统的状态。只读的查询不会问你。");
 }

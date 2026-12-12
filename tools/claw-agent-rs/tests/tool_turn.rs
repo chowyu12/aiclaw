@@ -982,17 +982,18 @@ async fn desktop_persistent_command_reuses_a_shell_across_turns() {
     let project = temp.path().join("project").join("nested");
     std::fs::create_dir_all(&project).unwrap();
     let project = project.canonicalize().unwrap();
+    let protected = project.join("sandbox-credential-fixture");
+    std::fs::write(&protected, "fixture").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let provider = thread::spawn(move || {
         let mut shell = "new".to_owned();
-        for (index, command) in [
-            "cd nested; export FIXTURE='across turns'; printf first",
-            "printf '%s' \"$FIXTURE\"",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let first = if cfg!(target_os = "macos") {
+            "cd nested; export FIXTURE='across turns'; if cat sandbox-credential-fixture >/dev/null 2>&1; then printf unexpected; else printf first; fi"
+        } else {
+            "cd nested; export FIXTURE='across turns'; printf first"
+        };
+        for (index, command) in [first, "printf '%s' \"$FIXTURE\""].into_iter().enumerate() {
             let (mut stream, _) = listener.accept().unwrap();
             let body = request_body(&stream);
             let definition = body["tools"]
@@ -1036,7 +1037,9 @@ async fn desktop_persistent_command_reuses_a_shell_across_turns() {
         }
     });
 
-    let runtime = Runtime::new(temp.path().join("agent"), None).with_desktop_configuration();
+    let runtime = Runtime::new(temp.path().join("agent"), None)
+        .with_desktop_configuration()
+        .with_protected_paths(vec![protected]);
     let root = project.parent().unwrap();
     let response = dispatch(
         &runtime,
@@ -1062,6 +1065,7 @@ async fn desktop_persistent_command_reuses_a_shell_across_turns() {
         })));
         let approval = wait_event(&mut events, "approval/request").await;
         assert_eq!(approval["params"]["kind"], "exec");
+        assert_eq!(approval["params"]["sandboxed"], cfg!(target_os = "macos"));
         assert_eq!(approval["params"]["cwd"], json!(cwd));
         assert_eq!(
             dispatch(

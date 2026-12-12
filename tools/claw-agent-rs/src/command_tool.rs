@@ -9,7 +9,10 @@ use tokio::{
     time,
 };
 
-use crate::command_process::{kill_tree, model_shell, stream};
+use crate::{
+    command_process::{kill_tree, model_shell, stream},
+    command_sandbox::Sandbox,
+};
 
 #[derive(Deserialize)]
 pub(crate) struct Input {
@@ -205,8 +208,8 @@ impl Input {
         )
     }
 
-    pub(crate) fn spawn(&self, cwd: &Path) -> Result<Child, String> {
-        let mut command = model_shell(&self.command);
+    pub(crate) fn spawn(&self, cwd: &Path, sandbox: Option<&Sandbox>) -> Result<Child, String> {
+        let mut command = shell(&self.command, sandbox);
         configure(&mut command, cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -294,6 +297,13 @@ impl Input {
     }
 }
 
+pub(crate) fn shell(script: &str, sandbox: Option<&Sandbox>) -> Command {
+    match sandbox {
+        Some(sandbox) => sandbox.command(script),
+        None => model_shell(script),
+    }
+}
+
 pub(crate) fn configure<'a>(command: &'a mut Command, cwd: &Path) -> &'a mut Command {
     for (name, _) in std::env::vars_os() {
         if matches!(
@@ -338,7 +348,7 @@ mod tests {
         let redact = Redactor::from_secrets(Vec::new()).unwrap();
         for cancel in [true, false] {
             let (sender, mut stop) = oneshot::channel();
-            let child = input.spawn(workspace.path()).unwrap();
+            let child = input.spawn(workspace.path(), None).unwrap();
             let path = workspace.path().join("child.pid");
             let child_pid = time::timeout(Duration::from_secs(2), async {
                 loop {

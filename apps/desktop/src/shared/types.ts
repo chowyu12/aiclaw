@@ -32,6 +32,7 @@ export interface ApprovalPayload {
   detail: string;
   cwd?: string;
   reason?: string;
+  sandboxed?: boolean;
   /** 可以按目录批准的范围。非空时界面多给一个「本次会话都允许」。 */
   scopePath?: string;
 }

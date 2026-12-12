@@ -16,8 +16,9 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    command_process::{MAX_OUTPUT, kill_tree, model_shell},
-    command_tool::{Input, Output, Redactor, configure},
+    command_process::{MAX_OUTPUT, kill_tree},
+    command_sandbox::Sandbox,
+    command_tool::{Input, Output, Redactor, configure, shell},
 };
 
 pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
@@ -52,6 +53,7 @@ struct Shell {
     output: BufReader<ChildStdout>,
     cwd: PathBuf,
     last_used: Instant,
+    sandboxed: bool,
 }
 
 #[derive(Debug)]
@@ -61,7 +63,12 @@ pub(crate) enum RunError {
 }
 
 impl Pool {
-    pub(crate) fn open(&self, chat: &str, cwd: &Path) -> Result<Lease, String> {
+    pub(crate) fn open(
+        &self,
+        chat: &str,
+        cwd: &Path,
+        sandbox: Option<&Sandbox>,
+    ) -> Result<Lease, String> {
         let mut state = self.0.lock().unwrap();
         if state.closed || !SUPPORTED {
             return Err("常驻 Shell 不可用".into());
@@ -78,7 +85,7 @@ impl Pool {
             return Err("常驻 Shell 已达到数量上限，请复用已有 Shell".into());
         }
         let id = format!("sh_{}", Uuid::new_v4().simple());
-        let (slot, shell) = Slot::start(cwd)?;
+        let (slot, shell) = Slot::start(cwd, sandbox)?;
         state
             .sessions
             .insert((chat.to_owned(), id.clone()), slot.clone());
@@ -138,9 +145,9 @@ impl Pool {
         });
     }
 
-    pub(crate) fn shutdown(&self) {
+    pub(crate) fn clear(&self, shutdown: bool) {
         let mut state = self.0.lock().unwrap();
-        state.closed = true;
+        state.closed |= shutdown;
         for slot in state.sessions.drain().map(|(_, slot)| slot) {
             slot.close();
         }
@@ -148,8 +155,11 @@ impl Pool {
 }
 
 impl Slot {
-    fn start(cwd: &Path) -> Result<(Arc<Self>, OwnedMutexGuard<Shell>), String> {
-        let mut command = model_shell("exec /bin/sh -s 2>&1");
+    fn start(
+        cwd: &Path,
+        sandbox: Option<&Sandbox>,
+    ) -> Result<(Arc<Self>, OwnedMutexGuard<Shell>), String> {
+        let mut command = shell("exec /bin/sh -s 2>&1", sandbox);
         let mut child = configure(&mut command, cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -165,6 +175,7 @@ impl Slot {
             output,
             cwd: cwd.to_owned(),
             last_used: Instant::now(),
+            sandboxed: sandbox.is_some(),
         }));
         let lease = shell
             .clone()
@@ -208,6 +219,10 @@ impl Drop for Slot {
 impl Lease {
     pub(crate) fn cwd(&self) -> &Path {
         &self.shell.cwd
+    }
+
+    pub(crate) fn sandboxed(&self) -> bool {
+        self.shell.sandboxed
     }
 
     pub(crate) async fn run(
@@ -354,7 +369,7 @@ mod tests {
         let pool = Pool::default();
         let redact = Redactor::new(None).unwrap();
         let (_hold, mut stop) = oneshot::channel();
-        let lease = pool.open("first", &root).unwrap();
+        let lease = pool.open("first", &root, None).unwrap();
         let id = lease.id.clone();
         let name = child.file_name().unwrap().to_str().unwrap();
         let command = format!(
@@ -371,15 +386,15 @@ mod tests {
         assert!(output.text.starts_with("shell statea\0b"));
         assert!(output.complete);
 
-        let other = pool.open("second", &root).unwrap();
+        let other = pool.open("second", &root, None).unwrap();
         let other_id = other.id.clone();
         drop(other);
         pool.retire(&["first".to_owned()]);
         assert!(pool.get("first", &id).is_err());
         assert!(pool.get("second", &other_id).is_ok());
-        pool.shutdown();
+        pool.clear(true);
         assert!(pool.get("second", &other_id).is_err());
-        assert!(pool.open("new", &root).is_err());
+        assert!(pool.open("new", &root, None).is_err());
     }
 
     #[tokio::test]
@@ -387,7 +402,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path().canonicalize().unwrap();
         let pool = Pool::default();
-        let lease = pool.open("first", &root).unwrap();
+        let lease = pool.open("first", &root, None).unwrap();
         let id = lease.id.clone();
         let redact = Redactor::new(None).unwrap();
         let (_hold, mut stop) = oneshot::channel();
@@ -419,7 +434,7 @@ mod tests {
         let pool = Pool::default();
 
         for cancel in [false, true] {
-            let lease = pool.open("chat", &root).unwrap();
+            let lease = pool.open("chat", &root, None).unwrap();
             let id = lease.id.clone();
             let (sender, mut stop) = oneshot::channel();
             let input = Input::parse(

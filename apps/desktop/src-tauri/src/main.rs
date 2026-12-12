@@ -45,6 +45,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "language",
     "codeMode",
     "profile",
+    "sandboxCommands",
     "roles",
     "browser",
     "browserBackend",
@@ -529,7 +530,7 @@ fn desktop_preferences(
                 "providerId" | "contextWindow" | "fontSize" => value.is_u64(),
                 "roles" => valid_roles(value),
                 "profile" => matches!(value.as_str(), Some("auto" | "on-write" | "always" | "bypass")),
-                "browser" | "codeMode" => value.is_boolean(),
+                "browser" | "codeMode" | "sandboxCommands" => value.is_boolean(),
                 "browserBackend" => matches!(value.as_str(), Some("builtin" | "extension")),
                 _ => value.is_string(),
             };
@@ -547,6 +548,9 @@ fn desktop_preferences(
         save,
     )?;
     legacy.extend(preferences);
+    let sandbox_commands = legacy.get("sandboxCommands").and_then(Value::as_bool).unwrap_or(true);
+    legacy.insert("sandboxCommands".into(), Value::Bool(sandbox_commands));
+    host.runtime.set_desktop_command_sandbox(sandbox_commands);
     host.runtime
         .set_desktop_policy(desktop_policy(legacy.get("profile")))?;
     host.runtime.set_desktop_roles(
@@ -1100,6 +1104,9 @@ fn main() {
                     .and_then(|config| config.get(key))
                     .or_else(|| legacy_config.as_ref().ok().and_then(|config| config.get(key)))
             };
+            runtime.set_desktop_command_sandbox(
+                preference("sandboxCommands").and_then(Value::as_bool).unwrap_or(true),
+            );
             runtime.set_desktop_roles(
                 preference("roles").filter(|roles| valid_roles(roles)).cloned(),
             );

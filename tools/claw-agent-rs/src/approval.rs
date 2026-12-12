@@ -247,6 +247,16 @@ impl TurnApproval {
             .is_some_and(|scopes| scopes.iter().any(|scope| path.starts_with(scope)))
     }
 
+    pub(crate) fn write_grants(&self) -> Vec<PathBuf> {
+        self.approvals
+            .write_grants
+            .lock()
+            .unwrap()
+            .get(&self.session)
+            .map(|scopes| scopes.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn grant_write(&self, scope: PathBuf) {
         let mut grants = self.approvals.write_grants.lock().unwrap();
         if !self.stopped() {
@@ -262,13 +272,14 @@ impl TurnApproval {
         command: &str,
         cwd: &Path,
         reason: Option<&str>,
+        sandboxed: bool,
         stop: &mut oneshot::Receiver<()>,
         notify: &(dyn Fn(Value) + Sync),
     ) -> Result<bool, ()> {
         self.confirm(
             json!({
                 "kind":"exec","title":"执行命令","detail":command,
-                "cwd":cwd.to_string_lossy(),"reason":reason
+                "cwd":cwd.to_string_lossy(),"reason":reason,"sandboxed":sandboxed
             }),
             stop,
             notify,

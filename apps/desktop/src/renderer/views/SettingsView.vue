@@ -540,13 +540,11 @@ async function purge(): Promise<void> {
             saveField({ sandboxCommands: ($event.target as HTMLInputElement).checked })
           "
         />
-        <span>{{ t("没经过确认的命令跑在系统沙箱里（macOS）") }}</span>
+        <span>{{ t("命令沙箱（macOS）") }}</span>
       </label>
       <p class="note">
-        {{ t("开着的时候，不需要确认的命令由系统内核限制：只能写会话工作区与临时目录，读不到") }}
-        <code>~/.ssh</code> {{ t("这类凭据目录。") }}<strong>{{ t("你点过「允许」的命令不受限制") }}</strong>{{ t("——那正是确认的含义。") }}
-        {{ t("只有某个命令被沙箱挡了、而你确定它没问题时才需要关掉它。") }}
-        {{ t("Windows 上没有这一层。") }}
+        {{ t("启用后，常驻 Shell 和自动放行的命令只能写入工作区、已授权目录和临时或缓存目录。凭据目录受保护。") }}
+        {{ t("单独确认的一次性命令会直接执行。更改此设置会关闭现有的常驻 Shell。") }}
       </p>
 
       <label class="switch">

@@ -48,6 +48,7 @@ pub struct Runtime {
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     code_worker: Option<PathBuf>,
     pub(crate) shells: Arc<shell_sessions::Pool>,
+    desktop_command_sandbox: Arc<RwLock<Option<bool>>>,
     code_states: Arc<Mutex<VecDeque<(String, crate::code_mode::State)>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
@@ -124,6 +125,7 @@ impl Runtime {
             active: Arc::new(Mutex::new(HashMap::new())),
             code_worker: None,
             shells: Arc::default(),
+            desktop_command_sandbox: Arc::default(),
             code_states: Arc::new(Mutex::new(VecDeque::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
@@ -418,6 +420,26 @@ impl Runtime {
         *self.desktop_roles.write().unwrap() = roles.filter(Value::is_object);
     }
 
+    pub fn set_desktop_command_sandbox(&self, enabled: bool) {
+        if !crate::command_sandbox::SUPPORTED {
+            return;
+        }
+        let mut current = self.desktop_command_sandbox.write().unwrap();
+        if *current != Some(enabled) {
+            self.shells.clear(false);
+            *current = Some(enabled);
+        }
+    }
+
+    pub(crate) fn with_command_sandbox<T>(
+        &self,
+        fallback: bool,
+        action: impl FnOnce(bool) -> T,
+    ) -> T {
+        let current = self.desktop_command_sandbox.read().unwrap();
+        action(crate::command_sandbox::SUPPORTED && current.unwrap_or(fallback))
+    }
+
     pub fn set_desktop_chat_preferences(&self, code_mode: bool, english: bool) {
         *self.desktop_chat_preferences.write().unwrap() =
             Some(turn::DesktopChatPreferences { code_mode, english });
@@ -607,7 +629,7 @@ impl Runtime {
         for turn in self.active.lock().unwrap().values_mut() {
             turn.stop();
         }
-        self.shells.shutdown();
+        self.shells.clear(true);
         if let Some(mcp) = &self.mcp {
             mcp.shutdown();
         }

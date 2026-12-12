@@ -206,15 +206,11 @@ export const settings: Record<string, string> = {
     "Reading files isn't limited to the workspace, but credential directories (",
   "这些）一律拒绝。": "and the like) are always refused.",
   "审批档位": "Approval profile",
-  "没经过确认的命令跑在系统沙箱里（macOS）": "Run unapproved commands in the system sandbox (macOS)",
-  "开着的时候，不需要确认的命令由系统内核限制：只能写会话工作区与临时目录，读不到":
-    "When on, commands that don't need approval are restricted by the OS: they can only write to the session workspace and temp directories, and can't read",
-  "这类凭据目录。": "or other credential directories. ",
-  "你点过「允许」的命令不受限制": "Commands you clicked “Allow” on aren't restricted",
-  "——那正是确认的含义。": " — that's what approval means.",
-  "只有某个命令被沙箱挡了、而你确定它没问题时才需要关掉它。":
-    "Only turn this off when the sandbox blocks a command you're sure is safe.",
-  "Windows 上没有这一层。": "Not available on Windows.",
+  "命令沙箱（macOS）": "Command sandbox (macOS)",
+  "启用后，常驻 Shell 和自动放行的命令只能写入工作区、已授权目录和临时或缓存目录。凭据目录受保护。":
+    "Persistent shells and commands allowed automatically can write only to the workspace, approved folders, and temporary or cache directories. Credential directories are protected.",
+  "单独确认的一次性命令会直接执行。更改此设置会关闭现有的常驻 Shell。":
+    "Individually approved one-off commands run directly. Changing this setting closes existing persistent shells.",
   "代码模式：工具收进一个": "Code mode: tools are folded into a single",
   "，模型写 JavaScript 调用": " tool, and the model calls them by writing JavaScript",
   "工具多才划算": "It pays off with many tools",

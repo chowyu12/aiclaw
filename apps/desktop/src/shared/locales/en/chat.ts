@@ -397,6 +397,8 @@ export const chat: Record<string, string> = {
   "执行命令": "Run command",
   "写入文件": "Write file",
   "调用外部工具": "Call external tool",
+  "此命令将在 macOS 沙箱内执行，写入范围由当前 Shell 的授权决定。":
+    "This command will run in the macOS sandbox. The current shell’s permissions determine where it can write.",
   "这会直接在你的电脑上执行，不受沙箱限制。": "This runs directly on your computer, outside any sandbox.",
   "这会写入你电脑上的文件。": "This writes to a file on your computer.",
   "这个工具可能会改变外部系统的状态。只读的查询不会问你。":

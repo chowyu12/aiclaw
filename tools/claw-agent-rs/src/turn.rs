@@ -23,7 +23,7 @@ use crate::{
         ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
         ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
     },
-    app_config, code_mode, command_tool, computer, context, goal,
+    app_config, code_mode, command_sandbox, command_tool, computer, context, goal,
     history::thread,
     host_request::WaitError,
     image_generation, mail,
@@ -149,6 +149,7 @@ pub struct Turn {
     user: Value,
     tools: Arc<Tools>,
     policy: Policy,
+    command_sandbox: bool,
     vision: Option<vision::Fallback>,
     audio: Vec<String>,
     mobile_audio: bool,
@@ -838,6 +839,7 @@ fn prepare_turn(
         user,
         tools,
         policy,
+        command_sandbox: config["disableSandbox"] != true,
         vision,
         audio: audio_paths,
         mobile_audio: services.mobile_workspace_media,
@@ -1208,6 +1210,7 @@ impl Turn {
             user,
             tools,
             policy,
+            command_sandbox,
             vision,
             audio: audio_tokens,
             mobile_audio,
@@ -1421,7 +1424,8 @@ impl Turn {
         let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
             command_credential: model.credential().map(str::to_owned),
-            shells: &configuration_runtime.shells,
+            command_runtime: configuration_runtime,
+            command_sandbox,
             tools,
             mcp: mounted,
             policy,
@@ -2419,7 +2423,8 @@ async fn run_tool(
 
 struct ToolContext<'a> {
     command_credential: Option<String>,
-    shells: &'a shell_sessions::Pool,
+    command_runtime: &'a Runtime,
+    command_sandbox: bool,
     tools: Arc<Tools>,
     mcp: Mounted,
     data_home: &'a Path,
@@ -3534,7 +3539,8 @@ impl ToolContext<'_> {
                     ));
                 }
                 Some(
-                    self.shells
+                    self.command_runtime
+                        .shells
                         .get(self.session_id, id)
                         .map_err(ToolError::Failed)?,
                 )
@@ -3555,6 +3561,13 @@ impl ToolContext<'_> {
             .tools
             .command_directory(requested)
             .map_err(ToolError::Failed)?;
+        let sandbox_enabled = self
+            .command_runtime
+            .with_command_sandbox(self.command_sandbox, |enabled| enabled);
+        let sandboxed = lease.as_ref().map_or_else(
+            || sandbox_enabled && (input.shell_session().is_some() || policy == Policy::Bypass),
+            shell_sessions::Lease::sandboxed,
+        );
         if policy != Policy::Bypass
             && !self
                 .approval
@@ -3562,6 +3575,7 @@ impl ToolContext<'_> {
                     &input.command,
                     &cwd,
                     input.reason.as_deref(),
+                    sandboxed,
                     stop,
                     &*self.notify,
                 )
@@ -3579,28 +3593,58 @@ impl ToolContext<'_> {
         }
         let redact = command_tool::Redactor::new(self.command_credential.as_deref())
             .map_err(ToolError::Failed)?;
-        let child = self.approval.with_policy(self.policy, |current| {
-            if self.approval.stopped()
-                || !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty))
-            {
-                return Err(ToolError::Canceled);
-            }
-            if current == Policy::Never || policy == Policy::Bypass && current != Policy::Bypass {
-                return Err(ToolError::Failed("审批策略已更新，请重新发起命令".into()));
-            }
-            match input.shell_session() {
-                Some("new") => {
-                    lease = Some(
-                        self.shells
-                            .open(self.session_id, &cwd)
-                            .map_err(ToolError::Failed)?,
-                    );
-                    Ok(None)
+        let child = self
+            .command_runtime
+            .with_command_sandbox(self.command_sandbox, |enabled| {
+                if enabled != sandbox_enabled
+                    || lease
+                        .as_ref()
+                        .is_some_and(|shell| shell.sandboxed() != enabled)
+                {
+                    return Err(ToolError::Failed("沙箱设置已变更，请重新发起命令".into()));
                 }
-                Some(_) => Ok(None),
-                None => input.spawn(&cwd).map(Some).map_err(ToolError::Failed),
-            }
-        })?;
+                let sandbox = (sandboxed && lease.is_none())
+                    .then(|| {
+                        command_sandbox::Sandbox::new(
+                            self.tools
+                                .workspace()
+                                .ok()
+                                .map(|_| Path::new(self.tools.workspace_path())),
+                            self.tools.command_protections(),
+                            &self.approval.write_grants(),
+                        )
+                    })
+                    .transpose()
+                    .map_err(ToolError::Failed)?;
+                self.approval.with_policy(self.policy, |current| {
+                    if self.approval.stopped()
+                        || !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+                    {
+                        return Err(ToolError::Canceled);
+                    }
+                    if current == Policy::Never
+                        || policy == Policy::Bypass && current != Policy::Bypass
+                    {
+                        return Err(ToolError::Failed("审批策略已更新，请重新发起命令".into()));
+                    }
+                    match input.shell_session() {
+                        Some("new") => {
+                            lease = Some(
+                                self.command_runtime
+                                    .shells
+                                    .open(self.session_id, &cwd, sandbox.as_ref())
+                                    .map_err(ToolError::Failed)?,
+                            );
+                            Ok(None)
+                        }
+                        Some(_) => Ok(None),
+                        None => input
+                            .spawn(&cwd, sandbox.as_ref())
+                            .map(Some)
+                            .map_err(ToolError::Failed),
+                    }
+                })
+            })?;
         let mut output = if let Some(child) = child {
             input
                 .collect(child, stop, &redact)

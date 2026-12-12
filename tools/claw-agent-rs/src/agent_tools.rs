@@ -362,6 +362,10 @@ impl Tools {
         self.external_protected.is_some()
     }
 
+    pub(crate) fn command_protections(&self) -> &[PathBuf] {
+        self.external_protected.as_deref().unwrap_or_default()
+    }
+
     pub(crate) fn command_directory(&self, requested: Option<&str>) -> Result<PathBuf, String> {
         let raw = requested
             .filter(|path| !path.trim().is_empty())
@@ -598,7 +602,8 @@ impl Workspace {
         let mut protected: Vec<_> = [Some(data_home), app_db.and_then(Path::parent)]
             .into_iter()
             .flatten()
-            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .filter(|path| path.is_absolute())
+            .map(Path::to_owned)
             .collect();
         protected.extend(
             [
