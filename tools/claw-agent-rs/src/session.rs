@@ -309,6 +309,11 @@ fn apply_refresh(
         }
         config.insert("model".into(), model);
     }
+    // The desktop recovery picker sends only a replacement model. A full
+    // refresh still replaces the connection and tool settings as before.
+    if refresh.len() == 1 && refresh.contains_key("recoveryModel") {
+        return Ok(());
+    }
     for key in REFRESH_FIELDS {
         match refresh.get(*key) {
             Some(value) if !value.is_null() => {

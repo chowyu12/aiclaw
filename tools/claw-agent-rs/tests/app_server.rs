@@ -340,6 +340,8 @@ fn session_start_and_resume_preserve_workspace_and_persist_refresh() {
             "model": {"providerId": 7, "model":"original", "reasoningEffort":"high", "apiKey":"discard-me"},
             "mcpServers":{"old":{}},
             "skillDirs":["old-skill"],
+            "enableAttachments":true,
+            "locale":"zh-CN",
             "enabledBuiltins":["read_file"],
             "approvalPolicy":"always",
         }),
@@ -384,6 +386,22 @@ fn session_start_and_resume_preserve_workspace_and_persist_refresh() {
     assert_eq!(read().0, original);
     let first_resume = run("session/resume", json!({"sessionId":id}));
     assert_eq!(first_resume["result"], started["result"]);
+    let recovered = run(
+        "session/resume",
+        json!({
+            "sessionId":id, "refresh":{"recoveryModel":{"providerId":9,"model":"recovered"}}
+        }),
+    );
+    assert_eq!(recovered["result"]["model"], "recovered");
+    assert_eq!(recovered["result"]["providerId"], 9);
+    let (saved, messages, last_update, _) = read();
+    let mut saved: Value = serde_json::from_str(&saved).unwrap();
+    let mut original: Value = serde_json::from_str(&original).unwrap();
+    saved.as_object_mut().unwrap().remove("model");
+    original.as_object_mut().unwrap().remove("model");
+    assert_eq!(saved, original);
+    assert!(messages.contains("old message"));
+    assert_eq!(updated_at, last_update);
     let refreshed = run(
         "session/resume",
         json!({
@@ -402,6 +420,7 @@ fn session_start_and_resume_preserve_workspace_and_persist_refresh() {
     assert_eq!(config["skillDirs"], json!([]));
     assert_eq!(config["enabledBuiltins"], json!(["read_file"]));
     assert_eq!(config["codeMode"], true);
+    assert!(config.get("locale").is_none());
     assert_eq!(config["approvalPolicy"], "always");
     assert!(messages.contains("old message"));
     assert_eq!(updated_at, last_update);
