@@ -2776,10 +2776,10 @@ impl ToolContext<'_> {
         {
             return Err(ToolError::Declined);
         }
+        let _activity = self.approval.begin_computer_action();
         if !host.enabled() {
             return Err(ToolError::Failed("电脑操作插件已停用".into()));
         }
-        let _activity = self.approval.begin_computer_action();
         let title = if matches!(action, computer::Action::Element(..)) {
             "操作电脑窗口"
         } else {

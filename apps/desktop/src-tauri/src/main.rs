@@ -50,6 +50,7 @@ const CONFIG_FIELDS: &[&str] = &[
 ];
 const AGENT_EVENT: &str = "aiclaw://agent-event";
 const BROWSER_BRIDGE_EVENT: &str = "aiclaw://browser-bridge";
+const COMPUTER_STATUS_EVENT: &str = "aiclaw://computer-status";
 
 struct DesktopHost {
     runtime: Runtime,
@@ -61,6 +62,54 @@ struct DesktopHost {
     default_workspace: PathBuf,
     exiting: AtomicBool,
     stop_shortcut_registered: bool,
+}
+
+#[tauri::command]
+async fn desktop_computer_control(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    action: String,
+) -> Result<Value, String> {
+    verify_window(&window)?;
+    match action.as_str() {
+        "status" => Ok(host.runtime.computer_status()),
+        "diagnose" | "setup" => {
+            let mut result = host.runtime.computer_diagnostics().await?;
+            result["platform"] = json!(if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                std::env::consts::OS
+            });
+            #[cfg(target_os = "macos")]
+            if action == "setup" {
+                let url = if result["accessibility"] != true {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                } else {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                };
+                tauri_plugin_opener::open_url(url, None::<&str>)
+                    .map_err(|_| "无法打开 macOS 权限设置")?;
+            }
+            Ok(result)
+        }
+        "pause" | "resume" | "stop" => {
+            let runtime = host.runtime.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let affected = runtime.control_computer(&action)?;
+                let status = runtime.computer_status();
+                let _ = window.emit_to(window.label(), COMPUTER_STATUS_EVENT, &status);
+                for session in affected {
+                    runtime.notify_queue(&session, &|event| {
+                        let _ = window.emit_to(window.label(), AGENT_EVENT, &event);
+                    });
+                }
+                Ok(status)
+            })
+            .await
+            .map_err(|_| "无法更新桌面控制状态")?
+        }
+        _ => Err("无效的桌面控制操作".into()),
+    }
 }
 
 #[tauri::command]
@@ -1032,6 +1081,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
+            desktop_computer_control,
             desktop_run_command,
             desktop_stop_command,
             diagnostics::desktop_diagnostics,

@@ -16,6 +16,7 @@ const EVENTS = "aiclaw://agent-event";
 const UPDATE_PROGRESS = "aiclaw://update-progress";
 const BROWSER_BRIDGE = "aiclaw://browser-bridge";
 const COMMAND = "aiclaw://command";
+const COMPUTER_STATUS = "aiclaw://computer-status";
 const emptyGroups: SessionGroupsView = { groups: [], assignments: {}, collapsed: {}, seenAt: {} };
 
 const rpc = <T>(method: string, params: unknown = {}) =>
@@ -80,6 +81,7 @@ export async function installTauriBridge(): Promise<void> {
   const updateProgressHandlers = new Set<EventHandler>();
   const browserBridgeHandlers = new Set<EventHandler>();
   const commandHandlers = new Set<EventHandler>();
+  const computerStatusHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
     if (payload.method === "approval/request" && payload.id) {
       const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
@@ -107,11 +109,30 @@ export async function installTauriBridge(): Promise<void> {
   const unlistenCommand = await listen(COMMAND, ({ payload }) => {
     for (const handler of commandHandlers) handler(payload);
   }, { target: "main" });
+  const unlistenComputerStatus = await listen(COMPUTER_STATUS, ({ payload }) => {
+    for (const handler of computerStatusHandlers) handler(payload);
+  }, { target: "main" });
   window.addEventListener("pagehide", () => {
-    void Promise.allSettled([Promise.resolve().then(unlisten), Promise.resolve().then(unlistenUpdate), Promise.resolve().then(unlistenBrowser), Promise.resolve().then(unlistenCommand)]);
+    void Promise.allSettled([unlisten, unlistenUpdate, unlistenBrowser, unlistenCommand, unlistenComputerStatus].map(stop => Promise.resolve().then(stop)));
   }, { once: true });
 
   const namespaces: Partial<Record<keyof AiclawApi, object>> = {
+    computer: {
+      status: () => invoke("desktop_computer_control", { action: "status" }),
+      diagnose: () => invoke("desktop_computer_control", { action: "diagnose" }),
+      control: (action: "pause" | "resume" | "stop") => {
+        if (action === "resume" && !navigator.userActivation?.isActive) {
+          return Promise.reject(new Error("A direct user action is required to resume desktop control"));
+        }
+        return invoke("desktop_computer_control", { action });
+      },
+      setupPermissions: () => {
+        if (!navigator.userActivation?.isActive) {
+          return Promise.reject(new Error("A direct user action is required to open desktop permissions"));
+        }
+        return invoke("desktop_computer_control", { action: "setup" });
+      },
+    },
     command: {
       run: (input: { id: string; sessionId: string; command: string }) => {
         if (!navigator.userActivation?.isActive) {
@@ -362,7 +383,11 @@ export async function installTauriBridge(): Promise<void> {
         handlers.add(handler);
         return () => handlers.delete(handler);
       },
-      computerStatus: noopSubscription, openSession: noopSubscription,
+      computerStatus: (handler: EventHandler) => {
+        computerStatusHandlers.add(handler);
+        return () => computerStatusHandlers.delete(handler);
+      },
+      openSession: noopSubscription,
       schedules: (handler: EventHandler) => {
         scheduleHandlers.add(handler);
         return () => scheduleHandlers.delete(handler);

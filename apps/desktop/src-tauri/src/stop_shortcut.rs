@@ -22,7 +22,14 @@ pub(crate) fn install(app: &AppHandle, runtime: Runtime) -> bool {
             if event.state() != ShortcutState::Pressed {
                 return;
             }
-            let affected = runtime.interrupt_computer();
+            let Ok(affected) = runtime.control_computer("stop") else {
+                return;
+            };
+            let _ = app.emit_to(
+                "main",
+                super::COMPUTER_STATUS_EVENT,
+                runtime.computer_status(),
+            );
             if !affected.is_empty() {
                 let runtime = runtime.clone();
                 let app = app.clone();

@@ -30,8 +30,10 @@ async function check(setup = false): Promise<void> {
       </div>
       <span class="computer-mode" :data-mode="store.computer.mode"><span class="computer-mode-dot" aria-hidden="true"></span>{{ mode }}</span>
     </header>
-    <div v-if="store.computer.mode !== 'ready'" class="computer-setting-actions">
-      <button @click="actions.controlComputer('resume')">{{ t("恢复桌面操作") }}</button>
+    <div class="computer-setting-actions">
+      <button v-if="store.computer.mode === 'ready'" @click="actions.controlComputer('pause')">{{ t("暂停桌面操作") }}</button>
+      <button v-else @click="actions.controlComputer('resume')">{{ t("恢复桌面操作") }}</button>
+      <button v-if="store.computer.mode !== 'stopped'" @click="actions.controlComputer('stop')">{{ t("停止桌面操作") }}</button>
     </div>
     <dl class="computer-status-list">
       <div><dt>{{ t("运行状态") }}</dt><dd :data-state="diagnostics ? (diagnostics.available ? 'ok' : 'error') : 'unknown'">{{ diagnostics ? (diagnostics.available ? t("已就绪") : t("不可用")) : t("待检查") }}</dd></div>

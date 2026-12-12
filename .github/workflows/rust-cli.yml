@@ -82,6 +82,12 @@ jobs:
         run: |
           cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
             --target "$CLI_TARGET" --test app_server session_start_and_resume_preserve_workspace_and_persist_refresh
+      - name: Verify pausing desktop control leaves ordinary chats running
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+            --target "$CLI_TARGET" --test tool_turn desktop_stop_only_interrupts_active_computer_tools
       - name: Verify read-only workspace Git review
         if: runner.os == 'Linux' || runner.os == 'Windows'
         shell: bash

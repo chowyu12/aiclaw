@@ -7689,7 +7689,13 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
                 .await
                 .unwrap();
         }
-        assert_eq!(runtime.interrupt_computer(), [computer_id.clone()]);
+        let action = if approve { "stop" } else { "pause" };
+        let mode = if approve { "stopped" } else { "paused" };
+        assert_eq!(
+            runtime.control_computer(action).unwrap(),
+            [computer_id.clone()]
+        );
+        assert_eq!(runtime.computer_status()["mode"], mode);
         tokio::time::timeout(Duration::from_secs(5), turn)
             .await
             .unwrap()
@@ -7697,6 +7703,8 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
         assert_eq!(host.dropped.load(Ordering::Acquire), approve);
         assert!(!normal.is_finished());
         assert!(runtime.interrupt_computer().is_empty());
+        assert!(runtime.control_computer("resume").unwrap().is_empty());
+        assert_eq!(runtime.computer_status()["mode"], "ready");
     }
 
     finish_normal.send(()).unwrap();

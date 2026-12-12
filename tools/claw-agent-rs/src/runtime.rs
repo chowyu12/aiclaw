@@ -509,6 +509,33 @@ impl Runtime {
             .collect()
     }
 
+    pub fn computer_status(&self) -> Value {
+        json!({
+            "mode":self.computer.as_ref().map_or("stopped", computer::Desktop::mode),
+            "active":null,"watching":0,
+        })
+    }
+
+    pub fn control_computer(&self, action: &str) -> Result<Vec<String>, String> {
+        let host = self.computer.as_ref().ok_or("当前桌面不支持电脑操作")?;
+        host.control(action)?;
+        Ok(if action == "resume" {
+            Vec::new()
+        } else {
+            self.interrupt_computer()
+        })
+    }
+
+    pub async fn computer_diagnostics(&self) -> Result<Value, String> {
+        if let Some(host) = &self.computer {
+            host.diagnostics().await
+        } else {
+            Ok(
+                json!({"available":false,"accessibility":null,"screenCapture":null,"toolCount":0,"message":"当前桌面不支持电脑操作"}),
+            )
+        }
+    }
+
     pub fn interrupt_all(&self) {
         self.searches.shutdown();
         if let Some(channels) = &self.channels {

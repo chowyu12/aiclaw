@@ -2,7 +2,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -338,15 +341,53 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
 pub(crate) struct Desktop {
     db: PathBuf,
     host: Arc<dyn ComputerHost>,
+    control: Arc<AtomicU8>,
 }
 
 impl Desktop {
     pub(crate) fn new(db: PathBuf, host: Arc<dyn ComputerHost>) -> Self {
-        Self { db, host }
+        Self {
+            db,
+            host,
+            control: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
+    pub(crate) fn mode(&self) -> &'static str {
+        match self.control.load(Ordering::Acquire) {
+            0 => "ready",
+            1 => "paused",
+            _ => "stopped",
+        }
+    }
+
+    pub(crate) fn control(&self, action: &str) -> Result<(), String> {
+        match action {
+            "pause" => {
+                let _ = self
+                    .control
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+            }
+            "stop" => self.control.store(2, Ordering::Release),
+            "resume" => self.control.store(0, Ordering::Release),
+            _ => return Err("无效的桌面控制操作".into()),
+        }
+        Ok(())
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.load().is_ok_and(|(_, enabled)| enabled)
+        self.mode() == "ready" && self.load().is_ok_and(|(_, enabled)| enabled)
+    }
+
+    pub(crate) async fn diagnostics(&self) -> Result<Value, String> {
+        let permissions = self.host.observe(Action::Permissions).await?;
+        Ok(json!({
+            "available":true,
+            "accessibility":permissions["accessibility"],
+            "screenCapture":permissions["screenRecording"],
+            "toolCount":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements()).len(),
+            "message":"",
+        }))
     }
 
     pub(crate) async fn observe(&self, session: &str, action: Action) -> Result<Value, String> {
