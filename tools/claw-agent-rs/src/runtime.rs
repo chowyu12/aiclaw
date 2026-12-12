@@ -479,7 +479,13 @@ impl Runtime {
         session: &str,
         path: &str,
     ) -> Result<(PathBuf, bool), String> {
-        files::open_target(&self.data_home, self.app_db.as_deref(), session, path)
+        files::open_target(&self.data_home, self.app_db.as_deref(), session, path).or_else(|error| {
+            if self.desktop_configuration && Path::new(path).is_absolute() {
+                changes::open_external_output(&self.data_home, self.app_db.as_deref(), &self.protected_paths, session, path)
+            } else {
+                Err(error)
+            }
+        })
     }
 
     pub fn command_workspace(&self, session: &str) -> Result<PathBuf, String> {
@@ -1082,7 +1088,7 @@ impl Runtime {
                 .filter(|id| id.starts_with("approval_"))
         {
             self.approvals
-                .respond(id, frame["result"]["approved"] == true);
+                .respond(id, frame["result"]["approved"] == true, &frame["result"]["scope"]);
             return Dispatch {
                 response: None,
                 shutdown: false,
@@ -1349,6 +1355,7 @@ impl Runtime {
                     let response = match files::dispatch(
                         &self.data_home,
                         self.app_db.as_deref(),
+                        &self.protected_paths,
                         method,
                         params,
                     ) {
@@ -1369,7 +1376,7 @@ impl Runtime {
                     };
                     return answer(reply(
                         id,
-                        json!({"accepted":self.approvals.respond(request, approved)}),
+                        json!({"accepted":self.approvals.respond(request, approved, &params["scope"])}),
                     ));
                 }
                 "question/pending" => {
@@ -1425,7 +1432,7 @@ impl Runtime {
                 "changes/list" => {
                     return queue_result(
                         id,
-                        changes::list(&self.data_home, self.app_db.as_deref(), session),
+                        changes::list(&self.data_home, self.app_db.as_deref(), &self.protected_paths, session),
                         None,
                     );
                 }
@@ -1437,7 +1444,7 @@ impl Runtime {
                     let change_id = params["changeId"].as_str().unwrap_or_default();
                     return queue_result(
                         id,
-                        changes::undo(&self.data_home, self.app_db.as_deref(), session, change_id),
+                        changes::undo(&self.data_home, self.app_db.as_deref(), &self.protected_paths, session, change_id),
                         None,
                     );
                 }
@@ -1586,6 +1593,9 @@ impl Runtime {
                         Ok(ids) => ids,
                         Err(error) => return answer(failure(id, -32603, &error.to_string())),
                     };
+                    if deleting || archived {
+                        self.approvals.forget_write_grants(&ids);
+                    }
                     if (deleting || archived)
                         && let Some(browser) = &self.browser
                     {

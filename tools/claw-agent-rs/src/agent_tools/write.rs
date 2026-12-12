@@ -42,6 +42,17 @@ pub(crate) struct WritePlan {
 }
 
 impl Workspace {
+    pub(crate) fn plan_write(&self, name: &str, args: &str) -> Result<WritePlan, String> {
+        match name {
+            "edit_file" => self.prepare_edit(args),
+            "write_file" => self.prepare_write(args),
+            "write_docx" | "edit_docx" | "write_xlsx" | "write_pptx" => {
+                self.prepare_office_write(name, args)
+            }
+            _ => Err("未知的文件写入工具".into()),
+        }
+    }
+
     pub(super) fn prepare_write(&self, args: &str) -> Result<WritePlan, String> {
         let args: WriteArgs = serde_json::from_str(args).map_err(|_| "无效的文件写入参数")?;
         validate_text(&args.content)?;

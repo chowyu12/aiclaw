@@ -528,7 +528,7 @@ fn desktop_preferences(
             let valid = match key.as_str() {
                 "providerId" | "contextWindow" | "fontSize" => value.is_u64(),
                 "roles" => valid_roles(value),
-                "profile" => matches!(value.as_str(), Some("auto" | "always" | "bypass")),
+                "profile" => matches!(value.as_str(), Some("auto" | "on-write" | "always" | "bypass")),
                 "browser" | "codeMode" => value.is_boolean(),
                 "browserBackend" => matches!(value.as_str(), Some("builtin" | "extension")),
                 _ => value.is_string(),
@@ -706,7 +706,7 @@ fn valid_roles(value: &Value) -> bool {
 
 fn desktop_policy(value: Option<&Value>) -> &str {
     match value.and_then(Value::as_str) {
-        Some(policy @ ("always" | "bypass")) => policy,
+        Some(policy @ ("on-write" | "always" | "bypass")) => policy,
         _ => "auto",
     }
 }

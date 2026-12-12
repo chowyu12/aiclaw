@@ -24,8 +24,9 @@ const rpc = <T>(method: string, params: unknown = {}) =>
   invoke<T>("desktop_rpc", { method, params });
 
 async function readConfig(patch?: Partial<AppConfigView>): Promise<AppConfigView> {
-  const values = await invoke<Partial<AppConfigView>>("desktop_preferences", { patch });
-  return normalizeConfig({ ...DEFAULT_CONFIG, ...values });
+  const { profile, ...values } = await invoke<Partial<AppConfigView>>("desktop_preferences", { patch });
+  const config = normalizeConfig({ ...DEFAULT_CONFIG, ...values, profile: profile === "on-write" ? "auto" : profile ?? DEFAULT_CONFIG.profile });
+  return profile === "on-write" ? { ...config, profile } : config;
 }
 
 function view(info: Partial<SessionStartView> & { sessionId: string }): SessionStartView {
@@ -327,6 +328,7 @@ export async function installTauriBridge(): Promise<void> {
     },
     profiles: { list: async () => [
       { id: "auto", label: t("默认"), description: t("可直接写入所选工作区。") },
+      { id: "on-write", label: t("工作区外确认"), description: t("在工作区外写文件时请你确认。你可以为当前会话授权一个目录。") },
       { id: "always", label: t("严格"), description: t("所有有副作用的操作（含写文件）都先请你确认。") },
       { id: "bypass", label: t("全部放行"), description: t("直接写入所选工作区，无需确认。") },
     ] },

@@ -870,6 +870,164 @@ async fn tracked_writes_obey_approval_stop_and_undo() {
 }
 
 #[tokio::test]
+async fn desktop_external_writes_use_session_directory_grants_and_support_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("agent");
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let granted = temp.path().join("approved");
+    let other = temp.path().join("unapproved");
+    let first = granted.join("first.txt");
+    let second = granted.join("second.txt");
+    let refused = other.join("outside.txt");
+    let restarted = granted.join("after-restart.txt");
+    let fixture_paths = [
+        first.clone(),
+        second.clone(),
+        refused.clone(),
+        restarted.clone(),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        for (index, path) in fixture_paths.iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            request_body(&stream);
+            start_sse(&mut stream);
+            let args = json!({"path":path,"content":format!("fixture {index}")});
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":format!("write-{index}"),"type":"function",
+                    "function":{"name":"write_file","arguments":args.to_string()}}
+            ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(
+                last["content"].as_str().unwrap().starts_with("已写入"),
+                index < 2
+            );
+            start_sse(&mut stream);
+            send_answer(&mut stream, Protocol::Chat);
+        }
+    });
+
+    let runtime = Runtime::new(home.clone(), None).with_desktop_configuration();
+    let session = dispatch(&runtime, "session/start", json!({
+        "workdir":project,"approvalPolicy":"on-write","model":{"model":"fixture","baseUrl":base_url}
+    })).response.unwrap()["result"]["sessionId"].as_str().unwrap().to_owned();
+    let start = |runtime: &Runtime, text: &str| {
+        let worker = dispatch(
+            runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":text}),
+        )
+        .pending
+        .unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(worker.run(Arc::new(move |event| {
+            let _ = sender.send(event);
+        })));
+        (handle, receiver)
+    };
+    let respond = |runtime: &Runtime, approval: &Value, approved: bool| {
+        assert_eq!(
+            dispatch(
+                runtime,
+                "approval/respond",
+                json!({
+                    "id":approval["id"],"approved":approved,"scope":"session"
+                })
+            )
+            .response
+            .unwrap()["result"]["accepted"],
+            true
+        );
+    };
+    let (worker, mut events) = start(&runtime, "write first");
+    let approval = wait_event(&mut events, "approval/request").await;
+    assert!(!granted.exists());
+    let expected_scope = std::fs::canonicalize(temp.path()).unwrap().join("approved");
+    assert_eq!(approval["params"]["scopePath"], json!(expected_scope));
+    respond(&runtime, &approval, true);
+    worker.await.unwrap();
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "fixture 0");
+
+    let (worker, mut events) = start(&runtime, "write second");
+    tokio::time::timeout(Duration::from_secs(8), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event["method"], "approval/request");
+    }
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "fixture 1");
+    let (worker, mut events) = start(&runtime, "write in another folder");
+    respond(
+        &runtime,
+        &wait_event(&mut events, "approval/request").await,
+        false,
+    );
+    worker.await.unwrap();
+    assert!(!refused.exists());
+
+    let reopened = Runtime::new(home, None).with_desktop_configuration();
+    let (worker, mut events) = start(&reopened, "write after restart");
+    respond(
+        &reopened,
+        &wait_event(&mut events, "approval/request").await,
+        false,
+    );
+    worker.await.unwrap();
+    assert!(!restarted.exists());
+    let changes = dispatch(&reopened, "changes/list", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let rows = changes["result"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row["external"] == true && row["conflict"] == false)
+    );
+    let change = rows.iter().find(|row| row["after"] == "fixture 0").unwrap();
+    let path = change["path"].as_str().unwrap();
+    let outputs = dispatch(
+        &reopened,
+        "files/existingOutputs",
+        json!({
+            "sessionId":session,"paths":[path, restarted]
+        }),
+    )
+    .response
+    .unwrap();
+    assert_eq!(outputs["result"], json!([path]));
+    assert_eq!(
+        reopened.workspace_open_target(&session, path).unwrap(),
+        (std::path::PathBuf::from(path), true)
+    );
+    std::fs::write(&restarted, "unrelated file").unwrap();
+    assert!(
+        reopened
+            .workspace_open_target(&session, restarted.to_str().unwrap())
+            .is_err()
+    );
+    let undo = dispatch(
+        &reopened,
+        "changes/undo",
+        json!({"sessionId":session,"changeId":change["id"]}),
+    );
+    assert_eq!(undo.response.unwrap()["result"]["undone"], true);
+    assert!(!first.exists());
+    assert!(second.exists());
+    provider.join().unwrap();
+}
+
+#[tokio::test]
 async fn word_writes_preserve_package_parts_and_support_undo() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("project");

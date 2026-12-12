@@ -35,19 +35,40 @@ struct Entry {
 pub(crate) fn dispatch(
     home: &Path,
     app_db: Option<&Path>,
+    additional: &[PathBuf],
     method: &str,
     params: &Value,
 ) -> Result<Value, String> {
     let session = params["sessionId"].as_str().ok_or("需要会话 ID")?;
     let workspace = session_workspace(home, app_db, session)?;
-    if method == "files/existingOutputs" && workspace.is_none() {
-        return Ok(json!([]));
-    }
-    let workspace = workspace.ok_or("请先设置可访问的会话工作区。")?;
     if method == "files/existingOutputs" {
         let paths = params["paths"].as_array().ok_or("文件列表无效")?;
-        return Ok(json!(workspace.existing_outputs(paths)));
+        let paths = &paths[..MAX_OUTPUT_PATHS.min(paths.len())];
+        let mut outputs: HashSet<_> = workspace
+            .as_ref()
+            .map_or_else(Vec::new, |workspace| workspace.existing_outputs(paths))
+            .into_iter()
+            .collect();
+        let additional_paths = paths
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|path| !outputs.contains(path));
+        let external = crate::changes::existing_external_outputs(
+            home,
+            app_db,
+            additional,
+            session,
+            additional_paths,
+        );
+        outputs.extend(external);
+        let ordered: Vec<_> = paths
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|path| outputs.remove(path))
+            .collect();
+        return Ok(json!(ordered));
     }
+    let workspace = workspace.ok_or("请先设置可访问的会话工作区。")?;
     let path = params["path"].as_str().ok_or("文件路径无效")?;
     match method {
         "files/browse" => workspace.browse(path, params["query"].as_str().unwrap_or_default()),
@@ -65,33 +86,45 @@ pub(crate) fn open_target(
 ) -> Result<(PathBuf, bool), String> {
     let workspace =
         session_workspace(home, app_db, session)?.ok_or("请先设置可访问的会话工作区。")?;
-    let relative = workspace.file_path(path)?;
-    let info = workspace.entry_metadata(&relative)?;
-    let absolute = workspace.root.join(relative);
-    let extension = extension(&absolute);
-    let safe_association = info.is_file()
-        && !executable(&info)
-        && (media_mime(&extension).is_some()
-            || matches!(
-                extension.as_str(),
-                "pdf"
-                    | "doc"
-                    | "docx"
-                    | "xls"
-                    | "xlsx"
-                    | "ppt"
-                    | "pptx"
-                    | "odt"
-                    | "ods"
-                    | "odp"
-                    | "rtf"
-                    | "txt"
-                    | "md"
-                    | "markdown"
-                    | "csv"
-                    | "tsv"
-            ));
-    Ok((absolute, safe_association))
+    workspace.open_target(path)
+}
+
+impl Workspace {
+    pub(crate) fn open_target(&self, path: &str) -> Result<(PathBuf, bool), String> {
+        let relative = self.file_path(path)?;
+        let info = self.entry_metadata(&relative)?;
+        let absolute = self.root.join(relative);
+        let extension = extension(&absolute);
+        let safe_association = info.is_file()
+            && !executable(&info)
+            && (media_mime(&extension).is_some()
+                || matches!(
+                    extension.as_str(),
+                    "pdf"
+                        | "doc"
+                        | "docx"
+                        | "xls"
+                        | "xlsx"
+                        | "ppt"
+                        | "pptx"
+                        | "odt"
+                        | "ods"
+                        | "odp"
+                        | "rtf"
+                        | "txt"
+                        | "md"
+                        | "markdown"
+                        | "csv"
+                        | "tsv"
+                ));
+        Ok((absolute, safe_association))
+    }
+
+    pub(crate) fn output_is_file(&self, path: &str) -> bool {
+        self.file_path(path)
+            .and_then(|path| self.entry_metadata(&path))
+            .is_ok_and(|info| info.is_file())
+    }
 }
 
 pub(crate) fn session_workspace(
@@ -349,13 +382,7 @@ impl Workspace {
             .iter()
             .take(MAX_OUTPUT_PATHS)
             .filter_map(Value::as_str)
-            .filter(|path| {
-                seen.insert(*path)
-                    && self
-                        .file_path(path)
-                        .and_then(|path| self.entry_metadata(&path))
-                        .is_ok_and(|info| info.is_file())
-            })
+            .filter(|path| seen.insert(*path) && self.output_is_file(path))
             .collect()
     }
 }

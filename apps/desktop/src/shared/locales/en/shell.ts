@@ -289,6 +289,8 @@ export const shell: Record<string, string> = {
   "已在文件管理器中显示此路径。": "Revealed in the file manager.",
   "执行命令和调用外部工具前请你确认；读文件、写工作目录内的文件不问。": "Asks before running commands or calling external tools. Reading files and writing inside the workspace don't need approval.",
   "严格": "Strict",
+  "工作区外确认": "Confirm outside workspace",
+  "在工作区外写文件时请你确认。你可以为当前会话授权一个目录。": "Confirm writes outside the workspace. You can approve a directory for the current conversation.",
   "AI 独立检查命令和外部工具，低风险且符合用户意图时自动执行；其余或检查失败时请你确认。文件工具读写工作区内外文件不审批，凭据路径保护仍生效。每次检查会调用当前会话模型。": "AI independently reviews commands and external tools. Low-risk operations matching your intent proceed; otherwise, or if review fails, you are asked to confirm. File tools read and write inside or outside the workspace without approval; credential path protection remains. Each review calls the current conversation model.",
   "）硬拒绝；默认档位独立检查命令和外部工具，文件工具读写工作区内外文件不审批；严格档位逐次确认，全部放行不弹操作确认。": ") are blocked. Default independently reviews commands and external tools; file tools read and write inside or outside the workspace without approval. Strict asks for each action; Allow all skips operation confirmation.",
   "所有有副作用的操作（含写文件）都先请你确认。": "Asks before any action with side effects, including writing files.",

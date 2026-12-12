@@ -1,4 +1,8 @@
-use std::{borrow::Cow, path::Path, sync::Mutex};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -15,6 +19,10 @@ use crate::{
 };
 
 static WRITES: Mutex<()> = Mutex::new(());
+const EXTERNAL_OUTPUT: &str = "SELECT EXISTS(SELECT 1 FROM work_state
+    WHERE session_id=?1 AND kind LIKE 'change:%'
+    AND json_extract(body,'$.external')=1 AND json_extract(body,'$.path')=?2
+    AND json_extract(body,'$.state')='applied')";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +38,8 @@ struct FileChange {
     created_at: i64,
     #[serde(default)]
     conflict: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binary: Option<BinarySnapshot>,
 }
@@ -45,6 +55,7 @@ pub(crate) fn write(
     approval: &TurnApproval,
     workspace: &Workspace,
     plan: WritePlan,
+    external: bool,
 ) -> Result<String, String> {
     let _lock = WRITES.lock().unwrap();
     if approval.stopped() {
@@ -78,6 +89,7 @@ pub(crate) fn write(
         state: "pending".into(),
         created_at: Utc::now().timestamp_millis(),
         conflict: false,
+        external,
         binary: plan.binary.then(|| BinarySnapshot {
             before: plan.before.as_ref().map(|bytes| STANDARD.encode(bytes)),
             after: STANDARD.encode(&plan.content),
@@ -101,9 +113,15 @@ pub(crate) fn write(
     ))
 }
 
-pub(crate) fn list(home: &Path, app_db: Option<&Path>, session: &str) -> Result<Value, TurnError> {
+pub(crate) fn list(
+    home: &Path,
+    app_db: Option<&Path>,
+    additional: &[PathBuf],
+    session: &str,
+) -> Result<Value, TurnError> {
     let db = submission_db(home)?;
     let workspace = workspace(&db, home, app_db, session)?;
+    let protected = Workspace::protections(home, app_db, additional);
     let mut query = db
         .prepare(
             "SELECT body FROM work_state WHERE session_id=? AND kind LIKE 'change:%'
@@ -119,8 +137,13 @@ pub(crate) fn list(home: &Path, app_db: Option<&Path>, session: &str) -> Result<
             .map_err(TurnError::internal)?;
         if change.state != "undone" {
             let (before, after) = change.bytes()?;
-            change.conflict = workspace
-                .as_ref()
+            let external = change.external_workspace(&protected).ok().flatten();
+            let target = if change.external {
+                external.as_ref()
+            } else {
+                workspace.as_ref()
+            };
+            change.conflict = target
                 .and_then(|workspace| workspace.snapshot_bytes(&change.path).ok())
                 .is_none_or(|snapshot| {
                     let current = snapshot.as_ref().map(|(bytes, _)| bytes.as_slice());
@@ -140,13 +163,12 @@ pub(crate) fn list(home: &Path, app_db: Option<&Path>, session: &str) -> Result<
 pub(crate) fn undo(
     home: &Path,
     app_db: Option<&Path>,
+    additional: &[PathBuf],
     session: &str,
     id: &str,
 ) -> Result<Value, TurnError> {
     let _lock = WRITES.lock().unwrap();
     let db = submission_db(home)?;
-    let workspace = workspace(&db, home, app_db, session)?
-        .ok_or_else(|| TurnError::invalid("此会话没有可写入的工作区"))?;
     let raw: String = db
         .query_row(
             "SELECT body FROM work_state WHERE session_id=? AND kind=?",
@@ -160,6 +182,14 @@ pub(crate) fn undo(
     if change.state == "undone" {
         return Ok(json!({"undone":true}));
     }
+    let workspace = if change.external {
+        change
+            .external_workspace(&Workspace::protections(home, app_db, additional))
+            .map_err(TurnError::invalid)?
+    } else {
+        workspace(&db, home, app_db, session)?
+    }
+    .ok_or_else(|| TurnError::invalid("此会话没有可写入的工作区"))?;
     let snapshot = workspace
         .snapshot_bytes(&change.path)
         .map_err(TurnError::invalid)?;
@@ -189,6 +219,13 @@ pub(crate) fn undo(
 }
 
 impl FileChange {
+    fn external_workspace(&self, protected: &[PathBuf]) -> Result<Option<Workspace>, String> {
+        if !self.external {
+            return Ok(None);
+        }
+        external_workspace_for(&self.path, protected).map(Some)
+    }
+
     fn bytes(&self) -> Result<(Option<Cow<'_, [u8]>>, Cow<'_, [u8]>), TurnError> {
         if let Some(binary) = &self.binary {
             let decode = |text: &str| {
@@ -213,6 +250,61 @@ impl FileChange {
         current == Some(after)
             || (matches!(self.state.as_str(), "pending" | "undoing") && current == before)
     }
+}
+
+pub(crate) fn existing_external_outputs<'a>(
+    home: &Path,
+    app_db: Option<&Path>,
+    additional: &[PathBuf],
+    session: &str,
+    paths: impl Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let Ok(db) = submission_db(home) else {
+        return Vec::new();
+    };
+    let Ok(mut query) = db.prepare(EXTERNAL_OUTPUT) else {
+        return Vec::new();
+    };
+    let protected = Workspace::protections(home, app_db, additional);
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .filter(|path| {
+            seen.insert(*path)
+                && query
+                    .query_row((session, path), |row| row.get::<_, bool>(0))
+                    .unwrap_or(false)
+                && external_workspace_for(path, &protected)
+                    .is_ok_and(|workspace| workspace.output_is_file(path))
+        })
+        .collect()
+}
+
+pub(crate) fn open_external_output(
+    home: &Path,
+    app_db: Option<&Path>,
+    additional: &[PathBuf],
+    session: &str,
+    path: &str,
+) -> Result<(PathBuf, bool), String> {
+    crate::agent_tools::files::session_workdir(home, session)?;
+    let db = submission_db(home).map_err(|error| error.message)?;
+    let recorded: bool = db
+        .query_row(EXTERNAL_OUTPUT, (session, path), |row| row.get(0))
+        .map_err(|_| "无法读取文件改动")?;
+    if !recorded {
+        return Err("文件必须位于当前工作区内或属于此会话的改动记录。".into());
+    }
+    external_workspace_for(path, &Workspace::protections(home, app_db, additional))?
+        .open_target(path)
+}
+
+fn external_workspace_for(path: &str, protected: &[PathBuf]) -> Result<Workspace, String> {
+    let original = Path::new(path);
+    let (workspace, canonical) = Workspace::external_target(original, protected)?;
+    if canonical != original {
+        return Err("工作区外的改动路径已变更".into());
+    }
+    Ok(workspace)
 }
 
 fn workspace(

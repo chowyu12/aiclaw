@@ -1,6 +1,10 @@
-use std::sync::{
-    Arc, Mutex, RwLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use crate::{
@@ -12,8 +16,16 @@ use tokio::sync::oneshot;
 
 #[derive(Clone, Default)]
 pub(crate) struct Approvals {
-    pending: Requests<bool>,
+    pending: Requests<Decision>,
     desktop_policy: Arc<RwLock<Option<Policy>>>,
+    write_grants: Arc<Mutex<HashMap<String, HashSet<PathBuf>>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Denied,
+    Once,
+    Session,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,8 +64,26 @@ impl Approvals {
         self.pending.pending()
     }
 
-    pub(crate) fn respond(&self, id: &str, approved: bool) -> bool {
-        self.pending.respond(id, Some(approved))
+    pub(crate) fn respond(&self, id: &str, approved: bool, scope: &Value) -> bool {
+        let Ok(_) = self.pending.respond_with(id, |request| {
+            Ok(if !approved {
+                Decision::Denied
+            } else if scope == "session" && request["scopePath"].is_string() {
+                Decision::Session
+            } else {
+                Decision::Once
+            })
+        }) else {
+            return false;
+        };
+        true
+    }
+
+    pub(crate) fn forget_write_grants(&self, sessions: &[String]) {
+        let mut grants = self.write_grants.lock().unwrap();
+        for session in sessions {
+            grants.remove(session);
+        }
     }
 }
 
@@ -183,7 +213,48 @@ impl TurnApproval {
         stop: &mut oneshot::Receiver<()>,
         notify: &(dyn Fn(Value) + Sync),
     ) -> Result<bool, ()> {
-        self.confirm("write", title, path, cwd, stop, notify).await
+        self.confirm(
+            json!({"kind":"write","title":title,"detail":path,"cwd":cwd}),
+            stop,
+            notify,
+        )
+        .await
+        .map(|decision| decision != Decision::Denied)
+    }
+
+    pub(crate) async fn confirm_external_write(
+        &self,
+        title: &str,
+        path: &str,
+        cwd: &str,
+        scope: Option<&Path>,
+        stop: &mut oneshot::Receiver<()>,
+        notify: &(dyn Fn(Value) + Sync),
+    ) -> Result<Decision, ()> {
+        let mut payload = json!({"kind":"write","title":title,"detail":path,"cwd":cwd});
+        if let Some(scope) = scope {
+            payload["scopePath"] = json!(scope);
+        }
+        self.confirm(payload, stop, notify).await
+    }
+
+    pub(crate) fn granted_write(&self, path: &Path) -> bool {
+        self.approvals
+            .write_grants
+            .lock()
+            .unwrap()
+            .get(&self.session)
+            .is_some_and(|scopes| scopes.iter().any(|scope| path.starts_with(scope)))
+    }
+
+    pub(crate) fn grant_write(&self, scope: PathBuf) {
+        let mut grants = self.approvals.write_grants.lock().unwrap();
+        if !self.stopped() {
+            grants
+                .entry(self.session.clone())
+                .or_default()
+                .insert(scope);
+        }
     }
 
     pub(crate) async fn confirm_tool(
@@ -193,37 +264,34 @@ impl TurnApproval {
         stop: &mut oneshot::Receiver<()>,
         notify: &(dyn Fn(Value) + Sync),
     ) -> Result<bool, ()> {
-        self.confirm("tool", title, detail, "", stop, notify).await
+        self.confirm(
+            json!({"kind":"tool","title":title,"detail":detail,"cwd":""}),
+            stop,
+            notify,
+        )
+        .await
+        .map(|decision| decision != Decision::Denied)
     }
 
     async fn confirm(
         &self,
-        kind: &str,
-        title: &str,
-        detail: &str,
-        cwd: &str,
+        mut payload: Value,
         stop: &mut oneshot::Receiver<()>,
         notify: &(dyn Fn(Value) + Sync),
-    ) -> Result<bool, ()> {
+    ) -> Result<Decision, ()> {
         if self.stopped() {
             return Err(());
         }
+        payload["sessionId"] = json!(self.session);
+        payload["turnId"] = json!(self.turn);
         match self
             .approvals
             .pending
-            .ask(
-                "approval",
-                "approval/request",
-                json!({"sessionId":self.session,"turnId":self.turn,
-                "kind":kind,"title":title,"detail":detail,"cwd":cwd}),
-                None,
-                stop,
-                notify,
-            )
+            .ask("approval", "approval/request", payload, None, stop, notify)
             .await
         {
             Ok(approved) => Ok(approved),
-            Err(WaitError::Unavailable) => Ok(false),
+            Err(WaitError::Unavailable) => Ok(Decision::Denied),
             Err(WaitError::Stopped | WaitError::TimedOut) => Err(()),
         }
     }

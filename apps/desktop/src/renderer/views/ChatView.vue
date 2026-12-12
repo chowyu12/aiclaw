@@ -41,7 +41,7 @@ import {
   skillCandidates,
   applySkill,
 } from "../mentions";
-import type { SessionSummaryView, SkillView } from "../../shared/types";
+import type { AppConfigView, SessionSummaryView, SkillView } from "../../shared/types";
 import StepsBlock from "./StepsBlock.vue";
 import MessageIdentity from "./MessageIdentity.vue";
 import FileReferences from "./FileReferences.vue";
@@ -698,7 +698,7 @@ async function pickModel(choice: { providerId: number; model: string; context: n
 
 async function pickPolicy(id: string): Promise<void> {
   policyOpen.value = false;
-  try { await actions.saveConfig({ profile: id as "auto" | "always" | "bypass" }); }
+  try { await actions.saveConfig({ profile: id as AppConfigView["profile"] }); }
   catch (error) { actions.showError(describeError(error)); }
 }
 
