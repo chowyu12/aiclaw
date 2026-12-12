@@ -30,6 +30,7 @@ mod diagnostics;
 mod groups;
 mod stop_shortcut;
 mod updater;
+mod window_layout;
 
 const CONFIG_FIELDS: &[&str] = &[
     "providerId",
@@ -62,6 +63,16 @@ struct DesktopHost {
     default_workspace: PathBuf,
     exiting: AtomicBool,
     stop_shortcut_registered: bool,
+}
+
+#[tauri::command]
+fn desktop_preview_layout(
+    window: WebviewWindow,
+    layout: State<'_, window_layout::PreviewLayout>,
+    open: bool,
+) -> Result<(), String> {
+    verify_window(&window)?;
+    layout.set_open(&window, open).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -985,6 +996,7 @@ fn main() {
         return;
     }
     tauri::Builder::default()
+        .manage(window_layout::PreviewLayout::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -1099,6 +1111,7 @@ fn main() {
             desktop_workspace_open,
             desktop_workspace_git,
             desktop_stage_attachment,
+            desktop_preview_layout,
             desktop_transcribe_voice,
             desktop_stage_audio,
             desktop_open_skills,

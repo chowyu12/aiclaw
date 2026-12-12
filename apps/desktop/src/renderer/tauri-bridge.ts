@@ -227,7 +227,7 @@ export async function installTauriBridge(): Promise<void> {
         return result.action === "reveal" ? { ...result, detail: t(result.detail) } : result;
       },
       revealWorkspace: (path: string, sessionId?: string) => invoke("desktop_workspace_open", { sessionId: sessionId ?? "", path, reveal: true }),
-      previewLayout: async () => undefined,
+      previewLayout: (open: boolean) => invoke<void>("desktop_preview_layout", { open }),
     },
     session: {
       assign: (input: { sessionId: string; groupId: string | null }) => editGroups("assign", input),
