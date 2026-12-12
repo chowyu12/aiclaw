@@ -1359,7 +1359,7 @@ fn tool_definitions(
             host.supports_tree(),
             host.supports_elements(),
             host.supports_window_input(),
-            host.supports_background_text(),
+            host.supports_background_input(),
         ));
     }
     definitions.push(tool_output::definition());
@@ -3104,10 +3104,10 @@ impl ToolContext<'_> {
         if matches!(action, computer::Action::Input(..)) && !host.supports_window_input() {
             return Err(ToolError::Failed("当前系统暂不支持窗口鼠标和键盘输入".into()));
         }
-        if matches!(action, computer::Action::Element(_, computer::ElementOperation::InsertBackgroundText(_)))
-            && !host.supports_background_text()
+        if matches!(action, computer::Action::Element(_, ref operation) if operation.is_background())
+            && !host.supports_background_input()
         {
-            return Err(ToolError::Failed("当前系统不支持向后台窗口输入文字".into()));
+            return Err(ToolError::Failed("当前系统不支持向后台窗口发送输入".into()));
         }
         let title = if matches!(action, computer::Action::Element(..) | computer::Action::Input(..)) {
             "操作电脑窗口"

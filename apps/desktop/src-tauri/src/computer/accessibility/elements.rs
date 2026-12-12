@@ -1,9 +1,10 @@
 use std::{collections::VecDeque, time::Duration};
 
 use aiclaw_app_server::computer::{ElementOperation, ElementTarget, valid_window_text};
-use objc2_app_kit::{NSPasteboard, NSRunningApplication, NSWorkspace};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSPasteboard, NSWorkspace};
 use objc2_core_foundation::CFBoolean;
-use objc2_core_graphics::CGEvent;
+use objc2_core_graphics::{CGEvent, CGPreflightPostEventAccess};
 
 use super::*;
 
@@ -44,6 +45,7 @@ struct Snapshot {
     window: Window,
     root: Element,
     elements: Vec<(usize, Binding)>,
+    process_generation: Option<(u64, u64)>,
     at: Instant,
 }
 
@@ -72,6 +74,7 @@ impl State {
         self.snapshots
             .retain(|entry| entry.session != session && entry.at.elapsed() < SNAPSHOT_LIFETIME);
         let target = quartz_window(query.pid, query.window_id)?;
+        let generation = process_generation(query.pid);
         permission()?;
         let deadline = Instant::now() + Duration::from_millis(query.timeout_ms);
         let root = resolve(&application(query.pid)?, &target, deadline, cancel)?;
@@ -96,8 +99,9 @@ impl State {
                 (&snapshot, row.binding, row.data["element_index"].as_u64())
             {
                 row.data["element_token"] = json!(format!("{snapshot}:{index}"));
-                if binding.base_selection.is_some() {
+                if binding.base_selection.is_some() && generation.is_some() {
                     row.data["can_insert_background_text"] = json!(true);
+                    row.data["can_press_background_key"] = json!(true);
                 }
                 targets.push((index as usize, binding));
             }
@@ -123,6 +127,7 @@ impl State {
                 window: target,
                 root,
                 elements: targets,
+                process_generation: generation,
                 at: Instant::now(),
             });
         }
@@ -259,8 +264,14 @@ impl State {
                 &target,
                 &live_window,
                 &value,
+                snapshot.process_generation,
                 &verify_before_commit,
             ),
+            ElementOperation::PressBackgroundKey { key, modifiers } => {
+                let context = BackgroundContext::new(target.pid, snapshot.process_generation)?;
+                let guard = || context.check_field(binding, &live_window, &verify_before_commit);
+                press_background_key(binding, &context, &key, &modifiers, guard)
+            }
         }
     }
 }
@@ -432,11 +443,143 @@ fn settable(element: &Element, key: &CFString) -> bool {
     status == AX_SUCCESS && writable != 0
 }
 
+fn process_generation(pid: u32) -> Option<(u64, u64)> {
+    let pid_i32 = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    let returned = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if returned != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    (info.pbi_pid == pid && info.pbi_uid == unsafe { libc::geteuid() } && info.pbi_start_tvsec > 0)
+        .then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+struct BackgroundContext {
+    pid: u32,
+    generation: (u64, u64),
+    app: Element,
+    foreground: i32,
+    workspace: Retained<NSWorkspace>,
+    pasteboard: Retained<NSPasteboard>,
+    pointer: CGPoint,
+    clipboard: isize,
+}
+
+impl BackgroundContext {
+    fn new(pid: u32, generation: Option<(u64, u64)>) -> Result<Self, String> {
+        let generation = generation
+            .filter(|generation| process_generation(pid) == Some(*generation))
+            .ok_or(BACKGROUND_CHANGED)?;
+        let workspace = NSWorkspace::sharedWorkspace();
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let foreground = workspace
+            .frontmostApplication()
+            .ok_or(BACKGROUND_CHANGED)?
+            .processIdentifier();
+        if foreground == pid as i32 {
+            return Err("目标已在前台，请使用前台输入".into());
+        }
+        Ok(Self {
+            pid,
+            generation,
+            app: application(pid)?,
+            foreground,
+            workspace,
+            pointer: Self::pointer().ok_or(BACKGROUND_CHANGED)?,
+            clipboard: pasteboard.changeCount(),
+            pasteboard,
+        })
+    }
+
+    fn pointer() -> Option<CGPoint> {
+        CGEvent::new(None).map(|event| CGEvent::location(Some(&event)))
+    }
+
+    fn same_process(&self) -> bool {
+        process_generation(self.pid) == Some(self.generation)
+    }
+
+    fn check_field(
+        &self,
+        binding: &Binding,
+        window: &Element,
+        verify_window: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        verify_window()?;
+        if !self.same_process()
+            || !self
+                .workspace
+                .frontmostApplication()
+                .is_some_and(|app| app.processIdentifier() == self.foreground)
+            || Self::pointer() != Some(self.pointer)
+            || self.pasteboard.changeCount() != self.clipboard
+            || protected(&binding.element)
+            || !focused_background_field(&self.app, window, &binding.element)
+        {
+            return Err(BACKGROUND_CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
+fn check_observed_text(binding: &Binding) -> Result<(), String> {
+    if binding.base_value.is_none()
+        || binding.base_selection.is_none()
+        || current_value(&binding.element) != binding.base_value
+        || selected_range(&binding.element) != binding.base_selection
+    {
+        return Err(BACKGROUND_CHANGED.into());
+    }
+    Ok(())
+}
+
+fn press_background_key(
+    binding: &Binding,
+    context: &BackgroundContext,
+    key: &str,
+    modifiers: &[String],
+    check: impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
+    if !CGPreflightPostEventAccess() {
+        return Err("macOS 未授予向其他应用发送输入的权限".into());
+    }
+    let field = &binding.element;
+    if !binding.identity.supports_text() || !settable(field, &CFString::from_str("AXValue")) {
+        return Err("该元素不是可编辑的普通文本字段".into());
+    }
+    let [down, up] = super::super::window_input::background_key_pair(key, modifiers)?;
+    check_observed_text(binding)?;
+    check()?;
+    CGEvent::post_to_pid(context.pid as i32, Some(&down));
+    // Always pair the press and release, unless the original process exited.
+    if !context.same_process() {
+        return Err("目标后台进程已退出。请重新读取窗口核对按键结果".into());
+    }
+    CGEvent::post_to_pid(context.pid as i32, Some(&up));
+    std::thread::sleep(Duration::from_millis(40));
+    if check().is_err() {
+        return Err("后台按键已发送，焦点或设备状态已变化，请重新读取窗口核对".into());
+    }
+    Ok(json!({"dispatched":true,"verified":false,"background":true,
+        "message":"按键已发往已核对的后台进程，请重新读取窗口核对效果"}))
+}
+
 fn insert_background_text(
     binding: &Binding,
     target: &ElementTarget,
     window: &Element,
     value: &str,
+    generation: Option<(u64, u64)>,
     verify_window: &impl Fn() -> Result<(), String>,
 ) -> Result<Value, String> {
     let field = &binding.element;
@@ -447,39 +590,8 @@ fn insert_background_text(
     }
     let (result, caret) = replace_selection(&original.to_string(), selection, value)
         .ok_or("文字选区无效或编辑结果超过 8192 个 UTF-16 单元")?;
-    let app = application(target.pid)?;
-    let workspace = NSWorkspace::sharedWorkspace();
-    let pasteboard = NSPasteboard::generalPasteboard();
-    let running = NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid as i32)
-        .ok_or(BACKGROUND_CHANGED)?;
-    let foreground = workspace
-        .frontmostApplication()
-        .ok_or(BACKGROUND_CHANGED)?
-        .processIdentifier();
-    if foreground == target.pid as i32 {
-        return Err("目标已在前台，请使用前台文字输入".into());
-    }
-    let pointer = || CGEvent::new(None).map(|event| CGEvent::location(Some(&event)));
-    let original_pointer = pointer().ok_or(BACKGROUND_CHANGED)?;
-    let clipboard = pasteboard.changeCount();
-    let context_unchanged = || {
-        !running.isTerminated()
-            && workspace
-                .frontmostApplication()
-                .is_some_and(|app| app.processIdentifier() == foreground)
-            && pointer() == Some(original_pointer)
-            && pasteboard.changeCount() == clipboard
-    };
-    let check = || {
-        verify_window()?;
-        if !context_unchanged()
-            || protected(field)
-            || !focused_background_field(&app, window, field)
-        {
-            return Err(BACKGROUND_CHANGED.to_owned());
-        }
-        Ok(())
-    };
+    let context = BackgroundContext::new(target.pid, generation)?;
+    let check = || context.check_field(binding, window, verify_window);
     let selected_key = CFString::from_str("AXSelectedText");
     let range_key = CFString::from_str("AXSelectedTextRange");
     let value_key = CFString::from_str("AXValue");
@@ -497,9 +609,7 @@ fn insert_background_text(
     } else {
         return Err("后台文字字段不可编辑".into());
     };
-    if current_value(field).as_ref() != Some(original) || selected_range(field) != Some(selection) {
-        return Err(BACKGROUND_CHANGED.into());
-    }
+    check_observed_text(binding)?;
     check()?;
     check_action(unsafe { AXUIElementSetAttributeValue(&**field, &*key, &**payload) })?;
     let expected = CFString::from_str(&result);
@@ -614,6 +724,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a controlled background editor and a separate frontmost sentinel"]
+    fn delivers_background_key_chord_to_fixture() {
+        let read = |name| std::env::var(name).unwrap().parse::<u32>().unwrap();
+        let pid = read("AICLAW_COMPUTER_FIXTURE_PID");
+        let window_id = read("AICLAW_COMPUTER_FIXTURE_WINDOW");
+        let query = serde_json::from_value(json!({
+            "pid":pid,"window_id":window_id,"include_screenshot":true,"timeout_ms":3500
+        }))
+        .unwrap();
+        let stop = CancellationToken::new();
+        let mut state = State::default();
+        let view = state.read("background-key-fixture", query, &stop).unwrap();
+        let field = view["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["value"] == "seed中文🙂" && row["can_press_background_key"] == true)
+            .unwrap_or_else(|| panic!("target fixture field not found: {view}"));
+        let target = ElementTarget {
+            pid,
+            window_id,
+            token: field["element_token"].as_str().unwrap().to_owned(),
+        };
+        let output = state
+            .apply(
+                "background-key-fixture",
+                target,
+                ElementOperation::PressBackgroundKey {
+                    key: "a".into(),
+                    modifiers: vec!["shift".into()],
+                },
+                &stop,
+            )
+            .unwrap();
+        assert_eq!(output["dispatched"], true);
+        assert_eq!(output["verified"], false);
+    }
+
+    #[test]
     fn snapshots_are_scoped_expiring_and_spent_once() {
         let mut state = State::default();
         let id = "a".repeat(32);
@@ -634,6 +783,7 @@ mod tests {
             },
             root: unsafe { CFRetained::cast_unchecked(CFString::from_str("test placeholder")) },
             elements: vec![],
+            process_generation: None,
             at,
         };
         state

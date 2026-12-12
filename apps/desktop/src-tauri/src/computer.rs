@@ -80,7 +80,7 @@ impl ComputerHost for Desktop {
         true
     }
 
-    fn supports_background_text(&self) -> bool {
+    fn supports_background_input(&self) -> bool {
         true
     }
 

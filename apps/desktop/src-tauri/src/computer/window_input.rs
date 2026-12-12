@@ -5,8 +5,8 @@ use aiclaw_app_server::computer::{
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
-    CGPreflightPostEventAccess, CGScrollEventUnit,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -298,6 +298,26 @@ fn scroll(
 }
 
 fn keys(key: &str, modifiers: &[String]) -> Result<Vec<CFRetained<CGEvent>>, String> {
+    Ok(key_pair(key, modifiers, None)?.into())
+}
+
+pub(super) fn background_key_pair(
+    key: &str,
+    modifiers: &[String],
+) -> Result<[CFRetained<CGEvent>; 2], String> {
+    let source =
+        CGEventSource::new(CGEventSourceStateID::Private).ok_or("无法创建后台按键的私有事件源")?;
+    let [down, up] = key_pair(key, modifiers, Some(&source))?;
+    CGEvent::set_flags(Some(&up), CGEventFlags::empty());
+    CGEvent::set_integer_value_field(Some(&down), CGEventField::KeyboardEventAutorepeat, 0);
+    Ok([down, up])
+}
+
+fn key_pair(
+    key: &str,
+    modifiers: &[String],
+    source: Option<&CGEventSource>,
+) -> Result<[CFRetained<CGEvent>; 2], String> {
     let key = key_code(key).ok_or("当前不支持这个按键名称")?;
     let mut flags = CGEventFlags::empty();
     for modifier in modifiers {
@@ -309,15 +329,12 @@ fn keys(key: &str, modifiers: &[String]) -> Result<Vec<CFRetained<CGEvent>>, Str
             _ => return Err("不支持的组合键修饰符".into()),
         };
     }
-    [true, false]
-        .into_iter()
-        .map(|pressed| {
-            let event =
-                CGEvent::new_keyboard_event(None, key, pressed).ok_or("无法创建键盘事件")?;
-            CGEvent::set_flags(Some(&event), flags);
-            Ok(event)
-        })
-        .collect()
+    let event = |pressed| {
+        let event = CGEvent::new_keyboard_event(source, key, pressed).ok_or("无法创建键盘事件")?;
+        CGEvent::set_flags(Some(&event), flags);
+        Ok::<_, String>(event)
+    };
+    Ok([event(true)?, event(false)?])
 }
 
 // macOS virtual key codes for the ANSI keyboard positions.
