@@ -975,6 +975,115 @@ async fn desktop_model_command_requires_approval_and_returns_shell_output() {
     provider.join().unwrap();
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn desktop_persistent_command_reuses_a_shell_across_turns() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project").join("nested");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        let mut shell = "new".to_owned();
+        for (index, command) in [
+            "cd nested; export FIXTURE='across turns'; printf first",
+            "printf '%s' \"$FIXTURE\"",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let definition = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "run_command")
+                .unwrap();
+            assert_eq!(
+                definition["function"]["parameters"]["properties"]["session"]["type"],
+                "string"
+            );
+            start_sse(&mut stream);
+            let arguments = json!({"command":command,"session":shell}).to_string();
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":format!("persistent-{index}"),"type":"function",
+                    "function":{"name":"run_command","arguments":arguments}}
+            ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            let content = messages.last().unwrap()["content"].as_str().unwrap();
+            let (output, suffix) = content.split_once("\n（常驻 Shell ID：").unwrap();
+            let id = suffix.strip_suffix('）').unwrap();
+            assert!(id.starts_with("sh_"));
+            if index == 0 {
+                assert_eq!(output, "first");
+                shell = id.to_owned();
+            } else {
+                assert_eq!(output, "across turns");
+                assert_eq!(id, shell);
+            }
+            start_sse(&mut stream);
+            send_answer(&mut stream, Protocol::Chat);
+        }
+    });
+
+    let runtime = Runtime::new(temp.path().join("agent"), None).with_desktop_configuration();
+    let root = project.parent().unwrap();
+    let response = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":root,"approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap();
+    let session = response["result"]["sessionId"].as_str().unwrap();
+    for (text, cwd) in [("保存状态", root), ("使用状态", project.as_path())] {
+        let worker = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":text}),
+        )
+        .pending
+        .unwrap();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(worker.run(Arc::new(move |event| {
+            let _ = sender.send(event);
+        })));
+        let approval = wait_event(&mut events, "approval/request").await;
+        assert_eq!(approval["params"]["kind"], "exec");
+        assert_eq!(approval["params"]["cwd"], json!(cwd));
+        assert_eq!(
+            dispatch(
+                &runtime,
+                "approval/respond",
+                json!({
+                    "id":approval["id"],"approved":true
+                })
+            )
+            .response
+            .unwrap()["result"]["accepted"],
+            true
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(8), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    runtime.interrupt_all();
+    provider.join().unwrap();
+}
+
 #[tokio::test]
 async fn desktop_external_writes_use_session_directory_grants_and_support_undo() {
     let temp = tempfile::tempdir().unwrap();

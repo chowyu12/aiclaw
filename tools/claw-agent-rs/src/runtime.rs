@@ -21,7 +21,7 @@ use crate::{
     question::{Answer, Questions},
     queue, schedule, search,
     session_search::Searches,
-    skills,
+    shell_sessions, skills,
     timeline::Timeline,
     turn::{self, Admission, Turn, TurnError},
 };
@@ -47,6 +47,7 @@ pub struct Runtime {
     mcp: Option<mcp::Config>,
     active: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     code_worker: Option<PathBuf>,
+    pub(crate) shells: Arc<shell_sessions::Pool>,
     code_states: Arc<Mutex<VecDeque<(String, crate::code_mode::State)>>>,
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
@@ -122,6 +123,7 @@ impl Runtime {
             mcp: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             code_worker: None,
+            shells: Arc::default(),
             code_states: Arc::new(Mutex::new(VecDeque::new())),
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
@@ -605,6 +607,7 @@ impl Runtime {
         for turn in self.active.lock().unwrap().values_mut() {
             turn.stop();
         }
+        self.shells.shutdown();
         if let Some(mcp) = &self.mcp {
             mcp.shutdown();
         }
@@ -1708,6 +1711,7 @@ impl Runtime {
             }
         }
         self.timeline.forget(sessions);
+        self.shells.retire(sessions);
         if let Some(mcp) = &self.mcp {
             for session in sessions {
                 mcp.close(Some(session));

@@ -33,7 +33,7 @@ use crate::{
     runtime::Runtime,
     schedule,
     session_store::{has_column, open_existing_for_write},
-    skills, tool_output, usage, vision,
+    shell_sessions, skills, tool_output, usage, vision,
 };
 
 const WORK_SCHEMA: &str = "
@@ -1421,6 +1421,7 @@ impl Turn {
         let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
             command_credential: model.credential().map(str::to_owned),
+            shells: &configuration_runtime.shells,
             tools,
             mcp: mounted,
             policy,
@@ -2418,6 +2419,7 @@ async fn run_tool(
 
 struct ToolContext<'a> {
     command_credential: Option<String>,
+    shells: &'a shell_sessions::Pool,
     tools: Arc<Tools>,
     mcp: Mounted,
     data_home: &'a Path,
@@ -3520,9 +3522,38 @@ impl ToolContext<'_> {
             return Err(ToolError::Failed("无人值守模式不执行桌面命令".into()));
         }
         let input = command_tool::Input::parse(arguments).map_err(ToolError::Failed)?;
+        let mut lease = match input.shell_session() {
+            Some(id) if id != "new" => {
+                if input
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| !cwd.trim().is_empty())
+                {
+                    return Err(ToolError::Failed(
+                        "复用常驻 Shell 时，请用 cd 更改目录".into(),
+                    ));
+                }
+                Some(
+                    self.shells
+                        .get(self.session_id, id)
+                        .map_err(ToolError::Failed)?,
+                )
+            }
+            _ => None,
+        };
+        let requested = if let Some(shell) = &lease {
+            Some(
+                shell
+                    .cwd()
+                    .to_str()
+                    .ok_or_else(|| ToolError::Failed("工作目录不是 UTF-8".into()))?,
+            )
+        } else {
+            input.cwd.as_deref()
+        };
         let cwd = self
             .tools
-            .command_directory(input.cwd.as_deref())
+            .command_directory(requested)
             .map_err(ToolError::Failed)?;
         if policy != Policy::Bypass
             && !self
@@ -3541,7 +3572,7 @@ impl ToolContext<'_> {
         }
         let current = self
             .tools
-            .command_directory(input.cwd.as_deref())
+            .command_directory(requested)
             .map_err(ToolError::Failed)?;
         if current != cwd {
             return Err(ToolError::Failed("命令工作目录已变更，请重新确认".into()));
@@ -3557,12 +3588,34 @@ impl ToolContext<'_> {
             if current == Policy::Never || policy == Policy::Bypass && current != Policy::Bypass {
                 return Err(ToolError::Failed("审批策略已更新，请重新发起命令".into()));
             }
-            input.spawn(&cwd).map_err(ToolError::Failed)
+            match input.shell_session() {
+                Some("new") => {
+                    lease = Some(
+                        self.shells
+                            .open(self.session_id, &cwd)
+                            .map_err(ToolError::Failed)?,
+                    );
+                    Ok(None)
+                }
+                Some(_) => Ok(None),
+                None => input.spawn(&cwd).map(Some).map_err(ToolError::Failed),
+            }
         })?;
-        let mut output = input
-            .collect(child, stop, &redact)
-            .await
-            .map_err(|error| error.map_or(ToolError::Canceled, ToolError::Failed))?;
+        let mut output = if let Some(child) = child {
+            input
+                .collect(child, stop, &redact)
+                .await
+                .map_err(|error| error.map_or(ToolError::Canceled, ToolError::Failed))?
+        } else {
+            lease
+                .expect("persistent command has a lease")
+                .run(&input, stop, &redact)
+                .await
+                .map_err(|error| match error {
+                    shell_sessions::RunError::Stopped => ToolError::Canceled,
+                    shell_sessions::RunError::Failed(error) => ToolError::Failed(error),
+                })?
+        };
         output.text = self.mcp.redact_command_output(output.text);
         Ok(output)
     }

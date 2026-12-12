@@ -3,7 +3,11 @@ use std::{path::Path, process::Stdio, sync::Mutex, time::Duration};
 use aho_corasick::{AhoCorasick, MatchKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{process::Child, sync::oneshot, time};
+use tokio::{
+    process::{Child, Command},
+    sync::oneshot,
+    time,
+};
 
 use crate::command_process::{kill_tree, model_shell, stream};
 
@@ -60,7 +64,7 @@ impl Redactor {
         Ok(Self { secrets, matcher })
     }
 
-    fn text(&self, mut text: String, complete: bool) -> String {
+    pub(crate) fn text(&self, mut text: String, complete: bool) -> String {
         let Some(matcher) = &self.matcher else {
             return text;
         };
@@ -93,7 +97,7 @@ impl Redactor {
 }
 
 pub(crate) fn definition() -> Value {
-    json!({
+    let mut definition = json!({
         "name": "run_command",
         "description": "Run a shell command on the desktop and return its output. Each call starts a fresh non-interactive shell.",
         "parameters": {
@@ -107,7 +111,17 @@ pub(crate) fn definition() -> Value {
             "required": ["command"],
             "additionalProperties": false
         }
-    })
+    });
+    if crate::shell_sessions::SUPPORTED {
+        definition["description"] = json!(
+            r#"Run a shell command on the desktop. Pass session="new" to keep its shell state, or reuse the returned shell ID."#
+        );
+        definition["parameters"]["properties"]["session"] = json!({
+            "type": "string",
+            "description": "Use new to start a persistent shell in cwd. Reuse the returned shell ID to keep its directory and environment, leaving cwd unset."
+        });
+    }
+    definition
 }
 
 impl Input {
@@ -119,12 +133,8 @@ impl Input {
         {
             return Err("命令为空、过长或含无效字符".into());
         }
-        if input
-            .session
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-        {
-            return Err("当前内核暂不支持常驻 shell 会话".into());
+        if input.shell_session().is_some() && !crate::shell_sessions::SUPPORTED {
+            return Err("当前系统仅支持单次命令".into());
         }
         // Match the legacy deny list before any approval or process creation.
         const DENIED: &[&str] = &[
@@ -179,7 +189,14 @@ impl Input {
         Ok(input)
     }
 
-    fn timeout(&self) -> Duration {
+    pub(crate) fn shell_session(&self) -> Option<&str> {
+        self.session
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
         Duration::from_secs(
             self.timeout_seconds
                 .filter(|n| *n > 0)
@@ -190,22 +207,10 @@ impl Input {
 
     pub(crate) fn spawn(&self, cwd: &Path) -> Result<Child, String> {
         let mut command = model_shell(&self.command);
-        for (name, _) in std::env::vars_os() {
-            if matches!(
-                name.to_string_lossy().to_ascii_uppercase().as_str(),
-                "AICLAW_LLM_KEY" | "AICLAW_MASTER_KEY"
-            ) {
-                command.env_remove(name);
-            }
-        }
-        command
-            .current_dir(cwd)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("SSH_ASKPASS_REQUIRE", "never")
+        configure(&mut command, cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("启动命令失败：{error}"))
     }
@@ -287,6 +292,22 @@ impl Input {
             timed_out,
         })
     }
+}
+
+pub(crate) fn configure<'a>(command: &'a mut Command, cwd: &Path) -> &'a mut Command {
+    for (name, _) in std::env::vars_os() {
+        if matches!(
+            name.to_string_lossy().to_ascii_uppercase().as_str(),
+            "AICLAW_LLM_KEY" | "AICLAW_MASTER_KEY"
+        ) {
+            command.env_remove(name);
+        }
+    }
+    command
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .kill_on_drop(true)
 }
 
 #[cfg(all(test, unix))]

@@ -13,6 +13,7 @@ mod code_mode;
 pub use code_mode::worker_command as code_mode_worker_command;
 pub mod command_process;
 mod command_tool;
+mod shell_sessions;
 pub mod computer;
 mod context;
 mod credentials;
