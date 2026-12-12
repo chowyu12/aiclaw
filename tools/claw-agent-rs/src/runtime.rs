@@ -624,7 +624,7 @@ impl Runtime {
         if let Some(request) = self.search_probe_request(line) {
             return Some(Box::pin(request));
         }
-        if let Some(request) = self.configuration_request(line) {
+        if let Some(request) = self.configuration_request(line, None) {
             return Some(Box::pin(request));
         }
         if let Some(request) = self.mcp_probe_request(line) {
@@ -842,6 +842,10 @@ impl Runtime {
         &self.configuration_cards
     }
 
+    pub(crate) fn mcp_for_card(&self) -> Option<&mcp::Config> {
+        self.mcp.as_ref()
+    }
+
     pub(crate) fn configuration_plugin(&self, method: &str, params: Value) -> Result<Value, String> {
         let response = self.dispatch_local_request(method, params);
         local_result(&response).cloned()
@@ -883,6 +887,7 @@ impl Runtime {
     pub fn configuration_request(
         &self,
         line: &[u8],
+        open_authorization: Option<fn(&str) -> Result<(), String>>,
     ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
         let frame = serde_json::from_slice::<Value>(line).ok()?;
         if !self.desktop_configuration || frame["method"] != "configuration/respond" {
@@ -891,14 +896,16 @@ impl Runtime {
         let id = frame["params"]["id"].as_str()?.to_owned();
         let card = self.configuration_cards.snapshot(&id)?;
         let category = card["category"].as_str()?.to_owned();
-        if !matches!(category.as_str(), "search" | "email" | "plugin") {
+        if !matches!(category.as_str(), "search" | "email" | "plugin" | "mcp") {
             return None;
         }
         let request = frame.get("id").filter(|id| id.is_i64() || id.is_string())?.clone();
         let params = frame["params"].clone();
         let runtime = self.clone();
         Some(async move {
-            let result = if category == "search" {
+            let result = if category == "mcp" {
+                app_config::mcp_card::respond(runtime, id, params, open_authorization).await
+            } else if category == "search" {
                 let Some(db) = runtime.app_db.clone() else {
                     return failure(&request, -32603, "搜索引擎配置库未启用");
                 };

@@ -284,7 +284,10 @@ async fn desktop_rpc(
     if let Some(probe) = runtime.search_probe_request(request.as_bytes()) {
         return decode_rpc_response(probe.await);
     }
-    if let Some(configure) = runtime.configuration_request(request.as_bytes()) {
+    if let Some(configure) = runtime.configuration_request(request.as_bytes(), Some(|url| {
+        tauri_plugin_opener::open_url(url, None::<&str>)
+            .map_err(|_| "无法打开浏览器进行 MCP 授权".into())
+    })) {
         return decode_rpc_response(configure.await);
     }
     if let Some(login) = runtime.wechat_login_request(request.as_bytes()) {

@@ -236,6 +236,11 @@ impl Config {
     }
 
     pub(crate) fn write(&self, rows: &Value) -> Result<Value, String> {
+        let _writer = self.writer.lock().map_err(|_| "无法保存 MCP 服务配置")?;
+        self.write_locked(rows)
+    }
+
+    fn write_locked(&self, rows: &Value) -> Result<Value, String> {
         let rows = rows
             .as_array()
             .filter(|rows| rows.len() <= MAX_SERVERS)
@@ -251,7 +256,6 @@ impl Config {
                 return Err("MCP 服务 ID 重复".into());
             }
         }
-        let _writer = self.writer.lock().map_err(|_| "无法保存 MCP 服务配置")?;
         let parent = self.path.parent().ok_or("MCP 服务配置路径无效")?;
         fs::create_dir_all(parent).map_err(|_| "无法创建 MCP 服务配置目录")?;
         let mut temp =
@@ -273,6 +277,39 @@ impl Config {
             );
         }
         Ok(json!(rows))
+    }
+
+    pub(crate) fn edit_card_server(
+        &self,
+        id: &str,
+        existing: Option<&Value>,
+        replacement: Option<Value>,
+        active: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _writer = self.writer.lock().map_err(|_| "无法保存 MCP 服务配置")?;
+        let mut rows = self.read()?;
+        active()?;
+        let index = rows.iter().position(|row| row["id"] == id);
+        if index.map(|index| &rows[index]) != existing {
+            return Err("MCP 服务配置已更改，请重新打开配置卡片".into());
+        }
+        if let Some(candidate) = replacement.as_ref().filter(|row| row["enabled"] == true) {
+            let server = Server::parse(candidate)?;
+            if rows.iter().any(|row| {
+                row["id"] != id && row["enabled"] == true
+                    && Server::parse(row).is_ok_and(|other| other.name() == server.name())
+            }) {
+                return Err("已有同名的 MCP 服务处于启用状态".into());
+            }
+        }
+        match (index, replacement) {
+            (Some(index), Some(server)) => rows[index] = server,
+            (None, Some(server)) => rows.push(server),
+            (Some(index), None) => { rows.remove(index); }
+            (None, None) => return Err("找不到 MCP 服务".into()),
+        }
+        self.write_locked(&json!(rows))?;
+        Ok(())
     }
 
     pub(crate) fn close(&self, session: Option<&str>) {
@@ -322,15 +359,7 @@ impl Config {
                 .iter()
                 .find(|row| row["id"] == id)
                 .ok_or("找不到 MCP 服务")?;
-            let server = Server::parse(row)?;
-            let connection = server.open(&self.oauth).await?;
-            let (_, tools) = connection.catalog();
-            let redactor = &connection.redactor;
-            Ok::<_, String>(tools.iter().map(|tool| json!({
-                "name":redactor.text(&tool.name),
-                "description":tool.description.as_deref().map(|text| redactor.text(text)),
-                "readOnly":read_only(tool)
-            })).collect::<Vec<_>>())
+            self.probe_card_draft(row).await
         }
         .await;
         let duration = start.elapsed().as_millis();
@@ -338,6 +367,18 @@ impl Config {
             Ok(tools) => json!({"ok":true,"durationMs":duration,"tools":tools}),
             Err(error) => json!({"ok":false,"durationMs":duration,"error":error}),
         }
+    }
+
+    pub(crate) async fn probe_card_draft(&self, row: &Value) -> Result<Vec<Value>, String> {
+        let server = Server::parse(row)?;
+        let connection = server.open(&self.oauth).await?;
+        let (_, tools) = connection.catalog();
+        let redactor = &connection.redactor;
+        Ok(tools.iter().map(|tool| json!({
+            "name":redactor.text(&tool.name),
+            "description":tool.description.as_deref().map(|text| redactor.text(text)),
+            "readOnly":read_only(tool)
+        })).collect())
     }
 
     pub(crate) async fn mount(&self, session: &str, session_servers: &Value) -> Mounted {

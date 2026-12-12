@@ -4486,6 +4486,93 @@ async fn desktop_configuration_card_round_trips_between_model_and_host() {
 }
 
 #[tokio::test]
+async fn desktop_mcp_card_tests_draft_before_saving_and_keeps_headers_out_of_the_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(directory.path().join("agent"), Some(directory.path().join("app.db")))
+        .with_mcp_config(directory.path().join("mcp.json"))
+        .with_schedules(directory.path().join("schedules.json"))
+        .with_desktop_configuration();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/mcp", server.local_addr().unwrap());
+    let server_fixture = thread::spawn(move || {
+        for incoming in server.incoming() {
+            let mut stream = incoming.unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let Some((head, request)) = http_fixture_request(&stream) else { continue };
+            if head.starts_with("GET ") {
+                return_http(&mut stream, "405 Method Not Allowed", "", &[], "");
+                continue;
+            }
+            assert!(head.contains("authorization: Bearer fixture-card-token"));
+            let method = request["method"].as_str().unwrap();
+            if method == "notifications/initialized" {
+                return_http(&mut stream, "202 Accepted", "", &[], "");
+                continue;
+            }
+            let result = match method {
+                "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"fixture","version":"1"}}),
+                "tools/list" => json!({"tools":[{"name":"read","description":"fixture-card-token","inputSchema":{"type":"object"}}]}),
+                _ => panic!("unexpected MCP method: {method}"),
+            };
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+            return_http(&mut stream, "200 OK", "application/json", &[("Mcp-Session-Id","fixture-card")], &reply.to_string());
+            if method == "tools/list" { break; }
+        }
+    });
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", model.local_addr().unwrap());
+    let model_fixture = thread::spawn(move || {
+        let (mut stream, _) = model.accept().unwrap();
+        let request = request_body(&stream);
+        assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "app_configure"));
+        start_sse(&mut stream);
+        let proposal = json!({"category":"mcp","operation":"save","values":{"label":"Docs","transport":"http"}});
+        send_event(&mut stream, json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":"mcp-card","type":"function","function":{"name":"app_configure","arguments":proposal.to_string()}
+        }]}}]}));
+        send_event(&mut stream, json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
+        writeln!(stream, "data: [DONE]\n").unwrap();
+        drop(stream);
+        let (mut stream, _) = model.accept().unwrap();
+        let request = request_body(&stream);
+        assert!(!request.to_string().contains("fixture-card-token"));
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "tool" && message["content"] == "The user confirmed the configuration and the local change succeeded."
+        }));
+        start_sse(&mut stream);
+        send_answer(&mut stream, Protocol::Chat);
+    });
+    let rpc = |method, params| {
+        let value = dispatch(&runtime, method, params).response.unwrap();
+        assert!(value["error"].is_null(), "{value}");
+        value["result"].clone()
+    };
+    let session = rpc("session/start",json!({"model":{"model":"fixture","baseUrl":base,"apiProtocol":"chat-completions"}}));
+    let turn = dispatch(&runtime, "turn/start", json!({"sessionId":session["sessionId"],"text":"Add a docs MCP service"}));
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(turn.pending.unwrap().run(Arc::new(move |event| { let _ = send.send(event); })));
+    let card = wait_event(&mut events, "appConfig/request").await;
+    assert_eq!(rpc("mcp/read", json!({})), json!([]));
+    let mut fields = card["params"]["fields"].as_array().unwrap().iter()
+        .map(|field| (field["key"].as_str().unwrap().into(), field["value"].clone()))
+        .collect::<serde_json::Map<_, _>>();
+    fields.insert("url".into(), json!(endpoint));
+    fields.insert("headers".into(),json!("{\"Authorization\":\"Bearer fixture-card-token\"}"));
+    fields.insert("enabled".into(), json!(true));
+    let request = json!({"jsonrpc":"2.0","id":5,"method":"configuration/respond","params":{"id":card["id"],"values":fields}}).to_string();
+    let reply = runtime.configuration_request(request.as_bytes(), None).unwrap().await;
+    assert_eq!(reply["result"]["text"], "已更新 MCP 服务配置", "{reply}");
+    assert!(!reply.to_string().contains("fixture-card-token"));
+    assert_eq!(rpc("mcp/read",json!({}))[0]["enabled"], true);
+    let completed = wait_event(&mut events, "turn/completed").await;
+    assert!(completed["params"]["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
+    server_fixture.join().unwrap();
+    model_fixture.join().unwrap();
+}
+
+#[tokio::test]
 async fn desktop_schedules_run_in_background_reuse_sessions_and_finish_followups() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(temp.path().join("agent"), None)
