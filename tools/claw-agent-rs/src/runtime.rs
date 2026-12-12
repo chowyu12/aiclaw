@@ -455,6 +455,10 @@ impl Runtime {
         memory::import(&self.data_home, self.app_db.as_deref(), selected)
     }
 
+    pub async fn diagnose_provider_network(&self, id: i64, model: &str) -> String {
+        crate::providers::diagnose(self.app_db.clone(), id, model).await
+    }
+
     pub fn workspace_open_target(
         &self,
         session: &str,

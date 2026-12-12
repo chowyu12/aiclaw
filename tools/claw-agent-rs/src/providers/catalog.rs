@@ -26,55 +26,126 @@ pub(crate) async fn fetch(app_db: Option<PathBuf>, id: i64) -> Result<Value, Str
     let request = tokio::task::spawn_blocking(move || prepare(&db, id))
         .await
         .map_err(|_| "读取模型服务配置失败")??;
-    let client = crate::http_client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "无法初始化模型 HTTP 客户端")?;
-    let mut http = client
-        .get(request.endpoint.clone())
-        .header("accept", "application/json");
-    match request.protocol.as_str() {
-        "anthropic-messages" => {
-            let version = if request.endpoint.host_str() == Some("api.anthropic.com") {
-                "2026-10-21"
-            } else {
-                "2023-06-01"
-            };
-            http = http.header("anthropic-version", version);
-            if !request.credential.is_empty() {
-                http = http.header("x-api-key", &request.credential);
-            }
-        }
-        "gemini" => {
-            if !request.credential.is_empty() {
-                http = http.header("x-goog-api-key", &request.credential);
-            }
-        }
-        _ => {
-            if !request.credential.is_empty() {
-                http = http.bearer_auth(&request.credential);
-            }
-        }
-    }
-    let mut response = http.send().await.map_err(|_| "拉取模型清单失败")?;
+    let mut response = request
+        .http(Duration::from_secs(15))?
+        .send()
+        .await
+        .map_err(|_| "拉取模型清单失败")?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!(
             "拉取模型清单失败（HTTP {}）",
             response.status().as_u16()
         ));
     }
-    let mut raw = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "读取模型清单失败")? {
-        if raw.len() + chunk.len() > MAX_CATALOG_BYTES {
-            return Err("模型清单超过 4 MiB".into());
-        }
-        raw.extend_from_slice(&chunk);
-    }
+    let raw = read_catalog(&mut response, MAX_CATALOG_BYTES).await?;
     let (models, caps) = decode_catalog(&raw, &request.protocol)?;
     tokio::task::spawn_blocking(move || cache(&path, request, models, caps))
         .await
         .map_err(|_| "保存模型能力缓存失败")?
+}
+
+impl CatalogRequest {
+    fn http(&self, timeout: Duration) -> Result<reqwest::RequestBuilder, String> {
+        let client = crate::http_client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "无法初始化模型 HTTP 客户端")?;
+        let mut http = client
+            .get(self.endpoint.clone())
+            .header("accept", "application/json");
+        match self.protocol.as_str() {
+            "anthropic-messages" => {
+                let version = if self.endpoint.host_str() == Some("api.anthropic.com") {
+                    "2026-10-21"
+                } else {
+                    "2023-06-01"
+                };
+                http = http.header("anthropic-version", version);
+                if !self.credential.is_empty() {
+                    http = http.header("x-api-key", &self.credential);
+                }
+            }
+            "gemini" => {
+                if !self.credential.is_empty() {
+                    http = http.header("x-goog-api-key", &self.credential);
+                }
+            }
+            _ => {
+                if !self.credential.is_empty() {
+                    http = http.bearer_auth(&self.credential);
+                }
+            }
+        }
+        Ok(http)
+    }
+}
+
+async fn read_catalog(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "读取模型清单失败")? {
+        if raw.len() + chunk.len() > limit {
+            return Err("模型清单超过大小限制".into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
+pub(crate) async fn diagnose(app_db: Option<PathBuf>, id: i64, model: &str) -> String {
+    let Some(path) = app_db.filter(|_| id > 0) else {
+        return "FAIL configuration: Select a configured model provider first; no requests sent."
+            .into();
+    };
+    let Ok(Ok(request)) = tokio::task::spawn_blocking(move || prepare(&path, id)).await else {
+        return "FAIL configuration: Cannot resolve the configured provider and API key; no requests sent.".into();
+    };
+    let Ok(http) = request.http(Duration::from_secs(10)) else {
+        return "FAIL configuration: Cannot construct a request; no requests sent.".into();
+    };
+    let mut report = String::from(
+        "Scope: Configured provider model catalog only. Redirects are disabled. No generation request.\n",
+    );
+    let start = std::time::Instant::now();
+    let mut response = match http.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            report.push_str(if error.is_timeout() {
+                "FAIL HTTP: Request timed out."
+            } else if error.is_connect() {
+                "FAIL connection: Check DNS, network, proxy and TLS settings."
+            } else {
+                "FAIL HTTP: The catalog request did not complete."
+            });
+            return report;
+        }
+    };
+    let status = response.status();
+    report.push_str(&format!(
+        "HTTP {} ({} ms)\n",
+        status.as_u16(),
+        start.elapsed().as_millis()
+    ));
+    let result = match status.as_u16() {
+        401 | 403 => "FAIL authentication: Provider rejected credentials or access.",
+        404 | 405 => "UNKNOWN catalog: The endpoint does not offer a model list.",
+        300..=399 => "FAIL redirect: Not followed.",
+        429 => "FAIL rate limit: The provider limited this request.",
+        _ if !status.is_success() => "FAIL provider: Non-success HTTP response.",
+        _ => match read_catalog(&mut response, 1024 * 1024)
+            .await
+            .and_then(|body| decode_catalog(&body, &request.protocol))
+        {
+            Ok(_) if model.trim().is_empty() => "PASS HTTP: Model catalog received.",
+            Ok((models, _)) if models.iter().any(|candidate| candidate == model) => {
+                "PASS model: Configured model appears in the catalog."
+            }
+            Ok(_) => "UNKNOWN model: Configured model is absent from the catalog.",
+            Err(_) => "UNKNOWN catalog: Response is incomplete, too large or not a model list.",
+        },
+    };
+    report.push_str(result);
+    report
 }
 
 fn prepare(path: &Path, id: i64) -> Result<CatalogRequest, String> {
@@ -298,6 +369,52 @@ fn insert_support(hints: &mut Value, field: &str, supported: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn network_diagnostics_only_probes_the_configured_catalog() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("app.db");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let before = crate::providers::create(
+            Some(&database),
+            json!({
+                "name":"Fixture","type":"ollama","baseUrl":endpoint,
+                "models":["fixture"],"enabled":true,
+            }),
+        )
+        .unwrap();
+        let id = before["id"].as_i64().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            assert_eq!(request.trim_end(), "GET /v1/models HTTP/1.1");
+            loop {
+                request.clear();
+                if stream.read_line(&mut request).await.unwrap() == 0 || request == "\r\n" {
+                    break;
+                }
+            }
+            let body = r#"{"data":[{"id":"fixture","private":"opaque-not-for-report"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let result = diagnose(Some(database), id, "fixture").await;
+        assert!(result.contains("PASS model:"), "{result}");
+        assert!(!result.contains("opaque-not-for-report"));
+        server.await.unwrap();
+    }
 
     #[test]
     fn native_catalogs_extract_explicit_model_capabilities() {

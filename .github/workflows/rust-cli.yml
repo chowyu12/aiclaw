@@ -82,6 +82,12 @@ jobs:
         run: |
           cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
             --target "$CLI_TARGET" --lib workspace_git_review_bounds_diffs_and_disables_filters
+      - name: Verify network diagnostics use only the configured catalog
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+            --target "$CLI_TARGET" --lib network_diagnostics_only_probes_the_configured_catalog
       - name: Build, package, and verify the extracted CLI
         shell: bash
         env:

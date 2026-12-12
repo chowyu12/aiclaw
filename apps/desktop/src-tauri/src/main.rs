@@ -25,6 +25,7 @@ mod computer;
 #[path = "computer/windows.rs"]
 mod computer;
 mod browser_install;
+mod diagnostics;
 mod groups;
 mod stop_shortcut;
 mod updater;
@@ -951,6 +952,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
+            diagnostics::desktop_diagnostics,
             updater::desktop_update,
             desktop_preferences,
             desktop_browser_bridge,

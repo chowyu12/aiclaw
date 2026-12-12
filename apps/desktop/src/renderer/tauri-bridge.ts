@@ -299,6 +299,11 @@ export async function installTauriBridge(): Promise<void> {
       deleteConnection: (uuid: string) => rpc("channel/connectionDelete", { uuid }),
     },
     configuration: { pending: async () => [] },
+    diagnostics: {
+      read: () => invoke<string>("desktop_diagnostics", { action: "read" }),
+      network: () => invoke<string>("desktop_diagnostics", { action: "network" }),
+      export: () => invoke<string | null>("desktop_diagnostics", { action: "export" }),
+    },
     approval: {
       pending: async () => (await rpc<{ approvals: ApprovalPayload[] }>("approval/pending")).approvals.map(approvalView),
       respond: async (id: string, approved: boolean, scope?: "once" | "session") =>
