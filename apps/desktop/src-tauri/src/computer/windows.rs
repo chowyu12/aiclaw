@@ -459,7 +459,7 @@ mod tests {
              $edit = New-Object System.Windows.Forms.TextBox; \
              $edit.Text = 'Readable Fixture Value'; \
              $edit.Top = 12; $edit.Left = 12; $form.Controls.Add($edit); \
-             $edit.Add_TextChanged({{ if ($this.Text -eq ('Windows ' + [char]0x4e2d)) {{ $this.FindForm().Text = 'Keyboard fixture verified' }} }}); \
+             $edit.AccessibleName = 'AIClaw native input field'; \
              $password = New-Object System.Windows.Forms.TextBox; \
              $password.UseSystemPasswordChar = $true; \
              $password.Text = 'Fixture Password Must Stay Private'; \
@@ -722,18 +722,24 @@ mod tests {
             input::apply(address, WindowInput::TypeText("Windows 中".into()), &live).unwrap();
             let end = Instant::now() + Duration::from_secs(3);
             loop {
-                let observed = windows(None, Some(pid), &live).unwrap();
-                if observed["windows"]
+                let observed = runtime
+                    .block_on(accessibility::read(
+                        program,
+                        &query(pid, Some("AIClaw native input field")),
+                    ))
+                    .unwrap();
+                let value = observed.state["elements"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|row| row["title"] == "Keyboard fixture verified")
-                {
+                    .find(|row| row["label"] == "AIClaw native input field")
+                    .and_then(|row| row["value"].as_str());
+                if value == Some("Windows 中") {
                     break;
                 }
                 assert!(
                     Instant::now() < end,
-                    "fixture did not receive click, hotkey and Unicode text"
+                    "fixture did not receive click, hotkey and Unicode text; field contains {value:?}"
                 );
                 thread::sleep(Duration::from_millis(50));
             }
