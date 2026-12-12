@@ -510,9 +510,21 @@ impl Runtime {
     }
 
     pub fn computer_status(&self) -> Value {
+        let mode = self
+            .computer
+            .as_ref()
+            .map_or("stopped", computer::Desktop::mode);
+        let active = if mode == "ready" {
+            self.active.lock().unwrap().iter()
+                .filter(|(_, turn)| turn.computer_actions.load(Ordering::Acquire) > 0
+                    && !turn.stopped.load(Ordering::Acquire) && !turn.retired.load(Ordering::Acquire))
+                .min_by(|(left, _), (right, _)| left.cmp(right))
+                .map(|(session, turn)| json!({"sessionId":session,"turnId":turn.turn_id,"action":"computer","app":""}))
+        } else {
+            None
+        };
         json!({
-            "mode":self.computer.as_ref().map_or("stopped", computer::Desktop::mode),
-            "active":null,"watching":0,
+            "mode":mode,"active":active,"watching":0,
         })
     }
 
@@ -1717,7 +1729,14 @@ impl PendingTurn {
             let active = self.runtime.active.clone();
             let relay = notify.clone();
             let timeline = self.runtime.timeline.clone();
+            let activity_runtime = self.runtime.clone();
             let live_events: Notify = Arc::new(move |event| {
+                if event["method"] == "computer/activityChanged" {
+                    relay(
+                        json!({"jsonrpc":"2.0","method":"computer/status","params":activity_runtime.computer_status()}),
+                    );
+                    return;
+                }
                 timeline.publish(event, &*relay, Some(&retired));
             });
             let (mut completed, timed_out) = {

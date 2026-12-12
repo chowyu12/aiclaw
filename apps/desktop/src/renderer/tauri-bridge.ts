@@ -83,6 +83,10 @@ export async function installTauriBridge(): Promise<void> {
   const commandHandlers = new Set<EventHandler>();
   const computerStatusHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
+    if (payload.method === "computer/status") {
+      for (const handler of computerStatusHandlers) handler(payload.params);
+      return;
+    }
     if (payload.method === "approval/request" && payload.id) {
       const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
       for (const handler of approvalHandlers) handler(approval);

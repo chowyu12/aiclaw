@@ -7668,6 +7668,9 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
 
     for approve in [false, true] {
         let turn = tokio::spawn(start(&computer_id, "List desktop windows").run(relay.clone()));
+        let active = wait_event(&mut computer_events, "computer/status").await;
+        assert_eq!(active["params"]["active"]["sessionId"], computer_id);
+        assert_eq!(active["params"]["mode"], "ready");
         let approval = tokio::time::timeout(
             Duration::from_secs(5),
             wait_event(&mut computer_events, "approval/request"),
@@ -7700,6 +7703,9 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
             .await
             .unwrap()
             .unwrap();
+        let finished = wait_event(&mut computer_events, "computer/status").await;
+        assert!(finished["params"]["active"].is_null());
+        assert_eq!(finished["params"]["mode"], mode);
         assert_eq!(host.dropped.load(Ordering::Acquire), approve);
         assert!(!normal.is_finished());
         assert!(runtime.interrupt_computer().is_empty());

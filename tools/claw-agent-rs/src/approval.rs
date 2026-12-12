@@ -62,11 +62,16 @@ pub(crate) struct TurnApproval {
     pub(crate) turn: String,
 }
 
-pub(crate) struct ComputerAction<'a>(&'a AtomicUsize);
+pub(crate) struct ComputerAction<'a> {
+    count: &'a AtomicUsize,
+    notify: &'a (dyn Fn(Value) + Sync),
+}
 
 impl Drop for ComputerAction<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            (self.notify)(json!({"jsonrpc":"2.0","method":"computer/activityChanged","params":{}}));
+        }
     }
 }
 
@@ -87,9 +92,17 @@ impl TurnApproval {
         }
     }
 
-    pub(crate) fn begin_computer_action(&self) -> ComputerAction<'_> {
-        self.computer_actions.fetch_add(1, Ordering::AcqRel);
-        ComputerAction(&self.computer_actions)
+    pub(crate) fn begin_computer_action<'a>(
+        &'a self,
+        notify: &'a (dyn Fn(Value) + Sync),
+    ) -> ComputerAction<'a> {
+        if self.computer_actions.fetch_add(1, Ordering::AcqRel) == 0 {
+            notify(json!({"jsonrpc":"2.0","method":"computer/activityChanged","params":{}}));
+        }
+        ComputerAction {
+            count: &self.computer_actions,
+            notify,
+        }
     }
 
     pub(crate) fn stopped(&self) -> bool {
