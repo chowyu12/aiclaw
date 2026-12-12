@@ -198,7 +198,7 @@ make build    # 构建当前平台的桌面应用和安装包
 make check    # 检查 TypeScript 并测试 Rust 内核和桌面宿主
 ```
 
-迁移对照可以运行 `make dev-electron` 和 `make check-electron`，需要 Go 1.27 或更高版本。
+桌面端、移动端和 CLI 共用 Rust 内核。升级测试用已发布的 v3.15.18 安装包验证旧版原位升级和数据保留。
 
 界面文案在源码里用中文原文 `t("新建对话")`，英文放在 `apps/desktop/src/shared/locales/en/`。
 `scripts/test-i18n.ts` 会检查每一处 `t("…")` 都有英文。系统提示词和工具说明直接用英文编写。

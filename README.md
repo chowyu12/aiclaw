@@ -110,7 +110,7 @@ under a custom license with use restrictions.
 - **Browser.**
   - The model gets a numbered list of interactive elements and navigates, clicks, types,
     selects, scrolls, extracts text and takes screenshots by index. This is browser-use-style
-    DOM indexing on Electron's own Chromium, with no Playwright install.
+    DOM indexing in the built-in Tauri webview, with no Playwright install.
   - Use the built-in window, or install the **AIClaw Browser Helper** extension to work in
     background tabs of your own Chrome/Edge with your existing logins.
   - Opening a URL asks first.
@@ -267,8 +267,7 @@ make check     # check TypeScript and test the Rust kernel and desktop host
 make smoke     # exercise desktop and embedded mobile Code Mode with a local model fixture
 ```
 
-The old Electron and Go comparison runs are available through `make dev-electron` and
-`make check-electron`. They require Go 1.27 or later.
+The desktop, mobile apps and CLI use the shared Rust kernel. Upgrade acceptance uses the published v3.15.18 installers to verify that existing installations and data carry forward.
 
 UI strings are written as the Chinese source text, e.g. `t("新建对话")`, and translated in
 `apps/desktop/src/shared/locales/en/`. `scripts/test-i18n.ts` fails if any `t("…")` lacks an

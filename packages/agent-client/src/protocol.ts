@@ -1,5 +1,5 @@
 /**
- * 与 tools/claw-agent/internal/protocol/protocol.go 一一对应的 TS 类型。
+ * Rust app server JSON-RPC 使用的 TypeScript 类型。
  *
  * 两边手工保持同步。协议是我们自己的，字段不多，暂不引入代码生成——
  * 改一边记得改另一边，方法名与字段名以 Go 侧为准。

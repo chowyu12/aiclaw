@@ -119,6 +119,6 @@ specs.push({
   platforms:["darwin","windows","linux"],backgroundDelivery:false,
 });
 writeFileSync(
-  join(repo, "tools/claw-agent/internal/agent/computer-tools.json"),
+  join(repo, "tools/computer-use/computer-tools.json"),
   JSON.stringify(specs, null, 2) + "\n",
 );

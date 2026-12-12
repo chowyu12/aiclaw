@@ -11,7 +11,7 @@ const identifier="com.github.chowyu12.aiclaw.computer-use";
 const protocolVersion="AIClawComputerUseIPC-1";
 const hash=bytes=>createHash("sha256").update(bytes).digest("hex");
 export function computerBuildFingerprint({sourceRoot=repo,architectures,certificateSHA256,toolchain,authenticationProfile="production",hostRequirement=""}) {
-  const files=["tools/computer-use/runtime.json","tools/claw-agent/internal/agent/computer-tools.json","scripts/build-computer-runtime.mjs","scripts/mac-signing.mjs",...readdirSync(join(sourceRoot,"tools/computer-use/Sources")).filter(name=>name.endsWith(".swift")).sort().map(name=>`tools/computer-use/Sources/${name}`)];
+  const files=["tools/computer-use/runtime.json","tools/computer-use/computer-tools.json","scripts/build-computer-runtime.mjs","scripts/mac-signing.mjs",...readdirSync(join(sourceRoot,"tools/computer-use/Sources")).filter(name=>name.endsWith(".swift")).sort().map(name=>`tools/computer-use/Sources/${name}`)];
   return hash(JSON.stringify({format:2,architectures,certificateSHA256,toolchain,authenticationProfile,hostRequirement,files:files.map(name=>[name,hash(readFileSync(join(sourceRoot,name)))])}));
 }
 export function computerHostRequirement(signing, development=false) {
@@ -85,7 +85,7 @@ export function buildComputerRuntime({ universal = false, development = false, o
   <key>NSHighResolutionCapable</key><true/>
   <key>NSScreenCaptureUsageDescription</key><string>Capture only the application window you choose so AIClaw can observe and verify desktop actions.</string>
   </dict></plist>`);
-    copyFileSync(join(repo, "tools/claw-agent/internal/agent/computer-tools.json"), join(contents, "Resources", "Tools.json"));
+    copyFileSync(join(repo, "tools/computer-use/computer-tools.json"), join(contents, "Resources", "Tools.json"));
     writeFileSync(join(contents,"Resources/Build.json"),JSON.stringify({fingerprint,version,certificateSHA256:signing.certificateSHA256,authenticationProfile})+"\n");
     signMacBundle(bundle,identifier,signing);
     if (computerBuildConfiguration(universal,development).fingerprint!==fingerprint) throw Error("Native build inputs changed during compilation; retry from a stable source tree");

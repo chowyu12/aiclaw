@@ -19,7 +19,7 @@ import { isNewer, normalizeVersion } from "./version.js";
  * Windows 下载并校验 Setup.exe，启动交互安装器后退出，由用户确认安装；Linux 下载 ZIP。
  *
  * 检查官网清单和 GitHub 稳定版，同版本优先使用官网安装包。包名与
- * .github/workflows/release.yml 与 package-win-installer.mjs 的产物命名一致。
+ * 旧版客户端识别的产物名称由发布流水线保留。
  */
 
 const REPO = "chowyu12/aiclaw";

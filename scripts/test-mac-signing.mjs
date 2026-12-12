@@ -11,8 +11,8 @@ if (process.env.COMPUTER_USE_SIGN_IDENTITY==="-") {console.log("Fixed identity a
 const repo=resolve(dirname(fileURLToPath(import.meta.url)),"..");
 const root=mkdtempSync(join(tmpdir(),"aiclaw-signing-acceptance-"));
 try {
-  for(const path of ["tools/computer-use","scripts","tools/claw-agent/internal/agent"]) mkdirSync(join(root,path),{recursive:true});
-  for(const path of ["tools/computer-use/Sources","tools/computer-use/runtime.json","tools/computer-use/signing-certificate.pem","tools/claw-agent/internal/agent/computer-tools.json","scripts/build-computer-runtime.mjs","scripts/mac-signing.mjs"]) cpSync(join(repo,path),join(root,path),{recursive:true,verbatimSymlinks:true});
+  for(const path of ["tools/computer-use","scripts","tools/computer-use"]) mkdirSync(join(root,path),{recursive:true});
+  for(const path of ["tools/computer-use/Sources","tools/computer-use/runtime.json","tools/computer-use/signing-certificate.pem","tools/computer-use/computer-tools.json","scripts/build-computer-runtime.mjs","scripts/mac-signing.mjs"]) cpSync(join(repo,path),join(root,path),{recursive:true,verbatimSymlinks:true});
   writeFileSync(join(root,"package.json"),'{"version":"3.7.43"}');
   const build=()=>execFileSync(process.execPath,[join(root,"scripts/build-computer-runtime.mjs")],{encoding:"utf8",stdio:["ignore","pipe","pipe"]});
   const bundle=join(root,"apps/desktop/computer-use/AIClaw Computer Use.app");

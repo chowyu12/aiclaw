@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { ComputerController } from "../apps/desktop/src/main/computer.ts";
 import { ComputerWatches } from "../apps/desktop/src/main/computer-watch.ts";
 import type { ComputerToolResult } from "../apps/desktop/src/main/computer-runtime.ts";
-const specs = JSON.parse(readFileSync(new URL("../tools/claw-agent/internal/agent/computer-tools.json", import.meta.url), "utf8"));
+const specs = JSON.parse(readFileSync(new URL("../tools/computer-use/computer-tools.json", import.meta.url), "utf8"));
 const app = process.platform === "darwin" ? "com.example.fixture" : "123";
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 function harness() {

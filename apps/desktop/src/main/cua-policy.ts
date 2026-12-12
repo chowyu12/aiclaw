@@ -10,7 +10,7 @@ export const cuaToolSpecs: CuaToolSpec[] = JSON.parse(
   readFileSync(
     new URL(
       import.meta.url.endsWith(".ts")
-        ? "../../../../tools/claw-agent/internal/agent/computer-tools.json"
+        ? "../../../../tools/computer-use/computer-tools.json"
         : "../../cua-driver/tools.json",
       import.meta.url,
     ),

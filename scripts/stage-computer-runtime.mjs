@@ -96,7 +96,7 @@ export async function stageComputerRuntime({
           : extracted;
       await cp(source, join(temporary, "runtime"), { recursive: true });
       await cp(
-        join(repo, "tools/claw-agent/internal/agent/computer-tools.json"),
+        join(repo, "tools/computer-use/computer-tools.json"),
         join(temporary, "runtime/tools.json"),
       );
       const files = {};
@@ -179,7 +179,7 @@ export async function stageComputerRuntime({
   );
   // Refresh host contract even on a cached artifact.
   await cp(
-    join(repo, "tools/claw-agent/internal/agent/computer-tools.json"),
+    join(repo, "tools/computer-use/computer-tools.json"),
     join(target, "tools.json"),
   );
 }

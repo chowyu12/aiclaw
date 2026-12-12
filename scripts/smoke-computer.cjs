@@ -8,7 +8,7 @@ app.whenReady().then(async()=>{
  const {CuaRuntime}=await import(pathToFileURL(path.join(__dirname,"../apps/desktop/dist/main/cua-runtime.js")));
  const runtime=await CuaRuntime.create();
  try {
-  const specs=JSON.parse(readFileSync(path.join(__dirname,"../tools/claw-agent/internal/agent/computer-tools.json"),"utf8"));
+  const specs=JSON.parse(readFileSync(path.join(__dirname,"../tools/computer-use/computer-tools.json"),"utf8"));
   let nativeCount=0;
   for(const spec of specs){
    if(spec.action==="wait_new_window")continue;

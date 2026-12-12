@@ -80,11 +80,11 @@ async function fixture(platform: string, arch: string) {
     join(repo, "tools/cua-driver/node-runtime-NOTICE.md"),
     "MPL-2.0 source notice",
   );
-  await mkdir(join(repo, "tools/claw-agent/internal/agent"), {
+  await mkdir(join(repo, "tools/computer-use"), {
     recursive: true,
   });
   await writeFile(
-    join(repo, "tools/claw-agent/internal/agent/computer-tools.json"),
+    join(repo, "tools/computer-use/computer-tools.json"),
     "[]",
   );
   const root = join(repo, "build/cua-driver", asset.sha256);

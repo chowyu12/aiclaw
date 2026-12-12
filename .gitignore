@@ -15,7 +15,8 @@ aiclaw.db
 /tools/claw-agent-rs/target/
 /apps/desktop/src-tauri/target/
 /apps/desktop/src-tauri/gen/
-# Go 内核的本机产物
+
+# 从旧版本地构建留下的二进制
 /tools/claw-agent/claw-agent
 /tools/claw-agent/claw-agent.exe
 

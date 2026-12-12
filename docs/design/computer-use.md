@@ -46,7 +46,7 @@ AX 查询和语义操作要求辅助功能权限；截图还要求屏幕录制�
 
 ## 原生动作与宿主工具
 
-契约统一保存在 `tools/claw-agent/internal/agent/computer-tools.json`，构建时作为 `Tools.json` 放入 helper；握手投影原生参数，宿主独立校验字段。
+契约统一保存在 `tools/computer-use/computer-tools.json`，构建时作为 `Tools.json` 放入 helper；握手投影原生参数，宿主独立校验字段。
 
 18 个原生工具之外，宿主的 `computer-host-tools.json` 定义 3 个持续观察工具及 `computer_app_policy`，合计 22 个 Agent 工具；宿主工具不冒充原生 helper 的 IPC 方法。
 

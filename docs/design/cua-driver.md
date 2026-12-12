@@ -1,5 +1,7 @@
 # 内嵌 Cua Driver
 
+本文记录 v3.15.18 的 Electron 宿主。当前 Tauri 电脑操作及原生验收见 [迁移记录](../tauri-rust-migration.md)。
+
 AIClaw 使用官方 Cua Driver **0.62.1**，通过同版本 `@trycua/cua-driver` 的 `EmbeddedCuaDriverHost` 从 Electron 主进程直接启动后台子进程。产品不安装独立 CuaDriver.app，也不加载旧的自建执行层。macOS 的辅助功能和屏幕录制权限归属于 AIClaw；开发模式归属于 Electron。已有权限是否有效仍取决于系统对主程序签名身份的判断。
 
 SDK 管理私有端点、父进程存活管道和退出；每个聊天轮次有独立的 MCP 连接、快照和 `AIClaw-…` 光标会话。最后一个连接关闭时停止子进程。主程序退出会等待会话清理。权限只读检查不弹窗，主动授权入口使用 SDK 的主程序权限 API；运行时核对 `check_permissions.source` 必须是 `host` 和 `embedded:true`。
@@ -31,7 +33,7 @@ Driver 原生光标独立于用户鼠标；AIClaw 保留聊天页任务状态、
 ```sh
 make build-computer
 node scripts/update-cua-contract.mjs
-make build-go build-desktop typecheck
+npm run typecheck
 npm run test:computer-native
 npm run test:renderer
 npm run smoke:desktop
