@@ -12,6 +12,12 @@ export default defineConfig(({ mode }) => ({
   build: {
     outDir: mode === "tauri" ? "dist/renderer-tauri" : "dist/renderer",
     emptyOutDir: true,
+    rollupOptions: mode === "tauri" ? {
+      input: [
+        resolve(import.meta.dirname, "index.html"),
+        resolve(import.meta.dirname, "tauri-computer-overlay.html"),
+      ],
+    } : undefined,
   },
   resolve: {
     alias: {

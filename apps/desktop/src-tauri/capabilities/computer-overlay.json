@@ -1,0 +1,5 @@
+{
+  "identifier": "computer-overlay",
+  "windows": ["computer-overlay"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

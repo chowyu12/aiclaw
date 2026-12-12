@@ -26,6 +26,7 @@ mod computer;
 mod computer;
 mod browser_install;
 mod command_runner;
+mod computer_overlay;
 mod diagnostics;
 mod groups;
 mod stop_shortcut;
@@ -104,23 +105,27 @@ async fn desktop_computer_control(
             Ok(result)
         }
         "pause" | "resume" | "stop" => {
-            let runtime = host.runtime.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let affected = runtime.control_computer(&action)?;
-                let status = runtime.computer_status();
-                let _ = window.emit_to(window.label(), COMPUTER_STATUS_EVENT, &status);
-                for session in affected {
-                    runtime.notify_queue(&session, &|event| {
-                        let _ = window.emit_to(window.label(), AGENT_EVENT, &event);
-                    });
-                }
-                Ok(status)
-            })
-            .await
-            .map_err(|_| "无法更新桌面控制状态")?
+            apply_desktop_control(window.app_handle().clone(), action).await
         }
         _ => Err("无效的桌面控制操作".into()),
     }
+}
+
+async fn apply_desktop_control(app: tauri::AppHandle, action: String) -> Result<Value, String> {
+    let runtime = app.state::<DesktopHost>().runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let affected = runtime.control_computer(&action)?;
+        let status = runtime.computer_status();
+        let _ = app.emit_to("main", COMPUTER_STATUS_EVENT, &status);
+        for session in affected {
+            runtime.notify_queue(&session, &|event| {
+                let _ = app.emit_to("main", AGENT_EVENT, &event);
+            });
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|_| "无法更新桌面控制状态")?
 }
 
 #[tauri::command]
@@ -960,6 +965,13 @@ fn verify_window(window: &WebviewWindow) -> Result<(), String> {
         return Err("Desktop commands are limited to the main window".into());
     }
     let url = window.url().map_err(|error| error.to_string())?;
+    if !trusted_application_url(&url) {
+        return Err("Desktop commands are limited to bundled application pages".into());
+    }
+    Ok(())
+}
+
+fn trusted_application_url(url: &url::Url) -> bool {
     let bundled = matches!(
         (url.scheme(), url.host_str()),
         ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
@@ -968,10 +980,7 @@ fn verify_window(window: &WebviewWindow) -> Result<(), String> {
         && url.scheme() == "http"
         && url.host_str() == Some("127.0.0.1")
         && url.port() == Some(1420);
-    if !bundled && !vite {
-        return Err("Desktop commands are limited to bundled application pages".into());
-    }
-    Ok(())
+    bundled || vite
 }
 
 #[tauri::command]
@@ -1021,6 +1030,7 @@ fn main() {
     }
     tauri::Builder::default()
         .manage(window_layout::PreviewLayout::default())
+        .manage(computer_overlay::Controls::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -1119,11 +1129,14 @@ fn main() {
                 stop_shortcut_registered,
             });
             tauri::async_runtime::spawn(poll_schedules(app.handle().clone()));
+            tauri::async_runtime::spawn(computer_overlay::run(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
             desktop_computer_control,
+            computer_overlay::desktop_overlay_status,
+            computer_overlay::desktop_overlay_control,
             desktop_run_command,
             desktop_stop_command,
             diagnostics::desktop_diagnostics,
@@ -1147,6 +1160,15 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to start AIClaw desktop host")
         .run(|app, event| {
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = &event
+                && label == "main"
+            {
+                computer_overlay::destroy(app);
+            }
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let host = app.state::<DesktopHost>();
                 if !host.exiting.swap(true, Ordering::AcqRel) && host.stop_shortcut_registered {

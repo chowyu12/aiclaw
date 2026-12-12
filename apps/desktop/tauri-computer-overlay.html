@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AIClaw Desktop Control</title>
+  </head>
+  <body>
+    <span class="indicator" aria-hidden="true"></span>
+    <div class="label" role="status" aria-live="polite">
+      <strong id="status">AIClaw</strong>
+      <span id="target"></span>
+    </div>
+    <button type="button" id="pause" hidden></button>
+    <button type="button" id="resume" hidden></button>
+    <button type="button" id="stop" hidden></button>
+    <script type="module" src="/src/renderer/tauri-computer-overlay.ts"></script>
+  </body>
+</html>

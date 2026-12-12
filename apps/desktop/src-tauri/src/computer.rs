@@ -1,4 +1,4 @@
-use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
+use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowBounds, WindowQuery};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
@@ -80,6 +80,16 @@ impl ComputerHost for Desktop {
             target.window_id,
             target.max_dimension,
         ))
+    }
+
+    fn window_bounds(&self, pid: u32, window: u32) -> WindowBounds<'_> {
+        Box::pin(async move {
+            if pid == std::process::id() {
+                return None;
+            }
+            tokio::task::spawn_blocking(move || accessibility::overlay_frame(pid, window))
+                .await.ok().flatten()
+        })
     }
 
     fn observe<'a>(&'a self, action: Action) -> Observation<'a> {

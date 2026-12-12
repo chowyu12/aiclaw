@@ -75,13 +75,15 @@ jobs:
         env:
           BUNDLES: ${{ matrix.bundles }}
         run: npm run build:tauri -w @aiclaw/desktop -- --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked
-      - name: Test updater, preview window layout, and session groups
+      - name: Test updater, window layouts, and session groups
         shell: bash
         run: |
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol updater::tests
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol window_layout::tests
+          cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --target "$TARGET" --features custom-protocol computer_overlay::layout::tests
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol groups::tests
       - name: Verify Windows native window discovery, capture, and element actions

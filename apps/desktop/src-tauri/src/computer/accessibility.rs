@@ -93,11 +93,23 @@ fn permission() -> Result<(), String> {
 }
 
 pub(super) fn quartz_window(pid: u32, id: u32) -> Result<Window, String> {
+    quartz_window_with_options(pid, id, CGWindowListOption::OptionIncludingWindow)
+}
+
+pub(super) fn overlay_frame(pid: u32, id: u32) -> Option<aiclaw_app_server::computer::WindowFrame> {
+    let bounds = quartz_window_with_options(pid, id, CGWindowListOption::OptionOnScreenOnly).ok()?.bounds;
+    Some(aiclaw_app_server::computer::WindowFrame {
+        x: bounds.origin.x,
+        y: bounds.origin.y,
+        width: bounds.size.width,
+        height: bounds.size.height,
+    })
+}
+
+fn quartz_window_with_options(pid: u32, id: u32, options: CGWindowListOption) -> Result<Window, String> {
     let missing = "目标进程的窗口已关闭或不可读取，请重新列出窗口";
-    let records = CGWindowListCopyWindowInfo(
-        CGWindowListOption::OptionIncludingWindow | CGWindowListOption::ExcludeDesktopElements,
-        id,
-    )
+    let relative = if options == CGWindowListOption::OptionOnScreenOnly { 0 } else { id };
+    let records = CGWindowListCopyWindowInfo(options | CGWindowListOption::ExcludeDesktopElements, relative)
     .ok_or(missing)?;
     // Quartz returns Core Foundation window dictionaries.
     let records = unsafe { CFRetained::cast_unchecked::<List>(records) };

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
+use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowBounds, WindowQuery};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
@@ -51,6 +51,13 @@ impl Desktop {
 }
 
 impl ComputerHost for Desktop {
+    fn window_bounds(&self, pid: u32, window: u32) -> WindowBounds<'_> {
+        Box::pin(async move {
+            let program = std::env::current_exe().ok()?;
+            let bounds = run(&program, Filters { app: None, pid: Some(pid), frame: Some(window) }).await.ok()?;
+            serde_json::from_value(bounds).ok()
+        })
+    }
     fn supports_capture(&self) -> bool {
         true
     }
@@ -89,7 +96,7 @@ impl ComputerHost for Desktop {
                         .await
                         .map_err(|_| "电脑操作服务已关闭")?;
                     let program = std::env::current_exe().map_err(|_| "无法定位 X11 工作进程")?;
-                    run(&program, Filters { app, pid }).await
+                    run(&program, Filters { app, pid, frame: None }).await
                 }
                 Action::WindowState(target) => {
                     let _permit = self
@@ -132,6 +139,7 @@ impl ComputerHost for Desktop {
 struct Filters {
     app: Option<String>,
     pid: Option<u32>,
+    frame: Option<u32>,
 }
 
 async fn run(program: &Path, filters: Filters) -> Result<Value, String> {
@@ -273,6 +281,17 @@ fn windows(parent: u32, filters: Filters) -> Result<Value, &'static str> {
     let atoms = Atoms::load(&connection).ok_or("X11 窗口属性不可读取")?;
     let uid = current_uid()?;
     let (candidates, too_many) = candidates(&connection, root, &atoms)?;
+    if let Some(id) = filters.frame {
+        let Some(pid) = filters.pid.filter(|pid| *pid != parent && *pid != std::process::id()) else {
+            return Err("找不到可定位的 X11 目标窗口");
+        };
+        if !candidates.contains(&id) || owner_pid(&connection, id) != Some(pid)
+            || app_name(pid, uid).is_none()
+        {
+            return Err("找不到可定位的 X11 目标窗口");
+        }
+        return overlay_frame(&connection, root, id, pid).ok_or("目标 X11 窗口不可见");
+    }
     let app_filter = filters.app.as_deref().map(str::trim).map(str::to_lowercase);
     let worker_pid = std::process::id();
     let mut rows = Vec::new();
@@ -324,6 +343,19 @@ fn windows(parent: u32, filters: Filters) -> Result<Value, &'static str> {
         }));
     }
     Ok(json!({"windows":rows,"truncated":truncated}))
+}
+
+fn overlay_frame(connection: &RustConnection, root: Window, window: Window, pid: u32) -> Option<Value> {
+    let attrs = connection.get_window_attributes(window).ok()?.reply().ok()?;
+    if attrs.class != WindowClass::INPUT_OUTPUT || attrs.override_redirect || attrs.map_state != MapState::VIEWABLE {
+        return None;
+    }
+    let geometry = connection.get_geometry(window).ok()?.reply().ok()?;
+    let position = connection.translate_coordinates(window, root, 0, 0).ok()?.reply().ok()?;
+    if owner_pid(connection, window) != Some(pid) || !position.same_screen {
+        return None;
+    }
+    Some(json!({"x":position.dst_x,"y":position.dst_y,"width":geometry.width,"height":geometry.height}))
 }
 
 fn candidates(
@@ -492,6 +524,7 @@ mod tests {
                     Filters {
                         pid: Some(pid),
                         app: Some(app.into()),
+                        frame: None,
                     },
                 ))
                 .unwrap()
@@ -529,6 +562,16 @@ mod tests {
             .check()
             .unwrap();
         assert_eq!(query(pid, "xmessage")["windows"][0]["window_id"], id);
+        let query_frame = |target_pid| {
+            runtime.block_on(run(
+                program,
+                Filters { pid: Some(target_pid), app: None, frame: Some(id) },
+            ))
+        };
+        let frame: aiclaw_app_server::computer::WindowFrame =
+            serde_json::from_value(query_frame(pid).unwrap()).unwrap();
+        assert_eq!((frame.width, frame.height), (320.0, 180.0));
+        assert!(query_frame(spoofed_pid).is_err());
         assert!(
             query(spoofed_pid, "xmessage")["windows"]
                 .as_array()
@@ -658,6 +701,7 @@ Gtk.main()
                     Filters {
                         app: None,
                         pid: Some(pid),
+                        frame: None,
                     },
                 ))
                 .unwrap();
@@ -814,6 +858,7 @@ Gtk.main()
                     Filters {
                         app: None,
                         pid: Some(pid),
+                        frame: None,
                     },
                 ))
                 .unwrap();

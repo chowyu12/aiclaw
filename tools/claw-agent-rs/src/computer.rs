@@ -24,6 +24,15 @@ const ERROR: &str = "无法读取或保存电脑操作插件设置";
 
 pub type Observation<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 pub type Capture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
+pub type WindowBounds<'a> = Pin<Box<dyn Future<Output = Option<WindowFrame>> + Send + 'a>>;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct WindowFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
 
 pub trait ComputerHost: Send + Sync {
     fn observe<'a>(&'a self, action: Action) -> Observation<'a>;
@@ -41,6 +50,9 @@ pub trait ComputerHost: Send + Sync {
     }
     fn capture<'a>(&'a self, _target: &'a WindowQuery) -> Capture<'a> {
         Box::pin(async { Err("当前系统无法截取指定窗口".into()) })
+    }
+    fn window_bounds(&self, _pid: u32, _window: u32) -> WindowBounds<'_> {
+        Box::pin(async { None })
     }
 }
 
@@ -433,6 +445,10 @@ impl Desktop {
 
     pub(crate) fn enabled(&self) -> bool {
         self.mode() == "ready" && self.load().is_ok_and(|(_, enabled)| enabled)
+    }
+
+    pub(crate) async fn window_bounds(&self, pid: u32, window: u32) -> Option<WindowFrame> {
+        self.host.window_bounds(pid, window).await
     }
 
     pub(crate) async fn diagnostics(&self) -> Result<Value, String> {

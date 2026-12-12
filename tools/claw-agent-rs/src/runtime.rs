@@ -563,6 +563,23 @@ impl Runtime {
         })
     }
 
+    pub async fn active_computer_window_bounds(
+        &self,
+        pid: u32,
+        window: u32,
+    ) -> Option<computer::WindowFrame> {
+        let status = self.computer_status();
+        let active = &status["active"];
+        if active["pid"] != pid || active["windowId"] != window || active["phase"] == "awaitingApproval" {
+            return None;
+        }
+        self.computer.as_ref()?.window_bounds(pid, window).await
+    }
+
+    pub fn desktop_english(&self) -> bool {
+        self.desktop_chat_preferences.read().unwrap().is_none_or(|prefs| prefs.english)
+    }
+
     pub async fn computer_diagnostics(&self) -> Result<Value, String> {
         if let Some(host) = &self.computer {
             host.diagnostics().await

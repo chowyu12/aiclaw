@@ -1,13 +1,13 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowQuery};
+use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowBounds, WindowFrame, WindowQuery};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
-        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
         System::Threading::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
@@ -52,6 +52,9 @@ impl Desktop {
 }
 
 impl ComputerHost for Desktop {
+    fn window_bounds(&self, pid: u32, window: u32) -> WindowBounds<'_> {
+        Box::pin(async move { tokio::task::spawn_blocking(move || overlay_frame(pid, window)).await.ok().flatten() })
+    }
     fn supports_capture(&self) -> bool {
         true
     }
@@ -225,6 +228,28 @@ fn target_window(parent: u32, pid: u32, id: u32) -> Result<(HWND, u32), &'static
     application_name(pid, &user).ok_or("该进程不属于当前用户或不可读取")?;
     let thread = target_thread(window, pid).ok_or("窗口与进程不匹配，请重新列出窗口")?;
     Ok((window, thread))
+}
+
+fn overlay_frame(pid: u32, id: u32) -> Option<WindowFrame> {
+    // Use the same user and ownership checks as other native target queries.
+    let (window, thread) = target_window(std::process::id(), pid, id).ok()?;
+    if unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() } {
+        return None;
+    }
+    let mut cloaked = 0_u32;
+    let mut rect = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32).ok()?;
+        DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut rect as *mut RECT).cast(), size_of::<RECT>() as u32).ok()?;
+    }
+    if cloaked != 0 || target_thread(window, pid) != Some(thread) {
+        return None;
+    }
+    Some(WindowFrame {
+        x: f64::from(rect.left), y: f64::from(rect.top),
+        width: f64::from(rect.right) - f64::from(rect.left),
+        height: f64::from(rect.bottom) - f64::from(rect.top),
+    })
 }
 
 struct Enumeration<'a> {
@@ -444,6 +469,9 @@ mod tests {
         );
         cancel.cancel();
         assert!(windows(None, Some(pid), &cancel).is_err());
+        let frame = overlay_frame(pid, window_id).expect("visible fixture frame");
+        assert!(frame.width > 100.0 && frame.height > 100.0);
+        assert!(overlay_frame(pid + 1, window_id).is_none());
 
         if let Some(program) = std::env::var_os("AICLAW_WINDOWS_COMPUTER_PROGRAM") {
             let program = Path::new(&program);
