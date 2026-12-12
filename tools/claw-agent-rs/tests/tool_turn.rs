@@ -8468,6 +8468,8 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
                 "computer_set_value",
                 "computer_hotkey",
                 "computer_scroll",
+                "computer_drag",
+                "computer_type_text",
             ] {
                 assert!(
                     body["tools"]

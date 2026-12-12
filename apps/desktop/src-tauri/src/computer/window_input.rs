@@ -1,4 +1,8 @@
-use aiclaw_app_server::computer::{InputTarget, Point, ScrollDirection, WindowInput};
+use std::time::Duration;
+
+use aiclaw_app_server::computer::{
+    InputTarget, Point, ScrollDirection, WindowInput, valid_window_text,
+};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
@@ -35,6 +39,20 @@ pub(super) fn apply(
             (vec![scroll(point, direction, amount)?], Some(point))
         }
         WindowInput::Key { key, modifiers } => (keys(&key, &modifiers)?, None),
+        WindowInput::Drag { from, to } => {
+            drag(
+                target,
+                frame,
+                screen_point(frame, from)?,
+                screen_point(frame, to)?,
+                cancel,
+            )?;
+            return Ok(receipt(target));
+        }
+        WindowInput::TypeText(text) => {
+            type_text(target, frame, &text, cancel)?;
+            return Ok(receipt(target));
+        }
     };
     super::accessibility::activate_input_window(
         target.pid,
@@ -64,15 +82,151 @@ pub(super) fn apply(
     for event in &events {
         if pointer.is_some() {
             // Posting directly to a PID leaves AppKit mouse events without a window.
-            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+            post_pointer(event);
         } else {
             CGEvent::post_to_pid(target.pid as i32, Some(event));
         }
     }
-    Ok(
-        json!({"pid":target.pid,"window_id":target.window_id,"dispatched":true,"verified":false,
-        "message":"Input dispatched after checking the target window. Read the window again to verify the result before repeating any action."}),
-    )
+    Ok(receipt(target))
+}
+
+fn receipt(target: InputTarget) -> Value {
+    json!({"pid":target.pid,"window_id":target.window_id,"dispatched":true,"verified":false,
+        "message":"Input dispatched after checking the target window. Read the window again to verify the result before repeating any action."})
+}
+
+fn post_pointer(event: &CGEvent) {
+    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+}
+
+fn drag(
+    target: InputTarget,
+    frame: CGRect,
+    from: CGPoint,
+    to: CGPoint,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    if from == to {
+        return Err("拖拽起点和终点必须不同".into());
+    }
+    const DRAG_STEPS: u8 = 16;
+    let mouse = |kind, point| {
+        let event = CGEvent::new_mouse_event(None, kind, point, CGMouseButton::Left)
+            .ok_or("无法创建拖拽事件")?;
+        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+        Ok::<_, String>(event)
+    };
+    let down = mouse(CGEventType::LeftMouseDown, from)?;
+    let up = mouse(CGEventType::LeftMouseUp, from)?;
+    let steps = (1..=DRAG_STEPS)
+        .map(|step| {
+            let t = f64::from(step) / f64::from(DRAG_STEPS);
+            let point = CGPoint::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            Ok((point, mouse(CGEventType::LeftMouseDragged, point)?))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let verify = |point| {
+        super::accessibility::verify_pointer_target(
+            target.pid,
+            target.window_id,
+            frame,
+            point,
+            cancel,
+        )?;
+        if cancel.is_cancelled() {
+            return Err("电脑操作已停止".into());
+        }
+        Ok::<_, String>(())
+    };
+    super::accessibility::activate_input_window(
+        target.pid,
+        target.window_id,
+        frame,
+        false,
+        cancel,
+    )?;
+    verify(to)?;
+    verify(from)?;
+    post_pointer(&down);
+    let mut last = from;
+    let result = steps.iter().try_for_each(|(point, event)| {
+        std::thread::sleep(Duration::from_millis(10));
+        verify(*point)?;
+        post_pointer(event);
+        last = *point;
+        Ok::<_, String>(())
+    });
+    // A press always gets a matching release, even if a later step was stopped.
+    CGEvent::set_location(Some(&up), last);
+    post_pointer(&up);
+    result.map_err(|error| format!("{error}。拖拽可能已部分执行，请重新观察窗口"))
+}
+
+fn type_text(
+    target: InputTarget,
+    frame: CGRect,
+    text: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    if !valid_window_text(text) {
+        return Err("输入文字为空、过长或包含不支持的控制字符".into());
+    }
+    let pairs = unicode_events(text)?;
+    super::accessibility::activate_input_window(target.pid, target.window_id, frame, true, cancel)?;
+    let check_focus =
+        || super::accessibility::text_focus(target.pid, target.window_id, frame, cancel);
+    let field = check_focus()?;
+    for (index, pair) in pairs.iter().enumerate() {
+        let focus = if index == 0 {
+            Ok(field.clone())
+        } else {
+            check_focus()
+        };
+        match focus {
+            Ok(current) if current == field && !cancel.is_cancelled() => {}
+            Err(error) if index > 0 => {
+                return Err(format!("{error}。文字可能已部分输入，请重新观察窗口"));
+            }
+            _ if index > 0 => {
+                return Err("焦点已变化或操作已停止。文字可能已部分输入，请重新观察窗口".into());
+            }
+            _ => return Err("电脑操作已停止".into()),
+        }
+        for event in pair {
+            CGEvent::post_to_pid(target.pid as i32, Some(event));
+        }
+    }
+    Ok(())
+}
+
+fn unicode_events(text: &str) -> Result<Vec<[CFRetained<CGEvent>; 2]>, String> {
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    let mut offset = 0;
+    let mut pairs = Vec::new();
+    while offset < units.len() {
+        let mut end = (offset + 16).min(units.len());
+        if (0xd800..=0xdbff).contains(&units[end - 1]) {
+            end -= 1;
+        }
+        let chunk = &units[offset..end];
+        let event = |pressed| {
+            let event =
+                CGEvent::new_keyboard_event(None, 0, pressed).ok_or("无法创建文字输入事件")?;
+            CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+            // CoreGraphics copies the supplied UTF-16 buffer into the event.
+            unsafe {
+                CGEvent::keyboard_set_unicode_string(
+                    Some(&event),
+                    chunk.len() as _,
+                    chunk.as_ptr(),
+                );
+            }
+            Ok::<_, String>(event)
+        };
+        pairs.push([event(true)?, event(false)?]);
+        offset = end;
+    }
+    Ok(pairs)
 }
 
 fn screen_point(frame: CGRect, point: Point) -> Result<CGPoint, String> {
@@ -228,14 +382,18 @@ mod tests {
     use super::*;
     use objc2_core_foundation::CGSize;
 
+    fn fixture_target() -> InputTarget {
+        let read = |name| std::env::var(name).unwrap().parse::<u32>().unwrap();
+        InputTarget {
+            pid: read("AICLAW_COMPUTER_FIXTURE_PID"),
+            window_id: read("AICLAW_COMPUTER_FIXTURE_WINDOW"),
+        }
+    }
+
     #[test]
     #[ignore = "requires a logged-in macOS session and a controlled foreground window"]
     fn posts_input_to_a_controlled_appkit_window() {
-        let read = |name| std::env::var(name).unwrap().parse::<u32>().unwrap();
-        let target = InputTarget {
-            pid: read("AICLAW_COMPUTER_FIXTURE_PID"),
-            window_id: read("AICLAW_COMPUTER_FIXTURE_WINDOW"),
-        };
+        let target = fixture_target();
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         let click = || WindowInput::Click {
@@ -289,11 +447,7 @@ mod tests {
     #[test]
     #[ignore = "requires a controlled macOS window beneath a clickable overlay"]
     fn refuses_to_click_a_covered_window() {
-        let read = |name| std::env::var(name).unwrap().parse::<u32>().unwrap();
-        let target = InputTarget {
-            pid: read("AICLAW_COMPUTER_FIXTURE_PID"),
-            window_id: read("AICLAW_COMPUTER_FIXTURE_WINDOW"),
-        };
+        let target = fixture_target();
         let input = WindowInput::Click {
             point: Point { x: 70.0, y: 80.0 },
             count: 1,
@@ -301,6 +455,29 @@ mod tests {
         };
         let error = apply(target, input, &CancellationToken::new()).unwrap_err();
         assert!(error.contains("被其他窗口遮挡"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "requires a controlled macOS window prepared to record mouse drags"]
+    fn drags_inside_a_controlled_appkit_window() {
+        let input = WindowInput::Drag {
+            from: Point { x: 70.0, y: 80.0 },
+            to: Point { x: 200.0, y: 110.0 },
+        };
+        assert!(
+            apply(fixture_target(), input, &CancellationToken::new()).unwrap()["dispatched"]
+                == true
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a controlled macOS window with a focused plain text field"]
+    fn types_unicode_in_a_controlled_appkit_window() {
+        let input = WindowInput::TypeText("abcdefghijklmno🙂你好 AIClaw".into());
+        assert!(
+            apply(fixture_target(), input, &CancellationToken::new()).unwrap()["dispatched"]
+                == true
+        );
     }
 
     #[test]

@@ -91,7 +91,8 @@ pub struct InputTarget {
     pub window_id: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
@@ -122,7 +123,14 @@ pub enum WindowInput {
         key: String,
         modifiers: Vec<String>,
     },
+    Drag {
+        from: Point,
+        to: Point,
+    },
+    TypeText(String),
 }
+
+pub const MAX_WINDOW_TEXT_UNITS: usize = 4096;
 
 impl WindowInput {
     fn name(&self) -> &'static str {
@@ -133,6 +141,8 @@ impl WindowInput {
             Self::Scroll { .. } => "scroll",
             Self::Key { modifiers, .. } if modifiers.is_empty() => "press_key",
             Self::Key { .. } => "hotkey",
+            Self::Drag { .. } => "drag",
+            Self::TypeText(_) => "type_text",
         }
     }
 
@@ -171,6 +181,11 @@ impl WindowInput {
                     .collect::<Vec<_>>()
                     .join("+")
             ),
+            Self::Drag { from, to } => format!(
+                "在窗口内从 ({}, {}) 拖到 ({}, {})",
+                from.x, from.y, to.x, to.y
+            ),
+            Self::TypeText(text) => format!("在当前焦点输入文字\n{text}"),
         }
     }
 }
@@ -436,6 +451,19 @@ pub(crate) fn definitions(
             &["key"],
         ));
         tools.push(input_definition("computer_hotkey", "Press a modifier combination in the exact focused foreground window. Supported modifiers are cmd, shift, ctrl and alt.", json!({"keys":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"string"}}}), &["keys"]));
+        let point = json!({"type":"object","properties":position(),"required":["x","y"],"additionalProperties":false});
+        tools.push(input_definition(
+            "computer_drag",
+            "Drag inside the exact foreground window using window-local logical points.",
+            json!({"from":point,"to":point}),
+            &["from", "to"],
+        ));
+        tools.push(input_definition(
+            "computer_type_text",
+            "Enter literal Unicode text in the focused field of the exact foreground window.",
+            json!({"text":{"type":"string","minLength":1,"maxLength":MAX_WINDOW_TEXT_UNITS}}),
+            &["text"],
+        ));
     }
     tools
 }
@@ -569,6 +597,63 @@ fn checked_key(key: String) -> Result<String, String> {
     Ok(key.to_ascii_lowercase())
 }
 
+pub fn valid_window_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.encode_utf16().count() <= MAX_WINDOW_TEXT_UNITS
+        && !text
+            .chars()
+            .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+}
+
+fn parse_extended_input(name: &str, arguments: &str) -> Result<Action, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DragArgs {
+        pid: u32,
+        window_id: u32,
+        from: Point,
+        to: Point,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TextArgs {
+        pid: u32,
+        window_id: u32,
+        text: String,
+    }
+    let invalid = |_| "窗口输入参数无效".to_owned();
+    let (pid, window_id, operation) = if name == "computer_drag" {
+        let DragArgs {
+            pid,
+            window_id,
+            from,
+            to,
+        } = serde_json::from_str(arguments).map_err(invalid)?;
+        (
+            pid,
+            window_id,
+            WindowInput::Drag {
+                from: checked_point(from.x, from.y)?,
+                to: checked_point(to.x, to.y)?,
+            },
+        )
+    } else {
+        let TextArgs {
+            pid,
+            window_id,
+            text,
+        } = serde_json::from_str(arguments).map_err(invalid)?;
+        if !valid_window_text(&text) {
+            return Err("输入文字为空、过长或包含不支持的控制字符".into());
+        }
+        (pid, window_id, WindowInput::TypeText(text))
+    };
+    if pid == 0 || pid > i32::MAX as u32 || window_id == 0 {
+        return Err("窗口输入参数无效".into());
+    }
+    Ok(Action::Input(InputTarget { pid, window_id }, operation))
+}
+
 pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -604,6 +689,7 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
         | "computer_scroll"
         | "computer_press_key"
         | "computer_hotkey" => Some(parse_input(name, arguments)),
+        "computer_drag" | "computer_type_text" => Some(parse_extended_input(name, arguments)),
         "computer_list_windows" => Some(
             serde_json::from_str::<Filter>(arguments)
                 .map_err(invalid)

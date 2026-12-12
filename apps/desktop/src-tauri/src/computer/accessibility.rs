@@ -274,6 +274,30 @@ pub(super) fn foreground_input_frame(
     Ok(target.bounds)
 }
 
+pub(super) fn text_focus(
+    pid: u32,
+    id: u32,
+    frame: CGRect,
+    cancel: &CancellationToken,
+) -> Result<CFRetained<CFType>, String> {
+    let changed = "文字焦点已变化或无法确认，请重新读取窗口";
+    if foreground_input_frame(pid, id, true, cancel)? != frame {
+        return Err(changed.into());
+    }
+    let app = application(pid)?;
+    let window = attribute(&app, "AXFocusedWindow").ok_or(changed)?;
+    let field = attribute(&app, "AXFocusedUIElement").ok_or(changed)?;
+    if attribute(&field, "AXSubrole").and_then(text).as_deref() == Some("AXSecureTextField") {
+        return Err("不支持向密码输入框发送文字".into());
+    }
+    if attribute(&field, "AXWindow").as_ref() != Some(&window)
+        || foreground_input_frame(pid, id, true, cancel)? != frame
+    {
+        return Err(changed.into());
+    }
+    Ok(field)
+}
+
 pub(super) fn verify_pointer_target(
     pid: u32,
     id: u32,
