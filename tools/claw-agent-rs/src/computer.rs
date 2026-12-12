@@ -45,6 +45,9 @@ pub trait ComputerHost: Send + Sync {
     fn supports_window_input(&self) -> bool {
         false
     }
+    fn supports_window_text(&self) -> bool {
+        self.supports_window_input()
+    }
     fn supports_tree(&self) -> bool {
         true
     }
@@ -328,6 +331,7 @@ pub(crate) fn definitions(
     tree: bool,
     elements: bool,
     input: bool,
+    text_input: bool,
 ) -> Vec<Value> {
     let mut tools = vec![
         json!({"name":"computer_list_windows",
@@ -458,6 +462,8 @@ pub(crate) fn definitions(
             json!({"from":point,"to":point}),
             &["from", "to"],
         ));
+    }
+    if input && text_input {
         tools.push(input_definition(
             "computer_type_text",
             "Enter literal Unicode text in the focused field of the exact foreground window.",
@@ -846,7 +852,7 @@ impl Desktop {
             "available":true,
             "accessibility":permissions["accessibility"],
             "screenCapture":permissions["screenRecording"],
-            "toolCount":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input()).len(),
+            "toolCount":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input(), self.supports_window_text()).len(),
             "message":"",
         }))
     }
@@ -855,9 +861,7 @@ impl Desktop {
         if !self.enabled() {
             return Err("电脑操作插件已停用".into());
         }
-        if matches!(action, Action::Input(..)) && !self.supports_window_input() {
-            return Err("当前系统暂不支持窗口鼠标和键盘输入".into());
-        }
+        self.check_input(&action)?;
         if matches!(action, Action::Element(..)) && !self.supports_elements() {
             return Err("当前系统无法操作窗口元素".into());
         }
@@ -873,6 +877,22 @@ impl Desktop {
 
     pub(crate) fn supports_window_input(&self) -> bool {
         self.host.supports_window_input()
+    }
+
+    pub(crate) fn supports_window_text(&self) -> bool {
+        self.host.supports_window_text()
+    }
+
+    pub(crate) fn check_input(&self, action: &Action) -> Result<(), String> {
+        match action {
+            Action::Input(..) if !self.supports_window_input() => {
+                Err("当前系统暂不支持窗口鼠标和键盘输入".into())
+            }
+            Action::Input(_, WindowInput::TypeText(_)) if !self.supports_window_text() => {
+                Err("当前系统暂不支持向焦点输入文字".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn supports_elements(&self) -> bool {
@@ -924,7 +944,7 @@ impl Desktop {
             } else {
                 json!(["computer.observe"])
             },"skills":0,"mcp":0,
-            "tools":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input()).len(),"channels":0,"connections":[],"missingConfig":[],
+            "tools":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input(), self.supports_window_text()).len(),"channels":0,"connections":[],"missingConfig":[],
         }))
     }
 

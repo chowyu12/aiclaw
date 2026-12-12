@@ -1359,6 +1359,7 @@ fn tool_definitions(
             host.supports_tree(),
             host.supports_elements(),
             host.supports_window_input(),
+            host.supports_window_text(),
         ));
     }
     definitions.push(tool_output::definition());
@@ -3100,9 +3101,7 @@ impl ToolContext<'_> {
             return Err(ToolError::Failed("电脑操作插件已停用".into()));
         }
         let activity = self.approval.begin_computer_action(action.activity(), &*self.notify);
-        if matches!(action, computer::Action::Input(..)) && !host.supports_window_input() {
-            return Err(ToolError::Failed("当前系统暂不支持窗口鼠标和键盘输入".into()));
-        }
+        host.check_input(&action).map_err(ToolError::Failed)?;
         let title = if matches!(action, computer::Action::Element(..) | computer::Action::Input(..)) {
             "操作电脑窗口"
         } else {

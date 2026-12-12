@@ -5,6 +5,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,6 +13,7 @@ use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, Wi
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -27,6 +29,8 @@ mod accessibility;
 mod capture;
 #[path = "element_snapshots.rs"]
 mod element_snapshots;
+#[path = "linux_input.rs"]
+mod input;
 #[path = "worker.rs"]
 mod worker;
 
@@ -36,7 +40,7 @@ const MAX_VISITED: usize = 1024;
 const MAX_REQUEST: u64 = 4096;
 
 pub(crate) struct Desktop {
-    native: Semaphore,
+    native: Arc<Semaphore>,
     elements: Mutex<accessibility::Snapshots>,
 }
 
@@ -44,7 +48,7 @@ impl Desktop {
     pub(crate) fn new() -> io::Result<Self> {
         display().map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
         Ok(Self {
-            native: Semaphore::new(1),
+            native: Arc::new(Semaphore::new(1)),
             elements: Mutex::default(),
         })
     }
@@ -64,6 +68,14 @@ impl ComputerHost for Desktop {
 
     fn supports_elements(&self) -> bool {
         true
+    }
+
+    fn supports_window_input(&self) -> bool {
+        true
+    }
+
+    fn supports_window_text(&self) -> bool {
+        false
     }
 
     fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
@@ -114,7 +126,22 @@ impl ComputerHost for Desktop {
                         snapshot,
                     )
                 }
-                Action::Input(..) => Err("当前系统暂不支持窗口鼠标和键盘输入".into()),
+                Action::Input(target, action) => {
+                    let permit = self
+                        .native
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
+                    let cancel = CancellationToken::new();
+                    let _stop_on_drop = cancel.clone().drop_guard();
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        input::apply(target, action, &cancel)
+                    })
+                    .await
+                    .map_err(|_| "X11 窗口输入失败".to_owned())?
+                }
                 Action::Element(target, operation) => {
                     let _permit = self
                         .native
@@ -346,17 +373,48 @@ fn windows(parent: u32, filters: Filters) -> Result<Value, &'static str> {
     Ok(json!({"windows":rows,"truncated":truncated}))
 }
 
-fn overlay_frame(connection: &RustConnection, root: Window, window: Window, pid: u32) -> Option<Value> {
-    let attrs = connection.get_window_attributes(window).ok()?.reply().ok()?;
-    if attrs.class != WindowClass::INPUT_OUTPUT || attrs.override_redirect || attrs.map_state != MapState::VIEWABLE {
+fn overlay_frame(
+    connection: &RustConnection,
+    root: Window,
+    window: Window,
+    pid: u32,
+) -> Option<Value> {
+    let frame = visible_frame(connection, root, window, pid)?;
+    Some(json!({"x":frame.x,"y":frame.y,"width":frame.width,"height":frame.height}))
+}
+
+fn visible_frame(
+    connection: &RustConnection,
+    root: Window,
+    window: Window,
+    pid: u32,
+) -> Option<aiclaw_app_server::computer::WindowFrame> {
+    let attrs = connection
+        .get_window_attributes(window)
+        .ok()?
+        .reply()
+        .ok()?;
+    if attrs.class != WindowClass::INPUT_OUTPUT
+        || attrs.override_redirect
+        || attrs.map_state != MapState::VIEWABLE
+    {
         return None;
     }
     let geometry = connection.get_geometry(window).ok()?.reply().ok()?;
-    let position = connection.translate_coordinates(window, root, 0, 0).ok()?.reply().ok()?;
+    let position = connection
+        .translate_coordinates(window, root, 0, 0)
+        .ok()?
+        .reply()
+        .ok()?;
     if owner_pid(connection, window) != Some(pid) || !position.same_screen {
         return None;
     }
-    Some(json!({"x":position.dst_x,"y":position.dst_y,"width":geometry.width,"height":geometry.height}))
+    Some(aiclaw_app_server::computer::WindowFrame {
+        x: f64::from(position.dst_x),
+        y: f64::from(position.dst_y),
+        width: f64::from(geometry.width),
+        height: f64::from(geometry.height),
+    })
 }
 
 fn candidates(

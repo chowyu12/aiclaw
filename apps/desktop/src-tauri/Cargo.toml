@@ -46,7 +46,7 @@ cairo-rs = { version = "0.22", features = ["png"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["process"] }
 webkit2gtk = "3.1"
-x11rb = { version = "0.13.2", features = ["composite", "res"] }
+x11rb = { version = "0.13.2", features = ["composite", "res", "xtest"] }
 zbus = "5.19.0"
 
 [target.'cfg(windows)'.dependencies]

@@ -95,7 +95,7 @@ jobs:
           $targetDirectory = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'apps/desktop/src-tauri/target' }
           $env:AICLAW_WINDOWS_COMPUTER_PROGRAM = (Resolve-Path "$targetDirectory/$env:TARGET/release/aiclaw-desktop.exe").Path
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$env:TARGET" --features custom-protocol enumerates_fixture_on_current_windows_desktop
-      - name: Verify Linux X11 window discovery and capture
+      - name: Verify Linux X11 window discovery, capture, and input
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -104,6 +104,9 @@ jobs:
           XDG_SESSION_TYPE=x11 xvfb-run --auto-servernum cargo test --locked --release \
             --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$TARGET" \
             --features custom-protocol verifies_x11_window_discovery_and_capture -- --ignored
+          XDG_SESSION_TYPE=x11 xvfb-run --auto-servernum cargo test --locked --release \
+            --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$TARGET" \
+            --features custom-protocol verifies_x11_foreground_input -- --ignored
       - name: Verify Linux native accessibility scope and element actions
         if: runner.os == 'Linux'
         shell: bash
