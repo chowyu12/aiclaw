@@ -68,6 +68,26 @@ pub enum ElementOperation {
     SetValue(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ActivityPhase {
+    AwaitingApproval,
+    Observing,
+    Controlling,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Activity {
+    action: &'static str,
+    app: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_id: Option<u32>,
+    pub(crate) phase: ActivityPhase,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowQuery {
@@ -106,6 +126,42 @@ fn default_budget() -> u64 {
 }
 
 impl Action {
+    pub(crate) fn activity(&self) -> Activity {
+        let (action, pid, window_id, app) = match self {
+            Self::Permissions => ("check_permissions", None, None, None),
+            Self::Windows { app, pid } => ("list_windows", *pid, None, app.as_deref()),
+            Self::WindowState(target) => (
+                "get_window_state",
+                Some(target.pid),
+                Some(target.window_id),
+                None,
+            ),
+            Self::Element(target, operation) => {
+                let action = match operation {
+                    ElementOperation::Click => "click",
+                    ElementOperation::SetValue(_) => "set_value",
+                };
+                (action, Some(target.pid), Some(target.window_id), None)
+            }
+        };
+        Activity {
+            action,
+            app: app.unwrap_or_default().to_owned(),
+            pid,
+            window_id,
+            phase: ActivityPhase::AwaitingApproval,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn execution_phase(&self) -> ActivityPhase {
+        if matches!(self, Self::Element(..)) {
+            ActivityPhase::Controlling
+        } else {
+            ActivityPhase::Observing
+        }
+    }
+
     pub(crate) fn detail(&self) -> String {
         match self {
             Self::WindowState(target) => {

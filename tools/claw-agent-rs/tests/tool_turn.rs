@@ -7755,11 +7755,16 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
                     .contains("computer_list_windows")
             );
             start_sse(&mut computer);
+            let (name, arguments) = if index == 0 {
+                ("computer_list_windows", "{}")
+            } else {
+                ("computer_get_window_state", r#"{"pid":1876,"window_id":12}"#)
+            };
             send_event(
                 &mut computer,
                 json!({"choices":[{"delta":{"tool_calls":[{
                 "index":0,"id":format!("window-{index}"),"type":"function",
-                "function":{"name":"computer_list_windows","arguments":"{}"}
+                "function":{"name":name,"arguments":arguments}
             }]},"finish_reason":"tool_calls"}]}),
             );
             write!(computer, "data: [DONE]\n\n").unwrap();
@@ -7833,6 +7838,7 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
         let active = wait_event(&mut computer_events, "computer/status").await;
         assert_eq!(active["params"]["active"]["sessionId"], computer_id);
         assert_eq!(active["params"]["mode"], "ready");
+        assert_eq!(active["params"]["active"]["phase"], "awaitingApproval");
         let approval = tokio::time::timeout(
             Duration::from_secs(5),
             wait_event(&mut computer_events, "approval/request"),
@@ -7840,6 +7846,8 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
         .await
         .unwrap();
         if approve {
+            assert_eq!(active["params"]["active"]["pid"], 1876);
+            assert_eq!(active["params"]["active"]["windowId"], 12);
             assert_eq!(
                 dispatch(
                     &runtime,
@@ -7853,6 +7861,9 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
             tokio::time::timeout(Duration::from_secs(5), host.entered.notified())
                 .await
                 .unwrap();
+            let observing = wait_event(&mut computer_events, "computer/status").await;
+            assert_eq!(observing["params"]["active"]["phase"], "observing");
+            assert_eq!(observing["params"]["active"]["windowId"], 12);
         }
         let action = if approve { "stop" } else { "pause" };
         let mode = if approve { "stopped" } else { "paused" };

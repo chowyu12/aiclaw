@@ -2817,10 +2817,10 @@ impl ToolContext<'_> {
         {
             return Err(ToolError::Declined);
         }
-        let _activity = self.approval.begin_computer_action(&*self.notify);
         if !host.enabled() {
             return Err(ToolError::Failed("电脑操作插件已停用".into()));
         }
+        let activity = self.approval.begin_computer_action(action.activity(), &*self.notify);
         let title = if matches!(action, computer::Action::Element(..)) {
             "操作电脑窗口"
         } else {
@@ -2840,6 +2840,7 @@ impl ToolContext<'_> {
         if self.approval.stopped() {
             return Err(ToolError::Canceled);
         }
+        activity.executing(action.execution_phase());
         if let computer::Action::WindowState(target) = &action
             && target.include_screenshot
         {

@@ -1,9 +1,12 @@
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use crate::host_request::{Requests, WaitError};
+use crate::{
+    computer::{Activity, ActivityPhase},
+    host_request::{Requests, WaitError},
+};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -57,21 +60,70 @@ impl Approvals {
 pub(crate) struct TurnApproval {
     approvals: Approvals,
     stopped: Arc<AtomicBool>,
-    computer_actions: Arc<AtomicUsize>,
+    computer_actions: Arc<ComputerActivities>,
     pub(crate) session: String,
     pub(crate) turn: String,
 }
 
+#[derive(Default)]
+pub(crate) struct ComputerActivities {
+    next_id: AtomicUsize,
+    entries: Mutex<Vec<(usize, Activity)>>,
+}
+
+impl ComputerActivities {
+    pub(crate) fn current(&self) -> Option<Activity> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .max_by(|(left_id, left), (right_id, right)| {
+                left.phase
+                    .cmp(&right.phase)
+                    .then_with(|| left_id.cmp(right_id))
+            })
+            .map(|(_, activity)| activity.clone())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.lock().unwrap().is_empty()
+    }
+}
+
 pub(crate) struct ComputerAction<'a> {
-    count: &'a AtomicUsize,
+    activities: &'a ComputerActivities,
+    id: usize,
     notify: &'a (dyn Fn(Value) + Sync),
+}
+
+impl ComputerAction<'_> {
+    fn publish(&self) {
+        (self.notify)(json!({"jsonrpc":"2.0","method":"computer/activityChanged","params":{}}));
+    }
+
+    pub(crate) fn executing(&self, phase: ActivityPhase) {
+        if let Some((_, activity)) = self
+            .activities
+            .entries
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(id, _)| *id == self.id)
+        {
+            activity.phase = phase;
+        }
+        self.publish();
+    }
 }
 
 impl Drop for ComputerAction<'_> {
     fn drop(&mut self) {
-        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            (self.notify)(json!({"jsonrpc":"2.0","method":"computer/activityChanged","params":{}}));
-        }
+        self.activities
+            .entries
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != self.id);
+        self.publish();
     }
 }
 
@@ -79,7 +131,7 @@ impl TurnApproval {
     pub(crate) fn new(
         approvals: Approvals,
         stopped: Arc<AtomicBool>,
-        computer_actions: Arc<AtomicUsize>,
+        computer_actions: Arc<ComputerActivities>,
         session: String,
         turn: String,
     ) -> Self {
@@ -94,15 +146,25 @@ impl TurnApproval {
 
     pub(crate) fn begin_computer_action<'a>(
         &'a self,
+        activity: Activity,
         notify: &'a (dyn Fn(Value) + Sync),
     ) -> ComputerAction<'a> {
-        if self.computer_actions.fetch_add(1, Ordering::AcqRel) == 0 {
-            notify(json!({"jsonrpc":"2.0","method":"computer/activityChanged","params":{}}));
-        }
-        ComputerAction {
-            count: &self.computer_actions,
+        let id = self
+            .computer_actions
+            .next_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.computer_actions
+            .entries
+            .lock()
+            .unwrap()
+            .push((id, activity));
+        let action = ComputerAction {
+            activities: &self.computer_actions,
+            id,
             notify,
-        }
+        };
+        action.publish();
+        action
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -164,5 +226,53 @@ impl TurnApproval {
             Err(WaitError::Unavailable) => Ok(false),
             Err(WaitError::Stopped | WaitError::TimedOut) => Err(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computer::{Action, ElementOperation, ElementTarget};
+
+    #[test]
+    fn desktop_status_keeps_the_executing_target_and_omits_element_secrets() {
+        let activities = Arc::<ComputerActivities>::default();
+        let approval = TurnApproval::new(
+            Approvals::default(),
+            Arc::default(),
+            activities.clone(),
+            "session".into(),
+            "turn".into(),
+        );
+        let operation = Action::Element(
+            ElementTarget {
+                pid: 76,
+                window_id: 32,
+                token: "private-element-token".into(),
+            },
+            ElementOperation::SetValue("private-field-text".into()),
+        );
+        let notify = |_| ();
+        let running = approval.begin_computer_action(operation.activity(), &notify);
+        running.executing(operation.execution_phase());
+        let waiting = approval.begin_computer_action(
+            Action::Windows {
+                app: None,
+                pid: Some(21),
+            }
+            .activity(),
+            &notify,
+        );
+        assert_eq!(
+            json!(activities.current()),
+            json!({
+                "action":"set_value","app":"","pid":76,"windowId":32,"phase":"controlling"
+            })
+        );
+        drop(running);
+        assert_eq!(json!(activities.current())["pid"], 21);
+        assert_eq!(json!(activities.current())["phase"], "awaitingApproval");
+        drop(waiting);
+        assert!(activities.is_empty());
     }
 }

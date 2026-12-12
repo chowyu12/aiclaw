@@ -9,6 +9,7 @@ import ApprovalDialog from "./views/ApprovalDialog.vue";
 import { FONTS, normalizeFont, normalizeFontSize } from "../shared/typography";
 import { normalizeTheme } from "../shared/themes";
 import { locale, t } from "./i18n";
+import { computerActionIsObservation } from "../shared/computer-control";
 
 /** 「配完了」= 选好了默认模型（它所属的模型服务在库里带着端点与 Key）。 */
 const SideConversation = defineAsyncComponent(() => import("./views/SideConversation.vue"));
@@ -49,6 +50,19 @@ const workspaceTitle = computed(() =>
     ? t("会话工作区：{path}", { path: store.sessionInfo.workspace })
     : workspaceLabel.value,
 );
+
+const computerActivity = computed(() => {
+  const active = store.computer.active;
+  if (!active) return null;
+  const target = active.displayName || active.app || (active.pid && active.windowId
+    ? t("进程 {pid} · 窗口 {window}", { pid: active.pid, window: active.windowId })
+    : active.pid ? t("进程 {pid}", { pid: active.pid }) : "");
+  const label = active.phase === "awaitingApproval" || active.action === "waiting"
+    ? t("桌面操作等待确认")
+    : active.phase === "observing" || computerActionIsObservation(active.action)
+      ? t("AIClaw 正在观察") : t("AIClaw 正在控制");
+  return { label, target };
+});
 
 const imageViewer = ref<InstanceType<typeof ImageViewer>>();
 const configured = computed(() => Boolean(store.config?.providerId && store.config.model));
@@ -147,9 +161,14 @@ onMounted(() => {
           <strong class="chat-session-title" :title="sessionTitle">{{ sessionTitle }}</strong>
         </div>
         <span v-else class="workspace-mode">{{ store.view === 'chat' ? t('工作台') : t('设置') }}</span>
-        <button v-if="store.computer.active" class="computer-stop" @click="actions.controlComputer('stop')">
-          {{ t("停止桌面操作") }}
-        </button>
+        <div v-if="computerActivity" class="computer-controls">
+          <span class="computer-activity" role="status" :title="computerActivity.target">{{ computerActivity.label }}<template v-if="computerActivity.target"> · {{ computerActivity.target }}</template></span>
+          <button :title="t('暂停桌面操作')" :aria-label="t('暂停桌面操作')" @click="actions.controlComputer('pause')">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14m6-14v14"/></svg>
+          </button>
+          <button class="computer-stop" @click="actions.controlComputer('stop')">{{ t("停止桌面操作") }}</button>
+        </div>
+        <button v-else-if="store.computer.mode === 'paused'" class="computer-resume" @click="actions.controlComputer('resume')">{{ t("恢复桌面操作") }}</button>
         <button v-if="!sessionsOpen && store.view === 'chat'" class="toolbar-settings" :aria-label="t('设置')" :title="t('设置')" @click="actions.setView('settings')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18 M8 3v6M16 9v6M10 15v6"/></svg></button>
         <button v-if="store.view === 'chat' && store.sessions.some(session => session.id !== store.sessionId && !session.archivedAt)" class="side-toggle" :aria-label="t('并排会话')" :title="t('并排会话')" :aria-pressed="!!store.sideSessionId" @click="openSide"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16"/></svg></button>
         <button v-if="detailsAvailable" ref="detailsToggle" class="details-toggle" :aria-label="t('会话详情')" :title="t('会话详情')" :aria-expanded="detailsVisible" :aria-controls="detailsVisible ? 'session-details' : undefined" @click="toggleDetails">
@@ -201,7 +220,11 @@ onMounted(() => {
 .workspace-toolbar { display:flex; align-items:center; gap:8px; height:46px; flex:none; padding:0 14px; border-bottom:1px solid var(--chrome-rule); color:var(--muted); -webkit-app-region:drag; }
 .workspace-toolbar button { position:relative; display:grid; place-items:center; width:28px; height:28px; padding:5px; border:0; border-radius:6px; background:none; color:var(--muted); cursor:pointer; -webkit-app-region:no-drag; }
 .workspace-toolbar button:hover { background:var(--hover); color:var(--ink); }
-.workspace-toolbar .computer-stop { width:auto; padding:0 8px; white-space:nowrap; color:var(--danger, #c43e3e); font:inherit; font-size:12px; }
+.computer-controls { display:flex; min-width:0; max-width:55%; align-items:center; gap:4px; }
+.computer-controls button { flex:none; }
+.computer-activity { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+.workspace-toolbar .computer-stop, .workspace-toolbar .computer-resume { width:auto; padding:0 8px; white-space:nowrap; font:inherit; font-size:12px; }
+.workspace-toolbar .computer-stop { color:var(--danger, #c43e3e); }
 .workspace-toolbar .details-toggle[aria-expanded="true"] { background:var(--accent-soft); color:var(--accent); }
 .workspace-toolbar svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.4; stroke-linecap:round; }
 .workspace-mode, .chat-header { flex:1; min-width:0; font-size:13px; }

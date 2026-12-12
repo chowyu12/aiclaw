@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -14,7 +14,7 @@ use crate::{
     agent_tools::files,
     app_config,
     app_server::handle_frame,
-    approval::{Approvals, Policy, TurnApproval},
+    approval::{Approvals, ComputerActivities, Policy, TurnApproval},
     attachments, audio, changes, channels, computer, context, desktop_plugins, goal, mail, mcp,
     memory,
     providers::RoleModel,
@@ -69,7 +69,7 @@ struct ActiveTurn {
     scheduled: VecDeque<String>,
     steering: Option<String>,
     stopped: Arc<AtomicBool>,
-    computer_actions: Arc<AtomicUsize>,
+    computer_actions: Arc<ComputerActivities>,
     retired: Arc<AtomicBool>,
     goal_clock: Arc<goal::Clock>,
 }
@@ -515,7 +515,7 @@ impl Runtime {
             .unwrap()
             .iter_mut()
             .filter_map(|(session, turn)| {
-                if turn.computer_actions.load(Ordering::Acquire) > 0 && turn.stop() {
+                if !turn.computer_actions.is_empty() && turn.stop() {
                     Some(session.clone())
                 } else {
                     None
@@ -531,10 +531,20 @@ impl Runtime {
             .map_or("stopped", computer::Desktop::mode);
         let active = if mode == "ready" {
             self.active.lock().unwrap().iter()
-                .filter(|(_, turn)| turn.computer_actions.load(Ordering::Acquire) > 0
-                    && !turn.stopped.load(Ordering::Acquire) && !turn.retired.load(Ordering::Acquire))
-                .min_by(|(left, _), (right, _)| left.cmp(right))
-                .map(|(session, turn)| json!({"sessionId":session,"turnId":turn.turn_id,"action":"computer","app":""}))
+                .filter(|(_, turn)| !turn.stopped.load(Ordering::Acquire)
+                    && !turn.retired.load(Ordering::Acquire))
+                .filter_map(|(session, turn)| {
+                    turn.computer_actions.current().map(|activity| (session, turn, activity))
+                })
+                .max_by(|(left_id, _, left), (right_id, _, right)| {
+                    left.phase.cmp(&right.phase).then_with(|| right_id.cmp(left_id))
+                })
+                .map(|(session, turn, activity)| {
+                    let mut state = json!(activity);
+                    state["sessionId"] = json!(session);
+                    state["turnId"] = json!(turn.turn_id);
+                    state
+                })
         } else {
             None
         };

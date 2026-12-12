@@ -3,6 +3,7 @@ export interface ComputerControlActivity {
   sessionId: string;
   turnId: string;
   action: string;
+  phase?: "awaitingApproval" | "observing" | "controlling";
   foreground?: boolean;
   app: string;
   displayName?: string;
