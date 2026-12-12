@@ -680,25 +680,30 @@ impl Runtime {
         line: &[u8],
     ) -> Option<impl Future<Output = Value> + Send + 'static> {
         let frame = serde_json::from_slice::<Value>(line).ok()?;
-        let auto_mark = match frame["method"].as_str()? {
-            "provider/models" => false,
-            "provider/autoMark" => true,
+        let method = match frame["method"].as_str()? {
+            method @ ("provider/models" | "provider/autoMark" | "provider/discover") => {
+                method.to_owned()
+            }
             _ => return None,
         };
         let id = frame
             .get("id")
             .filter(|id| id.is_i64() || id.is_string())?
             .clone();
-        let provider_id = frame["params"]["id"].as_i64().filter(|id| *id > 0);
+        let params = frame["params"].clone();
         let app_db = self.app_db.clone();
         Some(async move {
-            let Some(provider) = provider_id else {
-                return failure(&id, -32602, "无效的模型服务 ID");
-            };
-            let result = if auto_mark {
-                crate::providers::auto_mark(app_db, provider).await
+            let result = if method == "provider/discover" {
+                crate::providers::discover(params).await
             } else {
-                crate::providers::fetch(app_db, provider).await
+                let Some(provider) = params["id"].as_i64().filter(|id| *id > 0) else {
+                    return failure(&id, -32602, "无效的模型服务 ID");
+                };
+                if method == "provider/autoMark" {
+                    crate::providers::auto_mark(app_db, provider).await
+                } else {
+                    crate::providers::fetch(app_db, provider).await
+                }
             };
             match result {
                 Ok(result) => reply(&id, result),

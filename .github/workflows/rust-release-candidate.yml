@@ -39,6 +39,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run test:renderer
       - run: npm run build -w @aiclaw/mobile
+      - name: Verify the mobile UI against the Rust kernel
+        run: node apps/mobile/scripts/smoke-ui.mjs
 
   desktop:
     uses: ./.github/workflows/tauri-desktop.yml

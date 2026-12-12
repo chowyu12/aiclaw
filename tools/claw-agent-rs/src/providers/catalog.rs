@@ -14,7 +14,6 @@ use super::{Provider, merge_capabilities, mutations, open, open_credential, read
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 
 struct CatalogRequest {
-    provider: Provider,
     credential: String,
     protocol: String,
     endpoint: Url,
@@ -23,28 +22,75 @@ struct CatalogRequest {
 pub(crate) async fn fetch(app_db: Option<PathBuf>, id: i64) -> Result<Value, String> {
     let path = app_db.ok_or("模型服务配置库未启用")?;
     let db = path.clone();
-    let request = tokio::task::spawn_blocking(move || prepare(&db, id))
+    let (provider, request) = tokio::task::spawn_blocking(move || prepare(&db, id))
         .await
         .map_err(|_| "读取模型服务配置失败")??;
-    let mut response = request
-        .http(Duration::from_secs(15))?
-        .send()
-        .await
-        .map_err(|_| "拉取模型清单失败")?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(format!(
-            "拉取模型清单失败（HTTP {}）",
-            response.status().as_u16()
-        ));
-    }
-    let raw = read_catalog(&mut response, MAX_CATALOG_BYTES).await?;
-    let (models, caps) = decode_catalog(&raw, &request.protocol)?;
-    tokio::task::spawn_blocking(move || cache(&path, request, models, caps))
+    let (models, caps) = request.list().await?;
+    tokio::task::spawn_blocking(move || cache(&path, provider, request.credential, models, caps))
         .await
         .map_err(|_| "保存模型能力缓存失败")?
 }
 
+pub(crate) async fn discover(draft: Value) -> Result<Value, String> {
+    let base = draft["baseUrl"].as_str().unwrap_or_default().trim();
+    let local = mutations::local(draft["type"].as_str().unwrap_or_default().trim());
+    let credential = draft["apiKey"].as_str().unwrap_or_default().trim();
+    let protocol = draft["apiProtocol"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("chat-completions");
+    let request = CatalogRequest::new(base, protocol, credential.into(), local)?;
+    if !local && request.endpoint.scheme() != "https" {
+        return Err("模型服务需要 HTTPS 地址".into());
+    }
+    if !local && credential.is_empty() {
+        return Err("模型服务没有配置 Key".into());
+    }
+    let (models, capabilities) = request.list().await?;
+    Ok(json!({"models":models,"capabilities":capabilities}))
+}
+
 impl CatalogRequest {
+    fn new(base: &str, protocol: &str, credential: String, local: bool) -> Result<Self, String> {
+        mutations::validate_endpoint(base, local)?;
+        let mut endpoint = Url::parse(base).map_err(|_| "无效的模型服务地址")?;
+        let path = endpoint.path().trim_end_matches('/');
+        if !path.ends_with("/models") {
+            endpoint.set_path(&format!("{path}/models"));
+        }
+        match protocol {
+            "anthropic-messages" => {
+                endpoint.query_pairs_mut().append_pair("limit", "1000");
+            }
+            "gemini" => {
+                endpoint.query_pairs_mut().append_pair("pageSize", "1000");
+            }
+            "chat-completions" | "responses" => {}
+            _ => return Err("不支持的模型清单协议".into()),
+        }
+        Ok(Self {
+            endpoint,
+            credential,
+            protocol: protocol.into(),
+        })
+    }
+
+    async fn list(&self) -> Result<(Vec<String>, Map<String, Value>), String> {
+        let mut response = self
+            .http(Duration::from_secs(15))?
+            .send()
+            .await
+            .map_err(|_| "拉取模型清单失败")?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!(
+                "拉取模型清单失败（HTTP {}）",
+                response.status().as_u16()
+            ));
+        }
+        let raw = read_catalog(&mut response, MAX_CATALOG_BYTES).await?;
+        decode_catalog(&raw, &self.protocol)
+    }
+
     fn http(&self, timeout: Duration) -> Result<reqwest::RequestBuilder, String> {
         let client = crate::http_client::builder()
             .timeout(timeout)
@@ -97,7 +143,7 @@ pub(crate) async fn diagnose(app_db: Option<PathBuf>, id: i64, model: &str) -> S
         return "FAIL configuration: Select a configured model provider first; no requests sent."
             .into();
     };
-    let Ok(Ok(request)) = tokio::task::spawn_blocking(move || prepare(&path, id)).await else {
+    let Ok(Ok((_, request))) = tokio::task::spawn_blocking(move || prepare(&path, id)).await else {
         return "FAIL configuration: Cannot resolve the configured provider and API key; no requests sent.".into();
     };
     let Ok(http) = request.http(Duration::from_secs(10)) else {
@@ -148,7 +194,7 @@ pub(crate) async fn diagnose(app_db: Option<PathBuf>, id: i64, model: &str) -> S
     report
 }
 
-fn prepare(path: &Path, id: i64) -> Result<CatalogRequest, String> {
+fn prepare(path: &Path, id: i64) -> Result<(Provider, CatalogRequest), String> {
     let connection = open(path)?;
     let provider = connection
         .query_row("SELECT * FROM providers WHERE id=?", [id], read_provider)
@@ -163,39 +209,20 @@ fn prepare(path: &Path, id: i64) -> Result<CatalogRequest, String> {
         return Err("模型服务没有配置 Key".into());
     }
     let route = provider.route("", Some(&credential));
-    let protocol = route["apiProtocol"].as_str().unwrap_or("").to_owned();
+    let protocol = route["apiProtocol"].as_str().unwrap_or("");
     let base = if provider.base_url.trim().is_empty() {
-        provider.default_endpoint(&protocol)
+        provider.default_endpoint(protocol)
     } else {
         provider.base_url.trim()
     };
-    mutations::validate_endpoint(base, provider.is_local())?;
-    let mut endpoint = Url::parse(base).map_err(|_| "无效的模型服务地址")?;
-    let path = endpoint.path().trim_end_matches('/');
-    if !path.ends_with("/models") {
-        endpoint.set_path(&format!("{path}/models"));
-    }
-    match protocol.as_str() {
-        "anthropic-messages" => {
-            endpoint.query_pairs_mut().append_pair("limit", "1000");
-        }
-        "gemini" => {
-            endpoint.query_pairs_mut().append_pair("pageSize", "1000");
-        }
-        "chat-completions" | "responses" => {}
-        _ => return Err("不支持的模型清单协议".into()),
-    }
-    Ok(CatalogRequest {
-        provider,
-        credential,
-        protocol,
-        endpoint,
-    })
+    let request = CatalogRequest::new(base, protocol, credential, provider.is_local())?;
+    Ok((provider, request))
 }
 
 fn cache(
     path: &Path,
-    request: CatalogRequest,
+    previous: Provider,
+    credential: String,
     models: Vec<String>,
     caps: Map<String, Value>,
 ) -> Result<Value, String> {
@@ -204,7 +231,6 @@ fn cache(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_failure)?;
-    let previous = request.provider;
     let changed = || "模型服务配置已变化，请重新拉取模型清单".to_owned();
     let mut current = tx
         .query_row(
@@ -216,7 +242,7 @@ fn cache(
         .map_err(sql_failure)?
         .ok_or_else(changed)?;
     let current_key = open_credential(path, &current.stored_key).map_err(|_| changed())?;
-    if current != previous || current_key != request.credential {
+    if current != previous || current_key != credential {
         return Err(changed());
     }
     mutations::ensure_columns(&tx)?;

@@ -309,7 +309,7 @@ fn sql_error(_: rusqlite::Error) -> String {
     "写入模型服务配置库失败".into()
 }
 
-fn local(kind: &str) -> bool {
+pub(super) fn local(kind: &str) -> bool {
     matches!(kind, "ollama" | "lm-studio" | "local")
 }
 

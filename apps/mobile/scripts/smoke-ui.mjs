@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { JSDOM } from 'jsdom'
@@ -15,7 +15,7 @@ await mkdir(workspace)
 let autoMarkCalls=0, failCatalog=false
 const catalogAuth=[]
 let resumeStream, dropTimeline = false, droppedDelta = false, resumeCalls = 0
-let searches=0, calls=0, dictations=0, locations=0, sawImage=false
+let searches=0, dictations=0, locations=0, sawImage=false
 const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHfgAAAAASUVORK5CYII='
 const fixture = createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/v1/models') {
@@ -51,13 +51,6 @@ const fixture = createServer(async (req, res) => {
     res.end(JSON.stringify({results:[{title:'Fixture source',url:'https://example.test/article',content:'fixture snippet'}]}))
     return
   }
-  if(req.url==='/mcp'){
-    if(!body.id){res.writeHead(202);res.end();return}
-    const results={initialize:{protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}},'tools/list':{tools:[{name:'lookup',description:'Read fixture docs',inputSchema:{type:'object',properties:{}}}]},'tools/call':{content:[{type:'text',text:'fixture MCP result'}]}}
-    if(body.method==='tools/call'){assert.equal(body.params.name,'lookup');calls++}
-    res.setHeader('Content-Type','application/json')
-    res.end(JSON.stringify({jsonrpc:'2.0',id:body.id,result:results[body.method]}));return
-  }
   const deviceDate = new Date(Date.now() + 345 * 60000).toISOString().slice(0,10)
   const clockText = 'Current local time for this request: '+deviceDate
   assert.ok(body.messages.some(m=>m.role==='system' && m.content.includes(clockText) && m.content.includes('UTC+05:45')))
@@ -83,16 +76,14 @@ const fixture = createServer(async (req, res) => {
     assert.ok(clock.content.includes(deviceDate))
     const defs=body.tools.map(t=>t.function.name)
     assert.ok(defs.includes('web_search'))
-    const remote=defs.find(name=>name.endsWith('lookup'))
-    assert.ok(remote)
-    if(!searches || !calls){
-      const name=searches?remote:'web_search'
-      const args=searches?{}:{query:'fixture query'}
+    if(!searches){
+      const name='web_search'
+      const args={query:'fixture query'}
       res.setHeader('Content-Type','text/event-stream')
       res.end('data: '+JSON.stringify({choices:[{finish_reason:'tool_calls',delta:{tool_calls:[{index:0,id:'call_'+name,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]})+'\n\ndata: [DONE]\n\n')
       return
     }
-    assert.ok(raw.includes('fixture snippet') && raw.includes('fixture MCP result'))
+    assert.ok(raw.includes('fixture snippet'))
   }
   if(body.messages.some(m=>Array.isArray(m.content) && m.content.some(part=>part.image_url?.url==='data:image/png;base64,'+pixel)))sawImage=true
   assert.equal(req.headers.authorization, 'Bearer rotated-fixture')
@@ -104,8 +95,11 @@ const fixture = createServer(async (req, res) => {
   res.end('data: [DONE]\n\n')
 })
 await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve))
-const kernel = spawn(process.env.AICLAW_TEST_KERNEL || 'tools/claw-agent/claw-agent', [
-  'serve', '--data-home='+join(temp,'private'), '--app-db='+join(temp,'private','aiclaw.db')
+const local = 'http://127.0.0.1:'+fixture.address().port
+const targetDir = process.env.CARGO_TARGET_DIR || 'tools/claw-agent-rs/target'
+const kernel = spawn(process.env.AICLAW_TEST_KERNEL || resolve(targetDir, 'debug', process.platform === 'win32'
+  ? 'aiclaw-app-server.exe' : 'aiclaw-app-server'), [
+  'serve', '--mobile', '--data-home='+join(temp,'private')
 ], {stdio:['pipe','pipe','inherit']})
 const dom = new JSDOM('<main id="app"></main>', {runScripts:'outside-only', url:'https://tauri.localhost'})
 const { window } = dom
@@ -149,7 +143,7 @@ function kernelRPC(method, params) {
     kernel.stdin.write(JSON.stringify({jsonrpc:'2.0', id, method, params})+'\n')
   })
 }
-createInterface({input:kernel.stdout}).on('line', payload => {
+const frames = createInterface({input:kernel.stdout}).on('line', payload => {
   const frame = JSON.parse(payload)
   if (dropTimeline && (frame.method?.startsWith('item/') || frame.method === 'turn/started')) {
     if (frame.method === 'item/delta' && frame.params.delta === 'Recovered partial') droppedDelta = true
@@ -160,7 +154,7 @@ createInterface({input:kernel.stdout}).on('line', payload => {
     // The cloud editor requires HTTPS. Its isolated fixture uses loopback HTTP.
     const result = frame.result
     for (const p of [result, result?.provider, ...(result?.providers || [])]) {
-      if (p?.baseUrl === 'http://127.0.0.1:'+fixture.address().port) p.baseUrl = 'https://example.test/v1'
+      if (p?.baseUrl === local) p.baseUrl = 'https://example.test/v1'
     }
     return receive({payload:JSON.stringify(frame)})
   }
@@ -205,6 +199,11 @@ window.__TAURI_INTERNALS__ = {
     if(command==='kernel_start') return workspace
     if(command==='kernel_send') {
       const frame=JSON.parse(args.frame)
+      // The native Tauri transport acknowledges this UI-only setting.
+      if (frame.method === 'config/locale') {
+        receive({payload:JSON.stringify({jsonrpc:'2.0',id:frame.id,result:{}})})
+        return
+      }
       if (frame.method === 'turn/interrupt') {
         stoppedTurn = frame.params.turnId
         receive({payload:JSON.stringify({id:frame.id,result:{interrupted:true}})})
@@ -218,6 +217,13 @@ window.__TAURI_INTERNALS__ = {
         const result = id ? { ...entries[0], restriction:'unsupported' }
           : {entries:query && !entries[0].title.toLowerCase().includes(query.toLowerCase()) ? [] : entries}
         receive({payload:JSON.stringify({id:frame.id,result})})
+        return
+      }
+      // The Rust MCP suite tests HTTPS connections. Keep this UI fixture offline.
+      if (frame.method === 'mcp/probe') {
+        assert.equal(frame.params.server.url,'https://fixture.test/mcp')
+        const result = {ok:true,tools:[{name:'lookup'}],durationMs:1}
+        receive({payload:JSON.stringify({jsonrpc:'2.0',id:frame.id,result})})
         return
       }
       if (['mobile/mcp/test','mobile/mcp/save','mobile/mcp/toggle'].includes(frame.method)) {
@@ -274,12 +280,13 @@ window.__TAURI_INTERNALS__ = {
       } else if(frame.method === 'mobile/mail/test') {
         receive({payload:JSON.stringify({id:frame.id,result:{imap:{ok:true},smtp:{ok:false,error:'535 fixture rejected'}}})})
       } else {
-        if((frame.method==='provider/create' || frame.method==='provider/update') && frame.params.type !== 'ollama')frame.params.baseUrl='http://127.0.0.1:'+fixture.address().port
-        const local='http://127.0.0.1:'+fixture.address().port
+        if((frame.method==='provider/create' || frame.method==='provider/update') && frame.params.type !== 'ollama')frame.params.baseUrl=local
         if(frame.method==='search/create')frame.params.baseUrl=local
-        if(frame.method==='mcp/probe')frame.params.server.url=local+'/mcp'
-        const mcp=(frame.params?.refresh||frame.params)?.mcpServers?.docs
-        if(mcp)mcp.url=local+'/mcp'
+        const settings = frame.params?.config || frame.params?.refresh || frame.params
+        if(settings?.mcpServers?.docs){
+          assert.equal(settings.mcpServers.docs.url,'https://fixture.test/mcp')
+          delete settings.mcpServers.docs
+        }
         kernel.stdin.write(JSON.stringify(frame)+'\n')
       }
       return
@@ -297,8 +304,13 @@ async function until(condition){
 }
 function input(el, value){ el.value=value; el.dispatchEvent(new window.Event('input',{bubbles:true})) }
 try {
-  // A missing provider produces a database diagnostic; stdout must still carry only RPC frames.
-  await assert.rejects(kernelRPC('session/start', {model:{providerId:999, model:'missing'}}), /999/)
+  await assert.rejects(kernelRPC('fixture/unknownMethod', {}), /method/i)
+  const insecureMcp = await kernelRPC('mcp/probe', {server:{url:'http://127.0.0.1/mcp'}})
+  assert.equal(insecureMcp.ok,false)
+  assert.match(insecureMcp.error,/HTTPS/)
+  await assert.rejects(kernelRPC('provider/discover', {
+    type:'openai-compatible',baseUrl:local+'/v1',apiKey:'fixture',
+  }), /HTTPS/)
   const base='apps/mobile/dist/assets'
   const bundle=(await readdir(base)).find(file=>/^index-.+\.js$/.test(file))
   window.eval((await readFile(join(base,bundle),'utf8')).replaceAll('import.meta.url', JSON.stringify('https://tauri.localhost/assets/'+bundle)))
@@ -480,12 +492,24 @@ try {
   await until(()=>doc.querySelector('.model-results button'))
   selectInPicker('second-model')
   await until(()=>button('second-model') && !doc.querySelector('[aria-label="发送"]').disabled)
+  doc.querySelector('[aria-label="发送"]').click()
+  await until(()=>doc.body.textContent.includes('当前对话模型不能接收图片'))
+  assert.equal(sawImage,false)
+  button('second-model').click()
+  await until(()=>doc.querySelector('.model-results button'))
+  selectInPicker('fixture-model')
+  await until(()=>button('fixture-model'))
   input(doc.querySelector('textarea'),'Check mobile conversation')
   const send=doc.querySelector('[aria-label="发送"]')
   await until(()=>!send.disabled)
   send.click()
   await until(()=>doc.querySelector('section').textContent.split('Verified mobile reply').length===3)
   await until(()=>!button('停止'))
+  assert.ok(sawImage,'photo bytes should reach the vision model')
+  button('fixture-model').click()
+  await until(()=>doc.querySelector('.model-results button'))
+  selectInPicker('second-model')
+  await until(()=>button('second-model'))
   button('second-model').click()
   const searchBox = () => doc.querySelector('[aria-label="搜索模型或渠道"]')
   const results = () => [...doc.querySelectorAll('.model-results button')]
@@ -684,9 +708,7 @@ try {
   input(doc.querySelector('textarea'),'Exercise network tools')
   await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
   doc.querySelector('[aria-label="发送"]').click()
-  await until(()=>button('允许一次'))
-  button('允许一次').click()
-  await until(()=>calls===1 && !button('停止'))
+  await until(()=>searches===1 && !button('停止'))
   await until(()=>spoken.length===3)
   assert.ok(spoken[2].includes('Verified mobile reply') && !spoken[2].includes('Fixture reasoning detail'))
   assert.equal(window.localStorage.getItem('mobile-auto-read'),'on')
@@ -698,13 +720,7 @@ try {
   async function checkMarkdown() {
     assert.ok(!doc.querySelector("section").textContent.includes("保存会话"))
     assert.ok(doc.querySelector('.chat-photo')?.src.endsWith(pixel))
-    const step=doc.querySelector('.reasoning-step')
-    assert.ok(step && !step.open)
-    assert.ok(step.querySelector('summary').textContent.includes('思考过程'))
-    step.querySelector('summary').click()
-    assert.ok(step.open)
-    assert.equal(step.querySelector('.reasoning-text:not(.reasoning-timing)').textContent,'Fixture reasoning detail')
-    assert.match(step.querySelector('.reasoning-timing').textContent,/请求前准备 \d+(?:\.\d+)? (?:ms|s)/)
+    assert.ok(!doc.querySelector('section').textContent.includes('Fixture reasoning detail'))
     const reply=doc.querySelector('.message-markdown')
     assert.ok(!reply.textContent.includes('Fixture reasoning detail'))
     assert.equal(reply.querySelector('h2').textContent,'信息获取')
@@ -782,9 +798,22 @@ try {
   assert.equal(resumeCalls,1,'resync must not resubmit the prompt')
   const generated = 'generated/dog.png'
   const emit = (method, params) => receive({payload:JSON.stringify({method,params:{sessionId,...params}})})
+  const priorTurn = 'prior-summary-turn'
+  emit('turn/started',{turnId:priorTurn})
+  emit('item/started',{turnId:priorTurn,item:{kind:'llm',id:'prior-summary'}})
+  emit('item/completed',{turnId:priorTurn,item:{kind:'llm',id:'prior-summary',
+    reasoningSummary:true,text:'Fixture provider summary',preparationMs:42}})
+  emit('turn/completed',{turnId:priorTurn})
+  await until(()=>doc.querySelector('.reasoning-step'))
+  const earlierReasoning = doc.querySelector('.reasoning-step')
+  assert.equal(earlierReasoning.open,false)
+  assert.equal(earlierReasoning.querySelector('summary').textContent.trim(),'推理摘要')
+  earlierReasoning.querySelector('summary').click()
+  assert.ok(earlierReasoning.open)
+  assert.equal(earlierReasoning.querySelector('.reasoning-text:not(.reasoning-timing)').textContent,'Fixture provider summary')
+  assert.match(earlierReasoning.querySelector('.reasoning-timing').textContent,/请求前准备 \d+(?:\.\d+)? (?:ms|s)/)
   let turnId = 'photo-turn'
   const deliver = item => emit('item/started',{turnId,item})
-  const earlierReasoning = doc.querySelector('.reasoning-step')
   emit('turn/started',{turnId})
   deliver({kind:'userMessage', id:'photo-task', text:'画一只小狗'})
   deliver({kind:'llm', id:'photo-think'})
@@ -907,8 +936,10 @@ try {
   await until(()=>doc.querySelector('form input[placeholder*="11434"]'))
   input(doc.querySelector('form input[type=url]'), 'http://127.0.0.1:'+fixture.address().port+'/v1')
   const markCallsBeforeLocal = autoMarkCalls
+  const savedBeforeLocal = (await kernelRPC('provider/list', {})).providers.length
   button('连接并拉取模型').click()
   await until(()=>modelRow('local-fixture:8b')?.querySelector('input').checked)
+  assert.equal((await kernelRPC('provider/list', {})).providers.length, savedBeforeLocal)
   button('保存渠道').click()
   await until(()=>doc.querySelector('[aria-label="新对话默认模型"]')?.querySelector('option[value*="local-fixture"]'))
   const defaults = doc.querySelector('[aria-label="新对话默认模型"]')
@@ -972,6 +1003,7 @@ try {
   assert.equal(attachmentResponses.has(restoredRequest),false)
   console.log('Mobile UI passed conversation, model selection, voice, sidebar navigation and generated media checks')
 } finally {
+  frames.close()
   kernel.stdin.end()
   kernel.kill()
   fixture.closeAllConnections()

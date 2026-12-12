@@ -8,7 +8,7 @@ use url::Url;
 mod catalog;
 mod mutations;
 mod public_catalog;
-pub(crate) use catalog::{diagnose, fetch};
+pub(crate) use catalog::{diagnose, discover, fetch};
 pub(crate) use mutations::{create, delete, update};
 pub(crate) use public_catalog::auto_mark;
 
