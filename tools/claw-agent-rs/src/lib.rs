@@ -1,4 +1,5 @@
 mod agent_tools;
+mod app_config;
 pub mod app_server;
 mod approval;
 mod attachments;

@@ -200,6 +200,8 @@ async fn desktop_rpc(
             | "approval/respond"
             | "question/pending"
             | "question/respond"
+            | "configuration/pending"
+            | "configuration/respond"
             | "schedule/list"
             | "schedule/save"
             | "schedule/toggle"
@@ -1045,6 +1047,7 @@ fn main() {
             let runtime = Runtime::new(legacy_dir.join("agent-home"), Some(app_db))
                 .with_code_worker(std::env::current_exe()?)
                 .with_user_input()
+                .with_desktop_configuration()
                 .with_browser(browser.clone())
                 .with_desktop_mail()
                 .with_desktop_channels()?

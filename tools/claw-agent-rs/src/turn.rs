@@ -23,7 +23,7 @@ use crate::{
         ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
         ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
     },
-    code_mode, computer, context, goal,
+    app_config, code_mode, computer, context, goal,
     history::thread,
     host_request::WaitError,
     image_generation, mail,
@@ -153,6 +153,7 @@ pub struct Turn {
     mobile_audio: bool,
     references: Vec<thread::Reference>,
     user_input: bool,
+    desktop_configuration: bool,
     mcp_servers: Value,
     schedules: Option<schedule::Store>,
     code_mode: bool,
@@ -352,6 +353,7 @@ pub(crate) struct Services<'a> {
     pub(crate) desktop_roles: Option<Value>,
     pub(crate) desktop_chat_preferences: Option<DesktopChatPreferences>,
     pub(crate) user_input: bool,
+    pub(crate) desktop_configuration: bool,
     pub(crate) schedules: Option<&'a schedule::Store>,
     pub(crate) protected_paths: &'a [PathBuf],
     pub(crate) external_text: bool,
@@ -596,6 +598,7 @@ fn prepare_turn(
         .map_err(TurnError::invalid)?;
     let text_only = services.external_text || input.session_id.starts_with("c_");
     let user_input = !text_only && services.user_input && policy != Policy::Never;
+    let desktop_configuration = !text_only && configuration_available(&services, &config, policy);
     let mut history: Vec<Value> = serde_json::from_str::<Option<Vec<Value>>>(&checkpoint)
         .map_err(TurnError::internal)?
         .unwrap_or_default();
@@ -761,7 +764,13 @@ fn prepare_turn(
         if text_only {
             external_definitions
         } else {
-            tool_definitions(&tools, user_input, services.schedules.is_some(), policy)
+            tool_definitions(
+                &tools,
+                user_input,
+                services.schedules.is_some(),
+                desktop_configuration,
+                policy,
+            )
         },
     )
     .map_err(TurnError::invalid)?;
@@ -833,6 +842,7 @@ fn prepare_turn(
         mobile_audio: services.mobile_workspace_media,
         references: input.references,
         user_input,
+        desktop_configuration,
         mcp_servers: config["mcpServers"].clone(),
         schedules: services.schedules.cloned(),
         code_mode: !text_only
@@ -1052,8 +1062,18 @@ pub(crate) fn context_tools(
         &tools,
         services.user_input && policy != Policy::Never,
         services.schedules.is_some(),
+        !services.external_text
+            && !session.starts_with("c_")
+            && configuration_available(services, config, policy),
         policy,
     )
+}
+
+fn configuration_available(services: &Services<'_>, config: &Value, policy: Policy) -> bool {
+    services.desktop_configuration
+        && services.schedules.is_some()
+        && config["enableAppConfig"] != false
+        && policy != Policy::Never
 }
 
 fn session_tools(
@@ -1103,6 +1123,7 @@ fn tool_definitions(
     tools: &Tools,
     user_input: bool,
     schedules: bool,
+    desktop_configuration: bool,
     policy: Policy,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
@@ -1136,6 +1157,9 @@ fn tool_definitions(
     if schedules {
         definitions.extend(schedule::definitions(policy != Policy::Never));
     }
+    if desktop_configuration {
+        definitions.extend(app_config::definitions());
+    }
     definitions
 }
 
@@ -1162,6 +1186,7 @@ impl Turn {
         mcp: Option<&mcp::Config>,
         active_thread: ActiveThread,
         questions: &Questions,
+        configuration_cards: &app_config::Cards,
         attachments: Option<&MobileAttachments>,
         goal_clock: &goal::Clock,
         code_state: Option<code_mode::State>,
@@ -1181,6 +1206,7 @@ impl Turn {
             mobile_audio,
             references,
             user_input,
+            desktop_configuration,
             mcp_servers,
             schedules,
             code_mode: _,
@@ -1356,10 +1382,11 @@ impl Turn {
         let direct_images = checkpoint.direct_images;
         let code_enabled = code_state.is_some();
         let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools| {
-            let definitions = tool_definitions(tools, user_input, has_schedules, policy)
-                .into_iter()
-                .chain(mounted.definitions())
-                .collect::<Vec<_>>();
+            let definitions =
+                tool_definitions(tools, user_input, has_schedules, desktop_configuration, policy)
+                    .into_iter()
+                    .chain(mounted.definitions())
+                    .collect::<Vec<_>>();
             let (definitions, folded, catalog) = if code_enabled {
                 let catalog = code_mode::Catalog::new(definitions, |name| {
                     parallel_code_read(name, mounted, direct_images)
@@ -1393,6 +1420,7 @@ impl Turn {
             session_id: &session_id,
             active_thread,
             questions: user_input.then_some(questions),
+            configuration_cards: desktop_configuration.then_some(configuration_cards),
             direct_images,
             attachments,
             schedules,
@@ -1997,6 +2025,17 @@ async fn run_tool(
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
+    } else if matches!(call.name.as_str(), "app_config_list" | "app_configure") {
+        match context.configure_app(call, stop).await {
+            Ok(text) => Ok(text),
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("已中断".into())
+            }
+            Err(ToolError::Declined) => unreachable!("configuration cancellation returns a receipt"),
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if call.name == "ask_user" {
         match context.ask_user(&call.arguments, stop).await {
             Ok(text) => Ok(text),
@@ -2355,6 +2394,7 @@ struct ToolContext<'a> {
     session_id: &'a str,
     active_thread: ActiveThread,
     questions: Option<&'a Questions>,
+    configuration_cards: Option<&'a app_config::Cards>,
     direct_images: bool,
     attachments: Option<&'a MobileAttachments>,
     schedules: Option<schedule::Store>,
@@ -3356,6 +3396,33 @@ impl ToolContext<'_> {
             );
         }
         Ok(text)
+    }
+
+    async fn configure_app(
+        &self,
+        call: &ToolCall,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<String, ToolError> {
+        let unavailable = || ToolError::Failed("此会话无法显示应用配置卡片".into());
+        let cards = self.configuration_cards
+            .filter(|_| self.approval.with_policy(self.policy, |policy| policy != Policy::Never))
+            .ok_or_else(unavailable)?;
+        let schedules = self.schedules.as_ref().ok_or_else(unavailable)?;
+        if self.approval.stopped() {
+            return Err(ToolError::Canceled);
+        }
+        if call.name == "app_config_list" {
+            return app_config::list(schedules, &call.arguments).map_err(ToolError::Failed);
+        }
+        let card = app_config::prepare(schedules, &call.arguments, self.session_id, &self.approval.turn)
+            .map_err(ToolError::Failed)?;
+        app_config::wait(cards, card, stop, &*self.notify)
+            .await
+            .map_err(|error| match error {
+                WaitError::Stopped => ToolError::Canceled,
+                WaitError::TimedOut => ToolError::Failed("配置请求已超时".into()),
+                WaitError::Unavailable => ToolError::Failed("客户端无法提交配置".into()),
+            })
     }
 
     async fn ask_user(

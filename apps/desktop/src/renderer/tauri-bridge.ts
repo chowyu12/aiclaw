@@ -4,6 +4,7 @@ import { DEFAULT_CONFIG, normalizeConfig } from "../main/config-defaults";
 import { fileLanguage, type TextFilePreview } from "../shared/file-preview";
 import type { AgentEventPayload, AppConfigView, ApprovalPayload, HistoryItemView, QuestionAnswer, QuestionPayload, SessionGroupsView, SessionStartView, UsageSummaryView, WorkspaceGitInput, WorkspaceGitView } from "../shared/types";
 import type { AiclawApi } from "../preload/index.cts";
+import type { ConfigurationCard, ConfigurationOutcome, ConfigurationReply } from "../shared/app-config";
 import { describeRule, type ScheduledTaskInput, type ScheduledTaskView } from "../shared/schedule";
 import { normalizeProject, type ProjectInput } from "../shared/projects";
 import { t } from "./i18n";
@@ -55,6 +56,18 @@ function scheduleView(task: ScheduledTaskData): ScheduledTaskView {
   return { ...task, describe: describeRule(task.rule) };
 }
 
+type NativeConfigurationCard = ConfigurationCard & { operationLabel: string; targetName?: string | null };
+
+async function pendingConfigurations(): Promise<ConfigurationCard[]> {
+  const cards = await rpc<NativeConfigurationCard[]>("configuration/pending");
+  return cards.map(card => ({
+    ...card,
+    title: [t(card.title), t("定时任务"), t(card.operationLabel), card.targetName].filter(Boolean).join(" · "),
+    note: t(card.note),
+    fields: card.fields.map(field => ({ ...field, label: t(field.label) })),
+  }));
+}
+
 // This bridge is used only by the Tauri migration build. Calls without a native
 // implementation fail locally and never acquire a generic native capability.
 function pendingNamespace(name: string, implementation: object = {}): object {
@@ -77,6 +90,15 @@ export async function installTauriBridge(): Promise<void> {
   const handlers = new Set<EventHandler>();
   const approvalHandlers = new Set<EventHandler>();
   const questionHandlers = new Set<EventHandler>();
+  const configurationHandlers = new Set<EventHandler>();
+  let configurationRevision = 0;
+  async function refreshConfigurations(): Promise<void> {
+    const revision = ++configurationRevision;
+    const cards = await pendingConfigurations();
+    if (revision === configurationRevision) {
+      for (const handler of configurationHandlers) handler(cards);
+    }
+  }
   const scheduleHandlers = new Set<EventHandler>();
   const updateProgressHandlers = new Set<EventHandler>();
   const browserBridgeHandlers = new Set<EventHandler>();
@@ -95,6 +117,12 @@ export async function installTauriBridge(): Promise<void> {
     if (payload.method === "userInput/request" && payload.id) {
       const question: QuestionPayload = { ...(payload.params as Omit<QuestionPayload, "id">), id: payload.id };
       for (const handler of questionHandlers) handler(question);
+      return;
+    }
+    if (payload.method === "appConfig/request"
+        || (payload.method === "host/requestCancelled"
+            && (payload.params as { method?: string }).method === "appConfig/request")) {
+      void refreshConfigurations().catch(() => undefined);
       return;
     }
     if (payload.method === "schedule/changed") {
@@ -338,7 +366,17 @@ export async function installTauriBridge(): Promise<void> {
       renameConnection: (uuid: string, name: string) => rpc("channel/connectionRename", { uuid, name }),
       deleteConnection: (uuid: string) => rpc("channel/connectionDelete", { uuid }),
     },
-    configuration: { pending: async () => [] },
+    configuration: {
+      pending: pendingConfigurations,
+      respond: async (reply: ConfigurationReply) => {
+        if (navigator.userActivation && !navigator.userActivation.isActive) {
+          throw new Error(t("请在配置卡片上确认或取消"));
+        }
+        const result = await rpc<ConfigurationOutcome>("configuration/respond", reply);
+        await refreshConfigurations().catch(() => undefined);
+        return { text: t(result.text) };
+      },
+    },
     diagnostics: {
       read: () => invoke<string>("desktop_diagnostics", { action: "read" }),
       network: () => invoke<string>("desktop_diagnostics", { action: "network" }),
@@ -400,7 +438,10 @@ export async function installTauriBridge(): Promise<void> {
         approvalHandlers.add(handler);
         return () => approvalHandlers.delete(handler);
       },
-      configuration: noopSubscription,
+      configuration: (handler: EventHandler) => {
+        configurationHandlers.add(handler);
+        return () => configurationHandlers.delete(handler);
+      },
       question: (handler: EventHandler) => {
         questionHandlers.add(handler);
         return () => questionHandlers.delete(handler);

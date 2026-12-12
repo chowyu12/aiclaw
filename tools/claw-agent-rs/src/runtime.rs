@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     agent_tools::files,
+    app_config,
     app_server::handle_frame,
     approval::{Approvals, Policy, TurnApproval},
     attachments, audio, changes, channels, computer, context, desktop_plugins, goal, mail, mcp,
@@ -50,6 +51,8 @@ pub struct Runtime {
     admission: Arc<Mutex<()>>,
     approvals: Approvals,
     questions: Questions,
+    configuration_cards: app_config::Cards,
+    desktop_configuration: bool,
     schedules: Option<schedule::Store>,
     user_input: Arc<AtomicBool>,
     searches: Searches,
@@ -123,6 +126,8 @@ impl Runtime {
             admission: Arc::new(Mutex::new(())),
             approvals: Approvals::default(),
             questions: Questions::default(),
+            configuration_cards: app_config::Cards::default(),
+            desktop_configuration: false,
             schedules: None,
             user_input: Arc::new(AtomicBool::new(false)),
             searches: Searches::default(),
@@ -234,6 +239,11 @@ impl Runtime {
         self
     }
 
+    pub fn with_desktop_configuration(mut self) -> Self {
+        self.desktop_configuration = true;
+        self
+    }
+
     pub fn with_schedules(mut self, path: PathBuf) -> Self {
         self.schedules = Some(schedule::Store::open(path));
         self
@@ -297,6 +307,7 @@ impl Runtime {
             let mut scheduled_runtime = self.clone();
             scheduled_runtime.browser = None;
             scheduled_runtime.computer = None;
+            scheduled_runtime.desktop_configuration = false;
             let mut dispatch = scheduled_runtime.dispatch_schedule_request(
                 "turn/start",
                 json!({
@@ -441,6 +452,7 @@ impl Runtime {
             desktop_roles: self.desktop_roles.read().unwrap().clone(),
             desktop_chat_preferences: *self.desktop_chat_preferences.read().unwrap(),
             user_input: self.user_input.load(Ordering::Acquire),
+            desktop_configuration: self.desktop_configuration,
             schedules: self.schedules.as_ref(),
             protected_paths: &self.protected_paths,
             external_text: self.external_text,
@@ -1250,6 +1262,25 @@ impl Runtime {
                         json!({"accepted":self.questions.respond(request, Some(response))}),
                     ));
                 }
+                "configuration/pending" if self.desktop_configuration => {
+                    return answer(reply(id, json!(self.configuration_cards.pending())));
+                }
+                "configuration/respond" if self.desktop_configuration => {
+                    let result = self.schedules.as_ref().ok_or("定时任务未启用".into()).and_then(
+                        |store| app_config::respond(&self.configuration_cards, store, &params, |card| {
+                            let Some(session) = card["sessionId"].as_str() else { return false };
+                            self.active.lock().unwrap().get(session).is_some_and(|turn| {
+                                card["turnId"] == turn.turn_id
+                                    && !turn.stopped.load(Ordering::Acquire)
+                                    && !turn.retired.load(Ordering::Acquire)
+                            })
+                        }),
+                    );
+                    return answer(match result {
+                        Ok(text) => reply(id, json!({"text":text})),
+                        Err(error) => failure(id, -32602, &error),
+                    });
+                }
                 "schedule/list" | "schedule/save" | "schedule/toggle" | "schedule/delete" => {
                     let result = (|| {
                         let store = self.schedules.as_ref().ok_or("定时任务未启用")?;
@@ -1782,6 +1813,7 @@ impl PendingTurn {
                             .is_some_and(|turn| !turn.retired.load(Ordering::Acquire))
                     }),
                     &self.runtime.questions,
+                    &self.runtime.configuration_cards,
                     self.runtime.mobile_attachments.as_ref(),
                     &goal_clock,
                     code_state,

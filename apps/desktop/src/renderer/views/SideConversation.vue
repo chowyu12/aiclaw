@@ -8,6 +8,7 @@ import { attachmentDisplayText } from "../attachments";
 import { t } from "../i18n";
 import FileReferences from "./FileReferences.vue";
 import QuestionCard from "./QuestionCard.vue";
+import ConfigurationCard from "./ConfigurationCard.vue";
 
 const pane = ref<HTMLElement>();
 const history = ref<HTMLElement>();
@@ -15,6 +16,7 @@ const input = ref<HTMLTextAreaElement>();
 const id = computed(() => store.sideSessionId);
 const record = computed(() => store.live[id.value]);
 const questions = computed(() => store.questions.filter(question => question.sessionId === id.value));
+const configurations = computed(() => store.configurations.filter(card => card.sessionId === id.value));
 const draft = computed(() => draftFor(id.value));
 const choices = computed(() => store.sessions.filter(session => !session.archivedAt));
 const width = ref(420);
@@ -90,6 +92,7 @@ onUnmounted(() => { end(); observer.disconnect(); });
       </template>
     </div>
     <footer v-if="!isChannelSession(id)">
+      <ConfigurationCard v-for="card in configurations" :key="card.id" :card="card" />
       <QuestionCard
         v-for="question in questions"
         :key="question.id"

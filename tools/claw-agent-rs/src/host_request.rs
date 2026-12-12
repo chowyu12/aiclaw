@@ -52,6 +52,26 @@ impl<T> Requests<T> {
             .is_some_and(|entry| entry.answer.send(answer).is_ok())
     }
 
+    pub(crate) fn respond_with(
+        &self,
+        id: &str,
+        apply: impl FnOnce(&Value) -> Result<T, String>,
+    ) -> Result<T, String>
+    where
+        T: Clone,
+    {
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.get(id).ok_or("配置请求已结束或正在保存")?;
+        let result = apply(&entry.payload)?;
+        entries
+            .remove(id)
+            .unwrap()
+            .answer
+            .send(Some(result.clone()))
+            .map_err(|_| "配置请求已结束或正在保存")?;
+        Ok(result)
+    }
+
     pub(crate) async fn ask(
         &self,
         prefix: &str,

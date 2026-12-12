@@ -4413,6 +4413,79 @@ async fn interactive_questions_resume_after_answer_or_skip_and_cancel_on_stop() 
 }
 
 #[tokio::test]
+async fn desktop_configuration_card_round_trips_between_model_and_host() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(directory.path().join("agent"), None)
+        .with_schedules(directory.path().join("schedules.json"))
+        .with_desktop_configuration();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = request_body(&stream);
+        assert!(request["tools"].as_array().unwrap().iter().any(|tool| {
+            tool["function"]["name"] == "app_configure"
+        }));
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        ).unwrap();
+        let proposal = json!({"category":"schedule","operation":"save",
+            "values":{"name":"Review","prompt":"Read the notes","kind":"daily","time":"11:00"}});
+        send_event(&mut stream, json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":"configuration","type":"function",
+            "function":{"name":"app_configure","arguments":proposal.to_string()}
+        }]}}]}));
+        send_event(&mut stream, json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}));
+        writeln!(stream, "data: [DONE]\n").unwrap();
+        drop(stream);
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = request_body(&stream);
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "tool"
+                && message["content"] == "The user confirmed the configuration and the local change succeeded."
+        }));
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        ).unwrap();
+        send_answer(&mut stream, Protocol::Chat);
+    });
+    let rpc = |method, params| {
+        let response = dispatch(&runtime, method, params).response.unwrap();
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    };
+    let session = rpc(
+        "session/start",
+        json!({"approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":url,"apiProtocol":"chat-completions"}}),
+    )["sessionId"].as_str().unwrap().to_owned();
+    let turn = dispatch(&runtime, "turn/start", json!({"sessionId":session,"text":"Set up a task"}));
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(turn.pending.unwrap().run(Arc::new(move |event| {
+        let _ = send.send(event);
+    })));
+    let event = wait_event(&mut events, "appConfig/request").await;
+    assert_eq!(rpc("schedule/list", json!({})), json!([]));
+    let pending = rpc("configuration/pending", json!({}));
+    assert_eq!(pending[0]["id"], event["id"]);
+    let mut values = pending[0]["fields"].as_array().unwrap().iter()
+        .map(|field| (field["key"].as_str().unwrap().into(), field["value"].clone()))
+        .collect::<serde_json::Map<_, _>>();
+    values.insert("time".into(), json!("12:00"));
+    assert_eq!(
+        rpc("configuration/respond", json!({"id":event["id"],"values":values}))["text"],
+        "已保存定时任务"
+    );
+    assert_eq!(rpc("configuration/pending", json!({})), json!([]));
+    assert_eq!(rpc("schedule/list", json!({}))[0]["rule"]["time"], "12:00");
+    let completed = wait_event(&mut events, "turn/completed").await;
+    assert!(completed["params"]["error"].is_null());
+    tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
+    fixture.join().unwrap();
+}
+
+#[tokio::test]
 async fn desktop_schedules_run_in_background_reuse_sessions_and_finish_followups() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(temp.path().join("agent"), None)
