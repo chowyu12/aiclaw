@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: android, os: ubuntu-latest, target: aarch64-linux-android }
+          - { platform: android, os: ubuntu-24.04, target: aarch64-linux-android }
           - { platform: ios, os: macos-latest, target: aarch64-apple-ios }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 80
