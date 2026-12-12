@@ -460,6 +460,7 @@ mod tests {
              $edit.Text = 'Readable Fixture Value'; \
              $edit.Top = 12; $edit.Left = 12; $form.Controls.Add($edit); \
              $edit.AccessibleName = 'AIClaw native input field'; \
+             $edit.Add_KeyDown({{ param($sender, $eventArgs); if ($eventArgs.Control -and $eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::A) {{ $sender.SelectAll(); $eventArgs.SuppressKeyPress = $true }} }}); \
              $password = New-Object System.Windows.Forms.TextBox; \
              $password.UseSystemPasswordChar = $true; \
              $password.Text = 'Fixture Password Must Stay Private'; \
