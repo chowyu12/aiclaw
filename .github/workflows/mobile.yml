@@ -98,9 +98,12 @@ jobs:
           printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/mobile.p12"
           trap 'rm -f "$RUNNER_TEMP/mobile.p12"' EXIT
           build_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          signed_apk="$RUNNER_TEMP/AIClaw-android-arm64.apk"
+          "$build_tools" sign --ks "$RUNNER_TEMP/mobile.p12" --ks-pass env:STORE_PASSWORD --out "$signed_apk" "$RUNNER_TEMP/aiclaw-arm64.apk"
+          "$build_tools" verify "$signed_apk"
+          # The signer can also emit a v4 .idsig beside the APK.
           mkdir -p packages
-          "$build_tools" sign --ks "$RUNNER_TEMP/mobile.p12" --ks-pass env:STORE_PASSWORD --out packages/AIClaw-android-arm64.apk "$RUNNER_TEMP/aiclaw-arm64.apk"
-          "$build_tools" verify packages/AIClaw-android-arm64.apk
+          cp "$signed_apk" packages/AIClaw-android-arm64.apk
       - name: Verify the Android Rust preview APK
         if: matrix.platform == 'android' && !inputs.signed_packages
         working-directory: apps/mobile
