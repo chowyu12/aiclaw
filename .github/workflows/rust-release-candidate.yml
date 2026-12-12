@@ -34,6 +34,8 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run build -w @aiclaw/agent-client
+      - name: Verify desktop and embedded mobile Code Mode through Rust stdio
+        run: make build-app-server && npm run smoke
       - run: npm run typecheck
       - run: npm run test:renderer
       - run: npm run build -w @aiclaw/mobile

@@ -1,15 +1,27 @@
-/** Production binary → isolated Goja worker → fixture tools → incremental wait. No real model or desktop input. */
+/** Rust app server → isolated QuickJS worker → fixture tools → incremental wait. */
 import { strict as assert } from "node:assert";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ClawAgentClient } from "../packages/agent-client/dist/index.js";
 
+const repo = resolve(import.meta.dirname, "..");
+const targetDir = resolve(repo, process.env.CARGO_TARGET_DIR || "tools/claw-agent-rs/target");
+const executable = process.platform === "win32" ? "aiclaw-app-server.exe" : "aiclaw-app-server";
+const command = process.env.AICLAW_TEST_KERNEL || join(targetDir, "debug", executable);
+if (!existsSync(command)) {
+  throw new Error(`${command} 不存在，请先运行 make build-app-server`);
+}
 const root = mkdtempSync(join(tmpdir(), "aiclaw-code-mode-smoke-"));
+const workspace = join(root, "workspace");
+mkdirSync(workspace);
+const mobile = process.argv.includes("--mobile");
 const client = new ClawAgentClient({
-  command: resolve("tools/claw-agent", process.platform === "win32" ? "claw-agent.exe" : "claw-agent"),
-  args: ["serve", `--data-home=${join(root, "agent")}`, `--app-db=${join(root, "app.db")}`],
+  command,
+  args: mobile
+    ? ["serve", "--mobile", `--data-home=${join(root, "private")}`]
+    : ["serve", `--data-home=${join(root, "agent")}`, `--app-db=${join(root, "app", "aiclaw.db")}`],
   env: { ...process.env },
 });
 let stage = 0;
@@ -23,7 +35,7 @@ const server = createServer(async (req, res) => {
     const output = String(result?.content ?? "");
     let tool: { name: string; arguments: string } | undefined;
     if (stage === 0) {
-      tool = { name: "exec", arguments: JSON.stringify({ title: "Verify code mode", code: `
+      tool = { name: "exec", arguments: JSON.stringify({ title: "Verify code mode", yield_time_ms: 5000, code: `
         store('runs', (load('runs') ?? 0) + 1);
         store('retained', {count:7});
         const spec=await tools.tool_describe({name:'write_file'});
@@ -49,6 +61,13 @@ const server = createServer(async (req, res) => {
     } else if (stage === 5) {
       assert.deepEqual(JSON.parse(output), { runs: 1, retained: { count: 7 } });
       stage = 6;
+    } else if (stage === 7) {
+      tool = { name: "exec", arguments: JSON.stringify({
+        title: "Cancel a pending script write",
+        code: "return await tools.write_file({path:'interrupted.txt',content:'must not be written'});",
+        yield_time_ms: 5000,
+      }) };
+      stage = 8;
     } else if (stage === 2) {
       assert.deepEqual(JSON.parse(output), { runs: 1, retained: { count: 7 } });
       stage = 3;
@@ -57,7 +76,7 @@ const server = createServer(async (req, res) => {
       ? { tool_calls: [{ index: 0, id: `call-${request.messages.length}`, type: "function", function: tool }] }
       : { content: "code-mode verified" };
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\ndata: [DONE]\n\n`);
+    res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: tool ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`);
   } catch (error) {
     failure = error;
     res.writeHead(400, { "Content-Type": "application/json" });
@@ -68,8 +87,21 @@ await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
 try {
   await client.start();
   const provider = await client.providerCreate({ name: "code-mode fixture", type: "openai-compatible", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, apiKey: "fixture-key", models: ["fixture"] });
-  const session = await client.sessionStart({ model: { providerId: provider.id, baseUrl: "", model: "fixture" }, workdir: root, codeMode: true, approvalPolicy: "never" });
+  const session = await client.sessionStart({ model: { providerId: provider.id, baseUrl: "", model: "fixture" }, workdir: workspace, codeMode: true, approvalPolicy: "always" });
   assert.ok(session.tools.includes("exec") && session.tools.includes("wait"));
+  let approvals = 0;
+  let observePendingApproval: (id: number | string) => void;
+  const pendingApproval = new Promise<number | string>(resolve => { observePendingApproval = resolve; });
+  client.on("approval", request => {
+    if (request.sessionId === session.sessionId && stage === 8) {
+      observePendingApproval(request.id);
+      return;
+    }
+    const allowed = request.sessionId === session.sessionId && approvals === 0
+      && !existsSync(join(workspace, "worker.txt"));
+    if (allowed) approvals++;
+    client.respondApproval(request.id, allowed);
+  });
   const failures: string[] = [];
   const finished = new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error("code-mode smoke exceeded 15 seconds")), 15000);
@@ -88,11 +120,16 @@ try {
   await finished;
   if (failure) throw failure;
   assert.equal(stage, 3);
+  assert.equal(approvals, 1);
   assert.deepEqual(failures, []);
-  assert.equal(readFileSync(join(root, "worker.txt"), "utf8"), "exactly once");
+  assert.equal(readFileSync(join(workspace, "worker.txt"), "utf8"), "exactly once");
   const history = await client.sessionHistory(session.sessionId);
-  assert.equal(history.filter(item => item.parentId).length, 3, "nested evidence must survive history readback");
-  await client.sessionResume(session.sessionId, { mcpServers: {}, skillDirs: [], memoryFile: "", enableComputerUse: false, disableSandbox: false, codeMode: true, approvalPolicy: "never", locale: "en" });
+  assert.deepEqual(
+    history.filter(item => item.parentId).map(item => item.toolName).sort(),
+    ["read_file", "write_file"],
+    "nested file operations must survive history readback",
+  );
+  await client.sessionResume(session.sessionId, { mcpServers: {}, skillDirs: [], memoryFile: "", enableComputerUse: false, disableSandbox: false, codeMode: true, approvalPolicy: "always", locale: "en" });
   stage = 4;
   const remounted = new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error("remounted code-mode turn timed out")), 15000);
@@ -105,7 +142,32 @@ try {
   await remounted;
   if (failure) throw failure;
   assert.equal(stage, 6);
-  console.log("PASS: production code-mode worker, complete discovery, continuous tools, notify/wait deltas, no replay, worker replacement/store, idle settings remount and nested history verified (fixture model only).");
+  stage = 7;
+  const interrupted = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("interrupting the Code Mode worker timed out")), 15000);
+    client.on("notification", note => {
+      const params = note.params as { sessionId?: string };
+      if (params.sessionId === session.sessionId && note.method === "turn/completed") {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
+  const cancel = async () => {
+    const id = await pendingApproval;
+    assert.ok(!existsSync(join(workspace, "interrupted.txt")));
+    await client.turnInterrupt(session.sessionId);
+    await interrupted;
+    client.respondApproval(id, true);
+    const after = await client.sessionHistory(session.sessionId);
+    assert.ok(after.some(item => item.toolName === "write_file" && item.toolFailed));
+    assert.ok(!existsSync(join(workspace, "interrupted.txt")));
+  };
+  await client.turnStart(session.sessionId, "Cancel the pending script write.");
+  await Promise.all([cancel(), interrupted]);
+  console.log(`PASS: ${mobile ? "embedded mobile QuickJS" : "desktop QuickJS worker"} verified discovery, approvals, incremental wait, stored state, settings remount, nested history and cancellation.`);
+} catch (error) {
+  throw failure ?? error;
 } finally {
   await client.stop().catch(() => undefined);
   server.closeAllConnections();

@@ -216,6 +216,15 @@ impl Runtime {
         self
     }
 
+    pub fn with_mobile_services(self) -> Self {
+        let private_home = self.data_home.clone();
+        self.with_live_timeline()
+            .with_mobile_attachments()
+            .with_mobile_mcp()
+            .with_mobile_mail()
+            .with_protected_paths(vec![private_home])
+    }
+
     pub fn with_mobile_mail(mut self) -> Self {
         self.mail = self.app_db.clone().map(mail::Settings::new);
         self

@@ -31,6 +31,7 @@
 ## 验证方式
 
 - Rust 内核用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml` 验证兼容性。
+- `make smoke` 用本地模拟模型验证桌面 QuickJS 工作进程和移动端内嵌 QuickJS 的工具发现、写入审批、分段等待、会话恢复、工具历史与取消。候选发布流水线运行同一套测试。
 - 桌面宿主用 `npm run build:renderer:tauri -w @aiclaw/desktop` 生成界面资源，再用 `cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 检查 Tauri 工程。
 - 桌面预览安装包由迁移分支的 Tauri desktop packages 流水线构建。可在本机用 `npm run build:tauri -w @aiclaw/desktop -- --bundles app -- --locked` 构建 macOS 应用包。
 - 在 Desktop Release 手动触发中选择 `tauri_signed_candidate`，会在当前分支运行 Tauri desktop packages，使用正式 macOS 证书并生成旧版升级用的兼容包及校验清单。候选包保存在流水线产物中。Mobile packages 可启用 `signed_packages`，用正式 Android 密钥签署内嵌 Rust 的 APK。

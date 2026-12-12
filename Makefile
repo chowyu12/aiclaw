@@ -27,8 +27,8 @@ VITE_PORT ?= 5173
 GO_SOURCES := $(shell find $(AGENT_DIR) $(ROOT)/internal $(ROOT)/pkg -name '*.go' -not -name '*_test.go' 2>/dev/null)
 BUNDLED_PLUGINS := $(wildcard assets/bundled-plugins/*.go assets/bundled-plugins/*/plugin.json)
 
-.PHONY: help deps deps-electron build build-go build-client build-desktop build-desktop-electron dev dev-ui dev-electron \
-        test test-rust test-go test-renderer smoke smoke-desktop scenarios smoke-browser icon \
+.PHONY: help deps deps-electron build build-go build-app-server build-client build-desktop build-desktop-electron dev dev-ui dev-electron \
+        test test-rust test-go test-renderer smoke smoke-go smoke-desktop scenarios smoke-browser icon \
         package package-mac package-mac-intel package-win package-linux install-mac \
         typecheck fmt fmt-check vet nocgo check check-electron doctor clean distclean build-computer test-computer-native
 
@@ -61,6 +61,9 @@ build-client: deps ## 编译 agent-client（TS）
 	npm run build -w @aiclaw/agent-client
 
 build-go: $(AGENT_BIN) ## 编译 claw-agent
+
+build-app-server: ## 编译 Rust JSON-RPC 服务
+	cargo build --locked --manifest-path tools/claw-agent-rs/Cargo.toml --bin aiclaw-app-server
 
 .PHONY: build-cli
 CLI_VERSION = $(shell node -p "(process.env.GITHUB_REF_NAME || '').match(/^v([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)$$/)?.[1] || require('./package.json').version")
@@ -114,7 +117,7 @@ dev-electron: deps-electron build-go build-client build-computer ## 启动旧版
 
 check: deps typecheck test ## 检查 Rust 内核和桌面应用
 
-check-electron: fmt-check vet nocgo test-go test-renderer typecheck test-computer-native smoke smoke-desktop ## 旧版 Electron 迁移对照
+check-electron: fmt-check vet nocgo test-go test-renderer typecheck test-computer-native smoke-go smoke-desktop ## 旧版 Electron 迁移对照
 	@echo
 	@echo "全部通过。"
 
@@ -134,8 +137,11 @@ test-renderer: ## 纯函数测试（Markdown 渲染与转义、配置归一化�
 	npm run test:renderer
 	npm run test:updater
 
-smoke: deps build-go build-client ## 内核冒烟：真拉起 claw-agent，走模型服务、插件、搜索引擎；不需要凭据
+smoke: build-app-server build-client ## 用本地模型夹具验证 Rust 桌面与移动 Code Mode
 	npm run smoke
+
+smoke-go: build-go build-client ## 旧版 Go 内核的协议对照
+	npm run smoke:go
 
 # 发布前跑，不进 check：它真打模型（十几次调用，画图朗读各一次），花钱也慢。
 # 用桌面应用「配置」页里的默认模型与多模态角色；凭据从 ~/.aiclaw/aiclaw.db 拷一份出来用，

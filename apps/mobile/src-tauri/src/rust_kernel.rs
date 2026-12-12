@@ -1,7 +1,7 @@
 //! Embedded transport for the Rust mobile kernel build.
 
 use aiclaw_app_server::runtime::Runtime;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -28,12 +28,8 @@ pub(crate) async fn start(app: AppHandle) -> Result<String, String> {
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     }
     let host = HOST.get_or_init(|| {
-        let runtime = Runtime::new(home.clone(), Some(home.join("aiclaw.db")))
-            .with_live_timeline()
-            .with_mobile_attachments()
-            .with_mobile_mcp()
-            .with_mobile_mail()
-            .with_protected_paths(vec![home.clone()]);
+        let runtime =
+            Runtime::new(home.clone(), Some(home.join("aiclaw.db"))).with_mobile_services();
         let (input, requests) = mpsc::channel(32);
         let version = app.package_info().version.to_string();
         tauri::async_runtime::spawn(serve(runtime.clone(), requests, app, version));

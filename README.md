@@ -264,6 +264,7 @@ Install Rust 1.100.1 (the version used in CI), Node 22.12 or later, and the [Tau
 make dev       # launch the Tauri app with Vue hot reload
 make build     # build the desktop app and installers for this platform
 make check     # check TypeScript and test the Rust kernel and desktop host
+make smoke     # exercise desktop and embedded mobile Code Mode with a local model fixture
 ```
 
 The old Electron and Go comparison runs are available through `make dev-electron` and
