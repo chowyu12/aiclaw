@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -8,7 +9,11 @@ use sha2::{Digest, Sha256};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{ERROR, Store, account, lookup, workers};
+use super::{
+    ERROR, Store, account, lookup,
+    stream_inbox::{self, Inbox},
+    workers,
+};
 use crate::{
     desktop_plugins::settings::{self, Values},
     runtime::Runtime,
@@ -123,36 +128,91 @@ struct Poller {
 
 impl Poller {
     async fn run(&self, bot: Bot) {
-        let Ok(offset) = self.offset(&bot) else {
+        let Ok(mut next) = self.offset(&bot) else {
             return;
         };
-        let mut next = offset;
+        let Some(account) = self.authenticate(&bot).await else {
+            return;
+        };
+        let mut inbox = Inbox::<(i64, Inbound)>::default();
+        let mut deliveries = FuturesUnordered::new();
         let mut failures = 0u32;
+        let mut poll =
+            Box::pin(self.poll_after(&bot, next, inbox.remaining_capacity(), Duration::ZERO));
         while !self.stop.is_cancelled() {
-            self.report(
-                &bot,
-                if failures == 0 {
-                    "starting"
-                } else {
-                    "retrying"
-                },
-                failures,
-                "",
-            );
-            match self.poll(&bot, &mut next).await {
-                Ok(()) => break,
-                Err(error) => {
+            while let Some((external, (update, message))) = inbox.next() {
+                let bot = &bot;
+                deliveries.push(async move {
+                    if let Err(error) = self.deliver(bot, update, &message).await
+                        && !self.stop.is_cancelled()
+                    {
+                        self.report(bot, "running", 0, error);
+                    }
+                    external
+                });
+            }
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => break,
+                Some(external) = deliveries.next(), if !deliveries.is_empty() => {
+                    inbox.complete(&external);
+                }
+                result = &mut poll, if inbox.has_room() => {
                     if self.stop.is_cancelled() {
                         break;
                     }
-                    failures = failures.saturating_add(1);
-                    self.report(&bot, "retrying", failures, error);
-                    let delay =
-                        Duration::from_secs((3_u64 << failures.saturating_sub(1).min(4)).min(60));
-                    tokio::select! { _ = self.stop.cancelled()=>break, _ = time::sleep(delay)=>{} }
+                    let result = result.and_then(|updates| self.enqueue(&bot, &account, &mut next, &mut inbox, updates));
+                    let delay = match result {
+                        Ok(()) => {
+                            failures = 0;
+                            self.report(&bot, "running", 0, "");
+                            Duration::from_millis(100)
+                        }
+                        Err(error) => {
+                            failures = failures.saturating_add(1);
+                            self.report(&bot, "retrying", failures, error);
+                            retry_delay(failures)
+                        }
+                    };
+                    poll.set(self.poll_after(&bot, next, inbox.remaining_capacity(), delay));
                 }
             }
         }
+        // Retire started turns before the account worker is replaced.
+        while deliveries.next().await.is_some() {}
+    }
+
+    async fn authenticate(&self, bot: &Bot) -> Option<User> {
+        let mut failures = 0u32;
+        self.report(bot, "starting", 0, "");
+        while !self.stop.is_cancelled() {
+            let result = if valid_token(&bot.token) {
+                self.call::<User>(bot, "getMe", json!({}))
+                    .await
+                    .and_then(|user| {
+                        if user.id > 0 && !user.username.is_empty() {
+                            Ok(user)
+                        } else {
+                            Err("Telegram 机器人身份验证失败")
+                        }
+                    })
+            } else {
+                Err("Telegram 机器人令牌格式无效")
+            };
+            match result {
+                Ok(user) => return Some(user),
+                Err(_) if self.stop.is_cancelled() => break,
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    self.report(bot, "retrying", failures, error);
+                    tokio::select! {
+                        _ = self.stop.cancelled() => break,
+                        _ = time::sleep(retry_delay(failures)) => {}
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn offset(&self, bot: &Bot) -> Result<i64, String> {
@@ -173,69 +233,84 @@ impl Poller {
         self.store.report_worker(bot, state, attempts, error);
     }
 
-    async fn poll(&self, bot: &Bot, next: &mut i64) -> Result<(), &'static str> {
-        if !valid_token(&bot.token) {
-            return Err("Telegram 机器人令牌格式无效");
+    async fn poll_after(
+        &self,
+        bot: &Bot,
+        offset: i64,
+        capacity: usize,
+        delay: Duration,
+    ) -> Result<Vec<Update>, &'static str> {
+        time::sleep(delay).await;
+        let limit = capacity.clamp(1, 20);
+        let updates: Vec<Update> = self
+            .call(
+                bot,
+                "getUpdates",
+                json!({
+                    "offset":offset,"limit":limit,"timeout":25,"allowed_updates":["message"],
+                }),
+            )
+            .await?;
+        if updates.len() > limit {
+            return Err("Telegram 返回的消息数量超过请求上限");
         }
-        let account: User = self.call(bot, "getMe", json!({})).await?;
-        if account.id <= 0 || account.username.is_empty() {
-            return Err("Telegram 机器人身份验证失败");
-        }
-        while !self.stop.is_cancelled() {
-            let mut updates: Vec<Update> = self
-                .call(
-                    bot,
-                    "getUpdates",
-                    json!({
-                        "offset":*next,"limit":20,"timeout":25,"allowed_updates":["message"]
-                    }),
-                )
-                .await?;
-            self.report(bot, "running", 0, "");
-            updates.sort_unstable_by_key(|update| update.update_id);
-            for update in updates {
-                if update.update_id < *next || self.stop.is_cancelled() {
-                    continue;
-                }
-                let next_id = update
-                    .update_id
-                    .checked_add(1)
-                    .ok_or("Telegram 更新标识无效")?;
-                if let Some(message) = update
-                    .message
-                    .and_then(|message| normalize(message, &account))
-                {
-                    let route = self
-                        .store
-                        .observe_telegram(bot, &message.external, &message.display, next_id)
-                        .map_err(|_| "无法登记 Telegram 会话")?;
-                    if let Some(mut route) = route {
-                        let result = self
-                            .runtime
-                            .channel_reply(
-                                &self.store,
-                                &mut route,
-                                &message.text,
-                                &update.update_id.to_string(),
-                                Default::default(),
-                                &self.stop,
-                                self.notify.clone(),
-                            )
-                            .await;
-                        match result {
-                            Ok(Some(text)) => {
-                                if let Err(error) = self.reply(bot, &route, &message, &text).await {
-                                    self.report(bot, "running", 0, error);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(error) => self.report(bot, "running", 0, error),
-                        }
-                    }
-                }
-                *next = next_id;
+        Ok(updates)
+    }
+
+    fn enqueue(
+        &self,
+        bot: &Bot,
+        account: &User,
+        next: &mut i64,
+        inbox: &mut Inbox<(i64, Inbound)>,
+        mut updates: Vec<Update>,
+    ) -> Result<(), &'static str> {
+        updates.sort_unstable_by_key(|update| update.update_id);
+        for update in updates {
+            if update.update_id < *next || self.stop.is_cancelled() {
+                continue;
             }
-            tokio::select! { _ = self.stop.cancelled()=>break, _ = time::sleep(Duration::from_millis(100))=>{} }
+            let next_id = update
+                .update_id
+                .checked_add(1)
+                .ok_or("Telegram 更新标识无效")?;
+            if let Some(message) = update
+                .message
+                .and_then(|message| normalize(message, account))
+            {
+                let route = self
+                    .store
+                    .observe_telegram(bot, &message.external, &message.display, next_id)
+                    .map_err(|_| "无法登记 Telegram 会话")?;
+                if route.is_some() {
+                    inbox.push(message.external.clone(), (update.update_id, message));
+                }
+            }
+            *next = next_id;
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self, bot: &Bot, update: i64, message: &Inbound) -> Result<(), &'static str> {
+        let Some(mut route) = stream_inbox::route(&self.store, bot, &message.external)
+            .map_err(|_| "无法核对 Telegram 放行记录")?
+        else {
+            return Ok(());
+        };
+        if let Some(text) = self
+            .runtime
+            .channel_reply(
+                &self.store,
+                &mut route,
+                &message.text,
+                &update.to_string(),
+                Default::default(),
+                &self.stop,
+                self.notify.clone(),
+            )
+            .await?
+        {
+            self.reply(bot, &route, message, &text).await?;
         }
         Ok(())
     }
@@ -368,6 +443,10 @@ struct Inbound {
     external: String,
     display: String,
     text: String,
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((3_u64 << failures.saturating_sub(1).min(4)).min(60))
 }
 
 fn valid_token(token: &str) -> bool {

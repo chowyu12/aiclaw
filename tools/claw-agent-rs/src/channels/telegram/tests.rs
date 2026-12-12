@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     time,
 };
 
@@ -19,6 +20,7 @@ struct Fixture {
     replies: Vec<Value>,
     model_requests: Vec<Value>,
     searches: usize,
+    release_slow_topic: Arc<Notify>,
 }
 
 #[tokio::test]
@@ -199,7 +201,7 @@ async fn telegram_registers_external_chats_and_only_replies_while_allowed() {
             .get("tools")
             .is_none()
     );
-    call("channel/revoke", key);
+    call("channel/revoke", key.clone());
     eventually(|| {
         call("session/history", json!({"sessionId":session}))
             .to_string()
@@ -208,6 +210,49 @@ async fn telegram_registers_external_chats_and_only_replies_while_allowed() {
     .await;
     time::sleep(Duration::from_millis(190)).await;
     assert_eq!(fixture.lock().unwrap().replies.len(), 2);
+
+    let other_topic = |id, text| {
+        let mut update = message(id, text, true);
+        update["message"]["message_thread_id"] = json!(20);
+        update
+    };
+    fixture
+        .lock()
+        .unwrap()
+        .updates
+        .push_back(other_topic(60, "😀 @sample_bot register other topic"));
+    eventually(|| bindings().as_array().unwrap().len() == 2).await;
+    call("channel/authorize", key.clone());
+    let mut other_key = key;
+    other_key["externalKey"] = json!("-100/20");
+    call("channel/authorize", other_key);
+    fixture
+        .lock()
+        .unwrap()
+        .updates
+        .push_back(message(61, "😀 @sample_bot slow topic", true));
+    eventually(|| fixture.lock().unwrap().model_requests.len() == 6).await;
+    fixture.lock().unwrap().updates.extend([
+        message(62, "😀 @sample_bot same topic follow-up", true),
+        other_topic(63, "😀 @sample_bot fast topic"),
+    ]);
+    eventually(|| fixture.lock().unwrap().replies.len() == 3).await;
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(state.model_requests.len(), 7);
+        assert_eq!(state.replies[2]["message_thread_id"], 20);
+        assert_eq!(state.replies[2]["text"], "fast topic complete");
+        state.release_slow_topic.notify_one();
+    }
+    eventually(|| fixture.lock().unwrap().replies.len() == 5).await;
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(state.model_requests.len(), 8);
+        assert_eq!(state.replies[3]["text"], "slow topic complete");
+        assert_eq!(state.replies[4]["text"], "same topic follow-up complete");
+        assert_eq!(state.replies[3]["message_thread_id"], 19);
+        assert_eq!(state.replies[4]["message_thread_id"], 19);
+    }
     call("plugin/toggle", json!({"uuid":owner,"enabled":false}));
     eventually(|| store.request("channel/status", &json!({})).unwrap()["channels"] == json!([]))
         .await;
@@ -219,7 +264,7 @@ async fn telegram_registers_external_chats_and_only_replies_while_allowed() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(offset, 60);
+    assert_eq!(offset, 64);
     store.stop();
     time::timeout(Duration::from_secs(5), worker)
         .await
@@ -266,7 +311,12 @@ async fn request(stream: TcpStream, fixture: Arc<Mutex<Fixture>>) {
             json!({"ok":true,"result":{"id":1,"username":"sample_bot","is_bot":true}}).to_string(),
         )
     } else if method.ends_with("/getUpdates") {
-        let updates: Vec<_> = fixture.lock().unwrap().updates.drain(..).collect();
+        let mut state = fixture.lock().unwrap();
+        let count = state
+            .updates
+            .len()
+            .min(input["limit"].as_u64().unwrap() as usize);
+        let updates: Vec<_> = state.updates.drain(..count).collect();
         (
             "application/json",
             json!({"ok":true,"result":updates}).to_string(),
@@ -288,10 +338,16 @@ async fn request(stream: TcpStream, fixture: Arc<Mutex<Fixture>>) {
             .to_string(),
         )
     } else if method == "/v1/chat/completions" {
-        let count = {
+        let latest = input["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        let (count, release) = {
             let mut state = fixture.lock().unwrap();
             state.model_requests.push(input);
-            state.model_requests.len()
+            (state.model_requests.len(), state.release_slow_topic.clone())
         };
         let choice = if count == 1 {
             json!({"delta":{"tool_calls":[{"index":0,"id":"unexpected","type":"function",
@@ -301,13 +357,22 @@ async fn request(stream: TcpStream, fixture: Arc<Mutex<Fixture>>) {
                 "function":{"name":"web_search","arguments":r#"{"query":"channel search fixture"}"#}}]},
                 "finish_reason":"tool_calls"})
         } else {
-            let text = match count {
-                4 => "result from search",
-                5 => {
-                    time::sleep(Duration::from_millis(600)).await;
-                    "delayed response"
+            let text = if latest.contains("slow topic") {
+                release.notified().await;
+                "slow topic complete"
+            } else if latest.contains("fast topic") {
+                "fast topic complete"
+            } else if latest.contains("same topic follow-up") {
+                "same topic follow-up complete"
+            } else {
+                match count {
+                    4 => "result from search",
+                    5 => {
+                        time::sleep(Duration::from_millis(600)).await;
+                        "delayed response"
+                    }
+                    _ => "reply from Rust",
                 }
-                _ => "reply from Rust",
             };
             json!({"delta":{"content":text},"finish_reason":"stop"})
         };

@@ -32,7 +32,11 @@ impl<T> Default for Inbox<T> {
 
 impl<T> Inbox<T> {
     pub(super) fn has_room(&self) -> bool {
-        self.pending.len() < BACKLOG
+        self.remaining_capacity() > 0
+    }
+
+    pub(super) fn remaining_capacity(&self) -> usize {
+        BACKLOG.saturating_sub(self.pending.len())
     }
 
     pub(super) fn push(&mut self, room: String, message: T) {
