@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut data_home = home.clone().unwrap_or_default().join(".claw-agent");
             let mut app_db = home.map(|path| path.join(".aiclaw").join("aiclaw.db"));
             let mut mobile = false;
+            let mut desktop = false;
             let mut explicit_home = false;
             let mut explicit_db = false;
             for arg in args {
@@ -38,11 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         explicit_db = true;
                     }
                     _ if arg == "--mobile" => mobile = true,
+                    _ if arg == "--desktop" => desktop = true,
                     _ => return Err(format!("unsupported argument: {arg}").into()),
                 }
             }
             if mobile {
-                if !explicit_home || explicit_db {
+                if desktop || !explicit_home || explicit_db {
                     return Err(
                         "serve --mobile requires --data-home=PATH and uses its own app database"
                             .into(),
@@ -50,16 +52,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 app_db = Some(data_home.join("aiclaw.db"));
             }
+            if desktop && (!explicit_home || !explicit_db || app_db.is_none()) {
+                return Err(
+                    "serve --desktop requires explicit --data-home and --app-db paths".into(),
+                );
+            }
             serve(
                 io::stdin().lock(),
                 io::stdout(),
                 &data_home,
                 app_db.as_deref(),
                 mobile,
+                desktop,
             )?;
         }
         _ => {
-            return Err("usage: aiclaw-app-server serve [--data-home=PATH] [--app-db=PATH] or serve --mobile --data-home=PATH".into());
+            return Err("usage: aiclaw-app-server serve [--desktop|--mobile] [--data-home=PATH] [--app-db=PATH]".into());
         }
     }
     Ok(())
@@ -71,6 +79,7 @@ fn serve(
     data_home: &Path,
     app_db: Option<&Path>,
     mobile: bool,
+    desktop: bool,
 ) -> io::Result<()> {
     let executor = tokio::runtime::Runtime::new()?;
     let runtime = Runtime::new(data_home.to_owned(), app_db.map(Path::to_owned));
@@ -82,6 +91,11 @@ fn serve(
             .with_desktop_channels()
             .map_err(io::Error::other)?
             .with_mcp_config(data_home.join("mcp-servers.json"));
+        let runtime = if desktop {
+            runtime.with_desktop_configuration()
+        } else {
+            runtime
+        };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let runtime = runtime.with_code_worker(env::current_exe()?);
         if let Some(user_home) = std::env::home_dir() {

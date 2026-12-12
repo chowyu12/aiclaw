@@ -720,6 +720,9 @@ impl Runtime {
         if let Some(request) = self.model_catalog_request(line) {
             return Some(Box::pin(request));
         }
+        if let Some(request) = self.audio_stage_request(line) {
+            return Some(Box::pin(request));
+        }
         if let Some(request) = self.session_search_request(line, emit) {
             return Some(Box::pin(request));
         }
@@ -746,6 +749,33 @@ impl Runtime {
         }
         self.mcp_oauth_request(line)
             .map(|request| Box::pin(request) as _)
+    }
+
+    fn audio_stage_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        if !self.desktop_configuration {
+            return None;
+        }
+        let frame: Value = serde_json::from_slice(line).ok()?;
+        if frame["method"] != "audio/stage" {
+            return None;
+        }
+        let id = frame.get("id").filter(|id| id.is_i64() || id.is_string())?.clone();
+        let runtime = self.clone();
+        Some(async move {
+            let (Some(name), Some(data)) = (frame["params"]["name"].as_str(), frame["params"]["data"].as_str()) else {
+                return failure(&id, -32602, "缺少音频名称或数据");
+            };
+            let name = name.to_owned();
+            let data = data.to_owned();
+            match tokio::task::spawn_blocking(move || runtime.stage_audio(&name, &data)).await {
+                Ok(Ok(token)) => reply(&id, json!({"token":token})),
+                Ok(Err(error)) => failure(&id, -32602, &error),
+                Err(_) => failure(&id, -32603, "无法保存音频附件"),
+            }
+        })
     }
 
     fn mobile_mail_request(

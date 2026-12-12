@@ -260,7 +260,7 @@ fn artifacts(tool: &str, output: &str, saved: Option<&[String]>) -> Vec<String> 
 }
 
 pub(crate) fn sources(tool: &str, output: &str, saved: Option<&[Value]>) -> Vec<Value> {
-    if let Some(saved) = saved.filter(|items| !items.is_empty()) {
+    if let Some(saved) = saved {
         return saved.to_vec();
     }
     let mut candidates = vec![output.to_owned()];

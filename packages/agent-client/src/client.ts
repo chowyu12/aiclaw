@@ -417,6 +417,13 @@ export class ClawAgentClient extends EventEmitter {
     return result.text ?? "";
   }
 
+  /** 暂存待发送的录音，返回 Rust 桌面内核使用的附件标识。 */
+  async audioStage(name: string, data: string): Promise<string> {
+    this.assertReady();
+    const result = await this.transport.request<{ token: string }>("audio/stage", { name, data });
+    return result.token;
+  }
+
   /** 用邮件插件已存的配置试着登录收信、发信服务器。 */
   emailTest(uuid: string): Promise<EmailTestResult> {
     this.assertReady();
@@ -528,8 +535,7 @@ export class ClawAgentClient extends EventEmitter {
 
   /**
    * 起一轮。images 是随这条消息发给模型的图片，base64 的 PNG/JPEG；
-   * audioPaths 是磁盘上的音频文件，由内核用听写模型转成文字并进消息
-   *（给路径不给字节：行协议单帧 16MB 装不下一段录音）。
+   * Rust 桌面内核的 audioPaths 接收已暂存的音频附件标识，由听写模型转成文字并进消息。
    */
   turnStart(
     sessionId: string,

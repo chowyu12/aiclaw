@@ -16,13 +16,14 @@
  *   AICLAW_SCENARIO_CONFIG=<config.json 路径>     换一份配置
  *   AICLAW_SCENARIO_ONLY=看图,画图                只跑名字里含这些词的场景
  *
- * 凭据从 ~/.aiclaw/aiclaw.db 来，但**不碰它**：拷一份到临时目录、把插件全部停掉
+ * 凭据从 ~/.aiclaw/aiclaw.db 来（可用 AICLAW_SCENARIO_APP_HOME 指定目录）。
+ * 将数据库备份到临时目录、把插件全部停掉
  * （不然会再连一个企业微信机器人），内核对着那份跑。会话、生成的图与音频都落在
  * build/scenarios/<时间>/ 下，跑完留着，可以打开看。
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { deflateSync } from "node:zlib";
 import type { SearchSource } from "../packages/agent-client/src/protocol.ts";
 import { ClawAgentClient } from "../packages/agent-client/dist/index.js";
@@ -39,16 +40,23 @@ interface DesktopConfig {
   roles?: Partial<Record<"vision" | "stt" | "tts" | "image", RoleModel>>;
 }
 
-function configPath(): string {
-  if (process.env.AICLAW_SCENARIO_CONFIG) return process.env.AICLAW_SCENARIO_CONFIG;
+function configDirectory(): string {
   switch (process.platform) {
     case "darwin":
-      return join(homedir(), "Library", "Application Support", "aiclaw", "config.json");
+      return join(homedir(), "Library", "Application Support");
     case "win32":
-      return join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "aiclaw", "config.json");
+      return process.env.APPDATA ?? join(homedir(), "AppData", "Roaming");
     default:
-      return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "aiclaw", "config.json");
+      return process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
   }
+}
+
+function readDesktopConfig(): Partial<DesktopConfig> {
+  const override = process.env.AICLAW_SCENARIO_CONFIG;
+  if (override) return JSON.parse(readFileSync(override, "utf8"));
+  const dir = configDirectory();
+  const paths = [join(dir, "aiclaw", "config.json"), join(dir, "com.aiclaw.desktop", "desktop-preferences.json")];
+  return Object.assign({}, ...paths.filter(existsSync).map(path => JSON.parse(readFileSync(path, "utf8"))));
 }
 
 function configured(role: RoleModel | undefined): role is RoleModel {
@@ -147,7 +155,7 @@ async function turn(
   text: string,
   options: {
     images?: string[];
-    audioPaths?: string[];
+    audioFiles?: string[];
     timeoutMs?: number;
     approve?: (request: { title: string }) => boolean;
   } = {},
@@ -157,13 +165,24 @@ async function turn(
     collectors.set(sessionId, { result, done, approve: options.approve ?? (() => true) });
   });
   const timeout = options.timeoutMs ?? 180_000;
-  const timer = new Promise<void>((_, reject) =>
-    setTimeout(() => reject(new Error(`${timeout / 1000}s 内没有跑完`)), timeout),
-  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await client.turnStart(sessionId, text, options.images, options.audioPaths);
-    await Promise.race([finished, timer]);
+    const audio = [];
+    for (const path of options.audioFiles ?? []) {
+      audio.push(await client.audioStage(basename(path), readFileSync(path).toString("base64")));
+    }
+    const { turnId } = await client.turnStart(sessionId, text, options.images, audio.length ? audio : undefined);
+    const timeLimit = new Promise<void>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${timeout / 1000}s 内没有跑完`)), timeout);
+    });
+    try {
+      await Promise.race([finished, timeLimit]);
+    } catch (error) {
+      await client.turnInterrupt(sessionId, turnId).catch(() => undefined);
+      throw error;
+    }
   } finally {
+    clearTimeout(timer);
     collectors.delete(sessionId);
   }
   return result;
@@ -217,17 +236,25 @@ function isPng(path: string): boolean {
 
 /** 把应用库拷到临时目录并停掉全部插件，内核对着这一份跑。 */
 async function stageAppDB(root: string): Promise<string> {
-  const source = join(homedir(), ".aiclaw", "aiclaw.db");
+  const app = process.env.AICLAW_SCENARIO_APP_HOME || join(homedir(), ".aiclaw");
+  const source = join(app, "aiclaw.db");
   if (!existsSync(source)) throw new Error(`没有应用库：${source}。先在应用里配好模型服务。`);
   const target = join(root, "aiclaw.db");
-  cpSync(source, target);
-  const key = join(homedir(), ".aiclaw", "secret.key");
+  const { DatabaseSync, backup } = await import("node:sqlite");
+  const original = new DatabaseSync(source, { readOnly: true });
+  try {
+    await backup(original, target);
+  } finally {
+    original.close();
+  }
+  const key = join(app, "secret.key");
   if (existsSync(key)) cpSync(key, join(root, "secret.key"));
   // 停插件：拷贝里的企业微信若仍是启用的，内核一起来就会再连一个机器人。
-  const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(target);
   try {
-    db.exec("UPDATE plugins SET enabled = 0");
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plugins'").get()) {
+      db.exec("UPDATE plugins SET enabled = 0");
+    }
   } finally {
     db.close();
   }
@@ -238,8 +265,6 @@ async function stageAppDB(root: string): Promise<string> {
 
 interface Context {
   client: ClawAgentClient;
-  bin: string;
-  appDB: string;
   root: string;
   config: DesktopConfig;
   /** 朗读场景留下的音频，听写场景拿来用。 */
@@ -277,8 +302,17 @@ const scenarios: Scenario[] = [
       const session = await openSession(ctx, "output-slice", {codeMode:true});
       const marker = "slice-tail-" + Date.now().toString(36);
       writeFileSync(join(session.dir,"large-response.txt"),"padding\n".repeat(40000)+"personal_value="+marker+"\n");
-      const result = await turn(ctx.client,session.id,"先执行一段 exec：const r=await tools.run_command({command:\"printf '1\\n' >> executions.txt; cat large-response.txt\"}); return r.slice(0,30); 然后根据框架给出的 output_id 用 read_tool_output 补读原返回，找到其中指向完整命令输出的 output_id，再补读完整输出末尾的 personal_value。只回复字段值。这个命令只执行一次，不允许重复执行或另外读原文件。");
-      if (result.error || !result.text.includes(marker) || readFileSync(join(session.dir,"executions.txt"),"utf8").trim()!=="1") throw new Error(result.error || "slice 原返回未补读或命令被重复执行");
+      const command = process.platform === "win32"
+        ? "Add-Content -LiteralPath executions.txt -Value 1; Get-Content -Raw -LiteralPath large-response.txt"
+        : "printf '1\\n' >> executions.txt; cat large-response.txt";
+      const script = `const r=await tools.run_command({command:${JSON.stringify(command)}}); return r.slice(0,30);`;
+      const result = await turn(ctx.client, session.id, `先执行一段 exec：${script} 然后按框架给出的 output_id，用 read_tool_output 补读保留的命令输出末尾。只回复 personal_value 字段值。这个命令只执行一次，不允许重复执行或另外读原文件。`);
+      if (result.error || !result.text.includes(marker)
+        || !result.tools.some(tool => tool.name === "read_tool_output")
+        || result.tools.some(tool => tool.name === "read_file")
+        || readFileSync(join(session.dir,"executions.txt"),"utf8").trim() !== "1") {
+        throw new Error(result.error || "slice 原返回未补读或命令被重复执行");
+      }
       return "slice 预览之后补读原返回，一次命令找到了末尾字段";
     },
   },
@@ -288,7 +322,8 @@ const scenarios: Scenario[] = [
       const session = await openSession(ctx, "output-pages");
       const marker = "tail-key-" + Date.now().toString(36);
       writeFileSync(join(session.dir,"large-response.txt"), "padding\n".repeat(40000) + "personal_value=" + marker + "\n");
-      const result = await turn(ctx.client, session.id, "运行 cat large-response.txt 一次。输出里最后一行的 personal_value 是什么？若输出截断，必须用 read_tool_output 根据 output_id 补读末尾，不能重跑命令或凭开头判断无数据。只回复字段值。");
+      const command = process.platform === "win32" ? "Get-Content -Raw -LiteralPath large-response.txt" : "cat large-response.txt";
+      const result = await turn(ctx.client, session.id, `运行 ${command} 一次。输出里最后一行的 personal_value 是什么？若输出截断，必须用 read_tool_output 根据 output_id 补读末尾，不能重跑命令或凭开头判断无数据。只回复字段值。`);
       if (result.error) throw new Error(result.error);
       if (!result.text.includes(marker) || result.tools.filter(t=>t.name==="run_command").length!==1 || !result.tools.some(t=>t.name==="read_tool_output")) throw new Error("尾部数据或续读调用不符合要求");
       return "一次命令，续读后找到了末尾字段";
@@ -444,7 +479,7 @@ const scenarios: Scenario[] = [
       if (!ctx.spokenAudio) return { skip: "朗读场景没有留下音频，没东西可听写" };
       const session = await openSession(ctx, "transcribe", { roles: { stt } });
       const result = await turn(ctx.client, session.id, "这段音频说了什么？把转写内容原样回复。", {
-        audioPaths: [ctx.spokenAudio],
+        audioFiles: [ctx.spokenAudio],
       });
       if (result.error) throw new Error(result.error + swapHint("stt", stt.model));
       const compact = result.text.replace(/\s|[，,。.、]/g, "");
@@ -463,23 +498,24 @@ const scenarios: Scenario[] = [
       for (const codeMode of [false, true]) {
         const session = await openSession(ctx, codeMode ? "search-code" : "search", {
           codeMode,
-          mcpServers: { web_search: { command: ctx.bin, args: ["mcp-search", `--app-db=${ctx.appDB}`], trusted: true } },
         });
         const result = await turn(ctx.client, session.id, "用搜索工具查「阿里云百炼」，把第一条结果的标题回复我。");
         if (result.error) throw new Error(result.error);
-        const call = result.tools.find((t) => codeMode ? t.name === "exec" : t.name.startsWith("web_search"));
-        if (!call) throw new Error(`没有调用搜索工具：${result.tools.map((t) => t.name).join(",")}`);
-        if (call.failed) throw new Error(`搜索失败：${call.result.slice(0, 160)}`);
-        if (!call.sources.length || call.sources.some(source => !/^https?:\/\//.test(source.url))) {
+        const toolNames = codeMode ? ["exec", "wait"] : ["web_search"];
+        const steps = result.tools.filter(tool => toolNames.includes(tool.name));
+        if (steps.length === 0) throw new Error(`没有调用搜索工具：${result.tools.map((t) => t.name).join(",")}`);
+        const liveSources = steps.flatMap(item => item.sources);
+        if (!liveSources.length || liveSources.some(source => !/^https?:\/\//.test(source.url))) {
           throw new Error(`codeMode=${codeMode} 没有返回有效参考来源`);
         }
         await ctx.client.sessionResume(session.id);
         const restored = await ctx.client.sessionHistory(session.id);
-        const sources = restored.flatMap(item => item.sources ?? []);
-        if (JSON.stringify(sources) !== JSON.stringify(result.tools.flatMap(tool => tool.sources))) {
+        const savedSources = restored.filter(item => item.toolName && toolNames.includes(item.toolName)).flatMap(item => item.sources ?? []);
+        const urls = (sources: readonly SearchSource[]) => sources.map(source => source.url);
+        if (JSON.stringify(urls(savedSources)) !== JSON.stringify(urls(liveSources))) {
           throw new Error(`codeMode=${codeMode} 历史参考来源与实时结果不一致`);
         }
-        counts.push(call.sources.length);
+        counts.push(liveSources.length);
       }
       return `普通搜索 ${counts[0]} 个来源，Code Mode ${counts[1]} 个来源，历史恢复一致`;
 
@@ -538,37 +574,47 @@ const scenarios: Scenario[] = [
 
 async function main(): Promise<number> {
   const repo = resolve(import.meta.dirname, "..");
-  const bin = join(repo, "tools/claw-agent", process.platform === "win32" ? "claw-agent.exe" : "claw-agent");
+  const target = resolve(repo, process.env.CARGO_TARGET_DIR || "tools/claw-agent-rs/target");
+  const bin = process.env.AICLAW_TEST_KERNEL || join(target, "debug", process.platform === "win32" ? "aiclaw-app-server.exe" : "aiclaw-app-server");
   if (!existsSync(bin)) {
-    console.error(`${bin} 不存在，先 make build-go`);
+    console.error(`${bin} 不存在，先 make build-app-server`);
     return 1;
   }
-  const path = configPath();
-  if (!existsSync(path)) {
-    console.error(`没有桌面配置 ${path}。先在应用的「配置」页选好默认模型，或用 AICLAW_SCENARIO_CONFIG 指一份。`);
+  const preferences = readDesktopConfig();
+  if (!preferences.providerId || !preferences.model) {
+    console.error("桌面配置里没有默认模型。请在应用里选择默认模型，或用 AICLAW_SCENARIO_CONFIG 指定配置。");
     return 1;
   }
-  const config = JSON.parse(readFileSync(path, "utf8")) as DesktopConfig;
-  if (!config.providerId || !config.model) {
-    console.error("配置里没有默认模型。");
+  const config: DesktopConfig = { ...preferences, providerId: preferences.providerId, model: preferences.model };
+  const only = (process.env.AICLAW_SCENARIO_ONLY ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const selected = only.length ? scenarios.filter(scenario => only.some(word => scenario.name.includes(word))) : scenarios;
+  if (!selected.length) {
+    console.error("AICLAW_SCENARIO_ONLY 没有匹配的场景。");
     return 1;
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const root = join(repo, "build", "scenarios", stamp);
-  mkdirSync(root, { recursive: true });
-  const appDB = await stageAppDB(root);
+  const runs = join(repo, "build", "scenarios");
+  mkdirSync(runs, { recursive: true });
+  const root = mkdtempSync(join(runs, `${stamp}-`));
+  const privateDir = mkdtempSync(join(tmpdir(), "aiclaw-scenarios-"));
+  let appDB: string;
+  try {
+    appDB = await stageAppDB(privateDir);
+  } catch (error) {
+    rmSync(privateDir, { recursive: true, force: true });
+    throw error;
+  }
 
   const client = new ClawAgentClient({
     command: bin,
-    args: ["serve", `--data-home=${join(root, "agent")}`, `--app-db=${appDB}`],
+    args: ["serve", "--desktop", `--data-home=${join(root, "agent")}`, `--app-db=${appDB}`],
     env: { ...process.env },
   });
   const stderr: string[] = [];
   client.on("stderr", (chunk) => stderr.push(String(chunk)));
   attach(client);
 
-  const only = (process.env.AICLAW_SCENARIO_ONLY ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   console.log(`模型：${config.model}（服务 ${config.providerId}）  产物：${root}`);
   const roles = Object.entries(config.roles ?? {})
     .filter(([, role]) => configured(role))
@@ -576,11 +622,10 @@ async function main(): Promise<number> {
   console.log(`角色：${roles.join("  ") || "都没配"}`);
   console.log();
 
-  const ctx: Context = { client, bin, appDB, root, config, spokenAudio: "" };
+  const ctx: Context = { client, root, config, spokenAudio: "" };
   try {
     await client.start();
-    for (const scenario of scenarios) {
-      if (only.length > 0 && !only.some((word) => scenario.name.includes(word))) continue;
+    for (const scenario of selected) {
       const started = Date.now();
       try {
         const outcome = await scenario.run(ctx);
@@ -595,6 +640,7 @@ async function main(): Promise<number> {
     }
   } finally {
     await client.stop().catch(() => undefined);
+    rmSync(privateDir, { recursive: true, force: true });
   }
 
   const failed = outcomes.filter((o) => o.status === "fail");

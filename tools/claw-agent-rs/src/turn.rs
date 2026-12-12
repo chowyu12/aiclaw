@@ -2159,6 +2159,7 @@ async fn wait_to_retry(stop: &mut oneshot::Receiver<()>, delay: Duration) -> boo
 struct ToolResult {
     record: Value,
     output: String,
+    retained: Option<String>,
     previews: Vec<String>,
     usage: Option<usage::Event>,
     child_usage: Vec<usage::Event>,
@@ -2574,7 +2575,16 @@ async fn run_tool(
         outcome = Some("canceled");
     }
     let output = result.unwrap_or_else(|error| format!("错误：{error}"));
-    let sources = if failed {
+    let code_tool = !nested && context.code.is_some() && matches!(call.name.as_str(), "exec" | "wait");
+    let sources = if code_tool {
+        let mut seen = std::collections::HashSet::new();
+        evidence.children.iter()
+            .filter_map(|child| child["sources"].as_array())
+            .flatten()
+            .filter(|source| source["url"].as_str().is_some_and(|url| seen.insert(url)))
+            .cloned()
+            .collect()
+    } else if failed {
         Vec::new()
     } else {
         crate::history::sources(&call.name, &output, None)
@@ -2584,7 +2594,11 @@ async fn run_tool(
     } else {
         tool_output::PREVIEW_BYTES
     };
-    let output = if call.name != "read_tool_output"
+    let (output, retained) = if nested && call.name != "read_tool_output"
+        && complete_output && (tool_output::PREVIEW_BYTES + 1..=preview_limit).contains(&output.len())
+    {
+        tool_output::preserve_code_result(context.data_home, context.session_id, output).await
+    } else if call.name != "read_tool_output"
         && (nested || context.code.is_none())
         && (!complete_output || output.len() > preview_limit)
     {
@@ -2602,7 +2616,7 @@ async fn run_tool(
         )
         .await
     } else {
-        output
+        (output, None)
     };
     item["toolResult"] = json!(output);
     item["toolFailed"] = json!(failed);
@@ -2620,9 +2634,11 @@ async fn run_tool(
     if !evidence.content.is_empty() {
         item["content"] = json!(evidence.content);
     }
-    if !sources.is_empty() {
-        item["sources"] = json!(sources);
-        record["sources"] = item["sources"].clone();
+    if code_tool || !sources.is_empty() {
+        record["sources"] = json!(sources);
+        if !sources.is_empty() {
+            item["sources"] = record["sources"].clone();
+        }
     }
     emit("item/completed", json!({"item":item}));
     if let Some(content) = item.as_object_mut().and_then(|item| item.remove("content")) {
@@ -2655,6 +2671,7 @@ async fn run_tool(
     ToolResult {
         record,
         output,
+        retained,
         previews: evidence.previews,
         usage,
         child_usage: evidence.accounting,
@@ -2706,6 +2723,7 @@ struct CodeEvidence {
     previews: Vec<String>,
     artifacts: Vec<String>,
     content: Vec<Value>,
+    retained: Vec<(String, String)>,
 }
 
 fn parallel_code_read(name: &str, mounted: &Mounted, direct_images: bool) -> bool {
@@ -2722,6 +2740,10 @@ fn parallel_code_read(name: &str, mounted: &Mounted, direct_images: bool) -> boo
 impl CodeEvidence {
     fn record_child(&mut self, tool: ToolResult) -> Result<String, String> {
         let mut child = tool.record["sampling"].clone();
+        if let Some(id) = tool.retained {
+            let name = child["toolName"].as_str().unwrap_or("tool");
+            self.retained.push((name.to_owned(), id));
+        }
         for field in ["toolArgs", "toolResult"] {
             if let Some(text) = child[field].as_str().filter(|text| text.len() > 8192) {
                 child[field] = json!(format!("{}…", &text[..text.floor_char_boundary(8192)]));
@@ -2986,7 +3008,7 @@ async fn run_code(
             }
         }
     };
-    let mut output = tokio::select! {
+    let (mut output, _) = tokio::select! {
         biased;
         _ = &mut *stop => {
             *interrupted = true;
@@ -2996,6 +3018,12 @@ async fn run_code(
             context.data_home, context.session_id, output, limits.bytes, !truncated,
         ) => preview,
     };
+    for (name, id) in &evidence.retained {
+        if !output.contains(id) {
+            use std::fmt::Write as _;
+            let _ = write!(output, "\nRetained {name} output: output_id={id}. Use read_tool_output to recover omitted content.");
+        }
+    }
     let media_error = match collect_code_media(context, media, evidence, &mut output, stop).await {
         Ok(()) => None,
         Err(ToolError::Canceled) => {

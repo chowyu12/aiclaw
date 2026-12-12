@@ -146,7 +146,7 @@ smoke-go: build-go build-client ## 旧版 Go 内核的协议对照
 # 发布前跑，不进 check：它真打模型（十几次调用，画图朗读各一次），花钱也慢。
 # 用桌面应用「配置」页里的默认模型与多模态角色；凭据从 ~/.aiclaw/aiclaw.db 拷一份出来用，
 # 不碰原库。产物（会话、生成的图与音频）在 build/scenarios/<时间>/。
-scenarios: deps build-go build-client ## 发布前场景测试：真打模型，对话 / 文件 / 命令 / 审批 / 看图 / 画图 / 朗读 / 听写 / 搜索 / 并发
+scenarios: build-app-server build-client ## 发布前场景测试：真打模型，对话 / 文件 / 命令 / 审批 / 看图 / 画图 / 朗读 / 听写 / 搜索 / 并发
 	npm run scenarios
 
 # 这条要起 Electron，需要图形会话（Linux CI 上套 xvfb-run）。

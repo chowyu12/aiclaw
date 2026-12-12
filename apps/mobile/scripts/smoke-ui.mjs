@@ -350,6 +350,7 @@ try {
   assert.ok(doc.body.textContent.includes('Model providers'))
   assert.ok(doc.body.textContent.includes('Fixture channel'))
   const settingsRow = prefix => [...doc.querySelectorAll('button')].find(b=>b.textContent.trim().startsWith(prefix))
+  await until(()=>settingsRow('Fixture channel') && !settingsRow('Fixture channel').disabled)
   settingsRow('Fixture channel').click()
   await until(()=>secondRow())
   delayCatalog = true

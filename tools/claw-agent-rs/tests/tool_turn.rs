@@ -3799,7 +3799,7 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
     let key = "fixture-search-secret";
     let link = "https://example.com/article";
     let search_fixture = thread::spawn(move || {
-        for kind in ["serpapi", "aliyun-iqs", "tavily"] {
+        for kind in ["serpapi", "aliyun-iqs", "tavily", "tavily"] {
             let (mut stream, _) = search.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
@@ -3851,7 +3851,7 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
         }
     });
     let model_fixture = thread::spawn(move || {
-        for index in 0..3 {
+        for index in 0..5 {
             let (mut stream, _) = model.accept().unwrap();
             let body = request_body(&stream);
             let declares = body["tools"]
@@ -3868,6 +3868,20 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
                     json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{
                         "index":0,"id":"search_call","type":"function",
                         "function":{"name":"web_search","arguments":r#"{"query":"working search","limit":2}"#}
+                    }]}}]}),
+                );
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            } else if index == 2 {
+                assert!(body["tools"].as_array().unwrap().iter()
+                    .any(|tool| tool["function"]["name"] == "exec"));
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                        "index":0,"id":"search_script","type":"function",
+                        "function":{"name":"exec","arguments":json!({
+                            "title":"Search and return only the title",
+                            "code":"const result = await tools.web_search({query:'working search', limit:2}); return result.results[0].title;"
+                        }).to_string()}
                     }]}}]}),
                 );
                 write!(stream, "data: [DONE]\n\n").unwrap();
@@ -3888,6 +3902,11 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
                             .unwrap()
                             .contains("[已隐藏]")
                     );
+                } else if index == 3 {
+                    let output = body["messages"].as_array().unwrap().iter()
+                        .find(|msg| msg["role"] == "tool").unwrap()["content"].as_str().unwrap();
+                    assert!(output.contains("Lookup"), "{output}");
+                    assert!(!output.contains(link), "{output}");
                 }
                 send_answer(&mut stream, Protocol::Chat);
             }
@@ -3961,9 +3980,16 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
         .as_str()
         .unwrap()
         .to_owned();
+    let code_session = rpc(
+        "session/start",
+        json!({
+            "codeMode":true,
+            "model":{"model":"fixture","baseUrl":model_url,"apiProtocol":"chat-completions"}
+        }),
+    )["sessionId"].as_str().unwrap().to_owned();
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));
-    for index in 0..2 {
-        if index == 1 {
+    for (index, target) in [&session, &code_session, &session].into_iter().enumerate() {
+        if index == 2 {
             let cleared = rpc("search/update", json!({"id":active["id"],"apiKey":""}));
             assert_eq!(cleared["apiKeySet"], false);
             rpc("search/delete", json!({"id":active["id"]}));
@@ -3971,7 +3997,7 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
         let turn = dispatch(
             &runtime,
             "turn/start",
-            json!({"sessionId":session,"text":"Do a search"}),
+            json!({"sessionId":target,"text":"Do a search"}),
         );
         assert!(turn.response.unwrap()["error"].is_null());
         let captured = events.clone();
@@ -3984,24 +4010,25 @@ async fn desktop_search_uses_saved_engines_and_live_sources() {
         .await
         .unwrap();
     }
-    let sources = |items: Vec<Value>| {
+    let sources = |items: Vec<Value>, tool: &str| {
         items
             .iter()
-            .find(|item| item["toolName"] == "web_search" && item["sources"].is_array())
+            .find(|item| item["toolName"] == tool && item["sources"].is_array())
             .unwrap()["sources"]
             .clone()
     };
-    let history = rpc("session/history", json!({"sessionId":session}));
-    let live = sources(
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| event["params"]["item"].clone())
-            .collect(),
-    );
-    assert_eq!(live[0]["url"], link);
-    assert_eq!(live, sources(history["items"].as_array().unwrap().clone()));
+    for (target, tool) in [(&session, "web_search"), (&code_session, "exec")] {
+        let history = rpc("session/history", json!({"sessionId":target}));
+        let live = sources(
+            events.lock().unwrap().iter()
+                .filter(|event| event["params"]["sessionId"] == *target)
+                .map(|event| event["params"]["item"].clone())
+                .collect(),
+            tool,
+        );
+        assert_eq!(live[0]["url"], link);
+        assert_eq!(live, sources(history["items"].as_array().unwrap().clone(), tool));
+    }
     search_fixture.join().unwrap();
     model_fixture.join().unwrap();
 }
@@ -4879,7 +4906,8 @@ async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_
             }
         }
     });
-    let runtime = Runtime::new(home, Some(temp.path().join("app/aiclaw.db")));
+    let runtime =
+        Runtime::new(home, Some(temp.path().join("app/aiclaw.db"))).with_desktop_configuration();
     runtime.set_desktop_policy("auto").unwrap();
     let rpc = |method: &str, params: Value| {
         let response = dispatch(&runtime, method, params).response.unwrap();
@@ -4902,9 +4930,11 @@ async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_
         runtime.transcribe_voice(WAV.to_vec()).await.unwrap(),
         "typed into the draft"
     );
-    let token = runtime
-        .stage_audio("recording.wav", &STANDARD.encode(WAV))
-        .unwrap();
+    let frame = json!({"jsonrpc":"2.0","id":1,"method":"audio/stage",
+        "params":{"name":"recording.wav","data":STANDARD.encode(WAV)}});
+    let response = runtime.background_request(frame.to_string().as_bytes(), Arc::new(|_| {}))
+        .unwrap().await;
+    let token = response["result"]["token"].as_str().unwrap();
     let session = rpc(
         "session/start",
         json!({
@@ -7200,11 +7230,12 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
     let workspace = temp.path().join("project");
     let home = temp.path().join("agent");
     std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("large.txt"), "a".repeat(60_000) + "NESTED-TAIL").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let fixture = thread::spawn(move || {
         let mut output_id = String::new();
-        for stage in 0..11 {
+        for stage in 0..13 {
             let (mut stream, _) = listener.accept().unwrap();
             let body = request_body(&stream);
             assert_eq!(
@@ -7217,7 +7248,7 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
                 ["exec", "wait", "read_tool_output"]
             );
             let messages = body["messages"].as_array().unwrap();
-            if stage >= 9 {
+            if stage >= 11 {
                 let instructions = messages[0]["content"].as_str().unwrap();
                 assert!(instructions.contains("Reply in English by default"));
                 assert!(!instructions.contains("Reply in Simplified Chinese by default"));
@@ -7302,9 +7333,25 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
                             "totalBytes":300004, "hasMore":true, "complete":true
                         })
                     );
+                    Some(("exec", json!({
+                        "title":"Return just a slice of a large child result",
+                        "code":"const result = await tools.read_file({path:'large.txt'}); return result.text.slice(0,30);"
+                    })))
+                }
+                9 => {
+                    assert!(result.starts_with(&"a".repeat(30)), "{result}");
+                    assert!(!result.contains("NESTED-TAIL"), "{result}");
+                    let child_id = &result.split_once("output_id=").unwrap().1[..32];
+                    Some(("read_tool_output",json!({"output_id":child_id,"offset":59_999,"limit":128})))
+                }
+                10 => {
+                    let page: Value = serde_json::from_str(result).unwrap();
+                    assert!(page["text"].as_str().unwrap().contains("NESTED-TAIL"), "{page}");
+                    assert_eq!(page["hasMore"], false);
+                    assert_eq!(page["complete"], true);
                     None
                 }
-                9 => Some((
+                11 => Some((
                     "exec",
                     json!({
                         "title":"Read the retained tail after reopening",

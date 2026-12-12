@@ -111,10 +111,10 @@ pub(crate) async fn preview(
     text: String,
     bytes: usize,
     complete: bool,
-) -> String {
+) -> (String, Option<String>) {
     let boundary = text.floor_char_boundary(text.len().min(bytes));
     if complete && boundary == text.len() {
-        return text;
+        return (text, None);
     }
     let data_home = data_home.to_owned();
     let session = session.to_owned();
@@ -128,11 +128,29 @@ pub(crate) async fn preview(
             preview,
             "\nPartial output: output_id={id}; retained_complete={complete}. Use read_tool_output with this output_id and offset=0, then follow nextOffset."
         );
+        (preview, Some(id))
     } else {
         preview
             .push_str("\nFull output could not be saved. Do not treat this preview as complete.");
+        (preview, None)
     }
-    preview
+}
+
+pub(crate) async fn preserve_code_result(
+    data_home: &Path,
+    session: &str,
+    text: String,
+) -> (String, Option<String>) {
+    let data_home = data_home.to_owned();
+    let session = session.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let retained = retain(&data_home, &session, &text, true)
+            .ok()
+            .map(|(id, _)| id);
+        (text, retained)
+    })
+    .await
+    .unwrap_or_else(|_| ("Unable to retain the Code Mode tool result.".into(), None))
 }
 
 #[cfg(test)]
