@@ -460,6 +460,34 @@ impl Runtime {
             .as_ref()
             .and_then(|roles| RoleModel::configured(&roles["stt"]))
             .ok_or("未配置听写模型")?;
+        self.transcribe_recording(model, recording).await
+    }
+
+    pub async fn transcribe_mobile_voice(
+        &self,
+        encoded: &str,
+        provider_id: i64,
+        model: &str,
+    ) -> Result<String, String> {
+        const RECORDING_LIMIT: usize = 2 * 1024 * 1024;
+        if encoded.len() > RECORDING_LIMIT.div_ceil(3) * 4 {
+            return Err("录音超过 2 MiB".into());
+        }
+        let model = RoleModel::configured(&json!({"providerId": provider_id, "model": model}))
+            .ok_or("未配置听写模型")?;
+        let bytes = audio::decode(encoded)?;
+        if bytes.len() > RECORDING_LIMIT {
+            return Err("录音超过 2 MiB".into());
+        }
+        let recording = audio::Audio::validated(bytes, "m4a")?;
+        self.transcribe_recording(model, recording).await
+    }
+
+    async fn transcribe_recording(
+        &self,
+        model: RoleModel,
+        recording: audio::Audio,
+    ) -> Result<String, String> {
         let database = self.app_db.clone().ok_or("模型渠道数据库不可用")?;
         let service =
             tokio::task::spawn_blocking(move || audio::Service::for_role(&model, &database))

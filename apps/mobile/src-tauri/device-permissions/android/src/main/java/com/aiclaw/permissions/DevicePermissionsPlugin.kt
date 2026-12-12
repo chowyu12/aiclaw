@@ -2,13 +2,19 @@ package com.aiclaw.permissions
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import app.tauri.annotation.InvokeArg
 import android.speech.RecognizerIntent
 import androidx.activity.result.ActivityResult
+import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.Permission
@@ -18,6 +24,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.PermissionState
 import app.tauri.plugin.Plugin
+import java.io.File
 
 @InvokeArg
 class SpeechArgs { lateinit var text: String; var locale: String = "" }
@@ -66,6 +73,117 @@ class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity)
 
     private var voice: TextToSpeech? = null
     private var speaking: Invoke? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var recording: Recording? = null
+    private var recordingPermission: Invoke? = null
+
+    private data class Recording(
+        val call: Invoke,
+        val recorder: MediaRecorder,
+        val file: File,
+        val dialog: AlertDialog,
+        val timeout: Runnable,
+    )
+
+    @Command
+    fun record(invoke: Invoke) {
+        activity.runOnUiThread {
+            if (recording != null || recordingPermission != null) {
+                invoke.reject("录音进行中")
+            } else if (getPermissionState("microphone") == PermissionState.GRANTED) {
+                beginRecording(invoke)
+            } else {
+                recordingPermission = invoke
+                requestPermissionForAlias("microphone", invoke, "recordingPermissionResult")
+            }
+        }
+    }
+
+    @PermissionCallback
+    fun recordingPermissionResult(invoke: Invoke) {
+        activity.runOnUiThread {
+            if (recordingPermission !== invoke) return@runOnUiThread
+            recordingPermission = null
+            if (getPermissionState("microphone") == PermissionState.GRANTED) beginRecording(invoke)
+            else invoke.reject("未获得麦克风权限，可在系统设置中允许")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun beginRecording(invoke: Invoke) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            invoke.resolve(JSObject())
+            return
+        }
+        var file: File? = null
+        var recorder: MediaRecorder? = null
+        try {
+            val temporary = File.createTempFile("voice-", ".m4a", activity.cacheDir)
+            file = temporary
+            val engine = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(activity) else MediaRecorder()
+            recorder = engine
+            val zh = invoke.parseArgs(DictationArgs::class.java).locale.startsWith("zh")
+            val dialog = AlertDialog.Builder(activity)
+                .setTitle(if (zh) "录音" else "Record audio")
+                .setMessage(if (zh) "完成后将录音发送给已配置的听写模型，转写结果填入草稿。" else "Finish to send the recording to the configured transcription model and fill the draft.")
+                .setNegativeButton(if (zh) "取消" else "Cancel") { _, _ -> finishRecording(invoke, false) }
+                .setPositiveButton(if (zh) "完成" else "Done") { _, _ -> finishRecording(invoke, true) }
+                .setOnCancelListener { finishRecording(invoke, false) }
+                .create()
+            engine.setAudioSource(MediaRecorder.AudioSource.MIC)
+            engine.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            engine.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            engine.setAudioChannels(1)
+            engine.setAudioSamplingRate(16000)
+            engine.setAudioEncodingBitRate(48000)
+            engine.setOutputFile(temporary.absolutePath)
+            engine.prepare()
+            engine.start()
+            val timeout = Runnable { finishRecording(invoke, true) }
+            recording = Recording(invoke, engine, temporary, dialog, timeout)
+            engine.setOnErrorListener { _, _, _ ->
+                activity.runOnUiThread { finishRecording(invoke, false, "录音失败，请重试") }
+            }
+            dialog.show()
+            main.postDelayed(timeout, 60000)
+        } catch (_: Exception) {
+            if (recording?.call === invoke) {
+                finishRecording(invoke, false, "无法启动麦克风")
+            } else {
+                recorder?.release()
+                file?.delete()
+                invoke.reject("无法启动麦克风")
+            }
+        }
+    }
+
+    private fun finishRecording(invoke: Invoke, keep: Boolean, error: String? = null) {
+        val current = recording ?: return
+        if (current.call !== invoke) return
+        recording = null
+        main.removeCallbacks(current.timeout)
+        current.dialog.dismiss()
+        val stopped = runCatching { current.recorder.stop() }.isSuccess
+        current.recorder.release()
+        try {
+            if (error != null) invoke.reject(error)
+            else if (!keep) invoke.resolve(JSObject())
+            else if (!stopped || current.file.length() !in 1L..(2L * 1024 * 1024)) {
+                invoke.reject("录音为空或超过大小限制")
+            } else {
+                val encoded = android.util.Base64.encodeToString(current.file.readBytes(), android.util.Base64.NO_WRAP)
+                invoke.resolve(JSObject().put("encoded", encoded))
+            }
+        } catch (_: Exception) {
+            invoke.reject("无法读取录音")
+        } finally {
+            current.file.delete()
+        }
+    }
+
+    override fun onPause(activity: AppCompatActivity) {
+        recording?.let { finishRecording(it.call, false) }
+    }
 
     private fun finishSpeech(call: Invoke, error: String? = null) {
         if (speaking !== call) return
@@ -122,6 +240,10 @@ class DevicePermissionsPlugin(private val activity: Activity) : Plugin(activity)
 
     @Command
     fun dictate(invoke: Invoke) {
+        if (recording != null || recordingPermission != null) {
+            invoke.reject("录音进行中")
+            return
+        }
         if (getPermissionState("microphone") == PermissionState.GRANTED) launchDictation(invoke)
         else requestPermissionForAlias("microphone", invoke, "microphoneResult")
     }

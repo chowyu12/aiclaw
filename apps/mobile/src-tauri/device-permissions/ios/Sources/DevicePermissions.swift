@@ -51,10 +51,113 @@ class DevicePermissionsPlugin: Plugin {
     private var task: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var transcript = ""
+    private var recordingCall: Invoke?
+    private var recordingAlert: UIAlertController?
+    private var recorder: AVAudioRecorder?
+    private var recordingURL: URL?
+
+    @objc public func record(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            guard self.pending == nil, self.recordingCall == nil else {
+                invoke.reject("录音进行中"); return
+            }
+            self.recordingCall = invoke
+            AVAudioSession.sharedInstance().requestRecordPermission { allowed in
+                DispatchQueue.main.async {
+                    guard self.recordingCall === invoke else { return }
+                    guard allowed else {
+                        self.finishRecording(keep: false, error: "未获得麦克风权限，可在系统设置中允许")
+                        return
+                    }
+                    self.beginRecording(invoke)
+                }
+            }
+        }
+    }
+
+    private func beginRecording(_ invoke: Invoke) {
+        guard UIApplication.shared.applicationState == .active,
+              let controller = manager.viewController, controller.viewIfLoaded?.window != nil,
+              controller.presentedViewController == nil else {
+            finishRecording(keep: false)
+            return
+        }
+        let session = AVAudioSession.sharedInstance()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(UUID().uuidString).m4a")
+        recordingURL = file
+        do {
+            try session.setCategory(.record, mode: .measurement)
+            try session.setActive(true)
+            let capture = try AVAudioRecorder(url: file, settings: [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: 16000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 48000,
+            ])
+            recorder = capture
+            guard capture.record() else {
+                finishRecording(keep: false, error: "无法启动麦克风")
+                return
+            }
+        } catch {
+            finishRecording(keep: false, error: "无法启动麦克风")
+            return
+        }
+        let args = try? invoke.parseArgs(DictationArgs.self)
+        let zh = (args?.locale ?? Locale.current.identifier).hasPrefix("zh")
+        let dialog = UIAlertController(
+            title: zh ? "录音" : "Record audio",
+            message: zh ? "完成后将录音发送给已配置的听写模型，转写结果填入草稿。" : "Finish to send the recording to the configured transcription model and fill the draft.",
+            preferredStyle: .alert
+        )
+        dialog.addAction(UIAlertAction(title: zh ? "取消" : "Cancel", style: .cancel) { _ in
+            self.finishRecording(keep: false)
+        })
+        dialog.addAction(UIAlertAction(title: zh ? "完成" : "Done", style: .default) { _ in
+            self.finishRecording(keep: true)
+        })
+        recordingAlert = dialog
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelRecording), name: UIApplication.willResignActiveNotification, object: nil)
+        controller.present(dialog, animated: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+            if self.recordingCall === invoke { self.finishRecording(keep: true) }
+        }
+    }
+
+    @objc private func cancelRecording() { finishRecording(keep: false) }
+
+    private func finishRecording(keep: Bool, error: String? = nil) {
+        guard let invoke = recordingCall else { return }
+        recordingCall = nil
+        NotificationCenter.default.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
+        let duration = recorder?.currentTime ?? 0
+        recorder?.stop()
+        recorder = nil
+        recordingAlert?.dismiss(animated: true)
+        recordingAlert = nil
+        let file = recordingURL
+        recordingURL = nil
+        if let file = file {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            defer { try? FileManager.default.removeItem(at: file) }
+            if let error = error { invoke.reject(error); return }
+            if !keep { invoke.resolve(); return }
+            let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            guard duration > 0, let size = size, (1...2 * 1024 * 1024).contains(size),
+                  let bytes = try? Data(contentsOf: file) else {
+                invoke.reject("录音为空或超过大小限制"); return
+            }
+            invoke.resolve(["encoded": bytes.base64EncodedString()])
+        } else if let error = error {
+            invoke.reject(error)
+        } else {
+            invoke.resolve()
+        }
+    }
 
     @objc public func dictate(_ invoke: Invoke) {
         DispatchQueue.main.async {
-            guard self.pending == nil else { invoke.reject("语音输入进行中"); return }
+            guard self.pending == nil, self.recordingCall == nil else { invoke.reject("语音输入进行中"); return }
             let args = try? invoke.parseArgs(DictationArgs.self)
             let locale = args?.locale.map { Locale(identifier: $0) } ?? Locale.current
             self.pending = invoke

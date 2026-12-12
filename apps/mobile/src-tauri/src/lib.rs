@@ -14,6 +14,15 @@ async fn kernel_send(frame: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn transcribe_voice(
+    encoded: String,
+    provider_id: i64,
+    model: String,
+) -> Result<String, String> {
+    rust_kernel::transcribe_voice(encoded, provider_id, model).await
+}
+
+#[tauri::command]
 async fn import_file(app: AppHandle, name: String, encoded: String) -> Result<String, String> {
     use base64::Engine;
     use std::io::Write;
@@ -192,6 +201,7 @@ pub fn run() {
             generated_media,
             kernel_start,
             kernel_send,
+            transcribe_voice,
             import_file,
             workspace_files,
             export_file

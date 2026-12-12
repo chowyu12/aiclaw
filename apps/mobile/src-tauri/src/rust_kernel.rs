@@ -64,6 +64,18 @@ pub(crate) fn stop() {
     }
 }
 
+pub(crate) async fn transcribe_voice(
+    encoded: String,
+    provider_id: i64,
+    model: String,
+) -> Result<String, String> {
+    HOST.get()
+        .ok_or("Rust kernel has not started")?
+        .runtime
+        .transcribe_mobile_voice(&encoded, provider_id, &model)
+        .await
+}
+
 async fn serve(
     runtime: Runtime,
     mut requests: mpsc::Receiver<String>,

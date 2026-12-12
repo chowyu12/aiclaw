@@ -34,6 +34,16 @@ export function writeDraftPart(key, part, value) {
     else store.delete(key)
   })
 }
+export function appendDraftText(key, text) {
+  return transaction(['text'], 'readwrite', tx => {
+    const store = tx.objectStore('text')
+    const request = store.get(key)
+    request.onsuccess = () => {
+      const joined = [(request.result || '').trimEnd(), text].filter(Boolean).join('\n')
+      store.put(joined, key)
+    }
+  })
+}
 export function replaceDraft(key, draft, {previous, shareId} = {}) {
   return transaction(['text','assets','imports'], 'readwrite', tx => {
     for (const [part, value] of [['text', draft?.text], ['assets', draft && {photos:draft.photos, attachments:draft.attachments}]]) {

@@ -16,5 +16,6 @@ android {
 kotlin { compilerOptions { jvmTarget = JvmTarget.JVM_1_8 } }
 dependencies {
     implementation("androidx.activity:activity:1.9.3")
+    implementation("androidx.appcompat:appcompat:1.6.0")
     implementation(project(":tauri-android"))
 }

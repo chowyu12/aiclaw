@@ -1,7 +1,7 @@
 <script setup>
 import { t, locale, preference, setPreference } from './locale.js'
 import { onMounted, onUnmounted, ref, computed, watch, nextTick } from 'vue'
-import { loadDraft, writeDraftPart, replaceDraft, alreadyImported, forgetImport } from './draft-store.js'
+import { loadDraft, writeDraftPart, appendDraftText, replaceDraft, alreadyImported, forgetImport } from './draft-store.js'
 import { pageNumbers, checkImages, withPDF, renderPage, scanLink, sourceLink, scanPrompt } from './scan-pages.js'
 import { sourcePage } from './documents.js'
 import HistorySearch from './HistorySearch.vue'
@@ -290,8 +290,11 @@ let latestReply
 let playTicket=0
 function silence() {
   playTicket++
-  if(reading.value) Promise.resolve(stopReading()).catch(e=>{error.value=String(e)})
+  const stopped = reading.value
+    ? Promise.resolve(stopReading()).catch(e=>{error.value=String(e)})
+    : undefined
   reading.value=false
+  return stopped
 }
 async function speakReply(id) {
   silence()
@@ -320,10 +323,30 @@ function appendDraft(text) {
   if (text) draft.value = [draft.value.trimEnd(), text].filter(Boolean).join('\n')
 }
 async function dictate() {
-  silence()
-  const result = await invoke('plugin:device-permissions|dictate', {locale:locale.value})
-  appendDraft(result.text)
-  panel.value = ''
+  const destination = draftKey
+  const role = prefs.value.roles.stt
+  const model = role && choices.value.find(entry => entry.key === role)
+  if (role && !model) throw Error(t('听写模型不可用，请在本机 Agent 设置中重新选择'))
+  await silence()
+  let text
+  if (model) {
+    const recording = await invoke('plugin:device-permissions|record', {locale:locale.value})
+    if (!recording?.encoded) return
+    text = await invoke('transcribe_voice', {
+      encoded: recording.encoded,
+      providerId: model.provider,
+      model: model.name,
+    })
+  } else {
+    const result = await invoke('plugin:device-permissions|dictate', {locale:locale.value})
+    text = result?.text
+  }
+  if (draftKey === destination) {
+    appendDraft(text)
+    panel.value = ''
+  } else if (text && destination !== undefined) {
+    await appendDraftText(destination, text)
+  }
 }
 const locationCoordinates = ref(''), locationError = ref('')
 let locationRequest = 0

@@ -4776,6 +4776,7 @@ async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     const WAV: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    const M4A: &[u8] = b"\0\0\0\x14ftypM4A \0\0\0\0M4A ";
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+s2ZsAAAAASUVORK5CYII=";
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("agent");
@@ -4784,13 +4785,13 @@ async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let fixture = thread::spawn(move || {
-        for index in 0..6 {
+        for index in 0..7 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(4)))
                 .unwrap();
             let (head, bytes) = http_fixture_raw_request(&stream).unwrap();
-            if index < 2 {
+            if index < 2 || index == 6 {
                 assert!(head.starts_with("POST /v1/audio/transcriptions HTTP"));
                 assert!(
                     head.to_ascii_lowercase()
@@ -4800,13 +4801,29 @@ async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_
                     head.to_ascii_lowercase()
                         .contains("content-type: multipart/form-data; boundary=")
                 );
-                assert!(bytes.windows(WAV.len()).any(|window| window == WAV));
-                assert!(String::from_utf8_lossy(&bytes).contains("stt-fixture"));
-                let text = if index == 0 {
-                    "typed into the draft"
-                } else {
-                    "speech from the attachment"
+                let (recording, model, mime, text) = match index {
+                    0 => (WAV, "stt-fixture", "audio/wav", "typed into the draft"),
+                    1 => (
+                        WAV,
+                        "stt-fixture",
+                        "audio/wav",
+                        "speech from the attachment",
+                    ),
+                    _ => (
+                        M4A,
+                        "mobile-dictation",
+                        "audio/mp4",
+                        "mobile recorded draft",
+                    ),
                 };
+                assert!(
+                    bytes
+                        .windows(recording.len())
+                        .any(|window| window == recording)
+                );
+                let form = String::from_utf8_lossy(&bytes);
+                assert!(form.contains(model));
+                assert!(form.contains(mime));
                 return_http(
                     &mut stream,
                     "200 OK",
@@ -4950,6 +4967,20 @@ async fn desktop_voice_transcribes_recording_and_attachments_and_saves_approved_
     tokio::time::timeout(Duration::from_secs(5), next.pending.unwrap().run(notify))
         .await
         .unwrap();
+    let provider_id = provider["id"].as_i64().unwrap();
+    assert!(
+        runtime
+            .transcribe_mobile_voice(&STANDARD.encode(WAV), provider_id, "mobile-dictation")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime
+            .transcribe_mobile_voice(&STANDARD.encode(M4A), provider_id, "mobile-dictation")
+            .await
+            .unwrap(),
+        "mobile recorded draft"
+    );
     fixture.join().unwrap();
 }
 
