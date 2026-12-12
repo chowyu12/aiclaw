@@ -189,6 +189,14 @@ async fn desktop_rpc(
     ) {
         return Err("此操作尚未迁移到 Tauri 桌面端".into());
     }
+    if method == "session/start" && !params["projectId"].is_null() {
+        let app = window.app_handle().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            start_project_session(&app.state::<DesktopHost>(), params)
+        })
+        .await
+        .map_err(|_| "无法创建项目会话")?;
+    }
     if method == "session/start"
         && let Some(input) = params.as_object_mut()
         && input.get("workdir").is_none_or(|value| {
@@ -657,6 +665,39 @@ fn desktop_groups(
         write_preferences(&path, saved.as_object().unwrap())?;
     }
     Ok(saved)
+}
+
+fn start_project_session(host: &DesktopHost, mut params: Value) -> Result<Value, String> {
+    let project = params["projectId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("无效的项目 ID")?
+        .to_owned();
+    let _guard = host.config_write.lock().map_err(|_| "无法读取会话分组")?;
+    let path = host.legacy_dir.join("session-groups.json");
+    let mut saved = groups::normalize(read_object(&path)?);
+    let workspace =
+        groups::project_workspace(&saved, &project, &params["workdir"], &host.default_workspace)?;
+    params["workdir"] = json!(workspace);
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"session/start","params":params}).to_string();
+    let dispatch = host.runtime.dispatch(request.as_bytes());
+    let result = decode_rpc_response(dispatch.response.ok_or("无法创建项目会话")?)?;
+    let session = result["sessionId"].as_str().ok_or("新会话缺少 ID")?;
+    let assignment = json!({"action":"assign","sessionId":session,"groupId":project});
+    let persist = groups::apply(&mut saved, &assignment, &[])
+        .and_then(|()| write_preferences(&path, saved.as_object().unwrap()));
+    if let Err(error) = persist {
+        // The failed assignment should not leave an ungrouped empty chat visible after retrying.
+        let rollback = json!({"jsonrpc":"2.0","id":1,"method":"session/delete","params":{"sessionId":session}}).to_string();
+        let deleted = host.runtime.dispatch(rollback.as_bytes()).response.is_some_and(|reply| {
+            reply["result"]["deleted"].as_array().is_some_and(|ids| ids.iter().any(|id| id == session))
+        });
+        if !deleted {
+            return Err(format!("未能保存项目归属，也无法撤销新会话：{session}。{error}"));
+        }
+        return Err(error);
+    }
+    Ok(result)
 }
 
 fn update_session_groups(

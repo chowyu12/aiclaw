@@ -206,10 +206,11 @@ export async function installTauriBridge(): Promise<void> {
     },
     session: {
       assign: (input: { sessionId: string; groupId: string | null }) => editGroups("assign", input),
-      start: async (input?: { workspace?: string }) => {
+      start: async (input?: { workspace?: string; projectId?: string }) => {
         const config = await readConfig();
         return view(await rpc("session/start", {
           workdir: input?.workspace,
+          projectId: input?.projectId,
           reasoningSummary: config.reasoningSummary,
           model: { providerId: config.providerId, model: config.model, contextWindow: config.contextWindow, reasoningEffort: config.reasoningEffort },
         }));

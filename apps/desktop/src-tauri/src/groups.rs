@@ -26,6 +26,38 @@ pub(crate) fn adopt_workspace<'a>(saved: &Value, request: &'a Value) -> Option<&
         .filter(|path| Path::new(path).is_absolute())
 }
 
+pub(crate) fn project_workspace<'a>(
+    saved: &'a Value,
+    project: &str,
+    chosen: &'a Value,
+    default: &'a Path,
+) -> Result<&'a Path, String> {
+    let group = groups(saved)
+        .iter()
+        .find(|group| group["id"] == project)
+        .ok_or("项目不存在")?;
+    let directories = group["directories"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let selected = match chosen {
+        Value::Null => "",
+        Value::String(path) => path.trim(),
+        _ => return Err("项目工作区无效".into()),
+    };
+    if !selected.is_empty() {
+        if !directories.iter().any(|directory| directory == selected) {
+            return Err("请选择此项目已配置的目录".into());
+        }
+        return Ok(Path::new(selected));
+    }
+    Ok(directories
+        .first()
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .unwrap_or(default))
+}
+
 pub(crate) fn apply(saved: &mut Value, request: &Value, sessions: &[Value]) -> Result<(), String> {
     match request["action"].as_str() {
         Some("saveProject") => {
@@ -208,6 +240,12 @@ mod tests {
         );
         assert_eq!(saved["groups"][1]["directories"], json!([workspace]));
         assert_eq!(saved["groups"][1]["name"], "Project");
+        assert_eq!(
+            project_workspace(&saved, &id, &Value::Null, Path::new("fallback")).unwrap(),
+            Path::new(workspace)
+        );
+        assert!(project_workspace(&saved, &id, &json!("another"), Path::new("fallback")).is_err());
+        assert!(project_workspace(&saved, "missing", &Value::Null, Path::new("fallback")).is_err());
         assert_eq!(adopt_workspace(&saved, &request), None);
         apply(
             &mut saved,
