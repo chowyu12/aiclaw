@@ -23,7 +23,7 @@ use crate::{
         ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
         ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
     },
-    app_config, code_mode, computer, context, goal,
+    app_config, code_mode, command_tool, computer, context, goal,
     history::thread,
     host_request::WaitError,
     image_generation, mail,
@@ -1150,6 +1150,9 @@ fn tool_definitions(
     definitions.push(tool_output::definition());
     if policy != Policy::Never {
         definitions.extend(tools.skill_tools.definitions());
+        if tools.supports_commands() {
+            definitions.push(command_tool::definition());
+        }
     }
     if tools.mailbox.is_some() {
         definitions.extend(mail::definitions(
@@ -1417,6 +1420,7 @@ impl Turn {
         };
         let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
+            command_credential: model.credential().map(str::to_owned),
             tools,
             mcp: mounted,
             policy,
@@ -2239,6 +2243,27 @@ async fn run_tool(
             }
             result = &mut job => result.unwrap_or_else(|_| Err("无法读取会话".into())),
         }
+    } else if call.name == "run_command" {
+        match context.run_command(&call.arguments, stop).await {
+            Ok(output) => {
+                complete_output = output.complete;
+                if output.timed_out {
+                    Err(output.text)
+                } else {
+                    Ok(output.text)
+                }
+            }
+            Err(ToolError::Declined) => {
+                outcome = Some("declined");
+                Err("用户拒绝了这次操作".into())
+            }
+            Err(ToolError::Canceled) => {
+                outcome = Some("canceled");
+                *interrupted = true;
+                Err("命令已中断，请核对可能已经发生的改动".into())
+            }
+            Err(ToolError::Failed(error)) => Err(error),
+        }
     } else if let Some(tool) = context.tools.skill_tools.get(&call.name) {
         match context.run_skill_tool(tool, &call.arguments, stop).await {
             Ok(text) => Ok(text),
@@ -2392,6 +2417,7 @@ async fn run_tool(
 }
 
 struct ToolContext<'a> {
+    command_credential: Option<String>,
     tools: Arc<Tools>,
     mcp: Mounted,
     data_home: &'a Path,
@@ -3479,6 +3505,66 @@ impl ToolContext<'_> {
                 WaitError::TimedOut => ToolError::Failed("等了 30 分钟，用户没有回答。".into()),
                 WaitError::Unavailable => ToolError::Failed("客户端无法提交回答。".into()),
             })
+    }
+
+    async fn run_command(
+        &self,
+        arguments: &str,
+        stop: &mut oneshot::Receiver<()>,
+    ) -> Result<command_tool::Output, ToolError> {
+        if !self.tools.supports_commands() {
+            return Err(ToolError::Failed("当前会话不支持桌面命令".into()));
+        }
+        let policy = self.approval.with_policy(self.policy, |policy| policy);
+        if policy == Policy::Never {
+            return Err(ToolError::Failed("无人值守模式不执行桌面命令".into()));
+        }
+        let input = command_tool::Input::parse(arguments).map_err(ToolError::Failed)?;
+        let cwd = self
+            .tools
+            .command_directory(input.cwd.as_deref())
+            .map_err(ToolError::Failed)?;
+        if policy != Policy::Bypass
+            && !self
+                .approval
+                .confirm_command(
+                    &input.command,
+                    &cwd,
+                    input.reason.as_deref(),
+                    stop,
+                    &*self.notify,
+                )
+                .await
+                .map_err(|()| ToolError::Canceled)?
+        {
+            return Err(ToolError::Declined);
+        }
+        let current = self
+            .tools
+            .command_directory(input.cwd.as_deref())
+            .map_err(ToolError::Failed)?;
+        if current != cwd {
+            return Err(ToolError::Failed("命令工作目录已变更，请重新确认".into()));
+        }
+        let redact = command_tool::Redactor::new(self.command_credential.as_deref())
+            .map_err(ToolError::Failed)?;
+        let child = self.approval.with_policy(self.policy, |current| {
+            if self.approval.stopped()
+                || !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+            {
+                return Err(ToolError::Canceled);
+            }
+            if current == Policy::Never || policy == Policy::Bypass && current != Policy::Bypass {
+                return Err(ToolError::Failed("审批策略已更新，请重新发起命令".into()));
+            }
+            input.spawn(&cwd).map_err(ToolError::Failed)
+        })?;
+        let mut output = input
+            .collect(child, stop, &redact)
+            .await
+            .map_err(|error| error.map_or(ToolError::Canceled, ToolError::Failed))?;
+        output.text = self.mcp.redact_command_output(output.text);
+        Ok(output)
     }
 
     async fn run_skill_tool(

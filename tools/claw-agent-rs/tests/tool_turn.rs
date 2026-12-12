@@ -870,6 +870,112 @@ async fn tracked_writes_obey_approval_stop_and_undo() {
 }
 
 #[tokio::test]
+async fn desktop_model_command_requires_approval_and_returns_shell_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let proof = project.join("proof.txt");
+    let command = if cfg!(windows) {
+        "Set-Content -NoNewline proof.txt done; [Console]::Write('stdout'); [Console]::Error.Write('stderr'); exit 7"
+    } else {
+        "printf done > proof.txt; printf stdout; printf stderr >&2; exit 7"
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let provider = thread::spawn(move || {
+        for approved in [false, true] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "run_command")
+            );
+            start_sse(&mut stream);
+            let args = json!({"command":command,"reason":"验证工作目录"});
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":format!("command-{approved}"),"type":"function",
+                        "function":{"name":"run_command","arguments":args.to_string()}}
+                ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["role"], "tool");
+            assert_eq!(
+                last["content"],
+                if approved {
+                    "stdout\n[stderr]\nstderr\n[退出码 7]"
+                } else {
+                    "错误：用户拒绝了这次操作"
+                }
+            );
+            start_sse(&mut stream);
+            send_answer(&mut stream, Protocol::Chat);
+        }
+    });
+
+    let runtime = Runtime::new(temp.path().join("agent"), None).with_desktop_configuration();
+    let session = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":project,"approvalPolicy":"auto","model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap()["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cwd = std::fs::canonicalize(&project).unwrap();
+    for approved in [false, true] {
+        let worker = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":"运行测试命令"}),
+        )
+        .pending
+        .unwrap();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(worker.run(Arc::new(move |event| {
+            let _ = sender.send(event);
+        })));
+        let approval = wait_event(&mut events, "approval/request").await;
+        assert_eq!(approval["params"]["kind"], "exec");
+        assert_eq!(approval["params"]["detail"], command);
+        assert_eq!(approval["params"]["reason"], "验证工作目录");
+        assert_eq!(approval["params"]["cwd"], json!(cwd));
+        assert!(!proof.exists());
+        assert_eq!(
+            dispatch(
+                &runtime,
+                "approval/respond",
+                json!({
+                    "id":approval["id"],"approved":approved
+                })
+            )
+            .response
+            .unwrap()["result"]["accepted"],
+            true
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(8), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.exists(), approved);
+    }
+    assert_eq!(std::fs::read_to_string(proof).unwrap(), "done");
+    provider.join().unwrap();
+}
+
+#[tokio::test]
 async fn desktop_external_writes_use_session_directory_grants_and_support_undo() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("agent");

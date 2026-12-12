@@ -11,6 +11,8 @@ mod chat_model;
 mod code_mode;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use code_mode::worker_command as code_mode_worker_command;
+pub mod command_process;
+mod command_tool;
 pub mod computer;
 mod context;
 mod credentials;

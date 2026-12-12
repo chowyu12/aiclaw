@@ -51,6 +51,7 @@ dependencies = [
  "image",
  "jiff 0.2.46",
  "lettre",
+ "libc",
  "lopdf",
  "mail-parser",
  "prost",

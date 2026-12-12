@@ -358,6 +358,26 @@ impl Tools {
         self
     }
 
+    pub(crate) fn supports_commands(&self) -> bool {
+        self.external_protected.is_some()
+    }
+
+    pub(crate) fn command_directory(&self, requested: Option<&str>) -> Result<PathBuf, String> {
+        let raw = requested
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or(".");
+        self.read_target(raw, |workspace, raw, _| {
+            let relative = workspace.relative(raw)?;
+            let _directory = workspace.open_dir(relative)?;
+            let path = workspace.root.join(relative);
+            let canonical = std::fs::canonicalize(&path).map_err(|_| "无法访问命令工作目录")?;
+            if canonical != path {
+                return Err("命令工作目录已变更".into());
+            }
+            Ok(canonical)
+        })
+    }
+
     pub(crate) fn external_write(
         &self,
         arguments: &str,

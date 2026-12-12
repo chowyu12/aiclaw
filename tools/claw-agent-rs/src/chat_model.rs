@@ -84,6 +84,10 @@ enum Protocol {
 }
 
 impl ChatModel {
+    pub(crate) fn credential(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
     pub(crate) fn request_reasoning_summary(&mut self, preference: &Value) {
         if self.protocol == Protocol::Responses
             && self.body["reasoning"]["effort"] != "none"

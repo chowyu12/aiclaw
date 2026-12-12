@@ -257,6 +257,26 @@ impl TurnApproval {
         }
     }
 
+    pub(crate) async fn confirm_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        reason: Option<&str>,
+        stop: &mut oneshot::Receiver<()>,
+        notify: &(dyn Fn(Value) + Sync),
+    ) -> Result<bool, ()> {
+        self.confirm(
+            json!({
+                "kind":"exec","title":"执行命令","detail":command,
+                "cwd":cwd.to_string_lossy(),"reason":reason
+            }),
+            stop,
+            notify,
+        )
+        .await
+        .map(|decision| decision != Decision::Denied)
+    }
+
     pub(crate) async fn confirm_tool(
         &self,
         title: &str,

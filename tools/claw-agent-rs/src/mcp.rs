@@ -784,6 +784,13 @@ pub(crate) struct MountedTool {
 }
 
 impl Mounted {
+    pub(crate) fn redact_command_output(&self, mut text: String) -> String {
+        for binding in self.bindings.values() {
+            text = binding.connection.redactor.text(&text);
+        }
+        text
+    }
+
     fn add(&mut self, server: Server, slot: Arc<Slot>, connection: Arc<Connection>) {
         let binding = Binding {
             name: server.name().to_owned(),
