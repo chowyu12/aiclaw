@@ -73,6 +73,8 @@ struct Input {
     mode: Option<String>,
     #[serde(default)]
     idle_only: bool,
+    #[serde(skip)]
+    agent_assigned: bool,
 }
 
 impl Input {
@@ -368,11 +370,43 @@ pub(crate) fn admit_with_services(
     data_home: &Path,
     app_db: Option<&Path>,
     services: Services<'_>,
+    payload: Value,
+    busy: bool,
+) -> Result<Admission, TurnError> {
+    admit_input(data_home, app_db, services, payload, busy, false)
+}
+
+pub(crate) fn prepare_agent_followup(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    services: Services<'_>,
+    session: &str,
+    text: String,
+) -> Result<Box<Turn>, TurnError> {
+    match admit_input(
+        data_home,
+        app_db,
+        services,
+        json!({"sessionId":session,"text":text}),
+        false,
+        true,
+    )? {
+        Admission::Start(turn) => Ok(turn),
+        _ => Err(TurnError::invalid("无法开始子 Agent 追加任务")),
+    }
+}
+
+fn admit_input(
+    data_home: &Path,
+    app_db: Option<&Path>,
+    services: Services<'_>,
     mut payload: Value,
     busy: bool,
+    agent_assigned: bool,
 ) -> Result<Admission, TurnError> {
     let attachments = services.attachments;
     let mut input = Input::parse(payload.clone(), services.mobile_workspace_media)?;
+    input.agent_assigned = agent_assigned;
     let claims = input.attachment_claims.take().unwrap_or_default();
     let images = input.images();
     let request_id = input
@@ -537,6 +571,22 @@ pub(crate) fn prepare_child(
         config.remove("forkSourceId");
         config.remove("forkItemId");
     }
+    if let Some(choice) = &task.model {
+        let selected = crate::providers::collaborator_models(app_db)
+            .map_err(TurnError::invalid)?
+            .into_iter()
+            .find(|route| {
+                route["providerId"] == choice.provider_id && route["model"] == choice.model
+            })
+            .ok_or_else(|| TurnError::invalid("子 Agent 必须使用已启用且支持工具的已配置模型"))?;
+        config["model"] = json!({"providerId":selected["providerId"],"model":selected["model"],
+            "contextWindow":selected["contextWindow"]});
+        config["modelSeesImages"] = json!(selected["vision"] == "supported");
+    }
+    if let Some(effort) = &task.reasoning_effort {
+        config["model"]["reasoningEffort"] = json!(effort);
+        config["model"]["reasoningExplicit"] = json!(true);
+    }
     let model = config["model"]["model"].as_str().unwrap_or_default();
     let mut history = if history_turns == Some(0) {
         Vec::new()
@@ -569,7 +619,8 @@ pub(crate) fn prepare_child(
         node.path, parent_path, task.message,
     );
     let payload = json!({"sessionId":node.session,"requestId":request,"text":text});
-    let input = Input::parse(payload.clone(), false)?;
+    let mut input = Input::parse(payload.clone(), false)?;
+    input.agent_assigned = true;
     transaction
         .execute(
             "INSERT INTO submissions VALUES (?,?,?,?,?,?,?)",
@@ -585,7 +636,7 @@ pub(crate) fn prepare_child(
         )
         .map_err(TurnError::internal)?;
     let attachments = services.attachments;
-    let mut prepared = prepare_turn(
+    let prepared = prepare_turn(
         &transaction,
         data_home,
         app_db,
@@ -594,8 +645,6 @@ pub(crate) fn prepare_child(
         &request,
         turn,
     )?;
-    // A task assigned by another model is not a new user authorization.
-    prepared.command_review_requests.clear();
     let grant = (history_turns != Some(0))
         .then(|| {
             attachments
@@ -797,6 +846,9 @@ fn prepare_turn(
     let content = thread::mention_text(&content, &input.references);
     let mut user =
         json!({"ID": message_id,"Role":"user","Content":content,"RequestID":request_id,"At":now});
+    if input.agent_assigned {
+        user["AgentAssigned"] = json!(true);
+    }
     if !images.is_empty() {
         user["Images"] = json!(images);
     }
@@ -894,7 +946,7 @@ fn prepare_turn(
             |row| row.get(0),
         )
         .map_err(TurnError::internal)?;
-    let command_review_requests = if tools.supports_commands() {
+    let command_review_requests = if tools.supports_commands() && !input.agent_assigned {
         capture_command_review_requests(transaction, &input.session_id, has_transcript, &history, &input.text)
             .map_err(TurnError::internal)?
     } else {
@@ -989,6 +1041,7 @@ fn capture_command_review_requests(
               AND json_extract(body, '$.Role') = 'user'
               AND coalesce(json_extract(body, '$.ID'), '') != ''
               AND coalesce(json_extract(body, '$.Shown.Hidden'), 0) = 0
+              AND coalesce(json_extract(body, '$.AgentAssigned'), 0) = 0
             ORDER BY sequence DESC LIMIT ?",
         )?;
         query
@@ -1662,6 +1715,11 @@ impl Turn {
                     }
                 }
             }
+            let mail = configuration_runtime.collaboration.take_mail(&session_id);
+            let mail_context = (!mail.is_empty()).then(|| collaboration::Mail::context(&mail));
+            if let Some(text) = &mail_context {
+                model.append_agent_mail(text);
+            }
             sequence += 1;
             let goal_was_active = goal_clock.active();
             let mut retries = 0;
@@ -1742,6 +1800,9 @@ impl Turn {
                         Ok(Some(item)) => {
                             recovered_context = true;
                             compactions += 1;
+                            if let Some(text) = &mail_context {
+                                model.append_agent_mail(text);
+                            }
                             emit("item/completed", json!({"item":item}));
                         }
                         Ok(None) => break Err(error),
@@ -3722,10 +3783,45 @@ impl ToolContext<'_> {
                 .map_err(|error| ToolError::Failed(error.to_string()))?
                 .map_err(ToolError::Failed)
             }
+            "list_agent_models" => {
+                let raw = arguments["offset"].as_i64().unwrap_or(0);
+                let offset = usize::try_from(raw)
+                    .map_err(|_| ToolError::Failed("offset 必须为非负整数".into()))?;
+                let db = self.tools.app_db_path().map(Path::to_owned);
+                let choices = tokio::task::spawn_blocking(move || {
+                    crate::providers::collaborator_models(db.as_deref())
+                })
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))?
+                .map_err(ToolError::Failed)?;
+                let start = offset.min(choices.len());
+                let end = (start + 50).min(choices.len());
+                let mut result = json!({"models":choices[start..end].iter().map(|choice| {
+                    json!({"providerId":choice["providerId"],"model":choice["model"],"reasoningEfforts":choice["reasoningEfforts"]})
+                }).collect::<Vec<_>>()});
+                if end < choices.len() {
+                    result["nextOffset"] = json!(end);
+                }
+                Ok(result)
+            }
             "list_agents" => Ok(hub.list(
                 self.session_id,
                 arguments["path_prefix"].as_str().unwrap_or_default(),
             )),
+            "send_message" | "followup_task" => {
+                let target = arguments["target"].as_str().unwrap_or_default().to_owned();
+                let text = arguments["message"].as_str().unwrap_or_default().to_owned();
+                let runtime = runtime.clone();
+                let session = self.session_id.to_owned();
+                let notify = self.transport_notify.clone();
+                let followup = call.name == "followup_task";
+                tokio::task::spawn_blocking(move || {
+                    runtime.message_collaborator(&session, &target, text, followup, notify)
+                })
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))?
+                .map_err(ToolError::Failed)
+            }
             "interrupt_agent" => {
                 let target = arguments["target"]
                     .as_str()

@@ -1052,6 +1052,164 @@ async fn desktop_stopping_a_parent_interrupts_its_running_subagent() {
 }
 
 #[tokio::test]
+async fn desktop_subagent_delivers_late_followup_and_messages_in_the_same_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let runtime = Runtime::new(temp.path().to_owned(), Some(temp.path().join("app.db")))
+        .with_desktop_configuration();
+    let provider = dispatch(&runtime, "provider/create", json!({
+        "name":"Sub-agent fixture","type":"openai-compatible","baseUrl":base_url,
+        "apiKey":"fixture-key","enabled":true,"models":["worker-fixture","speech-only#stt"],
+        "capabilityOverrides":{"worker-fixture":{"tools":"supported","reasoning":"supported","reasoningEfforts":"none,low"}}
+    })).response.unwrap();
+    let route = provider["result"]["id"].as_i64().unwrap();
+    let provider = thread::spawn(move || {
+        let tool = |stream: &mut TcpStream, id: &str, name: &str, args: Value| {
+            start_sse(stream);
+            send_event(
+                stream,
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,
+                "type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+        };
+        let (mut root, _) = listener.accept().unwrap();
+        request_body(&root);
+        tool(&mut root, "catalog", "list_agent_models", json!({}));
+        drop(root);
+        let (mut root, _) = listener.accept().unwrap();
+        let body = request_body(&root);
+        let catalog: Value = serde_json::from_str(
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(catalog["models"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["models"][0]["model"], "worker-fixture");
+        tool(
+            &mut root,
+            "spawn",
+            "spawn_agent",
+            json!({
+                "task_name":"child","message":"Original delegated assignment","fork_turns":"none",
+            "model":{"providerId":route,"model":"worker-fixture"},"reasoning_effort":"low"
+            }),
+        );
+        drop(root);
+
+        let mut original_child = None;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            if messages.last().unwrap()["role"] == "tool" {
+                tool(
+                    &mut stream,
+                    "follow",
+                    "followup_task",
+                    json!({"target":"child","message":"Check the second fixture"}),
+                );
+            } else {
+                assert!(body.to_string().contains("Original delegated assignment"));
+                assert_eq!(body["model"], "worker-fixture");
+                assert_eq!(body["reasoning_effort"], "low");
+                original_child = Some(stream);
+            }
+        }
+
+        // The root receives the enqueue acknowledgement while the child is still
+        // waiting on its last model request, so the current turn cannot see the mail.
+        let (mut waiting_root, _) = listener.accept().unwrap();
+        let body = request_body(&waiting_root);
+        assert!(body.to_string().contains("delivered"));
+        tool(&mut waiting_root, "wait", "wait_agent", json!({}));
+        drop(waiting_root);
+        let mut original_child = original_child.unwrap();
+        start_sse(&mut original_child);
+        send_answer(&mut original_child, Protocol::Chat);
+        drop(original_child);
+
+        let mut progress_seen = false;
+        let mut finished = false;
+        for _ in 0..8 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            let request = body.to_string();
+            if !request.contains("Delegate again in the same conversation.") {
+                if last["role"] == "tool" {
+                    assert_eq!(last["tool_call_id"], "send-note");
+                    start_sse(&mut stream);
+                    send_event(
+                        &mut stream,
+                        json!({"choices":[{"delta":{"content":"second fixture finished"},"finish_reason":"stop"}]}),
+                    );
+                    write!(stream, "data: [DONE]\n\n").unwrap();
+                } else {
+                    assert!(request.contains("Check the second fixture"));
+                    assert!(request.contains("verified answer"));
+                    tool(
+                        &mut stream,
+                        "send-note",
+                        "send_message",
+                        json!({"target":"/root","message":"Progress from the child"}),
+                    );
+                }
+            } else {
+                progress_seen |= request.contains("Progress from the child");
+                if request.contains("second fixture finished") {
+                    assert!(progress_seen);
+                    finished = true;
+                    start_sse(&mut stream);
+                    send_answer(&mut stream, Protocol::Chat);
+                    break;
+                }
+                tool(&mut stream, "wait-again", "wait_agent", json!({}));
+            }
+        }
+        assert!(finished, "root never received the followup result");
+    });
+
+    let session = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap();
+    let root = session["result"]["sessionId"].as_str().unwrap();
+    let work = dispatch(
+        &runtime,
+        "turn/start",
+        json!({
+            "sessionId":root,"text":"Delegate again in the same conversation."
+        }),
+    )
+    .pending
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), work.run(Arc::new(|_| {})))
+        .await
+        .unwrap();
+    provider.join().unwrap();
+    let listing = dispatch(&runtime, "session/list", json!({}))
+        .response
+        .unwrap();
+    let sessions = listing["result"]["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|row| row["parentId"] == root)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn desktop_model_command_requires_approval_and_returns_shell_output() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");

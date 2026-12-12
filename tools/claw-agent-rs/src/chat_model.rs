@@ -535,6 +535,23 @@ impl ChatModel {
         turns.push(Message::text("user", goal, Vec::new(), self.protocol));
     }
 
+    pub(crate) fn append_agent_mail(&mut self, text: &str) {
+        let field = self.input_field();
+        let Some(turns) = self.body[field].as_array_mut() else {
+            return;
+        };
+        if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
+            native::merge_parts(
+                self.protocol,
+                turns,
+                "user",
+                native::text_parts(self.protocol, text),
+            );
+        } else {
+            turns.push(Message::text("user", text, Vec::new(), self.protocol));
+        }
+    }
+
     pub(crate) fn append_current_context(&mut self, text: &str) {
         let field = match self.protocol {
             Protocol::Gemini => "contents",

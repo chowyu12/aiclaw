@@ -17,6 +17,7 @@ pub(crate) fn visible_request(message: &Value) -> Option<&str> {
     if message["Role"] != "user"
         || !message["ID"].as_str().is_some_and(|id| !id.is_empty())
         || message["Shown"]["Hidden"] == true
+        || message["AgentAssigned"] == true
     {
         return None;
     }

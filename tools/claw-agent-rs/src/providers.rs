@@ -145,6 +145,43 @@ pub(crate) fn list(app_db: Option<&Path>) -> Result<Vec<Value>, String> {
     .collect()
 }
 
+pub(crate) fn collaborator_models(app_db: Option<&Path>) -> Result<Vec<Value>, String> {
+    if app_db.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut choices = Vec::new();
+    for provider in list(app_db)? {
+        if provider["enabled"] != true
+            || (provider["apiKeySet"] != true && provider["apiKeyOptional"] != true)
+            || ["baseUrl", "defaultBaseUrl"].iter().all(|field| {
+                provider[field]
+                    .as_str()
+                    .is_none_or(|url| url.trim().is_empty())
+            })
+        {
+            continue;
+        }
+        for entry in provider["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let (model, context, roles) = mutations::split_model(entry);
+            let capabilities = &provider["modelRoutes"][model]["capabilities"];
+            if model.trim().is_empty()
+                || capabilities["tools"] == "unsupported"
+                || !roles[0] && roles[1..].contains(&true) && capabilities["tools"] != "supported"
+            {
+                continue;
+            }
+            choices.push(json!({"providerId":provider["id"],"model":model,"contextWindow":context,
+                "reasoningEfforts":capabilities["reasoningEfforts"],"vision":capabilities["vision"]}));
+        }
+    }
+    Ok(choices)
+}
+
 fn open(path: &Path) -> Result<Connection, String> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| "无法打开模型服务配置库")?;

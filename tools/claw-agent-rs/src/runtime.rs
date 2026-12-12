@@ -1488,8 +1488,10 @@ impl Runtime {
                         || active.get(session).is_some_and(|turn| turn.turn_id == scope);
                     let mut interrupted = interrupted;
                     if matches_scope {
+                        self.collaboration.cancel_followups(session);
                         for child in self.collaboration.descendants(session) {
                             interrupted |= active.get_mut(&child).is_some_and(ActiveTurn::stop);
+                            self.collaboration.cancel_followups(&child);
                         }
                     }
                     let mut dispatch = answer(reply(id, json!({"interrupted":interrupted})));
@@ -1789,35 +1791,101 @@ impl Runtime {
                 return Err(error.message);
             }
         };
-        let turn_id = turn.turn_id.clone();
+        self.launch_collaborator(turn, notify);
+        Ok(json!({"task_name":node.path,"nickname":task.task_name,"sessionId":node.session}))
+    }
+
+    fn launch_collaborator(&self, turn: Box<Turn>, notify: Notify) {
         let pending = self
             .launch(&Value::Null, turn, false)
             .pending
             .expect("child turn admitted");
-        let hub = self.collaboration.clone();
-        let child = node.session.clone();
-        let answer = Mutex::new(String::new());
-        let relay: Notify = Arc::new(move |event| {
-            let params = &event["params"];
-            if params["sessionId"] == child && params["turnId"] == turn_id {
-                if event["method"] == "item/completed"
-                    && params["item"]["kind"] == "agentMessage"
-                    && let Some(text) = params["item"]["text"]
-                        .as_str()
-                        .filter(|text| !text.is_empty())
-                {
-                    *answer.lock().unwrap() = text.to_owned();
-                }
-                if event["method"] == "turn/completed" {
-                    hub.complete(&child, params["error"].as_str(), &answer.lock().unwrap());
-                }
-            }
-            notify(event);
-        });
         let execution: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
-            Box::pin(pending.run(relay));
+            Box::pin(pending.run(notify));
         tokio::spawn(execution);
-        Ok(json!({"task_name":node.path,"nickname":task.task_name,"sessionId":node.session}))
+    }
+
+    pub(crate) fn message_collaborator(
+        &self,
+        session: &str,
+        target: &str,
+        text: String,
+        followup: bool,
+        notify: Notify,
+    ) -> Result<Value, String> {
+        if text.trim().is_empty() || text.len() > 24_000 {
+            return Err("子 Agent 消息为空或过长".into());
+        }
+        let _admission = self.admission.lock().unwrap();
+        let node = self.collaboration.target(session, target)?;
+        if node.session == session || followup && node.parent.is_empty() {
+            return Err("目标不能是当前会话，追加任务仅支持子 Agent".into());
+        }
+        let active = self.active.lock().unwrap();
+        if !active
+            .get(session)
+            .is_some_and(|turn| !turn.stopped.load(Ordering::Acquire))
+        {
+            return Err("当前轮次已停止".into());
+        }
+        let running = active
+            .get(&node.session)
+            .map(|turn| !turn.stopped.load(Ordering::Acquire));
+        drop(active);
+        let mail = collaboration::Mail {
+            from: self.collaboration.path(session),
+            text,
+            followup,
+        };
+        if !followup || running == Some(true) {
+            self.collaboration.post(&node.session, mail)?;
+        } else if running == Some(false) {
+            return Err("子 Agent 正在停止，待本轮结束后再追加任务".into());
+        } else {
+            self.collaboration.check_followup_capacity(&node.session)?;
+            let turn = turn::prepare_agent_followup(
+                &self.data_home,
+                self.app_db.as_deref(),
+                self.turn_services(),
+                &node.session,
+                collaboration::Mail::context(&[mail]),
+            )
+            .map_err(|error| error.message)?;
+            self.launch_collaborator(turn, notify);
+        }
+        Ok(json!({"target":node.path,"delivered":true}))
+    }
+
+    fn queued_collaborator_turn(
+        &self,
+        session: &str,
+    ) -> Option<(Box<Turn>, oneshot::Receiver<()>)> {
+        if !self.collaboration.has_followup(session)
+            || self.collaboration.check_followup_capacity(session).is_err()
+        {
+            return None;
+        }
+        let mail = self.collaboration.take_mail(session);
+        let context = collaboration::Mail::context(&mail);
+        let turn = match turn::prepare_agent_followup(
+            &self.data_home,
+            self.app_db.as_deref(),
+            self.turn_services(),
+            session,
+            context,
+        ) {
+            Ok(turn) => turn,
+            Err(error) => {
+                for message in mail {
+                    let _ = self.collaboration.post(session, message);
+                }
+                self.collaboration
+                    .complete(session, Some(&error.message), "");
+                return None;
+            }
+        };
+        let stop = self.reserve(&turn, VecDeque::new());
+        Some((turn, stop))
     }
 
     pub(crate) fn interrupt_collaborator(
@@ -1827,6 +1895,9 @@ impl Runtime {
     ) -> Result<Value, String> {
         let _admission = self.admission.lock().unwrap();
         let node = self.collaboration.target(session, target)?;
+        if node.parent.is_empty() {
+            return Err("只能通过此工具停止子 Agent".into());
+        }
         let mut active = self.active.lock().unwrap();
         for id in std::iter::once(node.session.clone())
             .chain(self.collaboration.descendants(&node.session))
@@ -1834,11 +1905,13 @@ impl Runtime {
             if let Some(turn) = active.get_mut(&id) {
                 turn.stop();
             }
+            self.collaboration.cancel_followups(&id);
         }
         Ok(collaboration::Hub::previous_status(&node))
     }
 
     fn reserve(&self, turn: &Turn, scheduled: VecDeque<String>) -> oneshot::Receiver<()> {
+        self.collaboration.entered(&turn.session_id);
         let (cancel, stop) = oneshot::channel();
         self.active.lock().unwrap().insert(
             turn.session_id.clone(),
@@ -2022,12 +2095,22 @@ impl PendingTurn {
             let relay = notify.clone();
             let timeline = self.runtime.timeline.clone();
             let activity_runtime = self.runtime.clone();
+            let answer = self.runtime.collaboration.is_child(&self.session_id)
+                .then(|| Arc::new(Mutex::new(String::new())));
+            let observed_answer = answer.clone();
             let live_events: Notify = Arc::new(move |event| {
                 if event["method"] == "computer/activityChanged" {
                     relay(
                         json!({"jsonrpc":"2.0","method":"computer/status","params":activity_runtime.computer_status()}),
                     );
                     return;
+                }
+                if event["method"] == "item/completed" && event["params"]["item"]["kind"] == "agentMessage"
+                    && let Some(text) = event["params"]["item"]["text"].as_str().filter(|text| !text.is_empty())
+                    && let Some(answer) = &observed_answer
+                {
+                    let limit = text.floor_char_boundary(collaboration::MAX_RESULT_BYTES.min(text.len()));
+                    *answer.lock().unwrap() = text[..limit].to_owned();
                 }
                 timeline.publish(event, &*relay, Some(&retired));
             });
@@ -2124,6 +2207,9 @@ impl PendingTurn {
                 if active.retired.load(Ordering::Acquire) {
                     return None;
                 }
+                if let Some(answer) = answer {
+                    runtime.collaboration.complete(&session, error, &answer.lock().unwrap());
+                }
                 runtime.timeline.publish(completed, &*notify, None);
                 let had_scheduled = !active.scheduled.is_empty() || active.steering.is_some();
                 let candidate = if runtime.external_text {
@@ -2144,8 +2230,16 @@ impl PendingTurn {
                         &request,
                     )
                     .ok()?;
-                    let stop = runtime.reserve(&turn, active.scheduled);
+                    let stop = runtime.reserve(&turn, std::mem::take(&mut active.scheduled));
                     Some((turn, stop))
+                });
+                let next = next.or_else(|| {
+                    if successful && !active.stopped.load(Ordering::Acquire) {
+                        runtime.queued_collaborator_turn(&session)
+                    } else {
+                        runtime.collaboration.cancel_followups(&session);
+                        None
+                    }
                 });
                 if had_scheduled || !successful {
                     runtime.emit_queue(&session, &*notify);
