@@ -8330,12 +8330,12 @@ async fn desktop_browser_navigates_after_approval_captures_images_and_closes_on_
 #[tokio::test]
 async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval() {
     use aiclaw_app_server::computer::{
-        Action, Capture, ComputerHost, ElementOperation, Observation, WindowQuery,
+        Action, Capture, ComputerHost, ElementOperation, Observation, WindowInput, WindowQuery,
     };
     use image::{ImageEncoder, codecs::png::PngEncoder};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Desktop(AtomicUsize, AtomicUsize, AtomicUsize);
+    struct Desktop(AtomicUsize, AtomicUsize, AtomicUsize, AtomicUsize);
     impl ComputerHost for Desktop {
         fn supports_capture(&self) -> bool {
             true
@@ -8363,6 +8363,10 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
             true
         }
 
+        fn supports_window_input(&self) -> bool {
+            true
+        }
+
         fn observe_in<'a>(&'a self, session: &'a str, action: Action) -> Observation<'a> {
             match action {
                 Action::Element(target, ElementOperation::SetValue(value)) => {
@@ -8373,6 +8377,16 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
                         assert_eq!(value, "approved replacement");
                         self.2.fetch_add(1, Ordering::Relaxed);
                         Ok(json!({"verified":true}))
+                    })
+                }
+                Action::Input(target, WindowInput::Click { point, count, right }) => {
+                    Box::pin(async move {
+                        assert_eq!((target.pid, target.window_id), (123, 456));
+                        assert_eq!((point.x,point.y), (10.0,20.0));
+                        assert_eq!(count, 1);
+                        assert!(!right);
+                        self.3.fetch_add(1, Ordering::Relaxed);
+                        Ok(json!({"dispatched":true,"verified":false}))
                     })
                 }
                 action => self.observe(action),
@@ -8395,6 +8409,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
     let home = tempfile::tempdir().unwrap();
     let database = home.path().join("app.db");
     let host = Arc::new(Desktop(
+        AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -8443,7 +8458,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", server.local_addr().unwrap());
     let model = thread::spawn(move || {
-        for index in 0..8 {
+        for index in 0..12 {
             let (mut stream, _) = server.accept().unwrap();
             let body = request_body(&stream);
             for tool_name in [
@@ -8451,6 +8466,8 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
                 "computer_get_window_state",
                 "computer_click",
                 "computer_set_value",
+                "computer_hotkey",
+                "computer_scroll",
             ] {
                 assert!(
                     body["tools"]
@@ -8480,6 +8497,12 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
                 if index == 7 {
                     assert!(body.to_string().contains("verified"));
                 }
+                if index == 9 {
+                    assert!(body.to_string().contains("用户拒绝操作电脑窗口"));
+                }
+                if index == 11 {
+                    assert!(tools.last().unwrap()["content"].as_str().unwrap().contains("dispatched"));
+                }
                 send_answer(&mut stream, Protocol::Chat);
             } else {
                 let (name, arguments) = match index {
@@ -8493,11 +8516,12 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
                         json!({"pid":123,"window_id":456,
                         "include_screenshot":true,"include_accessibility_tree":false}),
                     ),
-                    _ => (
+                    6 => (
                         "computer_set_value",
                         json!({"pid":123,"window_id":456,
                         "element_token":format!("{}:1", "a".repeat(32)),"value":"approved replacement"}),
                     ),
+                    _ => ("computer_click", json!({"pid":123,"window_id":456,"x":10,"y":20})),
                 };
                 send_event(
                     &mut stream,
@@ -8527,7 +8551,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
         let _ = sender.send(event);
     });
 
-    for (sequence, approved) in [false, true, true, true].into_iter().enumerate() {
+    for (sequence, approved) in [false, true, true, true, false, true].into_iter().enumerate() {
         let turn = dispatch(
             &runtime,
             "turn/start",
@@ -8543,8 +8567,12 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
         .await
         .unwrap();
         assert_eq!(host.0.load(Ordering::Relaxed), usize::from(sequence >= 2));
-        assert_eq!(host.1.load(Ordering::Relaxed), usize::from(sequence == 3));
-        assert_eq!(host.2.load(Ordering::Relaxed), 0);
+        assert_eq!(host.1.load(Ordering::Relaxed), usize::from(sequence >= 3));
+        assert_eq!(host.2.load(Ordering::Relaxed), usize::from(sequence >= 4));
+        assert_eq!(host.3.load(Ordering::Relaxed), 0);
+        if sequence >= 4 {
+            assert!(approval["params"]["detail"].as_str().unwrap().contains("(10, 20)"));
+        }
         if sequence == 3 {
             assert!(
                 approval["params"]["detail"]
@@ -8571,6 +8599,7 @@ async fn desktop_computer_observation_requires_enabled_plugin_and_live_approval(
     assert_eq!(host.0.load(Ordering::Relaxed), 1);
     assert_eq!(host.1.load(Ordering::Relaxed), 1);
     assert_eq!(host.2.load(Ordering::Relaxed), 1);
+    assert_eq!(host.3.load(Ordering::Relaxed), 1);
     let history = dispatch(&runtime, "session/history", json!({"sessionId":session}))
         .response
         .unwrap();

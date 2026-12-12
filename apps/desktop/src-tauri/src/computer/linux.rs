@@ -114,6 +114,7 @@ impl ComputerHost for Desktop {
                         snapshot,
                     )
                 }
+                Action::Input(..) => Err("当前系统暂不支持窗口鼠标和键盘输入".into()),
                 Action::Element(target, operation) => {
                     let _permit = self
                         .native

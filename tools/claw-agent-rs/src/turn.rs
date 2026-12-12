@@ -1358,6 +1358,7 @@ fn tool_definitions(
             host.supports_capture(),
             host.supports_tree(),
             host.supports_elements(),
+            host.supports_window_input(),
         ));
     }
     definitions.push(tool_output::definition());
@@ -2390,6 +2391,9 @@ async fn run_tool(
     } else if let Some(action) = computer::parse(&call.name, &call.arguments)
         && let Some(host) = &context.tools.computer
     {
+        let controlling = action.as_ref().is_ok_and(|action| {
+            action.execution_phase() == computer::ActivityPhase::Controlling
+        });
         match context
             .run_computer(host, action, &mut evidence, stop)
             .await
@@ -2397,12 +2401,12 @@ async fn run_tool(
             Ok(text) => Ok(text),
             Err(ToolError::Declined) => {
                 outcome = Some("declined");
-                Err("用户拒绝读取电脑状态".into())
+                Err(if controlling { "用户拒绝操作电脑窗口" } else { "用户拒绝读取电脑状态" }.into())
             }
             Err(ToolError::Canceled) => {
                 outcome = Some("canceled");
                 *interrupted = true;
-                Err("已停止读取电脑状态".into())
+                Err(if controlling { "电脑窗口操作已停止" } else { "已停止读取电脑状态" }.into())
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
@@ -3096,7 +3100,10 @@ impl ToolContext<'_> {
             return Err(ToolError::Failed("电脑操作插件已停用".into()));
         }
         let activity = self.approval.begin_computer_action(action.activity(), &*self.notify);
-        let title = if matches!(action, computer::Action::Element(..)) {
+        if matches!(action, computer::Action::Input(..)) && !host.supports_window_input() {
+            return Err(ToolError::Failed("当前系统暂不支持窗口鼠标和键盘输入".into()));
+        }
+        let title = if matches!(action, computer::Action::Element(..) | computer::Action::Input(..)) {
             "操作电脑窗口"
         } else {
             "读取电脑状态"
@@ -3128,6 +3135,11 @@ impl ToolContext<'_> {
                 _ = &mut *stop => return Err(ToolError::Canceled),
                 result = host.capture(target) => result.map_err(ToolError::Failed)?,
             };
+            let frame = tokio::select! {
+                biased;
+                _ = &mut *stop => return Err(ToolError::Canceled),
+                frame = host.window_bounds(target.pid, target.window_id) => frame,
+            };
             let tree = if target.include_accessibility_tree {
                 match tokio::select! {
                     biased;
@@ -3147,7 +3159,8 @@ impl ToolContext<'_> {
             let image = self
                 .show_capture(bytes, "桌面窗口截图", fallback, evidence, stop)
                 .await?;
-            return Ok(format!("{tree}\n{image}"));
+            let frame = frame.map(|frame| format!("\n窗口逻辑尺寸：{} × {} 点。截图可能已缩放，操作坐标请换算为窗口内逻辑点。", frame.width, frame.height)).unwrap_or_default();
+            return Ok(format!("{tree}{frame}\n{image}"));
         }
         tokio::select! {
             biased;

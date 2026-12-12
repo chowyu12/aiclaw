@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 mod accessibility;
+mod window_input;
 mod screenshot;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -56,6 +57,7 @@ impl Desktop {
                         Action::Element(target, operation) => {
                             state.apply(&session, target, operation, &cancel)
                         }
+                        Action::Input(target, operation) => window_input::apply(target, operation, &cancel),
                         Action::Windows { app, pid } => windows(app.as_deref(), pid),
                     };
                     let _ = reply.send(result);
@@ -71,6 +73,10 @@ impl ComputerHost for Desktop {
     }
 
     fn supports_elements(&self) -> bool {
+        true
+    }
+
+    fn supports_window_input(&self) -> bool {
         true
     }
 

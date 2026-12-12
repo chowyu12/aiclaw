@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     ffi::c_void,
     ptr::{self, NonNull},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use aiclaw_app_server::computer::WindowQuery;
@@ -10,7 +10,7 @@ mod elements;
 pub(super) use elements::State;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFGetTypeID, CFNumber, CFRange, CFRetained, CFString, CFType, CGPoint,
-    CGRect, CGSize,
+    CGRect, CGSize, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowName,
@@ -32,7 +32,20 @@ type List = CFArray<CFType>;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    fn AXUIElementPerformAction(element: *const CFType, action: *const CFString) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: *const CFType,
+        name: *const CFString,
+        value: *const CFType,
+    ) -> i32;
     fn AXUIElementCreateApplication(pid: i32) -> *mut CFType;
+    fn AXUIElementCreateSystemWide() -> *mut CFType;
+    fn AXUIElementCopyElementAtPosition(
+        system: *const CFType,
+        x: f32,
+        y: f32,
+        output: *mut *mut CFType,
+    ) -> i32;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(element: *const CFType, pid: *mut i32) -> i32;
     fn AXUIElementSetMessagingTimeout(element: *const CFType, seconds: f32) -> i32;
@@ -93,11 +106,13 @@ fn permission() -> Result<(), String> {
 }
 
 pub(super) fn quartz_window(pid: u32, id: u32) -> Result<Window, String> {
-    quartz_window_with_options(pid, id, CGWindowListOption::OptionIncludingWindow)
+    quartz_window_with_options(pid, id, CGWindowListOption::OptionIncludingWindow, false)
 }
 
 pub(super) fn overlay_frame(pid: u32, id: u32) -> Option<aiclaw_app_server::computer::WindowFrame> {
-    let bounds = quartz_window_with_options(pid, id, CGWindowListOption::OptionOnScreenOnly).ok()?.bounds;
+    let bounds = quartz_window_with_options(pid, id, CGWindowListOption::OptionOnScreenOnly, false)
+        .ok()?
+        .bounds;
     Some(aiclaw_app_server::computer::WindowFrame {
         x: bounds.origin.x,
         y: bounds.origin.y,
@@ -106,10 +121,22 @@ pub(super) fn overlay_frame(pid: u32, id: u32) -> Option<aiclaw_app_server::comp
     })
 }
 
-fn quartz_window_with_options(pid: u32, id: u32, options: CGWindowListOption) -> Result<Window, String> {
+fn quartz_window_with_options(
+    pid: u32,
+    id: u32,
+    options: CGWindowListOption,
+    require_front: bool,
+) -> Result<Window, String> {
     let missing = "目标进程的窗口已关闭或不可读取，请重新列出窗口";
-    let relative = if options == CGWindowListOption::OptionOnScreenOnly { 0 } else { id };
-    let records = CGWindowListCopyWindowInfo(options | CGWindowListOption::ExcludeDesktopElements, relative)
+    let relative = if options == CGWindowListOption::OptionOnScreenOnly {
+        0
+    } else {
+        id
+    };
+    let records = CGWindowListCopyWindowInfo(
+        options | CGWindowListOption::ExcludeDesktopElements,
+        relative,
+    )
     .ok_or(missing)?;
     // Quartz returns Core Foundation window dictionaries.
     let records = unsafe { CFRetained::cast_unchecked::<List>(records) };
@@ -128,10 +155,13 @@ fn quartz_window_with_options(pid: u32, id: u32, options: CGWindowListOption) ->
     {
         let entry = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(entry) };
         let integer = |key| entry.get(key)?.downcast::<CFNumber>().ok()?.as_i64();
-        if integer(owner) != Some(i64::from(pid))
-            || integer(number) != Some(i64::from(id))
-            || integer(layer) != Some(0)
-        {
+        if integer(layer) != Some(0) {
+            continue;
+        }
+        if integer(owner) != Some(i64::from(pid)) || integer(number) != Some(i64::from(id)) {
+            if require_front {
+                return Err("目标窗口已不在前台，请重新读取窗口".into());
+            }
             continue;
         }
         let value = entry
@@ -150,6 +180,141 @@ fn quartz_window_with_options(pid: u32, id: u32, options: CGWindowListOption) ->
         });
     }
     Err(missing.into())
+}
+
+pub(super) fn input_frame(pid: u32, id: u32, cancel: &CancellationToken) -> Result<CGRect, String> {
+    if pid == std::process::id() {
+        return Err("电脑操作不能向 AIClaw 自身窗口发送输入".into());
+    }
+    permission()?;
+    if cancel.is_cancelled() {
+        return Err("电脑操作已停止".into());
+    }
+    Ok(quartz_window_with_options(pid, id, CGWindowListOption::OptionOnScreenOnly, false)?.bounds)
+}
+
+pub(super) fn activate_input_window(
+    pid: u32,
+    id: u32,
+    frame: CGRect,
+    require_focus: bool,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    if foreground_input_frame(pid, id, require_focus, cancel).is_ok_and(|bounds| bounds == frame) {
+        return Ok(());
+    }
+    if input_frame(pid, id, cancel)? != frame {
+        return Err("目标窗口已移动，请重新读取窗口".into());
+    }
+    let target =
+        quartz_window_with_options(pid, id, CGWindowListOption::OptionOnScreenOnly, false)?;
+    let app = application(pid)?;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    let window = resolve(&app, &target, deadline, cancel)?;
+    let name = CFString::from_str("AXFrontmost");
+    let raise = CFString::from_str("AXRaise");
+    let value = unsafe { kCFBooleanTrue }.ok_or("macOS 无法切换到目标窗口")?;
+    if cancel.is_cancelled() || Instant::now() >= deadline || input_frame(pid, id, cancel)? != frame
+    {
+        return Err("目标窗口已变化或操作已停止".into());
+    }
+    if unsafe { AXUIElementSetAttributeValue(&*app, &*name, value.as_ref()) } != AX_SUCCESS {
+        return Err("macOS 无法激活目标应用，请重新读取窗口".into());
+    }
+    if cancel.is_cancelled() {
+        return Err("电脑操作已停止".into());
+    }
+    if unsafe { AXUIElementPerformAction(&*window, &*raise) } != AX_SUCCESS {
+        return Err("macOS 无法切换到指定窗口，请重新读取窗口".into());
+    }
+    loop {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Err("目标窗口没有取得前台焦点，未发送输入".into());
+        }
+        if foreground_input_frame(pid, id, require_focus, cancel)
+            .is_ok_and(|bounds| bounds == frame)
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(super) fn foreground_input_frame(
+    pid: u32,
+    id: u32,
+    require_focus: bool,
+    cancel: &CancellationToken,
+) -> Result<CGRect, String> {
+    if pid == std::process::id() {
+        return Err("电脑操作不能向 AIClaw 自身窗口发送输入".into());
+    }
+    permission()?;
+    let front =
+        || quartz_window_with_options(pid, id, CGWindowListOption::OptionOnScreenOnly, true);
+    let target = front()?;
+    if require_focus {
+        let application = application(pid)?;
+        let window = resolve(
+            &application,
+            &target,
+            Instant::now() + Duration::from_millis(850),
+            cancel,
+        )?;
+        if attribute(&application, "AXFocusedWindow").as_ref() != Some(&window) {
+            return Err("目标窗口不再拥有键盘焦点，请重新读取窗口".into());
+        }
+        if front()? != target {
+            return Err("目标窗口已移动或发生变化，请重新读取窗口".into());
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err("电脑操作已停止".into());
+    }
+    Ok(target.bounds)
+}
+
+pub(super) fn verify_pointer_target(
+    pid: u32,
+    id: u32,
+    frame: CGRect,
+    point: CGPoint,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let blocked = "操作位置已被其他窗口遮挡或目标窗口已移动，请重新读取窗口";
+    let front =
+        || quartz_window_with_options(pid, id, CGWindowListOption::OptionOnScreenOnly, true);
+    let target = front()?;
+    if target.bounds != frame {
+        return Err(blocked.into());
+    }
+    let app = application(pid)?;
+    let window = resolve(
+        &app,
+        &target,
+        Instant::now() + Duration::from_millis(800),
+        cancel,
+    )?;
+    let system = NonNull::new(unsafe { AXUIElementCreateSystemWide() })
+        .map(|system| unsafe { CFRetained::from_raw(system) })
+        .ok_or(blocked)?;
+    set_timeout(&system);
+    let mut hit = ptr::null_mut();
+    let status = unsafe {
+        AXUIElementCopyElementAtPosition(&*system, point.x as f32, point.y as f32, &mut hit)
+    };
+    let hit = NonNull::new(hit).map(|hit| unsafe { CFRetained::from_raw(hit) });
+    let hit = hit.filter(|_| status == AX_SUCCESS).ok_or(blocked)?;
+    let mut owner = 0;
+    if unsafe { AXUIElementGetPid(&*hit, &mut owner) } != AX_SUCCESS || owner != pid as i32 {
+        return Err(blocked.into());
+    }
+    if (hit != window && attribute(&hit, "AXWindow").as_ref() != Some(&window))
+        || front()? != target
+    {
+        return Err(blocked.into());
+    }
+    Ok(())
 }
 
 fn resolve(
