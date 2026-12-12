@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aiclaw_app_server::computer::WindowQuery;
+use aiclaw_app_server::computer::{InputTarget, WindowQuery, valid_window_text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use x11rb::{
@@ -51,6 +51,7 @@ type Bounds = (i32, i32, i32, i32);
 enum Request<Q> {
     Read(Q),
     Apply(Command<elements::Binding>),
+    TypeText { target: InputTarget, text: String },
 }
 
 pub(super) async fn read(program: &Path, query: &WindowQuery) -> Result<Snapshot, String> {
@@ -71,6 +72,26 @@ pub(super) async fn apply(
                 error
             }
         })
+}
+
+pub(super) async fn type_text(
+    program: &Path,
+    target: InputTarget,
+    text: String,
+) -> Result<Value, String> {
+    exchange::<Value, WindowQuery>(
+        program,
+        &Request::TypeText { target, text },
+        Duration::from_secs(7),
+    )
+    .await
+    .map_err(|error| {
+        if error.contains("超时") || error.contains("进程未正常结束") {
+            format!("{error}。文字可能已部分输入，请重新读取窗口。")
+        } else {
+            error
+        }
+    })
 }
 
 async fn exchange<T: serde::de::DeserializeOwned, Q: Serialize>(
@@ -100,6 +121,10 @@ pub(super) fn worker_command(mut args: impl Iterator<Item = OsString>) -> i32 {
             Request::Apply(command) => elements::execute(parent, command).and_then(|result| {
                 serde_json::to_vec(&result).map_err(|_| "无法编码 Linux 元素操作结果")
             }),
+            Request::TypeText { target, text } => elements::type_text(parent, target, &text)
+                .and_then(|result| {
+                    serde_json::to_vec(&result).map_err(|_| "无法编码 Linux 输入结果")
+                }),
         }),
         _ => Err("Linux 窗口读取参数无效"),
     };
@@ -128,6 +153,11 @@ fn read_request() -> Result<Request<WindowQuery>, &'static str> {
                 .is_some_and(|search| search.chars().count() > 200))
     {
         return Err(invalid);
+    }
+    if let Request::TypeText { text, .. } = &request
+        && !valid_window_text(text)
+    {
+        return Err("文字输入为空、过长或包含不支持的控制字符");
     }
     Ok(request)
 }

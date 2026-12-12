@@ -74,10 +74,6 @@ impl ComputerHost for Desktop {
         true
     }
 
-    fn supports_window_text(&self) -> bool {
-        false
-    }
-
     fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
         Box::pin(async move {
             let _permit = self
@@ -125,6 +121,16 @@ impl ComputerHost for Desktop {
                         target.window_id,
                         snapshot,
                     )
+                }
+                Action::Input(target, aiclaw_app_server::computer::WindowInput::TypeText(text)) => {
+                    let _permit = self
+                        .native
+                        .acquire()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
+                    let program =
+                        std::env::current_exe().map_err(|_| "无法定位辅助功能工作进程")?;
+                    accessibility::type_text(&program, target, text).await
                 }
                 Action::Input(target, action) => {
                     let permit = self
@@ -735,6 +741,7 @@ for title, value, position in [
     button.connect("clicked", lambda _button, owner=win: owner.set_title("Clicked AT-SPI fixture"))
     box.pack_start(button, False, False, 0)
     win.show_all()
+    win.set_focus(entry)
     windows.append(win)
 Gtk.main()
 "#;
@@ -895,6 +902,64 @@ Gtk.main()
             elements
                 .iter()
                 .any(|row| row["value"] == "Updated GTK fixture")
+        );
+        let address = aiclaw_app_server::computer::InputTarget {
+            pid,
+            window_id: id as u32,
+        };
+        let cancel = CancellationToken::new();
+        let (connection, _) = connect().unwrap();
+        connection
+            .set_input_focus(
+                x11rb::protocol::xproto::InputFocus::PARENT,
+                address.window_id,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        input::apply(
+            address,
+            aiclaw_app_server::computer::WindowInput::Key {
+                key: "a".into(),
+                modifiers: vec!["ctrl".into()],
+            },
+            &cancel,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            runtime
+                .block_on(accessibility::type_text(
+                    program,
+                    aiclaw_app_server::computer::InputTarget {
+                        pid: pid + 1,
+                        ..address
+                    },
+                    "must not reach a different process".into(),
+                ))
+                .is_err()
+        );
+        let first = runtime
+            .block_on(accessibility::type_text(program, address, "中文🙂".into()))
+            .unwrap();
+        assert_eq!(first["verified"], true);
+        assert_eq!(first["caret_verified"], true);
+        let second = runtime
+            .block_on(accessibility::type_text(program, address, "追加".into()))
+            .unwrap();
+        assert_eq!(second["verified"], true);
+        let values = runtime
+            .block_on(accessibility::read(program, &complete))
+            .unwrap()
+            .state;
+        assert!(
+            values["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["value"] == "中文🙂追加"),
+            "fixture did not replace the selection and insert at the new caret: {values}"
         );
         let button = elements
             .iter()

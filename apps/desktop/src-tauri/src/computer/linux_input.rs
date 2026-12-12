@@ -27,7 +27,7 @@ struct Position {
 }
 
 struct Target<'a> {
-    connection: RustConnection,
+    connection: &'a RustConnection,
     root: Window,
     address: InputTarget,
     frame: WindowFrame,
@@ -40,7 +40,7 @@ impl Target<'_> {
             return Err("电脑操作已停止".into());
         }
         if super::visible_frame(
-            &self.connection,
+            self.connection,
             self.root,
             self.address.window_id,
             self.address.pid,
@@ -51,39 +51,13 @@ impl Target<'_> {
         Ok(())
     }
 
-    fn owns(&self, mut window: Window) -> bool {
-        if window <= 1
-            || window == self.root
-            || super::owner_pid(&self.connection, window) != Some(self.address.pid)
-        {
-            return false;
-        }
-        for _ in 0..32 {
-            if window == self.address.window_id {
-                return true;
-            }
-            let parent = self
-                .connection
-                .query_tree(window)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .map(|tree| tree.parent);
-            match parent {
-                Some(parent) if parent > 1 && parent != self.root => window = parent,
-                _ => return false,
-            }
-        }
-        false
+    fn owns(&self, window: Window) -> bool {
+        belongs_to_window(self.connection, self.root, self.address, window)
     }
 
     fn focused(&self) -> bool {
-        self.connection
-            .get_input_focus()
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_some_and(|reply| self.owns(reply.focus))
+        window_has_focus(self.connection, self.root, self.address)
     }
-
     fn verify_focus(&self) -> Result<(), String> {
         self.check_frame()?;
         if !self.focused() {
@@ -172,7 +146,7 @@ impl Target<'_> {
         } else {
             (NONE, 0, 0)
         };
-        xtest::fake_input(&self.connection, kind, detail, CURRENT_TIME, root, x, y, 0)
+        xtest::fake_input(self.connection, kind, detail, CURRENT_TIME, root, x, y, 0)
             .map_err(|_| X11_ERROR)?
             .check()
             .map_err(|_| X11_ERROR.into())
@@ -209,6 +183,61 @@ impl Target<'_> {
     }
 }
 
+fn belongs_to_window(
+    connection: &RustConnection,
+    root: Window,
+    address: InputTarget,
+    mut window: Window,
+) -> bool {
+    if window <= 1 || window == root || super::owner_pid(connection, window) != Some(address.pid) {
+        return false;
+    }
+    for _ in 0..32 {
+        if window == address.window_id {
+            return true;
+        }
+        let parent = connection
+            .query_tree(window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|tree| tree.parent);
+        match parent {
+            Some(parent) if parent > 1 && parent != root => window = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub(super) fn window_has_focus(
+    connection: &RustConnection,
+    root: Window,
+    address: InputTarget,
+) -> bool {
+    connection
+        .get_input_focus()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some_and(|reply| belongs_to_window(connection, root, address, reply.focus))
+}
+
+pub(super) fn activate_for_text(
+    connection: &RustConnection,
+    root: Window,
+    address: InputTarget,
+) -> Result<(), String> {
+    let frame =
+        super::visible_frame(connection, root, address.window_id, address.pid).ok_or(CHANGED)?;
+    Target {
+        connection,
+        root,
+        address,
+        frame,
+        cancel: &CancellationToken::new(),
+    }
+    .activate()
+}
+
 pub(super) fn apply(
     address: InputTarget,
     action: WindowInput,
@@ -236,7 +265,7 @@ pub(super) fn apply(
         .filter(|version| version.major_version >= 2)
         .ok_or("当前 X11 显示未提供 XTEST 输入扩展")?;
     let target = Target {
-        connection,
+        connection: &connection,
         root,
         address,
         frame,
