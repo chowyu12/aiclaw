@@ -27,6 +27,7 @@ struct Changes {
     enabled: Option<bool>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Engine {
     id: i64,
     provider: String,
@@ -116,6 +117,16 @@ pub(crate) fn list(path: &Path) -> Result<Value, String> {
 }
 
 pub(crate) fn save(path: &Path, value: Value, updating: bool) -> Result<Value, String> {
+    save_checked(path, value, updating, None, false)
+}
+
+fn save_checked(
+    path: &Path,
+    value: Value,
+    updating: bool,
+    expected: Option<&Engine>,
+    make_default: bool,
+) -> Result<Value, String> {
     let input: Changes = serde_json::from_value(value).map_err(|_| "搜索引擎配置无效")?;
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
     if updating {
@@ -138,6 +149,9 @@ pub(crate) fn save(path: &Path, value: Value, updating: bool) -> Result<Value, S
     } else {
         None
     };
+    if expected.is_some() && old.as_ref() != expected {
+        return Err("搜索引擎配置已改变，请重新打开配置卡片".into());
+    }
     let provider = input
         .provider
         .as_deref()
@@ -191,6 +205,12 @@ pub(crate) fn save(path: &Path, value: Value, updating: bool) -> Result<Value, S
         ).map_err(write_error)?;
         tx.last_insert_rowid()
     };
+    if make_default {
+        tx.execute(
+            "UPDATE search_engine_configs SET enabled=0,updated_at=? WHERE id<>? AND enabled<>0",
+            params![now, id],
+        ).map_err(write_error)?;
+    }
     tx.commit().map_err(write_error)?;
     Ok(Engine {
         id,
@@ -201,6 +221,63 @@ pub(crate) fn save(path: &Path, value: Value, updating: bool) -> Result<Value, S
         enabled,
     }
     .view(path))
+}
+
+pub(crate) struct CardDraft {
+    candidate: Engine,
+    previous: Option<Engine>,
+    patch: Value,
+    key: String,
+}
+
+impl CardDraft {
+    pub(crate) fn prepare(path: &Path, target: Option<i64>, patch: Value) -> Result<Self, String> {
+        let previous = target.map(|id| {
+            let db = read_store(path)?.ok_or("搜索引擎不存在")?;
+            read_engine(&db, id)
+        }).transpose()?;
+        let mut candidate = previous.clone().unwrap_or_else(|| Engine {
+            id: 0, provider: "tavily".into(), name: String::new(), base_url: String::new(),
+            stored_key: String::new(), enabled: false,
+        });
+        if let Some(provider) = patch["provider"].as_str() {
+            candidate.provider = provider.trim().into();
+        }
+        if let Some(endpoint) = patch["baseUrl"].as_str() {
+            candidate.base_url = endpoint.trim().into();
+        }
+        let provider = client::Provider::parse(&candidate.provider)?;
+        let endpoint = provider.endpoint(&candidate.base_url)?;
+        let key = match patch["apiKey"].as_str().map(str::trim).filter(|key| !key.is_empty()) {
+            Some(key) if key.len() <= 16_384 => key.to_owned(),
+            Some(_) => return Err("搜索引擎 Key 过长".into()),
+            None => {
+                if let Some(old) = previous.as_ref().filter(|old| !old.stored_key.is_empty()) {
+                    let old_endpoint = client::Provider::parse(&old.provider)?.endpoint(&old.base_url)?;
+                    if old.provider != candidate.provider || old_endpoint.origin() != endpoint.origin() {
+                        return Err("更改搜索服务商或地址来源后，请重新输入 API Key".into());
+                    }
+                }
+                candidate.key(path)?
+            }
+        };
+        Ok(Self { candidate, previous, patch, key })
+    }
+
+    pub(crate) fn has_key(&self) -> bool {
+        !self.key.is_empty()
+    }
+
+    pub(crate) async fn probe(&self) -> bool {
+        client::search(&self.candidate, &self.key, "AIClaw", 3).await.is_ok()
+    }
+
+    pub(crate) fn save(mut self, path: &Path, connected: bool, enable: bool, default: bool) -> Result<(), String> {
+        self.patch["id"] = json!(self.candidate.id);
+        self.patch["enabled"] = json!(connected && (self.candidate.enabled || enable || default));
+        save_checked(path, self.patch, self.previous.is_some(), self.previous.as_ref(), default && connected)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn delete(path: &Path, id: i64) -> Result<Value, String> {
@@ -281,4 +358,46 @@ pub(crate) async fn test(path: &Path, input: Value) -> Result<Value, String> {
     let mut result = client::search(&engine, &key, &input.query, 3).await?;
     result.as_object_mut().unwrap().remove("query");
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_cards_do_not_send_saved_keys_to_a_different_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("app.db");
+        let engine = save(&db, json!({
+            "provider":"tavily","name":"Example","baseUrl":"https://first.example","apiKey":"fixture-key"
+        }), false).unwrap();
+        let id = engine["id"].as_i64();
+        assert!(CardDraft::prepare(&db, id, json!({"baseUrl":"https://second.example"})).is_err());
+        let same = CardDraft::prepare(&db, id, json!({"baseUrl":"https://first.example/search"})).unwrap();
+        assert!(same.has_key());
+        let other = CardDraft::prepare(&db, id, json!({
+            "baseUrl":"https://second.example","apiKey":"replacement-key"
+        })).unwrap();
+        assert_eq!(other.key, "replacement-key");
+        assert!(!list(&db).unwrap().to_string().contains("fixture-key"));
+    }
+
+    #[test]
+    fn selecting_a_default_is_atomic_and_rejects_a_stale_test() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("app.db");
+        let first = save(&db, json!({"name":"First","provider":"tavily","enabled":true}), false).unwrap();
+        let second = save(&db, json!({"name":"Second","provider":"tavily","enabled":false}), false).unwrap();
+        let target = second["id"].as_i64();
+        let stale = CardDraft::prepare(&db, target, json!({"name":"Rename stale"})).unwrap();
+        save(&db, json!({"id":target,"name":"Concurrent edit"}), true).unwrap();
+        assert!(stale.save(&db, true, false, true).is_err());
+        assert_eq!(list(&db).unwrap()["engines"][0]["enabled"], true);
+        let valid = CardDraft::prepare(&db, target, json!({})).unwrap();
+        valid.save(&db, true, false, true).unwrap();
+        let state = list(&db).unwrap();
+        assert_eq!(state["engines"][0]["id"], first["id"]);
+        assert_eq!(state["engines"][0]["enabled"], false);
+        assert_eq!(state["engines"][1]["enabled"], true);
+    }
 }

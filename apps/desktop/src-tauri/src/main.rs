@@ -284,6 +284,9 @@ async fn desktop_rpc(
     if let Some(probe) = runtime.search_probe_request(request.as_bytes()) {
         return decode_rpc_response(probe.await);
     }
+    if let Some(configure) = runtime.configuration_request(request.as_bytes()) {
+        return decode_rpc_response(configure.await);
+    }
     if let Some(login) = runtime.wechat_login_request(request.as_bytes()) {
         return decode_rpc_response(login.await);
     }

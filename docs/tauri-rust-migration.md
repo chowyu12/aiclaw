@@ -39,5 +39,6 @@
 - 迁移分支的 Mobile packages 流水线构建内嵌 Rust 的 Android 预览 APK 与未签名 iOS IPA，并在模拟器中用旧会话库验证内核启动。[Android 模拟器已通过](https://github.com/chowyu12/aiclaw/actions/runs/48631136588/job/149455070909)，覆盖旧会话恢复、返回键切后台并恢复同一进程、接收系统分享。[iOS 早期候选版已通过内核启动测试并上传未签名 IPA](https://github.com/chowyu12/aiclaw/actions/runs/48624860798/job/149432739234)。常规移动端发布使用嵌入式 Rust，iOS 安装包仍为未签名 IPA。
 - 移动 MCP 实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib public_mobile_mcp_catalogs_and_connections -- --ignored --nocapture`，覆盖目录查询、带请求头的配置提示、公开服务工具发现、启用、实际工具调用和停用。
 - 公共模型目录实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib live_public_catalog_sync_marks_configured_models -- --ignored`，验证两个目录能为已配置的模型补全能力。
+- 桌面搜索引擎配置卡片的回归测试覆盖本地模拟搜索服务的认证成功与失败、默认引擎切换及跨地址重填 API Key。保存缺少已验证连接的配置时保持停用。
 - 迁移过程中用旧内核与 Rust 内核读取同一份测试库，比较 JSON-RPC 结果。添加写入后，用旧版应用产生的测试库副本验证读写、升级和回退。
 - 发布验收覆盖现有入口、自动化测试、真实安装包和升级。桌面、移动与 CLI 全部切换后，移除 Go 源码、构建任务及发布依赖。

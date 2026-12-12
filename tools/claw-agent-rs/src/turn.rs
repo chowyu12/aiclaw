@@ -1158,7 +1158,7 @@ fn tool_definitions(
         definitions.extend(schedule::definitions(policy != Policy::Never));
     }
     if desktop_configuration {
-        definitions.extend(app_config::definitions());
+        definitions.extend(app_config::definitions(tools.app_db_path().is_some()));
     }
     definitions
 }
@@ -3412,10 +3412,16 @@ impl ToolContext<'_> {
             return Err(ToolError::Canceled);
         }
         if call.name == "app_config_list" {
-            return app_config::list(schedules, &call.arguments).map_err(ToolError::Failed);
+            return app_config::list(schedules, self.tools.app_db_path(), &call.arguments)
+                .map_err(ToolError::Failed);
         }
-        let card = app_config::prepare(schedules, &call.arguments, self.session_id, &self.approval.turn)
-            .map_err(ToolError::Failed)?;
+        let card = app_config::prepare(
+            schedules,
+            self.tools.app_db_path(),
+            &call.arguments,
+            self.session_id,
+            &self.approval.turn,
+        ).map_err(ToolError::Failed)?;
         app_config::wait(cards, card, stop, &*self.notify)
             .await
             .map_err(|error| match error {

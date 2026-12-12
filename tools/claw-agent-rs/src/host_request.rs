@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     future::pending,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -25,6 +28,15 @@ impl<T> Default for Requests<T> {
 struct Pending<T> {
     payload: Value,
     answer: oneshot::Sender<Option<T>>,
+    applying: Arc<AtomicBool>,
+}
+
+pub(crate) struct InFlight(Arc<AtomicBool>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +47,23 @@ pub(crate) enum WaitError {
 }
 
 impl<T> Requests<T> {
+    pub(crate) fn snapshot(&self, id: &str) -> Option<Value> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|entry| entry.payload.clone())
+    }
+
+    pub(crate) fn start(&self, id: &str) -> Result<InFlight, String> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.get(id).ok_or("配置请求已结束或正在保存")?;
+        if entry.applying.swap(true, Ordering::AcqRel) {
+            return Err("配置请求已结束或正在保存".into());
+        }
+        Ok(InFlight(entry.applying.clone()))
+    }
+
     pub(crate) fn pending(&self) -> Vec<Value> {
         self.entries
             .lock()
@@ -90,6 +119,7 @@ impl<T> Requests<T> {
             Pending {
                 payload: snapshot,
                 answer,
+                applying: Arc::new(AtomicBool::new(false)),
             },
         );
         let pending_request = PendingRequest {

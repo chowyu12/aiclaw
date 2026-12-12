@@ -624,6 +624,9 @@ impl Runtime {
         if let Some(request) = self.search_probe_request(line) {
             return Some(Box::pin(request));
         }
+        if let Some(request) = self.configuration_request(line) {
+            return Some(Box::pin(request));
+        }
         if let Some(request) = self.mcp_probe_request(line) {
             return Some(Box::pin(request));
         }
@@ -820,6 +823,45 @@ impl Runtime {
             match search::test(&path, params).await {
                 Ok(value) => reply(&id, value),
                 Err(error) => failure(&id, -32603, &error),
+            }
+        })
+    }
+
+    fn active_configuration_turn(&self, card: &Value) -> bool {
+        let Some(session) = card["sessionId"].as_str() else {
+            return false;
+        };
+        self.active.lock().unwrap().get(session).is_some_and(|turn| {
+            card["turnId"] == turn.turn_id
+                && !turn.stopped.load(Ordering::Acquire)
+                && !turn.retired.load(Ordering::Acquire)
+        })
+    }
+
+    pub fn configuration_request(
+        &self,
+        line: &[u8],
+    ) -> Option<impl Future<Output = Value> + Send + 'static + use<>> {
+        let frame = serde_json::from_slice::<Value>(line).ok()?;
+        if !self.desktop_configuration || frame["method"] != "configuration/respond" {
+            return None;
+        }
+        let id = frame["params"]["id"].as_str()?.to_owned();
+        if self.configuration_cards.snapshot(&id)?["category"] != "search" {
+            return None;
+        }
+        let request = frame.get("id").filter(|id| id.is_i64() || id.is_string())?.clone();
+        let params = frame["params"].clone();
+        let runtime = self.clone();
+        Some(async move {
+            let Some(db) = runtime.app_db.clone() else {
+                return failure(&request, -32603, "搜索引擎配置库未启用");
+            };
+            match app_config::search_card::respond(db, runtime.configuration_cards.clone(), id, params,
+                move |card| runtime.active_configuration_turn(card)).await
+            {
+                Ok(text) => reply(&request, json!({"text":text})),
+                Err(error) => failure(&request, -32602, &error),
             }
         })
     }
@@ -1267,14 +1309,8 @@ impl Runtime {
                 }
                 "configuration/respond" if self.desktop_configuration => {
                     let result = self.schedules.as_ref().ok_or("定时任务未启用".into()).and_then(
-                        |store| app_config::respond(&self.configuration_cards, store, &params, |card| {
-                            let Some(session) = card["sessionId"].as_str() else { return false };
-                            self.active.lock().unwrap().get(session).is_some_and(|turn| {
-                                card["turnId"] == turn.turn_id
-                                    && !turn.stopped.load(Ordering::Acquire)
-                                    && !turn.retired.load(Ordering::Acquire)
-                            })
-                        }),
+                        |store| app_config::respond(&self.configuration_cards, store, &params,
+                            |card| self.active_configuration_turn(card)),
                     );
                     return answer(match result {
                         Ok(text) => reply(id, json!({"text":text})),
