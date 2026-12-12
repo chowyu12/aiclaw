@@ -177,6 +177,8 @@ jobs:
           if [[ "$TARGET" == aarch64-* ]]; then arch=arm64; label=arm64; fi
           stage=$(mktemp -d)
           dmg="desktop-packages/AIClaw-v$version-tauri-mac-$label.dmg"
+          certificate=$(openssl x509 -in tools/computer-use/signing-certificate.pem -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)
+          grep -Fx "    certificate=$certificate" apps/desktop/src-tauri/src/updater-macos.sh
           bash apps/desktop/src-tauri/src/updater-macos.sh prepare \
             "$BUNDLE_DIR/macos/AIClaw.app" "$stage" "$dmg" "$version" "$arch"
           codesign --verify --deep --strict "$stage/new.app"

@@ -5,10 +5,10 @@ case "$1" in
   prepare)
     bundle=$2 stage=$3 image=$4 version=$5 arch=$6
     identifier=com.github.chowyu12.aiclaw
-    # Exit 78 lets the caller open the disk image for a local unsigned build.
-    team=$(/usr/bin/codesign -d --verbose=4 "$bundle" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p') || exit 78
-    [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || exit 78
-    requirement="=anchor apple generic and identifier \"$identifier\" and certificate leaf[subject.OU] = \"$team\""
+    # Match the certificate pinned by scripts/mac-signing.mjs. Exit 78 lets
+    # local builds signed with a different identity open the disk image manually.
+    certificate=D2AD83D5FB3FC47474475810759D507E03079F4A
+    requirement="=identifier \"$identifier\" and certificate leaf = H\"$certificate\""
     /usr/bin/codesign --verify --strict -R "$requirement" "$bundle" || exit 78
 
     mount="$stage/mount"
