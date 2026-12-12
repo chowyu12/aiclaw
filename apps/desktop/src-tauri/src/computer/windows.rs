@@ -1,6 +1,8 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use aiclaw_app_server::computer::{Action, Capture, ComputerHost, Observation, WindowBounds, WindowFrame, WindowQuery};
+use aiclaw_app_server::computer::{
+    Action, Capture, ComputerHost, Observation, WindowBounds, WindowFrame, WindowQuery,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -55,7 +57,12 @@ impl Desktop {
 
 impl ComputerHost for Desktop {
     fn window_bounds(&self, pid: u32, window: u32) -> WindowBounds<'_> {
-        Box::pin(async move { tokio::task::spawn_blocking(move || overlay_frame(pid, window)).await.ok().flatten() })
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || overlay_frame(pid, window))
+                .await
+                .ok()
+                .flatten()
+        })
     }
     fn supports_capture(&self) -> bool {
         true
@@ -723,12 +730,21 @@ mod tests {
             input::apply(address, WindowInput::TypeText("Windows 中".into()), &live).unwrap();
             let end = Instant::now() + Duration::from_secs(3);
             loop {
-                let observed = runtime
-                    .block_on(accessibility::read(
-                        program,
-                        &query(pid, Some("AIClaw native input field")),
-                    ))
-                    .unwrap();
+                let observed = match runtime.block_on(accessibility::read(
+                    program,
+                    &query(pid, Some("AIClaw native input field")),
+                )) {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        // UI Automation can briefly lose the tree after native Unicode input.
+                        assert!(
+                            Instant::now() < end,
+                            "fixture window could not be read: {error}"
+                        );
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
                 let value = observed.state["elements"]
                     .as_array()
                     .unwrap()

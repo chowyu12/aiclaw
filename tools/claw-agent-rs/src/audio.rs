@@ -294,7 +294,14 @@ impl Service {
                     return Audio::validated(decode(data)?, "wav");
                 }
                 let url = audio["url"].as_str().ok_or("百炼未返回合成音频")?;
-                let bytes = download(&self.client, &self.endpoint, url, MAX_SPEECH_BYTES).await?;
+                let mut url = parse_url(url)?;
+                // DashScope can return a signed OSS URL with an HTTP scheme.
+                if url.scheme() == "http" {
+                    url.set_scheme("https")
+                        .map_err(|_| "百炼音频地址无法使用 HTTPS")?;
+                }
+                let bytes =
+                    download(&self.client, &self.endpoint, url.as_str(), MAX_SPEECH_BYTES).await?;
                 let extension = ["wav", "mp3", "m4a", "ogg", "flac", "aac", "webm"]
                     .into_iter()
                     .find(|ext| crate::agent_tools::files::valid_media(ext, &bytes))
