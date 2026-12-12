@@ -925,10 +925,15 @@ fn verify_window(window: &WebviewWindow) -> Result<(), String> {
         return Err("Desktop commands are limited to the main window".into());
     }
     let url = window.url().map_err(|error| error.to_string())?;
-    if !matches!(
+    let bundled = matches!(
         (url.scheme(), url.host_str()),
         ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
-    ) {
+    );
+    let vite = cfg!(all(debug_assertions, not(feature = "custom-protocol")))
+        && url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port() == Some(1420);
+    if !bundled && !vite {
         return Err("Desktop commands are limited to bundled application pages".into());
     }
     Ok(())

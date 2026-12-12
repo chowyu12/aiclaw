@@ -68,7 +68,7 @@ jobs:
       - name: Mobile SQLite migrations, approvals and conversation recovery
         run: go test -tags aiclaw_native_sqlite -count=1 ./tools/claw-agent/mobile ./tools/claw-agent/internal/store ./tools/claw-agent/internal/appdb
       - name: Build client and desktop, typecheck
-        run: make build-client build-desktop typecheck
+        run: make build-desktop-electron typecheck
       - name: Renderer unit tests
         run: |
           npm run test:renderer

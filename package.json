@@ -4,7 +4,7 @@
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "version": "3.15.18",
-  "description": "AIClaw：本地 Agent 桌面客户端（Electron 宿主 + Go 内核 claw-agent）",
+  "description": "AIClaw：基于 Tauri 2 和 Rust 的本地 Agent 客户端",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/chowyu12/aiclaw.git"
@@ -22,7 +22,8 @@
   },
   "scripts": {
     "setup:electron": "install-electron",
-    "build": "npm run build -w @aiclaw/agent-client && npm run build:go",
+    "dev": "npm run dev -w @aiclaw/desktop",
+    "build": "npm run build -w @aiclaw/desktop",
     "build:go": "cd tools/claw-agent && CGO_ENABLED=0 go build -o claw-agent .",
     "package:win-installer": "node scripts/package-win-installer.mjs",
     "test:updater": "node --test --experimental-test-module-mocks --experimental-strip-types --import ./scripts/ts-resolve.mjs scripts/test-updater.ts",

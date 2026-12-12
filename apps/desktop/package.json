@@ -6,14 +6,16 @@
   "type": "module",
   "main": "dist/main/index.js",
   "scripts": {
-    "dev": "vite",
+    "dev": "tauri dev",
+    "dev:renderer:tauri": "vite --mode tauri --host 127.0.0.1 --port 1420 --strictPort",
     "build:renderer": "vite build",
     "build:renderer:tauri": "vite build --mode tauri",
     "build:tauri": "tauri build",
     "build:main": "tsc -p tsconfig.main.json && esbuild src/main/document-worker.ts --bundle --platform=node --target=node22 --format=cjs --define:import.meta.filename=__filename --external:unpdf --external:7z-wasm --external:pdfjs-dist --outfile=dist/main/document-worker.cjs",
-    "build": "npm run build:main && npm run build:preload && npm run build:renderer",
+    "build": "tauri build -- --locked",
+    "build:electron": "npm run build:main && npm run build:preload && npm run build:renderer",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.preload.json && vue-tsc -p tsconfig.renderer.json --noEmit",
-    "start": "npm run build && node ../../scripts/launch-desktop.mjs",
+    "start": "npm run dev",
     "build:preload": "esbuild src/preload/index.cts src/preload/computer-overlay.cts --bundle --platform=node --target=node20 --format=cjs --external:electron --outdir=dist/preload --out-extension:.js=.cjs"
   },
   "dependencies": {
@@ -27,6 +29,7 @@
     "unpdf": "1.9.1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
     "@types/node": "^24.10.0",
     "@vitejs/plugin-vue": "^6.0.2",
     "electron": "45.2.1",

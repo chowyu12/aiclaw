@@ -28,6 +28,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build -w @aiclaw/agent-client
       - run: npm run typecheck
       - run: npm run build -w @aiclaw/mobile
 

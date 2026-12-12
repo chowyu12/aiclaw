@@ -93,7 +93,7 @@ async function stage() {
 
   const desktopDist = join(REPO, "apps", "desktop", "dist");
   if (!existsSync(join(desktopDist, "main", "index.js"))) {
-    throw new Error(`没有找到 ${desktopDist}/main/index.js，先跑 make build-desktop`);
+    throw new Error(`没有找到 ${desktopDist}/main/index.js，先跑 make build-desktop-electron`);
   }
   cpSync(desktopDist, join(STAGING, "dist"), { recursive: true });
   for (const file of ["LICENSE", "LICENSE_CN.md"]) {

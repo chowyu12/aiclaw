@@ -2,13 +2,13 @@
 
 **English** · [简体中文](README_CN.md)
 
-AIClaw runs its Go agent on Windows, macOS, Linux, Android and iPhone. Conversations and model settings are stored on the device. The desktop Electron client starts a local `claw-agent` process and uses JSON-RPC over stdio. The mobile Tauri client embeds the kernel in its own process. Neither client needs a separately hosted AIClaw server.
+AIClaw runs its Rust agent on Windows, macOS, Linux, Android and iPhone. The Tauri 2 desktop and mobile applications embed the kernel and store conversations and model settings on the device. AIClaw does not need a separately hosted server.
 
 The desktop interface supports English and Simplified Chinese, selectable in **Settings**. The mobile interface currently uses Simplified Chinese.
 
 ## Mobile
 
-The Android and iPhone clients embed the Go agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device. Updates on mobile and desktop use [zhouyimo.cn](https://zhouyimo.cn/) as the primary download source. If the mirror is unavailable, the app falls back to GitHub Releases.
+The Android and iPhone clients embed the Rust agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device. Updates on mobile and desktop use [zhouyimo.cn](https://zhouyimo.cn/) as the primary download source. If the mirror is unavailable, the app falls back to GitHub Releases.
 
 Open Settings → Model channels, add an HTTPS endpoint and API key, then connect to discover and enable models. Choose a default for new chats or switch models in the composer. Attach up to four photos per message or import multiple PDF, Office, text and archive files (up to 25 MiB each). The local reader supports page, sheet and archive member queries across chat restarts. For scanned PDFs, enter page numbers on the attachment. Up to four selected pages or photos can be sent to the vision model together. Tap a page citation to see the original. Use Files to export a workspace document to a destination you choose. Review tool approvals in the chat, stop a running turn, or select an earlier conversation to continue. Keep the app in the foreground during a turn. Mobile tools cover text editing, Office files, directory search and local time. Desktop automation runs in the desktop client.
 
@@ -199,13 +199,11 @@ currently unsigned, so the OS may show an unknown publisher; checksums are not p
 ## Layout
 
 ```text
-apps/desktop/           Electron host + Vue UI (shared/locales holds the English dictionary)
+apps/desktop/           Tauri 2 desktop host and Vue UI
+apps/mobile/            Tauri mobile app and native mobile integrations
 apps/browser-extension/ AIClaw Browser Helper extension
-packages/agent-client/  TypeScript client for the kernel
-tools/claw-agent/       Go kernel: loop / tools / MCP / skills / memory / chat store / sub-agents / JSON-RPC
-internal/plugin         Plugin system (bundles, manifests, permissions, config, channels)
-internal/plugins        Built-in plugins: email, computer use, WeChat, WeCom
-internal/store          App database (SQLite, gorm): providers, plugins, search engines, channel bindings
+packages/agent-client/  TypeScript client for the kernel protocol
+tools/claw-agent-rs/    Shared Rust kernel and standalone CLI
 scripts/                Smoke tests, packaging, icons, one-line installer
 docs/                   Design docs; read docs/agent-loop.md before touching the loop
 ```
@@ -260,32 +258,26 @@ Runtimes, a persistent Python virtual environment with pip, npm global packages,
 
 ## Development
 
-Requires Go 1.27+ and Node 22.12+. Electron is pinned to 45.2.1; its binary is downloaded on the first launch, or explicitly with `npm run setup:electron` after installing dependencies. macOS packages require macOS 13 or later.
-
-macOS system notifications require a signed build with this Electron version. The current unsigned packages cannot display scheduled-task system notifications; results remain available in the app.
+Install Rust 1.100.1 (the version used in CI), Node 22.12 or later, and the [Tauri prerequisites for your platform](https://v2.tauri.app/start/prerequisites/). macOS packages require macOS 13 or later.
 
 ```bash
-make dev       # build and launch the app
-make check     # full pre-merge check: format, vet, tests, types, both smoke suites
-make scenarios # pre-release scenarios against a real model: chat / files / commands / approvals / vision / images / TTS / STT / search / concurrency
-make help      # everything else
+make dev       # launch the Tauri app with Vue hot reload
+make build     # build the desktop app and installers for this platform
+make check     # check TypeScript and test the Rust kernel and desktop host
 ```
 
-`make check` never calls a model and runs on every change. `make scenarios` uses the default
-model and multimodal roles from Settings to do what a user would; it costs money and is slow,
-so run it before releases only.
+The old Electron and Go comparison runs are available through `make dev-electron` and
+`make check-electron`. They require Go 1.27 or later.
 
 UI strings are written as the Chinese source text, e.g. `t("新建对话")`, and translated in
 `apps/desktop/src/shared/locales/en/`. `scripts/test-i18n.ts` fails if any `t("…")` lacks an
-English entry. The kernel follows the same convention: `i18n.D("…")` / `i18n.E("…")` from
-`internal/i18n`, with English in `internal/i18n/en_*.go`. Text the model reads (system prompt,
-tool descriptions) is written in English directly.
+English entry. System prompts and tool descriptions are written in English.
 
 Data lives in several places:
 - `~/.aiclaw/`: `aiclaw.db` app database, `plugins/`, and the global long-term memory
   `memory.md`.
 - `~/.agents/skills`: skills.
-- Electron's userData directory: the chat database and UI settings.
+- The OS configuration directory: `aiclaw/agent-home` and historical desktop conversation data, plus `com.aiclaw.desktop/desktop-preferences.json` for desktop preferences.
 
 Memory has two layers:
 - Things unrelated to a project go to the global `memory.md`.

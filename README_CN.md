@@ -2,13 +2,13 @@
 
 [English](README.md) · **简体中文**
 
-AIClaw 的 Go Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上本机运行。会话和模型设置保存在当前设备。桌面端用 Electron 启动本机 `claw-agent` 进程，通过 stdio 传输 JSON-RPC；手机端用 Tauri 把同一个内核嵌入 App 进程。使用时无需另行部署 AIClaw 服务。
+AIClaw 的 Rust Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上本机运行。桌面端和移动端均使用 Tauri 2 并内嵌内核，会话和模型设置保存在当前设备。使用时无需另行部署 AIClaw 服务。
 
 桌面界面支持简体中文与英文，可在「配置」页切换。手机界面当前使用简体中文。
 
 ## 手机本机 Agent
 
-Android 和 iPhone 客户端把 Go 内核嵌入 App。会话和模型设置保存在手机上，手机直接请求配置的 HTTPS 模型服务，电脑关机也能使用。从 [Releases](https://github.com/chowyu12/aiclaw/releases) 下载 ARM64 APK 或未签名 iPhone IPA。iPhone 需要为设备签名后安装。 手机和桌面客户端检查更新时优先从 [zhouyimo.cn 官网](https://zhouyimo.cn/) 获取版本和安装包，官网不可用时回退到 GitHub Releases。
+Android 和 iPhone 客户端把 Rust 内核嵌入 App。会话和模型设置保存在手机上，手机直接请求配置的 HTTPS 模型服务，电脑关机也能使用。从 [Releases](https://github.com/chowyu12/aiclaw/releases) 下载 ARM64 APK 或未签名 iPhone IPA。iPhone 需要为设备签名后安装。 手机和桌面客户端检查更新时优先从 [zhouyimo.cn 官网](https://zhouyimo.cn/) 获取版本和安装包，官网不可用时回退到 GitHub Releases。
 
 打开「设置 → 模型渠道 → 添加」，填写渠道名称、兼容 OpenAI 的 HTTPS 服务地址和 Key，连接后从自动拉取的列表中勾选模型。可设置新对话的默认模型，也可在输入框旁切换当前会话的模型。在「＋」里可以拍照或从相册选图，每条消息最多 4 张。可以同时附上多份 PDF、Office 文档、文本或压缩包，每个文件最大 25 MiB。Agent 可以按页、工作表或压缩包成员读取原件，恢复对话后仍可继续提问。扫描 PDF 可以在附件上填写识别页码，每次合计最多发送四页或四张照片；点回答中的页码引用可查看原页。通过聊天界面审批工具操作、停止任务和恢复历史会话。执行时请保持 App 在前台。手机版工具支持文本编辑、Office 文件、目录搜索和本机时间；电脑操作由桌面端提供。
 
@@ -173,13 +173,11 @@ CLI 的 `config.json` 可添加 `mcpServers`，例如 `{"mcpServers":{"local":{"
 ## 目录
 
 ```text
-apps/desktop/           Electron 宿主 + Vue 界面（shared/locales 是界面的英文词典）
+apps/desktop/           Tauri 2 桌面宿主与 Vue 界面
+apps/mobile/            Tauri 移动端与原生系统功能
 apps/browser-extension/ 「AIClaw 浏览器助手」扩展
-packages/agent-client/  内核的 TS 客户端
-tools/claw-agent/       Go 内核：循环 / 工具 / MCP / 技能 / 记忆 / 会话库 / 子 agent / JSON-RPC
-internal/plugin         插件系统（bundle、manifest、权限、配置、通道）
-internal/plugins        内置插件：邮件、computer use、微信、企业微信
-internal/store          应用库（SQLite，gorm）：模型服务、插件、搜索引擎、通道授权
+packages/agent-client/  内核协议的 TypeScript 客户端
+tools/claw-agent-rs/    共享 Rust 内核和独立 CLI
 scripts/                冒烟测试、打包、图标、一键安装脚本
 docs/                   设计文档；docs/agent-loop.md 改循环前必读
 ```
@@ -192,27 +190,22 @@ macOS（Apple Silicon / Intel）、Windows x64、Linux x64 会在后台准备应
 
 ## 开发
 
-需要 Go 1.27+ 与 Node 22.12+。Electron 固定为 45.2.1，二进制在首次启动时下载，也可在安装依赖后执行 `npm run setup:electron` 提前准备。macOS 安装包要求 macOS 13 或更高版本。
-
-此版本 Electron 的 macOS 系统通知要求应用签名。目前的未签名安装包无法显示定时任务系统通知，执行结果仍可在应用内查看。
+安装 Rust 1.100.1（CI 使用的版本）、Node 22.12 或更新版本，以及[当前平台的 Tauri 构建依赖](https://v2.tauri.app/start/prerequisites/)。macOS 安装包要求 macOS 13 或更高版本。
 
 ```bash
-make dev      # 编译并起应用
-make check    # 交付前全量预检：格式、vet、测试、类型、两套冒烟
-make scenarios # 发版前场景测试：真打模型，对话 / 文件 / 命令 / 审批 / 看图 / 画图 / 朗读 / 听写 / 搜索 / 并发
-make help     # 其余 target
+make dev      # 启动 Tauri 桌面应用，支持 Vue 热更新
+make build    # 构建当前平台的桌面应用和安装包
+make check    # 检查 TypeScript 并测试 Rust 内核和桌面宿主
 ```
 
-`make check` 不打模型，每次改动都跑；`make scenarios` 用「配置」页里的默认模型与
-多模态角色真跑一遍用户会做的事，花钱也慢，只在发版前跑。
+迁移对照可以运行 `make dev-electron` 和 `make check-electron`，需要 Go 1.27 或更高版本。
 
-界面文案：源码里写中文原文 `t("新建对话")`，英文放在 `apps/desktop/src/shared/locales/en/`；
-`scripts/test-i18n.ts` 会检查每一处 `t("…")` 都有英文。内核同一套做法：`internal/i18n` 的
-`i18n.D("…")` / `i18n.E("…")`，英文在 `internal/i18n/en_*.go`。给模型看的文字（系统提示词、
-工具说明）直接用英文写。
+界面文案在源码里用中文原文 `t("新建对话")`，英文放在 `apps/desktop/src/shared/locales/en/`。
+`scripts/test-i18n.ts` 会检查每一处 `t("…")` 都有英文。系统提示词和工具说明直接用英文编写。
 
 数据目录：`~/.aiclaw/`（`aiclaw.db` 应用库、`plugins/` 插件、`memory.md` 全局长期记忆）；
-技能在 `~/.agents/skills`；会话库与界面配置在 Electron 的 userData 目录。
+技能在 `~/.agents/skills`。系统配置目录下的 `aiclaw/agent-home` 保存桌面会话数据，
+`com.aiclaw.desktop/desktop-preferences.json` 保存桌面偏好。
 记忆分两层：跟项目无关的进全局 `memory.md`，某个项目的约定与踩过的坑记在
 `<工作区>/.aiclaw/memory.md`，跟着仓库走，`remember` 工具有工作区时默认记这里。
 

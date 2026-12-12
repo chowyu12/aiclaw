@@ -54,7 +54,7 @@ jobs:
       - name: Build complete Windows package
         shell: pwsh
         run: |
-          npm run build -w @aiclaw/desktop
+          npm run build:electron -w @aiclaw/desktop
           $env:CGO_ENABLED='0'
           New-Item -ItemType Directory -Force build/bin/win32-x64
           go build -o build/bin/win32-x64/claw-agent.exe ./tools/claw-agent
@@ -131,7 +131,7 @@ jobs:
           if-no-files-found: warn
       - name: Build complete Linux package
         run: |
-          npm run build -w @aiclaw/desktop
+          npm run build:electron -w @aiclaw/desktop
           mkdir -p build/bin/linux-x64
           CGO_ENABLED=0 go build -o build/bin/linux-x64/claw-agent ./tools/claw-agent
           node scripts/package-app.mjs --platform=linux --arch=x64

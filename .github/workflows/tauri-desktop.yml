@@ -222,11 +222,17 @@ jobs:
           if (!(Test-Path $executable)) { throw 'Installed executable missing' }
           node scripts/smoke-tauri-code-worker.mjs $executable
           if ($LASTEXITCODE -ne 0) { throw "Installed Code Mode worker failed ($LASTEXITCODE)" }
-          $app = Start-Process $executable -PassThru
+          $stdout = Join-Path $env:RUNNER_TEMP 'aiclaw-desktop.stdout.log'
+          $stderr = Join-Path $env:RUNNER_TEMP 'aiclaw-desktop.stderr.log'
+          $env:RUST_BACKTRACE = '1'
+          $app = Start-Process $executable -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
           try {
             Start-Sleep -Seconds 5
             $app.Refresh()
-            if ($app.HasExited) { throw "Installed application exited during startup ($($app.ExitCode))" }
+            if ($app.HasExited) {
+              Get-Content -LiteralPath $stdout, $stderr
+              throw "Installed application exited during startup ($($app.ExitCode))"
+            }
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
           }

@@ -26,10 +26,10 @@ VITE_PORT ?= 5173
 # 所以这几处任何一个 .go 变了都要重编。
 GO_SOURCES := $(shell find $(AGENT_DIR) $(ROOT)/internal $(ROOT)/pkg -name '*.go' -not -name '*_test.go' 2>/dev/null)
 
-.PHONY: help deps build build-go build-client build-desktop dev dev-ui \
-        test test-go test-renderer smoke smoke-desktop scenarios smoke-browser icon \
+.PHONY: help deps build build-go build-client build-desktop build-desktop-electron dev dev-ui dev-electron \
+        test test-rust test-go test-renderer smoke smoke-desktop scenarios smoke-browser icon \
         package package-mac package-mac-intel package-win package-linux install-mac \
-        typecheck fmt fmt-check vet nocgo check doctor clean distclean build-computer test-computer-native
+        typecheck fmt fmt-check vet nocgo check check-electron doctor clean distclean build-computer test-computer-native
 
 help: ## 列出可用 target
 	@echo "AIClaw —— 可用命令："
@@ -51,7 +51,7 @@ $(STAMP): package.json package-lock.json
 
 # ---------- 构建 ----------
 
-build: build-client build-go build-desktop ## 全量构建：TS 客户端 + Go 内核 + 桌面应用
+build: build-desktop ## 构建本平台的 Tauri 桌面应用和安装包
 
 build-client: deps ## 编译 agent-client（TS）
 	npm run build -w @aiclaw/agent-client
@@ -70,7 +70,7 @@ build-cli: ## 构建可独立运行的 Rust AIClaw CLI
 # 出四个平台的包），还要求每台构建机装好 C 工具链。两个 SQLite 库都是纯 Go
 # 实现，正是为此选的。make nocgo 守着这条。
 # Tool schemas are embedded into the Go binary; changing only JSON must rebuild
-# the kernel too, otherwise make dev advertises an older computer-use contract.
+# the legacy kernel too, so its desktop comparison uses the current tool contract.
 $(AGENT_BIN): $(GO_SOURCES) go.mod $(AGENT_DIR)/internal/agent/computer-tools.json
 	CGO_ENABLED=0 go build -o $(AGENT_BIN) ./tools/claw-agent
 
@@ -80,24 +80,24 @@ test-computer-native: ## Verify Cua background policy, MCP leases and cancellati
 build-computer: ## Stage the pinned official Cua Driver
 	node scripts/stage-computer-runtime.mjs
 
-build-desktop: deps build-client build-computer ## 编译 Electron 主进程与渲染层
-	cd $(DESKTOP) && npm run build
+build-desktop: deps ## 构建 Tauri 桌面应用
+	npm run build -w @aiclaw/desktop
+
+build-desktop-electron: deps build-client build-computer ## 编译旧版 Electron 应用以作迁移对照
+	npm run build:electron -w @aiclaw/desktop
 
 # ---------- 起应用 ----------
 
-dev: build ## 起整个应用，手动测功能
-	@echo
-	@echo "配置存在 Electron 的 userData 目录；模型服务、插件、搜索引擎在 ~/.aiclaw/aiclaw.db。"
-	@echo "首次启动请在「模型服务」页添加一个端点、填 Key、写上模型名。"
-	@echo "内核二进制：$(AGENT_BIN)"
-	@echo
-	cd $(DESKTOP) && node ../../scripts/launch-desktop.mjs
+dev: deps ## 启动 Tauri 桌面应用，支持 Vue 热更新
+	npm run dev -w @aiclaw/desktop
 
-dev-ui: deps build-go build-client build-computer ## 同 dev，但渲染层带热更（改 Vue 立即生效）
+dev-ui: dev ## 启动桌面应用并启用热更新
+
+dev-electron: deps build-go build-client build-computer ## 启动旧版 Electron 应用以作迁移对照
 	@cd $(DESKTOP) && npm run build:main && npm run build:preload
 	@set -e; \
 	cd $(DESKTOP); \
-	npm run dev -- --port $(VITE_PORT) --strictPort & \
+	npx --no-install vite --port $(VITE_PORT) --strictPort & \
 	VITE_PID=$$!; \
 	trap 'kill $$VITE_PID 2>/dev/null || true' EXIT INT TERM; \
 	for i in $$(seq 1 100); do \
@@ -108,11 +108,17 @@ dev-ui: deps build-go build-client build-computer ## 同 dev，但渲染层带�
 
 # ---------- 验证 ----------
 
-check: fmt-check vet nocgo test typecheck test-computer-native smoke smoke-desktop ## 交付前全量预检
+check: deps typecheck test ## 检查 Rust 内核和桌面应用
+
+check-electron: fmt-check vet nocgo test-go test-renderer typecheck test-computer-native smoke smoke-desktop ## 旧版 Electron 迁移对照
 	@echo
 	@echo "全部通过。"
 
-test: test-go test-renderer ## 跑测试（带 race）
+test: test-rust ## 运行当前内核和桌面宿主测试
+
+test-rust: ## Rust 内核与 Tauri 宿主测试
+	cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib --tests
+	cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
 test-go: ## Go 单元与集成测试（内核 + 插件系统 + 存储层）
 	go test -race -count=1 ./...
@@ -136,21 +142,21 @@ scenarios: deps build-go build-client ## 发布前场景测试：真打模型，
 # 这条要起 Electron，需要图形会话（Linux CI 上套 xvfb-run）。
 # 没有图形会话的环境用 SKIP_DESKTOP_SMOKE=1 跳过——但那样就漏掉了
 # preload、IPC 桥接、界面起不起得来这一整段，本机务必跑。
-smoke-desktop: deps build-desktop ## 桌面宿主冒烟：preload 注入、IPC 桥接、页面渲染、应用图标
+smoke-desktop: deps build-desktop-electron ## 旧版桌面宿主冒烟：preload 注入、IPC 桥接、页面渲染、应用图标
 ifdef SKIP_DESKTOP_SMOKE
 	@echo "跳过桌面冒烟（SKIP_DESKTOP_SMOKE 已设）——preload 与界面这段没有验。"
 else
 	npm run smoke:desktop
 endif
 
-smoke-browser: deps build-desktop ## 「用我的浏览器」端到端：临时配置的 Chrome/Edge + 扩展 + AgentBrowser（发版前手动跑，要图形会话）
+smoke-browser: deps build-desktop-electron ## 旧版浏览器扩展端到端测试（需图形会话）
 	./scripts/e2e-browser-extension.sh
 
 icon: deps ## 从品牌标识重新生成应用图标（产物要提交）
 	npx electron scripts/make-icon.cjs
 
-typecheck: deps build-client ## TS 类型检查（主进程 + preload + 渲染层）
-	cd $(DESKTOP) && npm run typecheck
+typecheck: build-client ## 检查各端的 TypeScript 类型
+	npm run typecheck
 
 fmt: ## 格式化 Go 代码
 	"$(GOFMT)" -w $(AGENT_DIR) $(ROOT)/internal $(ROOT)/pkg
@@ -192,21 +198,21 @@ define cross_build
 	node scripts/package-app.mjs --platform=$(1) --arch=$(2)
 endef
 
-package-mac: deps build-client build-desktop ## 打 macOS arm64 包（未签名）
+package-mac: deps build-desktop-electron ## 打旧版 Electron macOS arm64 包（未签名）
 	@if [ "$$(uname -s)" = Darwin ]; then node scripts/stage-computer-runtime.mjs; fi
 	$(call cross_build,darwin,arm64,darwin,arm64,)
 
-package-mac-intel: deps build-client build-desktop ## 打 macOS x64 包（未签名）
+package-mac-intel: deps build-desktop-electron ## 打旧版 Electron macOS x64 包（未签名）
 	@if [ "$$(uname -s)" = Darwin ]; then node scripts/stage-computer-runtime.mjs; fi
 	$(call cross_build,darwin,x64,darwin,amd64,)
 
-package-win: deps build-client build-desktop ## 打 Windows x64 包（exe 图标与版本信息由 resedit 写，不需要 wine）
+package-win: deps build-desktop-electron ## 打旧版 Electron Windows x64 包
 	$(call cross_build,win32,x64,windows,amd64,.exe)
 
-package-linux: deps build-client build-desktop ## 打 Linux x64 包
+package-linux: deps build-desktop-electron ## 打旧版 Electron Linux x64 包
 	$(call cross_build,linux,x64,linux,amd64,)
 
-package: package-mac package-mac-intel package-win package-linux ## 打全部四个平台的包
+package: build ## 打本平台的 Tauri 安装包
 
 install-mac: package-mac ## 本机构建并装进「应用程序」（不需要网络与凭据）
 	./scripts/install-mac.sh release/AIClaw-darwin-arm64
