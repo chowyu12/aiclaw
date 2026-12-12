@@ -3618,12 +3618,11 @@ impl ToolContext<'_> {
         let tools = self.tools.clone();
         let source = input.to_owned();
         let mut resolve = tokio::task::spawn_blocking(move || {
-            let workspace = tools.workspace()?;
             let recording = if speak {
-                workspace.check_generated_dir()?;
+                tools.workspace()?.check_generated_dir()?;
                 None
             } else {
-                Some(audio::read_workspace(workspace, &source)?)
+                Some(tools.read_audio(&source)?)
             };
             Ok::<_, String>((tools.audio_service(role)?, recording))
         });

@@ -29,7 +29,7 @@ const SKIP_DIRECTORIES: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub(super) struct SearchArgs {
     pattern: String,
-    path: Option<String>,
+    pub(super) path: Option<String>,
     glob: Option<String>,
     max_results: Option<usize>,
 }
@@ -38,6 +38,8 @@ impl Workspace {
     pub(super) fn search_contents(
         &self,
         args: SearchArgs,
+        raw_path: &str,
+        absolute_paths: bool,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
         if args.pattern.len() > 4096 || args.glob.as_ref().is_some_and(|glob| glob.len() > 1024) {
@@ -55,14 +57,10 @@ impl Workspace {
             })
             .transpose()
             .map_err(|error| format!("文件名通配符无效：{error}"))?;
-        let raw_path = args
-            .path
-            .as_deref()
-            .filter(|path| !path.trim().is_empty())
-            .unwrap_or(".");
         let root = self.relative(raw_path)?;
         let mut scan = Search {
             root,
+            absolute_base: absolute_paths.then_some(self.root.as_path()),
             expression,
             pattern,
             remaining_entries: MAX_ENTRIES,
@@ -78,7 +76,14 @@ impl Workspace {
                 let file = self.open_read_file(raw_path)?;
                 let name = root.file_name().ok_or("无效的搜索路径")?;
                 if scan.matches_name(name) {
-                    scan.read_file(file, Path::new(name))?;
+                    scan.read_file(
+                        file,
+                        if absolute_paths {
+                            root
+                        } else {
+                            Path::new(name)
+                        },
+                    )?;
                 }
             }
         }
@@ -95,6 +100,7 @@ impl Workspace {
 
 struct Search<'a> {
     root: &'a Path,
+    absolute_base: Option<&'a Path>,
     expression: Regex,
     pattern: Option<GlobSet>,
     remaining_entries: usize,
@@ -119,7 +125,11 @@ impl Search<'_> {
             } else if let Some(raw) = path.to_str()
                 && let Ok(file) = workspace.open_read_file(raw)
             {
-                let display = path.strip_prefix(self.root).unwrap_or(&path);
+                let display = if self.absolute_base.is_some() {
+                    path.as_path()
+                } else {
+                    path.strip_prefix(self.root).unwrap_or(&path)
+                };
                 self.read_file(file, display)?;
             }
             if self.output.len() >= MAX_OUTPUT_BYTES {
@@ -184,6 +194,8 @@ impl Search<'_> {
     }
 
     fn read_file(&mut self, file: cap_std::fs::File, display: &Path) -> Result<(), String> {
+        let absolute = self.absolute_base.map(|base| base.join(display));
+        let display = absolute.as_deref().unwrap_or(display);
         let Ok(info) = file.metadata() else {
             return Ok(());
         };

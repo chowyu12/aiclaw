@@ -34,12 +34,16 @@ pub(super) fn declaration() -> Value {
     )
 }
 
-pub(super) fn read(workspace: &Workspace, arguments: &str) -> Result<ViewedImage, String> {
+pub(super) fn path(arguments: &str) -> Result<String, String> {
     let Input { path } = serde_json::from_str(arguments).map_err(|_| "无效的看图参数")?;
     if path.trim().is_empty() || path.len() > 4096 || path.contains(['\0', '\r', '\n']) {
         return Err("图片路径无效".into());
     }
-    let file = workspace.open_binary_file(&path)?;
+    Ok(path)
+}
+
+pub(super) fn read(workspace: &Workspace, path: &str) -> Result<ViewedImage, String> {
+    let file = workspace.open_binary_file(path)?;
     if file.metadata().map_err(|_| "无法读取图片大小")?.len() > MAX_FILE_BYTES as u64 {
         return Err("图片文件超过 12 MiB".into());
     }
@@ -52,7 +56,7 @@ pub(super) fn read(workspace: &Workspace, arguments: &str) -> Result<ViewedImage
     }
     let (jpeg, description) = preview(&bytes)?;
     Ok(ViewedImage {
-        path,
+        path: path.to_owned(),
         base64: STANDARD.encode(jpeg),
         description,
     })
