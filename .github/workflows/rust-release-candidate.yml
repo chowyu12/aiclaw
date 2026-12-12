@@ -7,6 +7,30 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    name: Verify Rust kernel and application types
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/claw-agent-rs -> target
+      - name: Test the Rust kernel and protocol
+        run: cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib --tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build -w @aiclaw/mobile
+
   desktop:
     uses: ./.github/workflows/tauri-desktop.yml
     with:
@@ -27,7 +51,7 @@ jobs:
     secrets: inherit
 
   release-assets:
-    needs: [desktop, cli, mobile]
+    needs: [quality, desktop, cli, mobile]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
