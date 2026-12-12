@@ -518,6 +518,35 @@ fn session_configure_is_atomic_and_preserves_saved_history() {
 }
 
 #[test]
+fn bailian_channels_reject_credentials_for_the_wrong_billing_plan() {
+    let home = tempfile::tempdir().unwrap();
+    let request = |method, params| {
+        let frame = json!({"id":1,"method":method,"params":params});
+        exchange(home.path(), &format!("{frame}\n")).remove(0)
+    };
+    let plan_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+    let payg_url = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+    for (kind, endpoint, key) in [
+        ("qwen-token-plan", payg_url, "sk-sp-fixture"),
+        ("qwen-token-plan", plan_url, "sk-payg-fixture"),
+        ("qwen", payg_url, "sk-sp-fixture"),
+    ] {
+        let result = request("provider/create",
+            json!({"name":"wrong billing plan","type":kind,"baseUrl":endpoint,"apiKey":key}));
+        assert!(result["error"]["message"].is_string(), "{result}");
+    }
+    let created = request("provider/create", json!({
+        "name":"Token Plan","type":"qwen-token-plan","baseUrl":plan_url,
+        "apiKey":"sk-sp-fixture","models":["qwen-fixture"]
+    }));
+    let id = created["result"]["id"].as_i64().expect("created provider");
+    assert_eq!(created["result"]["apiKeySet"], true);
+    assert!(!created.to_string().contains("sk-sp-fixture"));
+    let changed = request("provider/update", json!({"id":id,"type":"qwen","baseUrl":payg_url}));
+    assert!(changed["error"]["message"].is_string(), "{changed}");
+}
+
+#[test]
 fn provider_mutations_encrypt_credentials_and_keep_existing_sessions() {
     let home = tempfile::tempdir().unwrap();
     let run = |method, params| {

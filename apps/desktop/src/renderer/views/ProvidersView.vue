@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import SettingsIcon from "./SettingsIcon.vue";
 import SettingsHeading from "./SettingsHeading.vue";
-import { nextTick, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import type { CopilotConnectionRequest } from "../../shared/types";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
 import { t } from "../i18n";
@@ -27,42 +28,60 @@ import {
 
 type ProviderRow = (typeof store.providers)[number];
 
-/** 各类型的显示名与默认端点。默认端点与内核 providers 包里那张表一致，改一处要改另一处。 */
-// 要翻译的显示名写成 getter：每次读都按当前语言取。
-const TYPES: { id: string; label: string; baseUrl: string }[] = [
-  {
-    id: "openai-compatible",
-    get label() {
-      return t("OpenAI 兼容");
-    },
-    baseUrl: "",
-  },
-  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
-  {id:"azure",label:"Azure / Microsoft Foundry",baseUrl:""},
-  {
-    id: "qwen",
-    get label() {
-      return t("通义千问");
-    },
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-  },
-  { id: "kimi", label: "Kimi", baseUrl: "https://api.moonshot.cn/v1" },
+type ProviderPreset = { id: string; label: string; baseUrl: string; protocol?: ProviderRow["apiProtocol"]; googleCloud?: boolean };
+const TYPES: ProviderPreset[] = [
+  { id: "chatgpt-plan", label: "ChatGPT", baseUrl: "https://api.openai.com/v1", protocol: "responses" },
+  { id: "github-copilot", label: "GitHub Copilot", baseUrl: "" },
+  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", protocol: "responses" },
+  { id: "claude", label: "Anthropic", baseUrl: "https://api.anthropic.com/v1", protocol: "anthropic-messages" },
   { id: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
-  {
-    id: "claude",
-    get label() {
-      return "Claude";
-    },
-    baseUrl: "https://api.anthropic.com/v1",
-  },
-  {
-    id: "gemini",
-    get label() {
-      return "Gemini";
-    },
-    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-  },
+  { id: "gemini", label: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", protocol: "gemini" },
+  { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
+  { id: "kimi-global", label: "Moonshot Kimi", baseUrl: "https://api.moonshot.ai/v1" },
+  { id: "kimi", label: "Moonshot Kimi (CN)", baseUrl: "https://api.moonshot.cn/v1" },
+  { id: "qwen-global", label: "Alibaba Qwen", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
+  { id: "qwen", get label() { return t("阿里云百炼"); }, baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+  { id: "qwen-token-plan", get label() { return t("百炼 Token Plan"); }, baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" },
+  { id: "zai", label: "Z.ai GLM", baseUrl: "https://api.z.ai/api/paas/v4" },
+  { id: "zhipu", label: "Zhipu GLM (CN)", baseUrl: "https://open.bigmodel.cn/api/paas/v4" },
+  { id: "minimax", label: "MiniMax", baseUrl: "https://api.minimax.io/v1" },
+  { id: "minimax-cn", label: "MiniMax (CN)", baseUrl: "https://api.minimax.cn/v1" },
+  { id: "xai", label: "xAI", baseUrl: "https://api.x.ai/v1" },
+  { id: "groq", label: "Groq", baseUrl: "https://api.groq.com/openai/v1" },
+  { id: "mistral", label: "Mistral", baseUrl: "https://api.mistral.ai/v1" },
+  { id: "azure", label: "Azure OpenAI", baseUrl: "", protocol: "responses" },
+  { id: "azure-foundry-claude", label: "Azure Foundry Claude", baseUrl: "", protocol: "anthropic-messages" },
+  { id: "bedrock", label: "Amazon Bedrock", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1", protocol: "anthropic-messages" },
+  { id: "bedrock-openai", label: "Bedrock (OpenAI API)", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1" },
+  { id: "vertex", label: "Google Vertex AI", baseUrl: "", protocol: "chat-completions", googleCloud: true },
+  { id: "vertex-claude", label: "Vertex AI Claude", baseUrl: "", protocol: "anthropic-messages", googleCloud: true },
+  { id: "openai-compatible", get label() { return t("OpenAI 兼容"); }, baseUrl: "" },
 ];
+const connectionPresets = computed<ProviderPreset[]>(() => [
+  ...TYPES.filter(preset => preset.id === "chatgpt-plan" ? window.aiclaw?.providers.connectChatgpt : preset.id !== "github-copilot" || window.aiclaw?.providers.connectCopilot),
+  ...LOCAL_MODEL_PROVIDERS.map(item => ({ ...item, label: item.name || t("自定义本地服务") })),
+]);
+
+const initialModels: Record<string, string> = {
+  "chatgpt-plan": "gpt-6.1-sol", openai: "gpt-6.1-sol", claude: "claude-opus-5-5",
+  openrouter: "anthropic/claude-opus-5.5", gemini: "gemini-4-neon",
+  deepseek: "deepseek-v4-pro", "kimi-global": "kimi-k3.1-pro", kimi: "kimi-k3.1-pro",
+  "qwen-global": "qwen3.8-max", qwen: "qwen3.8-max", zai: "glm-5.3", zhipu: "glm-5.3",
+  minimax: "MiniMax-M3", "minimax-cn": "MiniMax-M3", xai: "grok-4.7",
+  groq: "openai/gpt-oss-120b", mistral: "mistral-large-4",
+  bedrock: "global.anthropic.claude-opus-5-5", "bedrock-openai": "openai.gpt-oss-120b-1:0",
+  vertex: "google/gemini-4-neon", "vertex-claude": "claude-opus-5-5",
+};
+const presetLocation: Record<string, "region" | "resource" | "project"> = {
+  bedrock: "region", "bedrock-openai": "region", azure: "resource", "azure-foundry-claude": "resource",
+  vertex: "project", "vertex-claude": "project",
+};
+function localPreset(id: string): boolean {
+  return LOCAL_MODEL_PROVIDERS.some(preset => preset.id === id);
+}
+function accountPreset(id: string): boolean {
+  return id === "chatgpt-plan" || id === "github-copilot";
+}
 
 const PROTOCOLS = [
   {id: "chat-completions", label: "OpenAI Chat Completions"},
@@ -113,7 +132,12 @@ async function addModel(provider: ProviderRow): Promise<void> {
   if (!name) return;
   // 已经在清单里就不重复加：重名的两行会让勾选改到哪一行都说不清。
   if (!provider.models.some((entry) => parseModelMark(entry).name === name)) {
-    await run(() => actions.updateProvider({ id: provider.id, models: [...provider.models, name] }));
+    await run(async () => {
+      await actions.updateProvider({ id: provider.id, models: [...provider.models, name] });
+      if (pendingDefault.value === provider.id && (provider.apiKeySet || provider.apiKeyOptional || provider.googleCloudAuth)) {
+        await setDefaultProvider(provider.id, name);
+      }
+    });
   }
   modelDrafts[provider.id] = "";
 }
@@ -150,10 +174,20 @@ const marking = reactive<
   >
 >({});
 const saving = ref(false);
-const addDialog = ref<HTMLDialogElement>();
-const providerType = ref("openai-compatible");
+const adding = ref(false);
+const addButton = ref<HTMLButtonElement>();
+const firstPreset = ref<HTMLElement>();
+const selectedPreset = ref<ProviderPreset>();
+const draft = reactive({ name: "", baseUrl: "", apiKey: "", model: "", location: "", useForNew: true,
+  protocol: "chat-completions" as ProviderRow["apiProtocol"] });
+const pendingDefault = ref<number>();
 const creating = ref(false);
 const createError = ref("");
+const copilotAttempt = ref("");
+const copilotCode = ref("");
+const copilotAllowPlaintext = ref(false);
+const copiedCode = ref(false);
+
 /** 每个服务的 Key 输入框。存完立刻清空，不让凭据留在 DOM 里。 */
 const keyDrafts = reactive<Record<number, string>>({});
 /** 「从端点拉取」的状态与结果，按服务 id 存。 */
@@ -181,39 +215,165 @@ async function run(task: () => Promise<unknown>): Promise<void> {
   }
 }
 
-function openAddDialog(event: MouseEvent): void {
-  providerType.value = "openai-compatible";
+function cancelCopilot(): void {
+  const attempt = copilotAttempt.value;
+  copilotAttempt.value = "";
+  copilotCode.value = "";
+  copiedCode.value = false;
+  if (attempt) void window.aiclaw.providers.connectCopilot?.({ phase: "cancel", attempt }).catch(() => {});
+}
+onBeforeUnmount(cancelCopilot);
+
+async function openAddDialog(): Promise<void> {
+  cancelCopilot();
+  adding.value = true;
+  selectedPreset.value = undefined;
+  draft.apiKey = "";
   createError.value = "";
-  // The dialog restores focus to the trigger, including on platforms where
-  // clicking a button does not focus it.
-  (event.currentTarget as HTMLButtonElement).focus();
-  addDialog.value?.showModal();
+  await nextTick();
+  firstPreset.value?.querySelector("button")?.focus();
+}
+
+async function choosePreset(preset: ProviderPreset): Promise<void> {
+  selectedPreset.value = preset;
+  copilotAllowPlaintext.value = false;
+  Object.assign(draft, {
+    name: preset.id === "openai-compatible" ? "" : preset.label,
+    baseUrl: preset.baseUrl, apiKey: "", model: initialModels[preset.id] ?? "",
+    location: presetLocation[preset.id] === "region" ? "us-east-1" : "",
+    protocol: preset.protocol || "chat-completions", useForNew: true,
+  });
+  createError.value = "";
+  await nextTick();
+  document.querySelector<HTMLElement>(".connection-form input:not([type=checkbox]), .connection-form button[type=submit]")?.focus();
 }
 
 function closeAddDialog(): void {
-  if (!creating.value) addDialog.value?.close();
+  if (creating.value && !copilotAttempt.value) return;
+  cancelCopilot();
+  creating.value = false;
+  adding.value = false;
+  draft.apiKey = "";
+  void nextTick(() => addButton.value?.focus());
+}
+
+function validKey(type: string, key: string): boolean {
+  return !key || (type === "qwen-token-plan" ? key.startsWith("sk-sp-") :
+    !["qwen", "qwen-global"].includes(type) || !key.startsWith("sk-sp-"));
 }
 
 async function add(): Promise<void> {
-  if (creating.value) return;
+  const preset = selectedPreset.value;
+  if (!preset || creating.value) return;
+  if (!validKey(preset.id, draft.apiKey.trim())) {
+    createError.value = t("请使用与所选百炼渠道匹配的 API Key。");
+    return;
+  }
+  const location = draft.location.trim();
+  const kind = presetLocation[preset.id];
+  const locationPatterns = { project: /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/, region: /^[a-z]{2}(?:-[a-z0-9]+)+-\d{1,2}$/, resource: /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/ };
+  if (kind && !locationPatterns[kind].test(location)) {
+    createError.value = t("请输入有效的服务位置。");
+    return;
+  }
+  const vertexBase = `https://aiplatform.googleapis.com/v1/projects/${location}/locations/global`;
+  const replica = {
+    "vertex": vertexBase + "/endpoints/openapi", "vertex-claude": vertexBase,
+    "azure": `https://${location}.openai.azure.com/openai/v1`,
+    "azure-foundry-claude": `https://${location}.services.ai.azure.com/anthropic/v1`,
+    "bedrock": `https://bedrock-runtime.${location}.amazonaws.com/anthropic/v1`,
+    "bedrock-openai": `https://bedrock-runtime.${location}.amazonaws.com/openai/v1`,
+  };
+  const baseUrl = replica[preset.id as keyof typeof replica] ?? draft.baseUrl.trim();
   creating.value = true;
   createError.value = "";
-  const type = providerType.value;
-  const preset = LOCAL_MODEL_PROVIDERS.find((item) => item.id === type);
   try {
-    const created = await actions.createProvider({
-      name: preset ? preset.name || t("本地模型") : t("新模型服务"),
-      type,
-    });
-    expanded.value = created.id;
-    addDialog.value?.close();
-    await nextTick();
-    document.getElementById(`provider-name-${created.id}`)?.focus();
+    if (preset.id === "github-copilot") {
+      const attempt = copilotAttempt.value || crypto.randomUUID();
+      const code = copilotCode.value;
+      copilotAttempt.value = attempt;
+      try {
+        if (code) await connectCopilot({ phase: "browser" });
+        const result = await connectCopilot(code
+          ? { phase: "finish", attempt, allowPlaintext: copilotAllowPlaintext.value }
+          : { phase: "begin", attempt });
+        if (copilotAttempt.value !== attempt) return;
+        if (result.deviceCode) {
+          copilotCode.value = result.deviceCode;
+          return;
+        }
+        copilotAttempt.value = "";
+        copilotCode.value = "";
+        await actions.loadProviders();
+        if (result.provider) await completeAdd(result.provider);
+      } catch (error) {
+        if (copilotAttempt.value !== attempt) return;
+        cancelCopilot();
+        throw error;
+      }
+      return;
+    }
+    const created = preset.id === "chatgpt-plan"
+      ? await connectChatgpt({ model: draft.model.trim() })
+      : await actions.createProvider({
+          type: preset.id,
+          name: draft.name.trim(),
+          baseUrl,
+          apiKey: draft.apiKey.trim() || undefined,
+          apiProtocol: draft.protocol,
+          models: draft.model.trim() ? [draft.model.trim()] : undefined,
+        });
+    await completeAdd(created);
   } catch (error) {
     createError.value = describeError(error);
   } finally {
     creating.value = false;
   }
+}
+
+async function completeAdd(created: ProviderRow): Promise<void> {
+  expanded.value = created.id;
+  if (draft.useForNew) {
+    const usableModel = created.models[0];
+    if ((created.apiKeySet || created.apiKeyOptional || created.googleCloudAuth) && usableModel) {
+      await run(() => setDefaultProvider(created.id, usableModel));
+    } else {
+      pendingDefault.value = created.id;
+    }
+  }
+  draft.apiKey = "";
+  adding.value = false;
+  await nextTick();
+  document.getElementById(`provider-name-${created.id}`)?.focus();
+}
+
+async function setDefaultProvider(id: number, entry: string): Promise<void> {
+  const model = parseModelMark(entry);
+  await actions.saveConfig({ providerId: id, model: model.name, contextWindow: model.context });
+  if (pendingDefault.value === id) pendingDefault.value = undefined;
+}
+
+async function connectCopilot(params: CopilotConnectionRequest): Promise<{ provider?: ProviderRow; deviceCode?: string }> {
+  const connect = window.aiclaw.providers.connectCopilot;
+  if (!connect) throw new Error(t("请在 AIClaw 桌面应用中连接 GitHub Copilot。"));
+  return (await connect(params) ?? {}) as { provider?: ProviderRow; deviceCode?: string };
+}
+
+async function copyCopilotCode(): Promise<void> {
+  try {
+    await window.aiclaw.clipboard.write(copilotCode.value);
+    copiedCode.value = true;
+  } catch {
+    copiedCode.value = false;
+  }
+}
+
+async function connectChatgpt(params: { providerId?: number; model?: string }): Promise<ProviderRow> {
+  const connect = window.aiclaw.providers.connectChatgpt;
+  if (!connect) throw new Error(t("请在 AIClaw 桌面应用中连接 ChatGPT。"));
+  const provider = await connect(params) as ProviderRow;
+  await actions.loadProviders();
+  return provider;
 }
 
 async function patch(
@@ -271,13 +431,33 @@ async function changeCapability(provider: ProviderRow, entry: string, field: key
 async function saveKey(id: number): Promise<void> {
   const key = keyDrafts[id]?.trim();
   if (!key) return;
-  await run(() => actions.updateProvider({ id, apiKey: key }));
-  keyDrafts[id] = "";
+  const type = store.providers.find(provider => provider.id === id)?.type ?? "";
+  if (!validKey(type, key)) {
+    actions.showError(t("请使用与所选百炼渠道匹配的 API Key。"));
+    return;
+  }
+  await run(async () => {
+    await actions.updateProvider({ id, apiKey: key });
+    keyDrafts[id] = "";
+    const model = store.providers.find(provider => provider.id === id)?.models[0];
+    if (pendingDefault.value === id && model) await setDefaultProvider(id, model);
+  });
+}
+
+async function disconnectChatgpt(provider: ProviderRow): Promise<void> {
+  const disconnect = window.aiclaw.providers.disconnectChatgpt;
+  if (!disconnect) throw new Error(t("请在 AIClaw 桌面应用中连接 ChatGPT。"));
+  const result = await disconnect(provider.id);
+  await actions.loadProviders();
+  if (!result.revoked) actions.showError(t("已清除本地 ChatGPT 登录，未能确认服务端撤销。"));
 }
 
 async function remove(provider: ProviderRow): Promise<void> {
   if (!confirm(t("删除模型服务「{name}」？用它的会话下次恢复时要重新选模型。", { name: provider.name }))) return;
-  await run(() => actions.deleteProvider(provider.id));
+  await run(async () => {
+    if (provider.type === "chatgpt-plan" && provider.apiKeySet) await disconnectChatgpt(provider);
+    await actions.deleteProvider(provider.id);
+  });
 }
 
 function toggleExpand(id: number): void {
@@ -320,6 +500,7 @@ async function fetchModels(provider: ProviderRow): Promise<void> {
       merged.push(name);
     }
     await actions.updateProvider({ id: provider.id, models: merged });
+    if (pendingDefault.value === provider.id && merged[0]) await setDefaultProvider(provider.id, merged[0]);
     fetches[provider.id] = { loading: false, count: remote.length };
   } catch (error) {
     fetches[provider.id] = { loading: false, error: describeError(error) };
@@ -328,7 +509,7 @@ async function fetchModels(provider: ProviderRow): Promise<void> {
 
 /** 收起时那一行右边的状态字。 */
 function summary(provider: ProviderRow): string {
-  if (!provider.apiKeySet && !provider.apiKeyOptional) return t("没配 Key");
+  if (!provider.apiKeySet && !provider.apiKeyOptional && !provider.googleCloudAuth) return t("没配 Key");
   if (provider.models.length === 0) return t("清单为空");
   return t("{n} 个模型", { n: provider.models.length });
 }
@@ -339,7 +520,7 @@ function summary(provider: ProviderRow): string {
     <section>
       <SettingsHeading icon="providers" :title="t('模型服务')">
         <template #actions>
-          <button class="primary" type="button" aria-haspopup="dialog"
+          <button v-if="!adding" ref="addButton" class="primary" type="button" :aria-expanded="adding" aria-controls="add-provider-panel"
             :disabled="saving || store.providersLoading" @click="openAddDialog">
             <span aria-hidden="true">+</span> {{ t("添加模型服务") }}
           </button>
@@ -347,36 +528,52 @@ function summary(provider: ProviderRow): string {
             @click="actions.loadProviders()">{{ t("刷新") }}</button>
         </template>
         <p class="sub">
-          {{ t("模型服务由厂商、API 协议、基础地址、Key 和模型清单组成。") }}
-          {{ t("清单里的模型就是对话页顶部能选的那些；改动立刻生效，新会话与切模型都用得上。") }}
+          {{ t("管理模型渠道、连接凭据和对话可选的模型。") }}
         </p>
       </SettingsHeading>
-      <dialog ref="addDialog" class="add-provider-dialog" aria-labelledby="add-provider-title" @cancel.prevent="closeAddDialog">
-        <form @submit.prevent="add">
-          <h3 id="add-provider-title">{{ t("添加模型服务") }}</h3>
-          <fieldset :disabled="creating">
-            <legend>{{ t("服务类型") }}</legend>
-            <label class="provider-option">
-              <input v-model="providerType" type="radio" name="provider-type" value="openai-compatible" autofocus />
-              <span>{{ t("云端模型服务") }}</span>
-            </label>
-            <label v-for="preset in LOCAL_MODEL_PROVIDERS" :key="preset.id" class="provider-option">
-              <input v-model="providerType" type="radio" name="provider-type" :value="preset.id" />
-              <span>{{ preset.name || t("自定义本地服务") }}</span>
-              <code v-if="preset.baseUrl">{{ preset.baseUrl }}</code>
-            </label>
-          </fieldset>
+      <section v-if="adding" id="add-provider-panel" class="connection-panel" aria-labelledby="connection-title">
+        <header>
+          <h3 id="connection-title">{{ selectedPreset ? t("连接 {service}", { service: selectedPreset.label }) : t("添加连接") }}</h3>
+          <button type="button" class="ghost" :disabled="creating && !copilotAttempt" @click="closeAddDialog">{{ t("取消") }}</button>
+        </header>
+        <p v-if="!selectedPreset" class="hint">{{ t("选择你已有账号或准备连接的服务。") }}</p>
+        <div v-if="!selectedPreset" ref="firstPreset" class="connection-grid">
+          <button v-for="preset in connectionPresets" :key="preset.id" type="button" class="connection-option" @click="choosePreset(preset)">
+            <span class="connection-mark" aria-hidden="true">{{ preset.label.slice(0, 1) }}</span>
+            <span><strong>{{ preset.label }}</strong><small>{{ preset.id === "github-copilot" ? t("Copilot 订阅，官方 SDK") : preset.id === "chatgpt-plan" ? t("ChatGPT 订阅") : preset.googleCloud ? t("Google Cloud 账号") : preset.id === "qwen-token-plan" ? t("Token Plan 专属 API Key") : localPreset(preset.id) ? t("本地模型") : t("API Key") }}</small></span>
+          </button>
+        </div>
+        <form v-else class="connection-form" @submit.prevent="add">
+          <button type="button" class="ghost connection-back" :disabled="creating" @click="openAddDialog">{{ t("选择其他服务") }}</button>
+          <label v-if="selectedPreset.id === 'openai-compatible'">{{ t("名称") }}<input v-model.trim="draft.name" required :disabled="creating" /></label>
+          <label v-if="selectedPreset.id === 'openai-compatible' || localPreset(selectedPreset.id)">{{ t("基础地址") }}<input v-model="draft.baseUrl" type="url" required :disabled="creating" /></label>
+          <label v-if="selectedPreset.id === 'openai-compatible'">{{ t("API 协议") }}
+            <select v-model="draft.protocol" :disabled="creating"><option value="chat-completions">{{ t("OpenAI 兼容") }}</option><option value="anthropic-messages">Anthropic</option></select>
+          </label>
+          <label v-if="presetLocation[selectedPreset.id]">
+            {{ presetLocation[selectedPreset.id] === 'project' ? t("Google Cloud 项目 ID") : presetLocation[selectedPreset.id] === 'region' ? t("区域") : t("资源名") }}
+            <input v-model.trim="draft.location" required :disabled="creating" />
+          </label>
+          <label v-if="presetLocation[selectedPreset.id] === 'resource'">{{ t("部署名") }}<input v-model.trim="draft.model" required :disabled="creating" /></label>
+          <p v-if="selectedPreset.googleCloud" class="hint">{{ t("请先在本机终端配置 Google Cloud 应用默认凭据。") }} <code>gcloud auth application-default login</code></p>
+          <template v-if="selectedPreset.id === 'github-copilot'">
+            <p class="hint">{{ t("请先安装 GitHub Copilot CLI。已有登录可直接连接，也可以使用设备码登录。") }}</p>
+            <div v-if="copilotCode" class="copilot-device" role="status">
+              <span>{{ t("在 GitHub 浏览器页面输入设备码。") }}</span>
+              <div><code>{{ copilotCode }}</code><button type="button" class="ghost" @click="copyCopilotCode">{{ copiedCode ? t("已复制") : t("复制设备码") }}</button></div>
+              <label class="connection-default"><input v-model="copilotAllowPlaintext" type="checkbox" :disabled="creating" />{{ t("系统密钥库不可用时，允许 Copilot CLI 将凭据以明文保存在本机。") }}</label>
+            </div>
+          </template>
+          <p v-if="selectedPreset.id === 'chatgpt-plan'" class="hint">{{ t("将在浏览器中打开 ChatGPT 登录。") }}</p>
+          <label v-if="!selectedPreset.googleCloud && !accountPreset(selectedPreset.id) && !localPreset(selectedPreset.id)">API Key
+            <input v-model="draft.apiKey" type="password" autocomplete="new-password" :placeholder="selectedPreset.id === 'qwen-token-plan' ? 'sk-sp-…' : ''" :disabled="creating" />
+          </label>
+          <label class="connection-default"><input v-model="draft.useForNew" type="checkbox" :disabled="creating" />{{ t("用于新会话") }}</label>
+          <p v-if="creating && selectedPreset.id === 'chatgpt-plan'" class="hint" role="status">{{ t("请在打开的浏览器中完成 ChatGPT 授权。") }}</p>
           <p v-if="createError" class="hint bad" role="alert">{{ createError }}</p>
-          <footer>
-            <button type="button" class="ghost" :disabled="creating" @click="closeAddDialog">{{ t("取消") }}</button>
-            <button type="submit" class="primary" :disabled="creating">{{ creating ? t("保存中…") : t("添加") }}</button>
-          </footer>
+          <footer><button type="submit" class="primary" :disabled="creating">{{ creating ? t("保存中…") : selectedPreset.id === "chatgpt-plan" ? t("使用 ChatGPT 继续") : selectedPreset.id === "github-copilot" ? (copilotCode ? t("打开 GitHub 授权") : t("连接 GitHub Copilot")) : t("添加连接") }}</button></footer>
         </form>
-      </dialog>
-      <p class="note">
-        {{ t("Key 只存进本机的配置库，不写进日志、不进诊断包、不经界面回显。") }}
-        {{ t("Claude 与 Gemini 走的是它们的 OpenAI 兼容入口——原生接口不支持。") }}
-      </p>
+      </section>
 
       <p v-if="store.providersError" class="note warn">{{ store.providersError }}</p>
       <p v-else-if="store.providers.length === 0 && !store.providersLoading" class="note">
@@ -399,7 +596,7 @@ function summary(provider: ProviderRow): string {
             <span class="name">{{ provider.name || t("未命名") }}</span>
             <span class="badge">{{ provider.routingMode === "manual" ? protocolLabel(provider.apiProtocol) : t("自动路由") }}</span>
             <span class="badge">{{ provider.apiKeyOptional ? t("本地模型") : (TYPES.find((item) => item.id === provider.type)?.label ?? provider.type) }}</span>
-            <span class="state" :class="{ bad: !provider.apiKeySet && !provider.apiKeyOptional }">{{ summary(provider) }}</span>
+            <span class="state" :class="{ bad: !provider.apiKeySet && !provider.apiKeyOptional && !provider.googleCloudAuth }">{{ summary(provider) }}</span>
           </button>
           <label class="toggle">
             <input
@@ -423,7 +620,7 @@ function summary(provider: ProviderRow): string {
             />
           </label>
 
-          <button class="ghost small provider-advanced" :aria-expanded="!!advanced[provider.id]" @click="advanced[provider.id] = !advanced[provider.id]">{{ t("高级设置") }}</button>
+          <button v-if="!provider.googleCloudAuth && !accountPreset(provider.type)" class="ghost small provider-advanced" :aria-expanded="!!advanced[provider.id]" @click="advanced[provider.id] = !advanced[provider.id]">{{ t("高级设置") }}</button>
           <template v-if="advanced[provider.id]">
           <label>
             <span>{{ t("接入策略") }}</span>
@@ -448,27 +645,39 @@ function summary(provider: ProviderRow): string {
             <label>
               <span>{{ t("类型") }}</span>
               <select
-                v-if="!provider.apiKeyOptional"
+                v-if="!provider.apiKeyOptional && !provider.googleCloudAuth && !accountPreset(provider.type)"
                 :value="provider.type"
                 @change="patch(provider.id, { type: ($event.target as HTMLSelectElement).value })"
               >
-                <option v-for="kind in TYPES" :key="kind.id" :value="kind.id">{{ kind.label }}</option>
+                <option v-if="!TYPES.some(kind => kind.id === provider.type)" :value="provider.type">{{ provider.type }}</option>
+                <option v-for="kind in TYPES.filter(item => !item.googleCloud && !accountPreset(item.id))" :key="kind.id" :value="kind.id">{{ kind.label }}</option>
               </select>
+              <input v-else-if="provider.googleCloudAuth || accountPreset(provider.type)" readonly :value="TYPES.find(kind => kind.id === provider.type)?.label" />
               <input v-else readonly :value="LOCAL_MODEL_PROVIDERS.find((preset) => preset.id === provider.type)?.name || t('自定义本地服务')" />
             </label>
             <label>
               <span>{{ t("端点") }}</span>
               <input
                 :value="provider.baseUrl"
+                :readonly="provider.type === 'chatgpt-plan'"
                 :placeholder="provider.defaultBaseUrl || placeholderFor(provider.type, provider.apiProtocol)"
                 @change="patch(provider.id, { baseUrl: ($event.target as HTMLInputElement).value })"
               />
             </label>
           </div>
-          <p v-if="provider.apiKeyOptional" class="hint">{{ t("启动本地模型服务后拉取模型。填写 OpenAI 兼容基础地址，例如 http://127.0.0.1:11434/v1。") }}</p>
+          <div v-if="provider.type === 'chatgpt-plan'" class="key-row">
+            <button class="ghost" type="button" :disabled="saving"
+              @click="run(() => connectChatgpt({ providerId: provider.id }))">{{ t("重新连接 ChatGPT") }}</button>
+            <button v-if="provider.apiKeySet" class="ghost" type="button" :disabled="saving"
+              @click="run(() => disconnectChatgpt(provider))">{{ t("退出 ChatGPT") }}</button>
+          </div>
+          <button v-else-if="provider.type === 'github-copilot'" type="button" class="ghost" :disabled="saving"
+            @click="run(async () => { await connectCopilot({ phase: 'refresh', providerId: provider.id }); await actions.loadProviders(); })">{{ t("刷新 Copilot 账号和模型") }}</button>
+          <p v-else-if="provider.googleCloudAuth" class="hint">{{ t("使用本机的 Google Cloud 应用默认凭据。请手动添加项目中可用的模型 ID。") }}</p>
+          <p v-else-if="provider.apiKeyOptional" class="hint">{{ t("启动本地模型服务后拉取模型。填写 OpenAI 兼容基础地址，例如 http://127.0.0.1:11434/v1。") }}</p>
           <p v-else class="hint">{{ t("填到") }} <code>/v1</code>{{ t("。留空用该类型的默认端点（OpenAI 兼容类型必须填）。") }}</p>
 
-          <label>
+          <label v-if="!provider.googleCloudAuth && !accountPreset(provider.type)">
             <span>{{ provider.apiKeyOptional ? t("Key（可选）") : "Key" }}<em v-if="provider.apiKeySet">{{ t("已配置") }}</em></span>
             <div class="key-row">
               <input
@@ -562,6 +771,7 @@ function summary(provider: ProviderRow): string {
           <div class="fetch">
             <button
               class="ghost small"
+              v-if="!provider.googleCloudAuth && !accountPreset(provider.type)"
               :disabled="(!provider.apiKeySet && !provider.apiKeyOptional) || fetches[provider.id]?.loading"
               @click="fetchModels(provider)"
             >
@@ -585,7 +795,7 @@ function summary(provider: ProviderRow): string {
             <span v-else-if="fetches[provider.id]?.count !== undefined" class="hint">
               {{ t("端点返回 {n} 个，已并进清单。", { n: fetches[provider.id]?.count ?? 0 }) }}
             </span>
-            <span v-else-if="!provider.apiKeySet && !provider.apiKeyOptional" class="hint">{{ t("先保存 Key 才能拉取。") }}</span>
+            <span v-else-if="!provider.apiKeySet && !provider.apiKeyOptional && !provider.googleCloudAuth" class="hint">{{ t("先保存 Key 才能拉取。") }}</span>
           </div>
         </template>
       </article>
@@ -610,75 +820,25 @@ section {
   line-height: 1.7;
 }
 
-.add-provider-dialog {
-  box-sizing: border-box;
-  width: min(440px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
-  padding: 20px;
-  border: 1px solid var(--rule);
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: var(--shadow-1);
-}
-
-.add-provider-dialog::backdrop {
-  background: #0005;
-}
-
-.add-provider-dialog h3 {
-  margin: 0 0 14px;
-  font-size: 16px;
-}
-
-.add-provider-dialog fieldset {
-  display: grid;
-  gap: 6px;
-  min-inline-size: 0;
-  margin: 0 0 12px;
-  padding: 0;
-  border: 0;
-}
-
-.add-provider-dialog legend {
-  margin-bottom: 6px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.provider-option {
-  display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  padding: 8px;
-  border: 1px solid var(--rule);
-  border-radius: var(--r-md);
-  cursor: pointer;
-}
-
-.provider-option:has(input:checked) {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.provider-option input {
-  width: auto;
-}
-
-.provider-option code {
-  color: var(--muted);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
-.add-provider-dialog footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 14px;
-}
+.connection-panel { margin: 0 0 18px; border: 1px solid var(--rule); border-radius: 14px; padding: 14px; background: var(--surface); }
+.connection-panel header, .connection-form footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.connection-panel h3 { margin: 0; font-size: 15px; }
+.connection-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 188px), 1fr)); gap: 8px; margin-top: 12px; }
+.connection-option { display: flex; align-items: center; gap: 9px; padding: 10px; min-height: 64px; border: 1px solid var(--rule); border-radius: 10px; color: var(--ink); background: var(--surface-2); text-align: start; cursor: pointer; font: inherit; }
+.connection-option:hover, .connection-option:focus-visible { border-color: var(--accent); background: var(--accent-soft); }
+.connection-option strong { display: block; font-size: 13px; line-height: 1.3; overflow-wrap: anywhere; }
+.connection-option small { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.connection-mark { display: grid; place-items: center; flex: 0 0 30px; height: 30px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); font-weight: 650; }
+.connection-form { display: grid; gap: 12px; margin-top: 12px; }
+.connection-form label { display: grid; gap: 5px; }
+.connection-form .connection-back { justify-self: start; }
+.connection-form .connection-default { display: flex; align-items: center; gap: 8px; }
+.connection-form .connection-default input { width: auto; }
+.copilot-device { display: grid; gap: 8px; padding: 12px; border-radius: 10px; background: var(--surface-2); }
+.copilot-device div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.copilot-device code { font-size: 16px; font-weight: 650; letter-spacing: .08em; }
+.connection-form footer { justify-content: flex-end; }
+.connection-form input { min-width: 0; width: 100%; box-sizing: border-box; }
 
 .card {
   display: flex;

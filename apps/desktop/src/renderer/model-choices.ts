@@ -26,6 +26,7 @@ type ProviderLike = {
   readonly enabled: boolean;
   readonly apiKeySet: boolean;
   readonly apiKeyOptional?: boolean;
+  readonly googleCloudAuth?: boolean;
   readonly models: readonly string[];
 };
 
@@ -48,7 +49,7 @@ function parseEntry(entry: string): { name: string; context: number } {
 
 /** 能用的模型服务：启用了，符合认证要求，清单里至少有一个模型。 */
 export function usable(provider: ProviderLike): boolean {
-  return provider.enabled && (provider.apiKeySet || provider.apiKeyOptional === true) && provider.models.some((entry) => parseEntry(entry).name !== "");
+  return provider.enabled && (provider.apiKeySet || provider.apiKeyOptional === true || provider.googleCloudAuth === true) && provider.models.some((entry) => parseEntry(entry).name !== "");
 }
 
 /** 把全部能用的模型服务铺成一张可选清单，给对话页顶部与配置页的选择器用。 */

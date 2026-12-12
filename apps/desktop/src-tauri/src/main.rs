@@ -233,6 +233,9 @@ async fn desktop_rpc(
             | "mcp/read"
             | "mcp/write"
             | "mcp/probe"
+            | "provider/copilot/connect"
+            | "provider/chatgpt/connect"
+            | "provider/chatgpt/disconnect"
             | "mcp/oauth/login"
             | "mcp/oauth/status"
             | "mcp/oauth/logout"
@@ -272,6 +275,23 @@ async fn desktop_rpc(
         })
     {
         input.insert("workdir".into(), json!(host.default_workspace));
+    }
+    if method == "provider/copilot/connect" {
+        if params["phase"] == "browser" {
+            return tauri_plugin_opener::open_url("https://github.com/login/device", None::<&str>)
+                .map(|_| Value::Null).map_err(|_| "无法打开 GitHub 授权浏览器".into());
+        }
+        return host.runtime.connect_copilot_provider(params).await;
+    }
+    if method == "provider/chatgpt/disconnect" {
+        let id = params["providerId"].as_i64().ok_or("无效的模型服务 ID")?;
+        return host.runtime.disconnect_chatgpt_provider(id).await;
+    }
+    if method == "provider/chatgpt/connect" {
+        return host.runtime.connect_chatgpt_provider(params, |url| {
+            tauri_plugin_opener::open_url(url, None::<&str>)
+                .map_err(|_| "无法打开浏览器进行 ChatGPT 授权".into())
+        }).await;
     }
     let runtime = host.runtime.clone();
     let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();

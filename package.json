@@ -3,7 +3,7 @@
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
-  "version": "3.16.0",
+  "version": "3.17.0",
   "description": "AIClaw：基于 Tauri 2 和 Rust 的本地 Agent 客户端",
   "repository": {
     "type": "git",

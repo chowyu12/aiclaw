@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
     time::timeout,
@@ -19,7 +18,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::credentials::{open_credential, seal_credential};
+use crate::{credentials::{open_credential, seal_credential}, oauth_loopback::respond};
 
 mod flow;
 pub(super) use flow::resource_key;
@@ -466,50 +465,11 @@ async fn read_callback(
     stream: &mut TcpStream,
     grant: &flow::Authorization,
 ) -> Result<Option<String>, ()> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 1024];
-    while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-        let count = stream.read(&mut buffer).await.map_err(|_| ())?;
-        if count == 0 || bytes.len() + count > 16 * 1024 {
-            return Err(());
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut request = httparse::Request::new(&mut headers);
-    if !matches!(request.parse(&bytes), Ok(httparse::Status::Complete(_)))
-        || request.method != Some("GET")
-    {
-        return Err(());
-    }
-    let expected_host = format!(
-        "127.0.0.1:{}",
-        grant.redirect.port_or_known_default().ok_or(())?
-    );
-    let hosts = request
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("host"))
-        .map(|header| header.value)
-        .collect::<Vec<_>>();
-    if hosts != [expected_host.as_bytes()] {
-        return Err(());
-    }
-    let path = request.path.ok_or(())?;
-    if path.split_once('?').map(|(path, _)| path) != Some(CALLBACK_PATH) {
-        return Err(());
-    }
-    let uri = grant.redirect.join(path).map_err(|_| ())?;
-    let mut fields = HashMap::new();
-    for (key, value) in uri.query_pairs() {
-        if matches!(key.as_ref(), "state" | "code" | "error" | "iss")
-            && fields
-                .insert(key.into_owned(), value.into_owned())
-                .is_some()
-        {
-            return Err(());
-        }
-    }
+    let mut fields = crate::oauth_loopback::read_fields(
+        stream,
+        &grant.redirect,
+        &["state", "code", "error", "iss"],
+    ).await?;
     let state = fields.get("state").ok_or(())?;
     if !bool::from(state.as_bytes().ct_eq(grant.state.as_bytes()))
         || !flow::valid_callback_issuer(grant, fields.get("iss").map(String::as_str))
@@ -521,18 +481,6 @@ async fn read_callback(
         (None, Some(error)) if !error.is_empty() => Ok(None),
         _ => Err(()),
     }
-}
-
-async fn respond(stream: &mut TcpStream, status: &str, message: &str) {
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{message}",
-        message.len(),
-    );
-    let _ = timeout(
-        Duration::from_secs(1),
-        stream.write_all(response.as_bytes()),
-    )
-    .await;
 }
 
 #[cfg(test)]

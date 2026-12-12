@@ -46,14 +46,18 @@ struct Changes {
 }
 
 pub(crate) fn create(app_db: Option<&Path>, params: Value) -> Result<Value, String> {
-    save(app_db, params, false)
+    save(app_db, params, false, false)
 }
 
 pub(crate) fn update(app_db: Option<&Path>, params: Value) -> Result<Value, String> {
-    save(app_db, params, true)
+    save(app_db, params, true, false)
 }
 
-fn save(app_db: Option<&Path>, input: Value, updating: bool) -> Result<Value, String> {
+pub(crate) fn save_account_provider(path: &Path, input: Value, updating: bool) -> Result<Value, String> {
+    save(Some(path), input, updating, true)
+}
+
+fn save(app_db: Option<&Path>, input: Value, updating: bool, authorize_account: bool) -> Result<Value, String> {
     let path = app_db.ok_or("模型服务配置库未启用")?;
     let input: Changes = serde_json::from_value(input).map_err(|_| "无效的模型服务配置")?;
     if updating && input.id <= 0 {
@@ -96,6 +100,13 @@ fn save(app_db: Option<&Path>, input: Value, updating: bool) -> Result<Value, St
     } else {
         kind
     };
+    if !authorize_account && (matches!(kind, "chatgpt-plan" | "github-copilot") || old.as_ref().is_some_and(|row| matches!(row.kind.as_str(), "chatgpt-plan" | "github-copilot")))
+        && (old.is_none() || input.kind.is_some() || input.base_url.is_some()
+            || input.api_key.is_some() || input.api_protocol.is_some() || input.routing_mode.is_some()
+            || input.model_overrides.is_some())
+    {
+        return Err("订阅渠道的连接凭据和端点由账号授权管理".into());
+    }
     let base = input
         .base_url
         .as_deref()
@@ -113,6 +124,24 @@ fn save(app_db: Option<&Path>, input: Value, updating: bool) -> Result<Value, St
     {
         return Err("更换本地模型服务或地址前，请清除旧 Key 或一并填写新 Key".into());
     }
+    if let Some(current) = &old
+        && (kind == "qwen-token-plan" || current.kind == "qwen-token-plan")
+        && (current.kind != kind || current.base_url != base)
+        && !current.stored_key.is_empty()
+        && input.api_key.is_none()
+    {
+        return Err("更换百炼计费渠道或地址前，请清除旧 Key 或一并填写新 Key".into());
+    }
+    if super::vertex::uses_adc(kind) {
+        let endpoint = Url::parse(base).map_err(|_| "请填写 Google Cloud 项目地址")?;
+        super::vertex::validate_base(kind, &endpoint)?;
+        if input.api_key.as_ref().is_some_and(|key| !key.trim().is_empty())
+            || input.api_key.is_none() && old.as_ref().is_some_and(|provider| !provider.stored_key.is_empty())
+        {
+            return Err("Google Vertex AI 使用应用默认凭据，请先清除已保存的 API Key".into());
+        }
+    }
+    validate_bailian(kind, base, input.api_key.as_deref().map(str::trim))?;
     let mode = input
         .routing_mode
         .as_deref()
@@ -172,6 +201,14 @@ fn save(app_db: Option<&Path>, input: Value, updating: bool) -> Result<Value, St
             .map(|item| item.overrides.clone())
             .unwrap_or_else(|| json!({}))
     });
+    if super::vertex::uses_adc(kind) {
+        let protocol = if kind == "vertex-claude" { "anthropic-messages" } else { "chat-completions" };
+        if (mode == "manual" && api != protocol)
+            || overrides.as_object().is_some_and(|values| values.values().any(|value| value != protocol))
+        {
+            return Err("Google Vertex AI 渠道协议与端点不匹配".into());
+        }
+    }
     let capabilities = input
         .capability_overrides
         .map(Value::Object)
@@ -311,6 +348,32 @@ fn sql_error(_: rusqlite::Error) -> String {
 
 pub(super) fn local(kind: &str) -> bool {
     matches!(kind, "ollama" | "lm-studio" | "local")
+}
+
+pub(super) fn validate_bailian(kind: &str, base: &str, key: Option<&str>) -> Result<(), String> {
+    const TOKEN_PLAN_HOST: &str = "token-plan.cn-beijing.maas.aliyuncs.com";
+    let endpoint = Url::parse(base).ok();
+    let host = endpoint.as_ref().and_then(Url::host_str);
+    let token_plan = kind == "qwen-token-plan" || host == Some(TOKEN_PLAN_HOST);
+    if token_plan
+        && !endpoint.as_ref().is_some_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some(TOKEN_PLAN_HOST)
+                && url.port().is_none()
+                && matches!(url.path().trim_end_matches('/'), "/compatible-mode/v1" | "/apps/anthropic")
+        })
+    {
+        return Err("请使用百炼 Token Plan 的专属 HTTPS 地址".into());
+    }
+    if let Some(key) = key.filter(|key| !key.is_empty())
+        && key.starts_with("sk-sp-") != token_plan
+        && (token_plan || matches!(kind, "qwen" | "qwen-global")
+            || matches!(host, Some("dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com"))
+            || host.is_some_and(|name| name.ends_with(".maas.aliyuncs.com")))
+    {
+        return Err("请使用与所选百炼渠道匹配的 API Key。".into());
+    }
+    Ok(())
 }
 
 pub(super) fn validate_endpoint(base: &str, local: bool) -> Result<(), String> {

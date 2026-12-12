@@ -186,6 +186,7 @@ export interface ProviderView {
   baseUrl: string;
   apiKeySet: boolean;
   apiKeyOptional?: boolean;
+  googleCloudAuth?: boolean;
   models: string[];
   enabled: boolean;
 }

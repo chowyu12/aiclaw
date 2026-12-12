@@ -6,6 +6,12 @@ AIClaw runs its Rust agent on Windows, macOS, Linux, Android and iPhone. The Tau
 
 The desktop interface supports English and Simplified Chinese, selectable in **Settings**. The mobile interface currently uses Simplified Chinese.
 
+## Desktop settings
+
+Open **Settings → Model services → Add connection**. Choose a service, fill in its connection details and select whether to use it for new conversations. The settings dialog keeps the current chat open. Alibaba Cloud Bailian has separate pay-as-you-go and Token Plan connections, each with its own API key and endpoint. You can add models offered by your account from the service card.
+
+Use the browser to authorize ChatGPT or GitHub Copilot. Copilot requires a compatible [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli) on the desktop. Vertex AI uses the machine's [Application Default Credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc). Choose a model or deployment available to your account.
+
 ## Mobile
 
 The Android and iPhone clients embed the Rust agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device. Updates on mobile and desktop use [zhouyimo.cn](https://zhouyimo.cn/) as the primary download source. If the mirror is unavailable, the app falls back to GitHub Releases.

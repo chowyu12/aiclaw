@@ -1,3 +1,4 @@
+import type { CopilotConnectionRequest } from "../shared/types";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DEFAULT_CONFIG, normalizeConfig } from "../main/config-defaults";
@@ -181,6 +182,9 @@ export async function installTauriBridge(): Promise<void> {
       status: async () => ({ state: "ready" }),
     },
     providers: {
+      connectCopilot: (params: CopilotConnectionRequest) => rpc("provider/copilot/connect", params),
+      disconnectChatgpt: (providerId: number) => rpc<{ revoked: boolean }>("provider/chatgpt/disconnect", { providerId }),
+      connectChatgpt: (params: { providerId?: number; model?: string }) => rpc("provider/chatgpt/connect", params),
       list: async () => (await rpc<{ providers: unknown[] }>("provider/list")).providers,
       create: (params: unknown) => rpc("provider/create", params),
       update: (params: unknown) => rpc("provider/update", params),

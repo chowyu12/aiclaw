@@ -8,7 +8,7 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-aiclaw-app-server = { path = "../../../tools/claw-agent-rs" }
+aiclaw-app-server = { path = "../../../tools/claw-agent-rs", features = ["copilot"] }
 base64 = "0.23"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"

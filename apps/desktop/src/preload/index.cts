@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { CopilotConnectionRequest } from "../shared/types";
 import { IPC } from "../shared/ipc.cjs";
 
 /**
@@ -72,6 +73,9 @@ const api = {
     assign: (input: unknown) => ipcRenderer.invoke(IPC.sessionAssign, input),
   },
   providers: {
+    connectCopilot: undefined as ((params: CopilotConnectionRequest) => Promise<unknown>) | undefined,
+    disconnectChatgpt: undefined as ((providerId: number) => Promise<{ revoked: boolean }>) | undefined,
+    connectChatgpt: undefined as ((params: { providerId?: number; model?: string }) => Promise<unknown>) | undefined,
     list: () => ipcRenderer.invoke(IPC.providerList),
     create: (params: unknown) => ipcRenderer.invoke(IPC.providerCreate, params),
     update: (params: unknown) => ipcRenderer.invoke(IPC.providerUpdate, params),

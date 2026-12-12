@@ -6,6 +6,12 @@ AIClaw 的 Rust Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上
 
 桌面界面支持简体中文与英文，可在「配置」页切换。手机界面当前使用简体中文。
 
+## 桌面端设置
+
+在 **设置 → 模型服务 → 添加连接** 中选择服务，填写连接所需的信息，并决定是否用于新会话。设置以弹窗打开，当前对话会保留。阿里云百炼按量付费和百炼 Token Plan 分别使用各自的端点与 API Key。可以在服务卡片中添加账号可用的模型。
+
+ChatGPT 和 GitHub Copilot 在浏览器中授权。Copilot 需要本机安装兼容的 [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli)。Vertex AI 使用本机的 [Google Cloud 应用默认凭据](https://cloud.google.com/docs/authentication/provide-credentials-adc)。请在渠道中选择账号可用的模型或部署。
+
 ## 手机本机 Agent
 
 Android 和 iPhone 客户端把 Rust 内核嵌入 App。会话和模型设置保存在手机上，手机直接请求配置的 HTTPS 模型服务，电脑关机也能使用。从 [Releases](https://github.com/chowyu12/aiclaw/releases) 下载 ARM64 APK 或未签名 iPhone IPA。iPhone 需要为设备签名后安装。 手机和桌面客户端检查更新时优先从 [zhouyimo.cn 官网](https://zhouyimo.cn/) 获取版本和安装包，官网不可用时回退到 GitHub Releases。

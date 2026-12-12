@@ -7,6 +7,7 @@ import { t } from "../i18n";
 const props = defineProps<{ request: ApprovalPayload }>();
 const emit = defineEmits<{ respond: [approved: boolean, scope?: "once" | "session"] }>();
 
+const dialog = ref<HTMLDialogElement>();
 const denyButton = ref<HTMLButtonElement | null>(null);
 
 /**
@@ -20,7 +21,10 @@ const source = computed(() => {
 });
 
 // 默认焦点在「拒绝」。没有沙箱之后审批是最后一道闸，回车不该等于同意。
-onMounted(() => denyButton.value?.focus());
+onMounted(() => {
+  dialog.value?.showModal();
+  denyButton.value?.focus();
+});
 
 function kindLabel(kind: ApprovalPayload["kind"]): string {
   if (kind === "exec") return t("执行命令");
@@ -47,8 +51,8 @@ function kindWarning(kind: ApprovalPayload["kind"]): string {
 </script>
 
 <template>
-  <div class="backdrop">
-    <div class="card" role="dialog" aria-modal="true">
+  <dialog ref="dialog" class="approval-dialog" :aria-label="request.title" @cancel.prevent>
+    <div class="card">
       <div class="head">
         <span class="badge">{{ kindLabel(request.kind) }}</span>
         <h2>{{ request.title }}</h2>
@@ -85,7 +89,7 @@ function kindWarning(kind: ApprovalPayload["kind"]): string {
         <button class="allow" @click="emit('respond', true, 'once')">{{ t("允许本次") }}</button>
       </div>
     </div>
-  </div>
+  </dialog>
 </template>
 
 <style scoped>
@@ -101,22 +105,16 @@ function kindWarning(kind: ApprovalPayload["kind"]): string {
   word-break: break-all;
 }
 
-.backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(10, 14, 16, 0.55);
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  z-index: 50;
-}
+.approval-dialog { padding: 0; border: 0; width: min(600px, calc(100vw - 32px)); background: transparent; color: var(--ink); }
+.approval-dialog::backdrop { background: rgba(10, 14, 16, 0.55); }
 
 .card {
   background: var(--surface);
   border-radius: 10px;
   border: 1px solid var(--rule);
   box-shadow: 0 20px 60px -20px rgba(0, 0, 0, 0.5);
-  width: min(600px, 100%);
+  box-sizing: border-box;
+  width: 100%;
   padding: 22px 24px;
   display: flex;
   flex-direction: column;

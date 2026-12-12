@@ -134,6 +134,7 @@ export interface ProviderView {
   baseUrl: string;
   apiKeySet: boolean;
   apiKeyOptional?: boolean;
+  googleCloudAuth?: boolean;
   models: string[];
   enabled: boolean;
 }
@@ -460,3 +461,9 @@ export type WorkspaceGitView =
   | { kind: "status"; entries: { index: string; worktree: string; path: string; conflict: boolean; worktreeUnverified: boolean }[]; truncated: boolean }
   | { kind: "unverifiable" }
   | { kind: "diff"; patch: string; truncated: boolean };
+
+export type CopilotConnectionRequest =
+  | { phase: "begin" | "cancel"; attempt: string }
+  | { phase: "finish"; attempt: string; allowPlaintext: boolean }
+  | { phase: "browser" }
+  | { phase: "refresh"; providerId: number };

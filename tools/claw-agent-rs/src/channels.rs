@@ -121,12 +121,25 @@ impl Store {
     }
 
     pub(crate) fn migrate_existing(&self) -> Result<(), String> {
-        let Some(db) = self.open(false)? else {
+        if !self.0.try_exists().map_err(|_| ERROR)? {
             return Ok(());
-        };
-        let migration_needed = has_table(&db, "plugins").map_err(|_| ERROR)?
+        }
+        // A previous process may have stopped with a WAL that SQLite needs to recover.
+        let db = Connection::open_with_flags(&self.0, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|_| ERROR)?;
+        db.busy_timeout(Duration::from_secs(5)).map_err(|_| ERROR)?;
+        let migrated: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_channel_binding_conn_key')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| ERROR)?;
+        let migration_needed = !migrated
+            && has_table(&db, "plugins").map_err(|_| ERROR)?
             && (has_table(&db, "plugin_configs").map_err(|_| ERROR)?
                 || has_table(&db, "channel_bindings").map_err(|_| ERROR)?);
+        drop(db);
         if migration_needed {
             self.write(|_| Ok(()))?;
         }

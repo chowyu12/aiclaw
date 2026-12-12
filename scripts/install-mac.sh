@@ -236,11 +236,7 @@ dest="${dest_dir}/${APP_NAME}.app"
 # Stage on the destination filesystem before replacing the existing app.
 stage=$(mktemp -d "$dest_dir/.aiclaw-install.XXXXXXXX")
 staged_app="$stage/${APP_NAME}.app"
-if ! /bin/cp -ac "$app_src" "$staged_app" 2>/dev/null; then
-  # A mounted DMG or a separate filesystem cannot always clone files.
-  staged_app="$stage/copied.app"
-  /usr/bin/ditto "$app_src" "$staged_app"
-fi
+/usr/bin/ditto "$app_src" "$staged_app" || die "Could not stage the application."
 bundle_executable "$staged_app" >/dev/null || die "The staged application is incomplete."
 
 installed_processes() {

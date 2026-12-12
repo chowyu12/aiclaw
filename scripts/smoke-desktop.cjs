@@ -160,7 +160,7 @@ app.whenReady().then(async () => {
 
   const approval = await waitFor(
     win,
-    "document.querySelector('[role=dialog] .detail') ? document.querySelector('[role=dialog] .detail').innerText : ''",
+    "document.querySelector('dialog.approval-dialog[open] .detail') ? document.querySelector('dialog.approval-dialog[open] .detail').innerText : ''",
     (text) => text === "ls",
   );
   check("重新加载后补回待回应的审批", approval === "ls", approval || "审批框没出现——那一轮会一直卡着");

@@ -7,6 +7,8 @@ use std::{
 use serde_json::{Value, json};
 use url::Url;
 
+#[cfg(feature = "copilot")]
+pub(crate) mod copilot;
 mod error;
 mod image;
 mod native;
@@ -66,6 +68,8 @@ pub(crate) struct ChatModel {
     client: reqwest::Client,
     endpoint: Url,
     key: Option<String>,
+    google_cloud_auth: bool,
+    chatgpt_account: Option<AccountReference>,
     body: Value,
     protocol: Protocol,
     tools_enabled: bool,
@@ -73,6 +77,13 @@ pub(crate) struct ChatModel {
     provider_scope: Value,
     model_config: Value,
     request_chat_usage: AtomicBool,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountReference {
+    database: std::path::PathBuf,
+    provider_id: i64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -137,7 +148,40 @@ impl ChatModel {
         {
             return Err("模型端点必须是无凭据、查询参数和片段的 HTTP(S) 地址".into());
         }
-        if protocol == Protocol::Gemini {
+        let profile = model["serviceProfile"].as_str().unwrap_or_default();
+        let google_cloud_auth = crate::providers::vertex::uses_adc(profile);
+        let copilot = profile == "github-copilot";
+        if copilot && (base != "https://api.githubcopilot.com" || protocol != Protocol::ChatCompletions) {
+            return Err("GitHub Copilot 渠道使用官方 SDK".into());
+        }
+        if google_cloud_auth {
+            crate::providers::vertex::validate_base(profile, &endpoint)?;
+            if !matches!(
+                (profile, protocol),
+                ("vertex", Protocol::ChatCompletions) | ("vertex-claude", Protocol::Anthropic)
+            ) {
+                return Err("Google Vertex AI 渠道协议与端点不匹配".into());
+            }
+        }
+        if profile == "vertex-claude" {
+            let model_id = model["model"].as_str().unwrap_or_default();
+            if model_id.is_empty()
+                || !model_id.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'@')
+                })
+            {
+                return Err("无效的 Vertex AI Claude 模型 ID".into());
+            }
+            endpoint
+                .path_segments_mut()
+                .map_err(|_| "无效的 Google Vertex AI 端点")?
+                .extend([
+                    "publishers",
+                    "anthropic",
+                    "models",
+                    &format!("{model_id}:streamRawPredict"),
+                ]);
+        } else if protocol == Protocol::Gemini {
             let configured_name = model["model"].as_str().unwrap_or("");
             let model_name = configured_name
                 .strip_prefix("models/")
@@ -168,6 +212,17 @@ impl ChatModel {
                     .extend(suffix);
             }
         }
+        let chatgpt_account = if profile == "chatgpt-plan" {
+            if endpoint.as_str() != "https://api.openai.com/v1/responses" || protocol != Protocol::Responses {
+                return Err("ChatGPT 订阅渠道只连接 OpenAI Responses".into());
+            }
+            let account: AccountReference = serde_json::from_str(key.as_deref().ok_or("请连接 ChatGPT 账号")?)
+                .map_err(|_| "请重新连接 ChatGPT 账号")?;
+            Some(account)
+        } else {
+            None
+        };
+        let key = if chatgpt_account.is_some() { None } else { key };
         let key = key.filter(|key| !key.trim().is_empty());
         let private_endpoint = endpoint.host().is_some_and(|host| match host {
             url::Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
@@ -181,7 +236,7 @@ impl ChatModel {
         if allow_keyless && endpoint.scheme() == "http" && !private_endpoint {
             return Err("本地模型服务需要 HTTPS、localhost 或私有 IP 地址".into());
         }
-        if key.is_none() && !allow_keyless && !private_endpoint {
+        if key.is_none() && !allow_keyless && !private_endpoint && !google_cloud_auth && chatgpt_account.is_none() && !copilot {
             return Err("模型 Key 未配置".into());
         }
         let effort = model["reasoningEffort"].as_str().unwrap_or("");
@@ -210,6 +265,8 @@ impl ChatModel {
             client,
             endpoint,
             key,
+            google_cloud_auth,
+            chatgpt_account,
             body,
             protocol,
             tools_enabled: model["capabilities"]["tools"] != "unsupported",
@@ -313,6 +370,8 @@ impl ChatModel {
             client: self.client.clone(),
             endpoint: self.endpoint.clone(),
             key: self.key.clone(),
+            google_cloud_auth: self.google_cloud_auth,
+            chatgpt_account: self.chatgpt_account.clone(),
             body: Value::Null,
             protocol: self.protocol,
             tools_enabled: false,
@@ -669,16 +728,27 @@ impl ChatModel {
         );
     }
 
-    fn stream_request(&self, body: &Value) -> reqwest::RequestBuilder {
+    fn stream_request(&self, body: &Value, google_token: Option<&str>) -> reqwest::RequestBuilder {
+        let body = if self.google_cloud_auth && self.protocol == Protocol::Anthropic {
+            let mut native = body.clone();
+            let fields = native.as_object_mut().expect("Anthropic request object");
+            fields.remove("model");
+            fields.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
+            Cow::Owned(native)
+        } else {
+            Cow::Borrowed(body)
+        };
         let mut request = self
             .client
             .post(self.endpoint.clone())
             .header("Accept", "text/event-stream")
-            .json(body);
-        if self.protocol == Protocol::Anthropic {
+            .json(body.as_ref());
+        if self.protocol == Protocol::Anthropic && !self.google_cloud_auth {
             request = request.header("anthropic-version", "2023-06-01");
         }
-        if let Some(key) = &self.key {
+        if let Some(token) = google_token {
+            request = request.bearer_auth(token);
+        } else if let Some(key) = &self.key {
             request = match self.protocol {
                 Protocol::Anthropic => request.header("x-api-key", key),
                 Protocol::Gemini => request.header("x-goog-api-key", key),
@@ -689,6 +759,18 @@ impl ChatModel {
     }
 
     async fn open_stream(&self, request: &Value) -> Result<reqwest::Response, ModelError> {
+        let token = if let Some(account) = &self.chatgpt_account {
+            Some(crate::providers::chatgpt::access_for(&account.database, account.provider_id)
+                .await.map_err(ModelError::from)?)
+        } else if self.google_cloud_auth {
+            Some(
+                crate::providers::vertex::access_token()
+                    .await
+                    .map_err(ModelError::from)?,
+            )
+        } else {
+            None
+        };
         let without_usage = || {
             let mut body = request.clone();
             body.as_object_mut()
@@ -699,9 +781,11 @@ impl ChatModel {
         let mut include_usage = self.request_chat_usage.load(Ordering::Relaxed);
         loop {
             let mut response = if self.protocol == Protocol::ChatCompletions && !include_usage {
-                self.stream_request(&without_usage()).send().await
+                self.stream_request(&without_usage(), token.as_deref())
+                    .send()
+                    .await
             } else {
-                self.stream_request(request).send().await
+                self.stream_request(request, token.as_deref()).send().await
             }
             .map_err(|error| ModelError::transport(error, "连接模型服务失败"))?;
             let status = response.status();
@@ -756,6 +840,12 @@ impl ChatModel {
         usage: &mut TokenUsage,
         mut delta: impl FnMut(StreamDelta<'_>),
     ) -> Result<Round, ModelError> {
+        if self.model_config["serviceProfile"] == "github-copilot" {
+            #[cfg(feature = "copilot")]
+            return copilot::infer(&self.model_config["copilotAccount"], body, usage, delta).await;
+            #[cfg(not(feature = "copilot"))]
+            return Err("当前运行环境未启用 GitHub Copilot SDK".into());
+        }
         let mut response = self.open_stream(body).await?;
         let mut pending = Vec::new();
         let mut data = Vec::new();
@@ -1038,4 +1128,60 @@ fn handle_response(
         _ => {}
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod vertex_tests {
+    use super::*;
+
+    #[test]
+    fn vertex_requests_use_bearer_auth_and_the_expected_provider_routes() {
+        for (profile, protocol, path, model, suffix) in [
+            (
+                "vertex",
+                "chat-completions",
+                "/endpoints/openapi",
+                "google/gemini-fixture",
+                "/endpoints/openapi/chat/completions",
+            ),
+            (
+                "vertex-claude",
+                "anthropic-messages",
+                "",
+                "claude-fixture",
+                "/publishers/anthropic/models/claude-fixture:streamRawPredict",
+            ),
+        ] {
+            let base = format!(
+                "https://aiplatform.googleapis.com/v1/projects/fixture-project/locations/global{path}"
+            );
+            let config = json!({"serviceProfile": profile, "apiProtocol": protocol, "baseUrl": base, "model": model});
+            let client = ChatModel::prepare(&config, vec![], None, false, vec![]).unwrap();
+            let request = client
+                .stream_request(&client.body, Some("vertex-fixture-token"))
+                .build()
+                .unwrap();
+            assert_eq!(
+                request.url().path(),
+                format!("/v1/projects/fixture-project/locations/global{suffix}")
+            );
+            assert_eq!(
+                request.headers()["authorization"],
+                "Bearer vertex-fixture-token"
+            );
+            assert!(!request.headers().contains_key("x-api-key"));
+            let body: Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            if profile == "vertex-claude" {
+                assert_eq!(body["anthropic_version"], "vertex-2023-10-16");
+                assert!(body.get("model").is_none());
+            } else {
+                assert_eq!(body["model"], model);
+            }
+            let mut invalid = config;
+            invalid["baseUrl"] =
+                json!(base.replace("aiplatform.googleapis.com", "untrusted.example"));
+            assert!(ChatModel::prepare(&invalid, vec![], None, false, vec![]).is_err());
+        }
+    }
 }

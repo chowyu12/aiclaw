@@ -36,6 +36,8 @@ mod channel_reply;
 pub struct Runtime {
     data_home: PathBuf,
     app_db: Option<PathBuf>,
+    #[cfg(feature = "copilot")]
+    copilot_enrollment: Arc<Mutex<Option<CopilotEnrollment>>>,
     attachments: Option<attachments::Store>,
     mobile_attachments: Option<attachments::mobile::Mobile>,
     mail: Option<mail::Settings>,
@@ -106,6 +108,13 @@ pub struct Dispatch {
     pub queue_changed: Option<String>,
 }
 
+#[cfg(feature = "copilot")]
+struct CopilotEnrollment {
+    attempt: String,
+    cancel: tokio::sync::watch::Sender<()>,
+    device: Option<crate::chat_model::copilot::DeviceFlow>,
+}
+
 impl Runtime {
     pub fn new(data_home: PathBuf, app_db: Option<PathBuf>) -> Self {
         if let Err(error) = goal::pause_on_open(&data_home) {
@@ -114,6 +123,8 @@ impl Runtime {
         Self {
             data_home,
             app_db,
+            #[cfg(feature = "copilot")]
+            copilot_enrollment: Arc::default(),
             attachments: None,
             mobile_attachments: None,
             mail: None,
@@ -531,6 +542,109 @@ impl Runtime {
 
     pub fn memory_import(&self, selected: &std::path::Path) -> Result<Value, String> {
         memory::import(&self.data_home, self.app_db.as_deref(), selected)
+    }
+
+    #[cfg(feature = "copilot")]
+    pub async fn connect_copilot_provider(&self, params: Value) -> Result<Value, String> {
+        use crate::chat_model::copilot::{self, Enrollment};
+
+        let db = self.app_db.as_deref().ok_or("模型服务配置库未启用")?;
+        let phase = params["phase"].as_str().unwrap_or_default();
+        let existing = params["providerId"].as_i64();
+        let save = |account: Value, models: Vec<String>| {
+            let login = account["login"].as_str().ok_or("无法确认 GitHub Copilot 账号")?;
+            let mut changes = json!({
+                "name":format!("GitHub Copilot · {login}"), "type":"github-copilot",
+                "baseUrl":"https://api.githubcopilot.com", "apiProtocol":"chat-completions",
+                "apiKey":account.to_string(), "models":models
+            });
+            if let Some(id) = existing { changes["id"] = json!(id); }
+            crate::providers::mutations::save_account_provider(db, changes, existing.is_some())
+                .map(|provider| json!({"provider":provider}))
+        };
+        if phase == "refresh" {
+            let account = crate::providers::copilot_account(db, existing.ok_or("无效的模型服务 ID")?)?;
+            let (account, models) = copilot::account_models(&account).await?;
+            return save(account, models);
+        }
+        if existing.is_some() { return Err("无效的 Copilot 授权操作".into()); }
+        let attempt = params["attempt"].as_str()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .ok_or("无效的 Copilot 授权请求")?.to_owned();
+        let clear = || {
+            let mut slot = self.copilot_enrollment.lock().unwrap();
+            if slot.as_ref().is_some_and(|state| state.attempt == attempt) { slot.take(); }
+        };
+        match phase {
+            "begin" => {
+                let (cancel, mut cancelled) = tokio::sync::watch::channel(());
+                {
+                    let mut slot = self.copilot_enrollment.lock().unwrap();
+                    if slot.is_some() { return Err("已有 GitHub Copilot 登录正在进行".into()); }
+                    *slot = Some(CopilotEnrollment { attempt: attempt.clone(), cancel, device: None });
+                }
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => Err("GitHub Copilot 登录已取消".into()),
+                    result = copilot::begin() => result,
+                };
+                match result {
+                    Ok(Enrollment::Device { code, flow }) => {
+                        let mut slot = self.copilot_enrollment.lock().unwrap();
+                        let state = slot.as_mut().filter(|state| state.attempt == attempt)
+                            .ok_or("GitHub Copilot 登录已取消")?;
+                        state.device = Some(flow);
+                        let slot = self.copilot_enrollment.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+                            let mut slot = slot.lock().unwrap();
+                            if slot.as_ref().is_some_and(|state| state.attempt == attempt) { slot.take(); }
+                        });
+                        Ok(json!({"deviceCode":code}))
+                    }
+                    result => {
+                        clear();
+                        let Enrollment::Existing(account, models) = result? else { unreachable!() };
+                        save(account, models)
+                    }
+                }
+            }
+            "finish" => {
+                let (flow, mut cancelled) = {
+                    let mut slot = self.copilot_enrollment.lock().unwrap();
+                    let state = slot.as_mut().filter(|state| state.attempt == attempt)
+                        .ok_or("GitHub Copilot 登录已取消或过期")?;
+                    (state.device.take().ok_or("GitHub Copilot 登录尚未就绪")?, state.cancel.subscribe())
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => Err("GitHub Copilot 登录已取消".into()),
+                    result = flow.finish(params["allowPlaintext"] == true) => result,
+                };
+                clear();
+                let (account, models) = result?;
+                save(account, models)
+            }
+            "cancel" => {
+                clear();
+                Ok(Value::Null)
+            }
+            _ => Err("无效的 Copilot 授权操作".into()),
+        }
+    }
+
+    pub async fn connect_chatgpt_provider(
+        &self,
+        params: Value,
+        open_browser: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let db = self.app_db.as_deref().ok_or("模型服务配置库未启用")?;
+        crate::providers::chatgpt::connect_provider(db, &params, open_browser).await
+    }
+
+    pub async fn disconnect_chatgpt_provider(&self, id: i64) -> Result<Value, String> {
+        let db = self.app_db.as_deref().ok_or("模型服务配置库未启用")?;
+        crate::providers::chatgpt::disconnect_provider(db, id).await
     }
 
     pub async fn diagnose_provider_network(&self, id: i64, model: &str) -> String {

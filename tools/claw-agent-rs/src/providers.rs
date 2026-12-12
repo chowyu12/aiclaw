@@ -6,7 +6,9 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 mod catalog;
-mod mutations;
+pub(crate) mod mutations;
+pub(crate) mod chatgpt;
+pub(crate) mod vertex;
 mod public_catalog;
 pub(crate) use catalog::{diagnose, discover, fetch};
 pub(crate) use mutations::{create, delete, update};
@@ -51,10 +53,14 @@ impl RoleModel {
     }
 
     pub(crate) fn resolve(&self, database: &Path) -> Result<ResolvedModel, String> {
-        resolve(
+        let resolved = resolve(
             Some(database),
             &json!({"providerId":self.provider_id,"model":self.model}),
-        )
+        )?;
+        if matches!(resolved.config["serviceProfile"].as_str(), Some("chatgpt-plan" | "github-copilot")) {
+            return Err("订阅渠道仅支持对话模型".into());
+        }
+        Ok(resolved)
     }
 }
 
@@ -62,6 +68,19 @@ pub(crate) struct ResolvedModel {
     pub config: Value,
     pub credential: Option<String>,
     pub allow_keyless: bool,
+}
+
+#[cfg(feature = "copilot")]
+pub(crate) fn copilot_account(path: &Path, id: i64) -> Result<Value, String> {
+    let connection = open(path)?;
+    let provider = connection
+        .query_row("SELECT * FROM providers WHERE id = ?", [id], read_provider)
+        .optional()
+        .map_err(|_| "读取模型服务配置失败")?
+        .filter(|provider| provider.kind == "github-copilot")
+        .ok_or("GitHub Copilot 渠道不存在")?;
+    serde_json::from_str(&open_credential(path, &provider.stored_key)?)
+        .map_err(|_| "GitHub Copilot 渠道尚未授权".into())
 }
 
 pub(crate) fn resolve(app_db: Option<&Path>, config: &Value) -> Result<ResolvedModel, String> {
@@ -83,9 +102,33 @@ pub(crate) fn resolve(app_db: Option<&Path>, config: &Value) -> Result<ResolvedM
     if !provider.enabled {
         return Err(format!("模型服务已停用（id={id}）"));
     }
+    if provider.kind == "chatgpt-plan" {
+        if !chatgpt::decode_account(path, &provider.stored_key)?.connected() {
+            return Err("请在模型服务中连接 ChatGPT 账号".into());
+        }
+        let mut config = config.clone();
+        config["baseUrl"] = json!(chatgpt::RESOURCE);
+        config["apiProtocol"] = json!("responses");
+        config["serviceProfile"] = json!("chatgpt-plan");
+        return Ok(ResolvedModel {
+            config,
+            credential: Some(json!({"database":path,"providerId":provider.id}).to_string()),
+            allow_keyless: false,
+        });
+    }
+    if provider.kind == "github-copilot" {
+        let stored = open_credential(path, &provider.stored_key)?;
+        let account: Value = serde_json::from_str(&stored).map_err(|_| "请连接 GitHub Copilot 账号")?;
+        let mut config = config.clone();
+        config["baseUrl"] = json!("https://api.githubcopilot.com");
+        config["apiProtocol"] = json!("chat-completions");
+        config["serviceProfile"] = json!("github-copilot");
+        config["copilotAccount"] = account;
+        return Ok(ResolvedModel {config, credential: None, allow_keyless: false});
+    }
     let credential = open_credential(path, &provider.stored_key)?;
     let allow_keyless = provider.is_local();
-    if !allow_keyless && credential.trim().is_empty() {
+    if !allow_keyless && !vertex::uses_adc(&provider.kind) && credential.trim().is_empty() {
         return Err(format!("模型服务没有配置 Key（id={id}）"));
     }
     let route = provider.route(
@@ -101,6 +144,7 @@ pub(crate) fn resolve(app_db: Option<&Path>, config: &Value) -> Result<ResolvedM
     if base_url.is_empty() {
         return Err(format!("模型服务没有填端点（id={id}）"));
     }
+    mutations::validate_bailian(&provider.kind, base_url, Some(&credential))?;
     let mut config = config.clone();
     config["baseUrl"] = json!(base_url);
     config["apiProtocol"] = json!(protocol);
@@ -286,6 +330,7 @@ impl Provider {
             _ => {}
         }
         match self.profile() {
+            "chatgpt-plan" => chatgpt::RESOURCE,
             "openai" => "https://api.openai.com/v1",
             "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
             "kimi" => "https://api.moonshot.cn/v1",
@@ -302,7 +347,8 @@ impl Provider {
         let mut capabilities = Map::new();
         let mut evidence = Map::new();
         let mut protocol = match profile {
-            "claude" => "anthropic-messages",
+            "claude" | "vertex-claude" => "anthropic-messages",
+            "chatgpt-plan" => "responses",
             "gemini" => "gemini",
             _ => "chat-completions",
         };
@@ -449,10 +495,15 @@ impl Provider {
             routes.insert(model.into(), self.route(model, credential.as_deref()));
         }
         let default = self.route("", credential.as_deref());
+        let key_set = if self.kind == "chatgpt-plan" {
+            chatgpt::decode_account(path, &self.stored_key).is_ok_and(|account| account.connected())
+        } else {
+            credential.is_some_and(|key| !key.trim().is_empty())
+        };
         json!({
             "id":self.id,"name":self.name,"type":self.kind,"apiProtocol":self.api_protocol,
             "baseUrl":self.base_url,"defaultBaseUrl":self.default_endpoint(default["apiProtocol"].as_str().unwrap_or("")),
-            "apiKeySet":credential.is_some_and(|key| !key.trim().is_empty()),"apiKeyOptional":self.is_local(),
+            "apiKeySet":key_set,"apiKeyOptional":self.is_local(),"googleCloudAuth":vertex::uses_adc(&self.kind),
             "enabled":self.enabled,"models":self.models,"serviceProfile":self.profile(),
             "routingMode":if self.manual {"manual"} else {"auto"},
             "modelOverrides":self.overrides,"capabilityOverrides":self.capabilities,"modelRoutes":routes

@@ -27,7 +27,7 @@ jobs:
         with:
           workspaces: tools/claw-agent-rs -> target
       - name: Test the Rust kernel and protocol
-        run: cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib --tests
+        run: cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --features copilot --lib --tests
       - uses: actions/setup-node@v4
         with:
           node-version: 22

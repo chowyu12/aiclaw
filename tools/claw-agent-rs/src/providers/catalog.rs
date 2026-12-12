@@ -33,12 +33,17 @@ pub(crate) async fn fetch(app_db: Option<PathBuf>, id: i64) -> Result<Value, Str
 
 pub(crate) async fn discover(draft: Value) -> Result<Value, String> {
     let base = draft["baseUrl"].as_str().unwrap_or_default().trim();
-    let local = mutations::local(draft["type"].as_str().unwrap_or_default().trim());
+    let kind = draft["type"].as_str().unwrap_or_default().trim();
+    if super::vertex::uses_adc(kind) {
+        return Err("请手动添加 Google Cloud 项目中可用的模型 ID".into());
+    }
+    let local = mutations::local(kind);
     let credential = draft["apiKey"].as_str().unwrap_or_default().trim();
     let protocol = draft["apiProtocol"]
         .as_str()
         .filter(|value| !value.is_empty())
         .unwrap_or("chat-completions");
+    mutations::validate_bailian(kind, base, Some(credential))?;
     let request = CatalogRequest::new(base, protocol, credential.into(), local)?;
     if !local && request.endpoint.scheme() != "https" {
         return Err("模型服务需要 HTTPS 地址".into());
@@ -204,6 +209,15 @@ fn prepare(path: &Path, id: i64) -> Result<(Provider, CatalogRequest), String> {
     if !provider.enabled {
         return Err("模型服务已停用".into());
     }
+    if provider.kind == "github-copilot" {
+        return Err("请在 GitHub Copilot 渠道中刷新订阅模型".into());
+    }
+    if provider.kind == "chatgpt-plan" {
+        return Err("请在 ChatGPT 渠道中手动添加订阅可用的模型 ID".into());
+    }
+    if super::vertex::uses_adc(&provider.kind) {
+        return Err("请手动添加 Google Cloud 项目中可用的模型 ID".into());
+    }
     let credential = open_credential(path, &provider.stored_key)?;
     if credential.trim().is_empty() && !provider.is_local() {
         return Err("模型服务没有配置 Key".into());
@@ -215,6 +229,7 @@ fn prepare(path: &Path, id: i64) -> Result<(Provider, CatalogRequest), String> {
     } else {
         provider.base_url.trim()
     };
+    mutations::validate_bailian(&provider.kind, base, Some(&credential))?;
     let request = CatalogRequest::new(base, protocol, credential, provider.is_local())?;
     Ok((provider, request))
 }

@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+copilot = ["dep:copilot-sdk"]
+
 [dependencies]
+copilot-sdk = { version = "=2.0.13-preview.2", default-features = false, optional = true }
 aes = "0.9.4"
 aho-corasick = "1"
 httparse = "1"

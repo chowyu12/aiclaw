@@ -42,6 +42,7 @@ dependencies = [
  "caseless",
  "cfb",
  "chrono",
+ "copilot-sdk",
  "encoding_rs",
  "flate2",
  "futures-util",
@@ -679,6 +680,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
 dependencies = [
  "unicode-segmentation",
+]
+
+[[package]]
+name = "copilot-sdk"
+version = "2.0.13-preview.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0109e96e104e1e6a562b194052ae14ce772a82013041b25293dfce2b5864a04e"
+dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.4",
+ "http",
+ "indexmap",
+ "libc",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -2981,6 +3012,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -3353,6 +3386,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

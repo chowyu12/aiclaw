@@ -17,8 +17,8 @@ const SessionDetails = defineAsyncComponent(() => import("./views/SessionDetails
 const WorkspaceFiles = defineAsyncComponent(() => import("./views/WorkspaceFiles.vue"));
 const FilePreview = defineAsyncComponent(() => import("./views/FilePreview.vue"));
 const SettingsShell = defineAsyncComponent(() => import("./views/SettingsShell.vue"));
-watch(() => [store.sessionId, store.view], () => { actions.closeFileBrowser(); actions.closeFilePreview(); });
-watch(() => store.view === 'chat' && (store.fileBrowser || !!store.filePreview), open => {
+watch(() => store.sessionId, () => { actions.closeFileBrowser(); actions.closeFilePreview(); });
+watch(() => store.fileBrowser || !!store.filePreview, open => {
   void window.aiclaw.files.previewLayout(open).catch(() => undefined);
 });
 
@@ -70,7 +70,7 @@ const detailsWidth = window.matchMedia("(min-width: 1280px)");
 const wideEnough = ref(detailsWidth.matches);
 const detailsOpen = ref(true);
 const detailsToggle = ref<HTMLButtonElement | null>(null);
-const detailsAvailable = computed(() => wideEnough.value && store.view === "chat" && !!store.sessionId);
+const detailsAvailable = computed(() => wideEnough.value && !!store.sessionId);
 const detailsVisible = computed(() => detailsAvailable.value && detailsOpen.value && !store.fileBrowser && !store.filePreview && !store.sideSessionId);
 function toggleDetails(): void {
   if (detailsVisible.value) { detailsOpen.value = false; return; }
@@ -95,8 +95,7 @@ onUnmounted(() => detailsWidth.removeEventListener("change", updateDetailsWidth)
 const sessionsOpen = ref(true);
 const isMac = navigator.userAgent.includes("Macintosh");
 function toggleSessions(): void {
-  if (store.view !== "chat") { actions.setView("chat"); sessionsOpen.value = true; }
-  else sessionsOpen.value = !sessionsOpen.value;
+  sessionsOpen.value = !sessionsOpen.value;
   if (sessionsOpen.value) void nextTick(() => document.querySelector<HTMLElement>(".sidebar .head .new")?.focus());
 }
 function closeSessions(): void {
@@ -142,17 +141,17 @@ onMounted(() => {
 
 <template>
   <!-- 按语言设 key：切换语言时整棵树重新挂载一次，纯函数算出来的文案也跟着换。 -->
-  <div :key="locale" class="shell" :class="{ mac: isMac, 'sidebar-collapsed': !sessionsOpen && store.view === 'chat' }">
+  <div :key="locale" class="shell" :class="{ mac: isMac, 'sidebar-collapsed': !sessionsOpen }">
     <div v-if="isMac" class="window-titlebar" aria-hidden="true"></div>
-    <SessionSidebar v-show="sessionsOpen || store.view !== 'chat'" id="session-sidebar" @keydown.esc="closeSessions"><ActivityRail v-show="store.view === 'chat'" /></SessionSidebar>
+    <SessionSidebar v-show="sessionsOpen" id="session-sidebar" @keydown.esc="closeSessions"><ActivityRail /></SessionSidebar>
 
-    <main class="pane" :class="{ 'chat-pane': store.view === 'chat' }">
+    <main class="pane chat-pane">
       <header class="workspace-toolbar">
-        <button class="sidebar-toggle" :aria-label="t('会话列表')" :title="t('会话列表')" :aria-expanded="sessionsOpen && store.view === 'chat'" aria-controls="session-sidebar" @click="toggleSessions">
+        <button class="sidebar-toggle" :aria-label="t('会话列表')" :title="t('会话列表')" :aria-expanded="sessionsOpen" aria-controls="session-sidebar" @click="toggleSessions">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
           <span v-if="Object.values(store.live).some(session => session.unread)" class="rail-unread" role="status" :aria-label="t('未读')" :title="t('未读')"></span>
         </button>
-        <div v-if="store.view === 'chat' && store.timeline.length" class="chat-header" :aria-label="t('对话')">
+        <div v-if="store.timeline.length" class="chat-header" :aria-label="t('对话')">
           <span class="chat-workspace" :title="workspaceTitle">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/></svg>
             <span>{{ workspaceLabel }}</span>
@@ -160,7 +159,7 @@ onMounted(() => {
           <span class="crumb-divider" aria-hidden="true">/</span>
           <strong class="chat-session-title" :title="sessionTitle">{{ sessionTitle }}</strong>
         </div>
-        <span v-else class="workspace-mode">{{ store.view === 'chat' ? t('工作台') : t('设置') }}</span>
+        <span v-else class="workspace-mode">{{ t('工作台') }}</span>
         <div v-if="computerActivity" class="computer-controls">
           <span class="computer-activity" role="status" :title="computerActivity.target">{{ computerActivity.label }}<template v-if="computerActivity.target"> · {{ computerActivity.target }}</template></span>
           <button :title="t('暂停桌面操作')" :aria-label="t('暂停桌面操作')" @click="actions.controlComputer('pause')">
@@ -169,8 +168,8 @@ onMounted(() => {
           <button class="computer-stop" @click="actions.controlComputer('stop')">{{ t("停止桌面操作") }}</button>
         </div>
         <button v-else-if="store.computer.mode === 'paused'" class="computer-resume" @click="actions.controlComputer('resume')">{{ t("恢复桌面操作") }}</button>
-        <button v-if="!sessionsOpen && store.view === 'chat'" class="toolbar-settings" :aria-label="t('设置')" :title="t('设置')" @click="actions.setView('settings')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18 M8 3v6M16 9v6M10 15v6"/></svg></button>
-        <button v-if="store.view === 'chat' && store.sessions.some(session => session.id !== store.sessionId && !session.archivedAt)" class="side-toggle" :aria-label="t('并排会话')" :title="t('并排会话')" :aria-pressed="!!store.sideSessionId" @click="openSide"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16"/></svg></button>
+        <button v-if="!sessionsOpen" class="toolbar-settings" :aria-label="t('设置')" :title="t('设置')" @click="actions.setView('settings')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18 M8 3v6M16 9v6M10 15v6"/></svg></button>
+        <button v-if="store.sessions.some(session => session.id !== store.sessionId && !session.archivedAt)" class="side-toggle" :aria-label="t('并排会话')" :title="t('并排会话')" :aria-pressed="!!store.sideSessionId" @click="openSide"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16"/></svg></button>
         <button v-if="detailsAvailable" ref="detailsToggle" class="details-toggle" :aria-label="t('会话详情')" :title="t('会话详情')" :aria-expanded="detailsVisible" :aria-controls="detailsVisible ? 'session-details' : undefined" @click="toggleDetails">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16m3-11v1m0 4v1"/></svg>
         </button>
@@ -181,19 +180,17 @@ onMounted(() => {
       </div>
 
 
-      <div class="content" :class="{ 'settings-content': store.view !== 'chat' }" @click="imageViewer?.openFrom($event)">
-        <template v-if="store.view === 'chat'">
-          <ChatView :restoring-workspace="restoringWorkspace" :configured="configured" :workspace-label="workspaceLabel" />
-          <SideConversation v-if="store.sideSessionId" />
-          <SessionDetails v-if="detailsAvailable && detailsOpen" v-show="detailsVisible" :key="store.sessionId" :session-id="store.sessionId" @close="closeDetails" />
-          <WorkspaceFiles v-if="store.fileBrowser" />
-          <FilePreview v-else-if="store.filePreview && store.filePreview.sessionId === store.sessionId" :preview="store.filePreview" />
-        </template>
-        <SettingsShell v-else />
+      <div class="content" @click="imageViewer?.openFrom($event)">
+        <ChatView :restoring-workspace="restoringWorkspace" :configured="configured" :workspace-label="workspaceLabel" />
+        <SideConversation v-if="store.sideSessionId" />
+        <SessionDetails v-if="detailsAvailable && detailsOpen" v-show="detailsVisible" :key="store.sessionId" :session-id="store.sessionId" @close="closeDetails" />
+        <WorkspaceFiles v-if="store.fileBrowser" />
+        <FilePreview v-else-if="store.filePreview && store.filePreview.sessionId === store.sessionId" :preview="store.filePreview" />
       </div>
-      <ImageViewer v-if="store.view === 'chat'" ref="imageViewer" :key="JSON.stringify([store.sessionId, store.sideSessionId])" />
+      <ImageViewer ref="imageViewer" :key="JSON.stringify([store.sessionId, store.sideSessionId])" />
     </main>
 
+    <SettingsShell v-if="store.view !== 'chat'" />
     <ApprovalDialog
       v-if="store.approvals.length > 0"
       :request="store.approvals[0]!"
@@ -277,7 +274,6 @@ onMounted(() => {
   min-width: 0;
   min-height: 0;
 }
-.settings-content { background:var(--surface-2); }
 .content > :first-child { flex: 1; min-width: 0; }
 .content > .file-preview, .content > .workspace-files { flex: none; }
 

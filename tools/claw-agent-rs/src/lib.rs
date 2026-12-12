@@ -31,6 +31,7 @@ mod mcp;
 mod media_http;
 mod memory;
 mod plugin_configs;
+mod oauth_loopback;
 mod providers;
 mod question;
 mod queue;

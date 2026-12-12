@@ -25,6 +25,13 @@ test("只有启用、配了 Key、清单非空的服务才算能用", () => {
   assert.equal(usable(providers[4]!), false);
 });
 
+test("Google Cloud 应用默认凭据渠道可以加入模型选择器", () => {
+  const vertex = { ...providers[2]!, name: "Vertex AI", googleCloudAuth: true };
+  assert.equal(usable(vertex), true);
+  assert.equal(usable({ ...vertex, enabled: false }), false);
+  assert.equal(usable({ ...vertex, models: [] }), false);
+});
+
 test("铺平成「服务 × 模型」的可选清单", () => {
   const choices = modelChoices(providers);
   assert.deepEqual(
