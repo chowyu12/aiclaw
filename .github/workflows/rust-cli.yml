@@ -6,6 +6,14 @@ on:
       use_desktop_version:
         type: boolean
         default: false
+      sign_macos:
+        type: boolean
+        default: false
+    secrets:
+      AICLAW_MAC_SIGNING_P12_BASE64:
+        required: false
+      AICLAW_MAC_SIGNING_PASSWORD:
+        required: false
   workflow_dispatch:
   push:
     branches: [codex/tauri-rust-migration]
@@ -13,6 +21,8 @@ on:
       - 'tools/claw-agent-rs/**'
       - 'assets/bundled-plugins/**'
       - 'scripts/package-cli.py'
+      - 'scripts/mac-signing.mjs'
+      - 'tools/computer-use/signing-certificate.pem'
       - '.github/workflows/rust-cli.yml'
 
 permissions:
@@ -101,10 +111,21 @@ jobs:
         run: |
           cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
             --target "$CLI_TARGET" --lib network_diagnostics_only_probes_the_configured_catalog
+      - uses: actions/setup-node@v4
+        if: runner.os == 'macOS' && inputs.sign_macos
+        with:
+          node-version: 22
+      - name: Import the pinned Mac CLI signing identity
+        if: runner.os == 'macOS' && inputs.sign_macos
+        env:
+          AICLAW_MAC_SIGNING_P12_BASE64: ${{ secrets.AICLAW_MAC_SIGNING_P12_BASE64 }}
+          AICLAW_MAC_SIGNING_PASSWORD: ${{ secrets.AICLAW_MAC_SIGNING_PASSWORD }}
+        run: node scripts/mac-signing.mjs --setup
       - name: Build, package, and verify the extracted CLI
         shell: bash
         env:
           USE_DESKTOP_VERSION: ${{ inputs.use_desktop_version }}
+          SIGN_MACOS: ${{ inputs.sign_macos && 'true' || 'false' }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -117,8 +138,14 @@ jobs:
           export AICLAW_VERSION="${tag#v}"
           cargo "+$RUST_TOOLCHAIN" build --locked --release --manifest-path tools/claw-agent-rs/Cargo.toml \
             --target "$CLI_TARGET" --bin aiclaw
-          python scripts/package-cli.py "$tag" "$CLI_PLATFORM" \
-            "$CARGO_TARGET_DIR/$CLI_TARGET/release/$CLI_EXECUTABLE"
+          executable="$CARGO_TARGET_DIR/$CLI_TARGET/release/$CLI_EXECUTABLE"
+          if [[ "$RUNNER_OS" == macOS && "$SIGN_MACOS" == true ]]; then
+            node --input-type=module -e '
+              import { signMacBundle } from "./scripts/mac-signing.mjs";
+              signMacBundle(process.argv[1], "com.github.chowyu12.aiclaw.cli");
+            ' "$executable"
+          fi
+          python scripts/package-cli.py "$tag" "$CLI_PLATFORM" "$executable"
       - uses: actions/upload-artifact@v4
         with:
           name: aiclaw-cli-${{ matrix.platform }}
