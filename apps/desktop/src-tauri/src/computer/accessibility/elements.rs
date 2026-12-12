@@ -1,12 +1,18 @@
 use std::{collections::VecDeque, time::Duration};
 
-use aiclaw_app_server::computer::{ElementOperation, ElementTarget};
+use aiclaw_app_server::computer::{ElementOperation, ElementTarget, valid_window_text};
+use objc2_app_kit::{NSPasteboard, NSRunningApplication, NSWorkspace};
+use objc2_core_foundation::CFBoolean;
+use objc2_core_graphics::CGEvent;
 
 use super::*;
 
 const SNAPSHOT_LIFETIME: Duration = Duration::from_secs(120);
 const SNAPSHOTS: usize = 12;
 const STALE: &str = "电脑窗口快照已失效，请重新读取窗口后再操作";
+const AX_RANGE: u32 = 4;
+const BACKGROUND_CHANGED: &str = "后台文字焦点、窗口或设备状态已变化，请重新读取窗口";
+const BACKGROUND_UNCERTAIN: &str = "后台文字可能已写入，请重新读取窗口核对后再继续";
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -22,6 +28,7 @@ unsafe extern "C" {
         name: *const CFString,
         value: *const CFType,
     ) -> i32;
+    fn AXValueCreate(value_type: u32, data: *const c_void) -> *mut CFType;
 }
 
 #[derive(Default)]
@@ -52,6 +59,7 @@ pub(super) struct Binding {
     element: Element,
     identity: Identity,
     base_value: Option<CFRetained<CFString>>,
+    base_selection: Option<CFRange>,
 }
 
 impl State {
@@ -88,6 +96,9 @@ impl State {
                 (&snapshot, row.binding, row.data["element_index"].as_u64())
             {
                 row.data["element_token"] = json!(format!("{snapshot}:{index}"));
+                if binding.base_selection.is_some() {
+                    row.data["can_insert_background_text"] = json!(true);
+                }
                 targets.push((index as usize, binding));
             }
             output.push(row.data);
@@ -243,6 +254,13 @@ impl State {
                     )
                 }
             }
+            ElementOperation::InsertBackgroundText(value) => insert_background_text(
+                binding,
+                &target,
+                &live_window,
+                &value,
+                &verify_before_commit,
+            ),
         }
     }
 }
@@ -312,10 +330,16 @@ impl Binding {
         if !identity.supports_click() && base_value.is_none() {
             return None;
         }
+        let base_selection = if base_value.is_some() && !protected(element) {
+            selected_range(element)
+        } else {
+            None
+        };
         Some(Self {
             element: element.clone(),
             identity: identity.clone(),
             base_value,
+            base_selection,
         })
     }
 }
@@ -352,6 +376,151 @@ fn current_value(element: &Element) -> Option<CFRetained<CFString>> {
     attribute(element, "AXValue").and_then(|value| value.downcast::<CFString>().ok())
 }
 
+fn protected(element: &Element) -> bool {
+    attribute(element, "AXProtectedContent")
+        .and_then(|value| value.downcast::<CFBoolean>().ok())
+        .is_some_and(|value| value.as_bool())
+}
+
+fn selected_range(element: &Element) -> Option<CFRange> {
+    let value = attribute(element, "AXSelectedTextRange")?;
+    if CFGetTypeID(Some(&*value)) != unsafe { AXValueGetTypeID() } {
+        return None;
+    }
+    let mut range = CFRange {
+        location: 0,
+        length: 0,
+    };
+    let valid = unsafe { AXValueGetValue(&*value, AX_RANGE, (&mut range as *mut CFRange).cast()) };
+    (valid && range.location >= 0 && range.length >= 0).then_some(range)
+}
+
+fn focused_background_field(app: &Element, window: &Element, field: &Element) -> bool {
+    if attribute(app, "AXFocusedWindow").is_some_and(|focused| &focused != window) {
+        return false;
+    }
+    if let Some(focused) = attribute(app, "AXFocusedUIElement") {
+        return &focused == field;
+    }
+    attribute(field, "AXFocused")
+        .and_then(|value| value.downcast::<CFBoolean>().ok())
+        .is_some_and(|focused| focused.as_bool())
+}
+
+fn replace_selection(value: &str, range: CFRange, text: &str) -> Option<(String, CFRange)> {
+    let start = usize::try_from(range.location).ok()?;
+    let end = start.checked_add(usize::try_from(range.length).ok()?)?;
+    let units = value.encode_utf16().collect::<Vec<_>>();
+    let before = String::from_utf16(units.get(..start)?).ok()?;
+    let after = String::from_utf16(units.get(end..)?).ok()?;
+    let result = format!("{before}{text}{after}");
+    if result.encode_utf16().count() > 8192 {
+        return None;
+    }
+    Some((
+        result,
+        CFRange {
+            location: (start + text.encode_utf16().count()) as isize,
+            length: 0,
+        },
+    ))
+}
+
+fn settable(element: &Element, key: &CFString) -> bool {
+    let mut writable = 0;
+    let status = unsafe { AXUIElementIsAttributeSettable(&**element, key, &mut writable) };
+    status == AX_SUCCESS && writable != 0
+}
+
+fn insert_background_text(
+    binding: &Binding,
+    target: &ElementTarget,
+    window: &Element,
+    value: &str,
+    verify_window: &impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
+    let field = &binding.element;
+    let original = binding.base_value.as_ref().ok_or(BACKGROUND_CHANGED)?;
+    let selection = binding.base_selection.ok_or(BACKGROUND_CHANGED)?;
+    if !binding.identity.supports_text() || !valid_window_text(value) || protected(field) {
+        return Err("该元素不支持后台普通文字输入".into());
+    }
+    let (result, caret) = replace_selection(&original.to_string(), selection, value)
+        .ok_or("文字选区无效或编辑结果超过 8192 个 UTF-16 单元")?;
+    let app = application(target.pid)?;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let running = NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid as i32)
+        .ok_or(BACKGROUND_CHANGED)?;
+    let foreground = workspace
+        .frontmostApplication()
+        .ok_or(BACKGROUND_CHANGED)?
+        .processIdentifier();
+    if foreground == target.pid as i32 {
+        return Err("目标已在前台，请使用前台文字输入".into());
+    }
+    let pointer = || CGEvent::new(None).map(|event| CGEvent::location(Some(&event)));
+    let original_pointer = pointer().ok_or(BACKGROUND_CHANGED)?;
+    let clipboard = pasteboard.changeCount();
+    let context_unchanged = || {
+        !running.isTerminated()
+            && workspace
+                .frontmostApplication()
+                .is_some_and(|app| app.processIdentifier() == foreground)
+            && pointer() == Some(original_pointer)
+            && pasteboard.changeCount() == clipboard
+    };
+    let check = || {
+        verify_window()?;
+        if !context_unchanged()
+            || protected(field)
+            || !focused_background_field(&app, window, field)
+        {
+            return Err(BACKGROUND_CHANGED.to_owned());
+        }
+        Ok(())
+    };
+    let selected_key = CFString::from_str("AXSelectedText");
+    let range_key = CFString::from_str("AXSelectedTextRange");
+    let value_key = CFString::from_str("AXValue");
+    let range_value =
+        NonNull::new(unsafe { AXValueCreate(AX_RANGE, (&caret as *const CFRange).cast()) })
+            .map(|range| unsafe { CFRetained::from_raw(range) })
+            .ok_or("无法创建文字光标位置")?;
+    if !settable(field, &range_key) {
+        return Err("后台文字字段未提供可写的选区".into());
+    }
+    let (key, payload) = if settable(field, &selected_key) {
+        (selected_key, CFString::from_str(value))
+    } else if settable(field, &value_key) {
+        (value_key, CFString::from_str(&result))
+    } else {
+        return Err("后台文字字段不可编辑".into());
+    };
+    if current_value(field).as_ref() != Some(original) || selected_range(field) != Some(selection) {
+        return Err(BACKGROUND_CHANGED.into());
+    }
+    check()?;
+    check_action(unsafe { AXUIElementSetAttributeValue(&**field, &*key, &**payload) })?;
+    let expected = CFString::from_str(&result);
+    if current_value(field).as_ref() != Some(&expected) || check().is_err() {
+        return Err(BACKGROUND_UNCERTAIN.into());
+    }
+    if selected_range(field) != Some(caret) {
+        let status = unsafe { AXUIElementSetAttributeValue(&**field, &*range_key, &*range_value) };
+        if status != AX_SUCCESS {
+            return Err(BACKGROUND_UNCERTAIN.into());
+        }
+    }
+    if check().is_err()
+        || selected_range(field) != Some(caret)
+        || current_value(field).as_ref() != Some(&expected)
+    {
+        return Err(BACKGROUND_UNCERTAIN.into());
+    }
+    Ok(json!({"dispatched":true,"verified":true,"background":true}))
+}
+
 fn supports_press(element: &Element) -> bool {
     let mut out = ptr::null_mut();
     let status = unsafe { AXUIElementCopyActionNames(&**element, &mut out) };
@@ -375,6 +544,74 @@ fn check_action(status: i32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_text_replacement_preserves_utf16_boundaries() {
+        let range = CFRange {
+            location: 1,
+            length: 2,
+        };
+        let (value, caret) = replace_selection("a🙂b", range, "中文").unwrap();
+        assert_eq!(value, "a中文b");
+        assert_eq!(
+            caret,
+            CFRange {
+                location: 3,
+                length: 0
+            }
+        );
+        assert!(
+            replace_selection(
+                "a🙂b",
+                CFRange {
+                    location: 2,
+                    length: 0
+                },
+                "x"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires controlled, separately running macOS target and frontmost sentinel windows"]
+    fn inserts_literal_text_into_background_fixture() {
+        let read = |name| std::env::var(name).unwrap().parse::<u32>().unwrap();
+        let pid = read("AICLAW_COMPUTER_FIXTURE_PID");
+        let window_id = read("AICLAW_COMPUTER_FIXTURE_WINDOW");
+        let query = serde_json::from_value(json!({
+            "pid":pid,"window_id":window_id,"include_screenshot":true,"timeout_ms":3500
+        }))
+        .unwrap();
+        let stop = CancellationToken::new();
+        let mut state = State::default();
+        let view = state.read("background-fixture", query, &stop).unwrap();
+        let field = view["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["value"] == "seed" && row["can_insert_background_text"] == true)
+            .unwrap_or_else(|| panic!("target fixture field not found: {view}"));
+        let token = field["element_token"].as_str().unwrap().to_owned();
+        let target = || ElementTarget {
+            pid,
+            window_id,
+            token: token.clone(),
+        };
+        let insert = || ElementOperation::InsertBackgroundText("中文🙂".into());
+        assert!(state.apply("unrelated", target(), insert(), &stop).is_err());
+        assert_eq!(
+            state
+                .apply("background-fixture", target(), insert(), &stop)
+                .unwrap()["verified"],
+            true
+        );
+        assert!(
+            state
+                .apply("background-fixture", target(), insert(), &stop)
+                .is_err()
+        );
+    }
 
     #[test]
     fn snapshots_are_scoped_expiring_and_spent_once() {

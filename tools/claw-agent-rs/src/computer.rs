@@ -45,6 +45,9 @@ pub trait ComputerHost: Send + Sync {
     fn supports_window_input(&self) -> bool {
         false
     }
+    fn supports_background_text(&self) -> bool {
+        false
+    }
     fn supports_tree(&self) -> bool {
         true
     }
@@ -82,6 +85,7 @@ pub struct ElementTarget {
 pub enum ElementOperation {
     Click,
     SetValue(String),
+    InsertBackgroundText(String),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -265,6 +269,7 @@ impl Action {
                 let action = match operation {
                     ElementOperation::Click => "click",
                     ElementOperation::SetValue(_) => "set_value",
+                    ElementOperation::InsertBackgroundText(_) => "insert_background_text",
                 };
                 (action, Some(target.pid), Some(target.window_id), None)
             }
@@ -315,6 +320,12 @@ impl Action {
                     target.pid, target.window_id, target.token
                 )
             }
+            Self::Element(target, ElementOperation::InsertBackgroundText(value)) => {
+                format!(
+                    "在后台进程 {} 的窗口 {} 中，向已观察的元素 {} 输入文字\n\n{value}",
+                    target.pid, target.window_id, target.token
+                )
+            }
             Self::Permissions => "检查本机的辅助功能和屏幕录制权限".into(),
             Self::Windows { app: Some(app), .. } => format!("读取 {app} 的窗口列表"),
             Self::Windows { pid: Some(pid), .. } => format!("读取进程 {pid} 的窗口列表"),
@@ -328,6 +339,7 @@ pub(crate) fn definitions(
     tree: bool,
     elements: bool,
     input: bool,
+    background_text: bool,
 ) -> Vec<Value> {
     let mut tools = vec![
         json!({"name":"computer_list_windows",
@@ -398,6 +410,13 @@ pub(crate) fn definitions(
         tools.push(json!({"name":"computer_set_value",
             "description":"Replace all text in one supported, non-password accessibility text field. Requires an unchanged field since observation.",
             "parameters":{"type":"object","properties":fields,"required":["pid","window_id","element_token","value"],"additionalProperties":false}}));
+        if background_text {
+            fields["value"] =
+                json!({"type":"string","minLength":1,"maxLength":MAX_WINDOW_TEXT_UNITS});
+            tools.push(json!({"name":"computer_insert_background_text",
+                "description":"Insert literal text into the previously observed focused plain text field of a background macOS window. Use an element token with can_insert_background_text. The field and its selection must still match the observation.",
+                "parameters":{"type":"object","properties":fields,"required":["pid","window_id","element_token","value"],"additionalProperties":false}}));
+        }
     }
     if input {
         let click = tools
@@ -735,7 +754,7 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
                     Ok(Action::WindowState(target))
                 }),
         ),
-        "computer_click" | "computer_set_value" => Some(
+        "computer_click" | "computer_set_value" | "computer_insert_background_text" => Some(
             serde_json::from_str::<ElementInput>(arguments)
                 .map_err(|_| "电脑元素操作参数无效".to_owned())
                 .and_then(|input| {
@@ -766,6 +785,11 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Option<Result<Action, String
                                     .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')) =>
                         {
                             ElementOperation::SetValue(value)
+                        }
+                        ("computer_insert_background_text", Some(value))
+                            if valid_window_text(&value) =>
+                        {
+                            ElementOperation::InsertBackgroundText(value)
                         }
                         _ => return Err("电脑元素操作参数无效".into()),
                     };
@@ -846,7 +870,7 @@ impl Desktop {
             "available":true,
             "accessibility":permissions["accessibility"],
             "screenCapture":permissions["screenRecording"],
-            "toolCount":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input()).len(),
+            "toolCount":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input(), self.supports_background_text()).len(),
             "message":"",
         }))
     }
@@ -861,6 +885,13 @@ impl Desktop {
         if matches!(action, Action::Element(..)) && !self.supports_elements() {
             return Err("当前系统无法操作窗口元素".into());
         }
+        if matches!(
+            action,
+            Action::Element(_, ElementOperation::InsertBackgroundText(_))
+        ) && !self.supports_background_text()
+        {
+            return Err("当前系统不支持向后台窗口输入文字".into());
+        }
         if matches!(action, Action::WindowState(..)) && !self.supports_tree() {
             return Err("当前系统无法读取窗口的辅助功能内容".into());
         }
@@ -873,6 +904,10 @@ impl Desktop {
 
     pub(crate) fn supports_window_input(&self) -> bool {
         self.host.supports_window_input()
+    }
+
+    pub(crate) fn supports_background_text(&self) -> bool {
+        self.host.supports_background_text()
     }
 
     pub(crate) fn supports_elements(&self) -> bool {
@@ -924,7 +959,7 @@ impl Desktop {
             } else {
                 json!(["computer.observe"])
             },"skills":0,"mcp":0,
-            "tools":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input()).len(),"channels":0,"connections":[],"missingConfig":[],
+            "tools":definitions(self.supports_capture(), self.supports_tree(), self.supports_elements(), self.supports_window_input(), self.supports_background_text()).len(),"channels":0,"connections":[],"missingConfig":[],
         }))
     }
 

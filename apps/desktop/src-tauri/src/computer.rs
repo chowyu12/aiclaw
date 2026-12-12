@@ -80,6 +80,10 @@ impl ComputerHost for Desktop {
         true
     }
 
+    fn supports_background_text(&self) -> bool {
+        true
+    }
+
     fn capture<'a>(&'a self, target: &'a WindowQuery) -> Capture<'a> {
         Box::pin(screenshot::capture(
             target.pid,
