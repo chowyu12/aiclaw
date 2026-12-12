@@ -314,21 +314,21 @@ Memory has two layers:
 
 ## Packaging and releases
 
-`make package` uses `@electron/packager` to build all four packages (macOS arm64/x64,
-Windows x64, Linux x64) on one machine; the kernel cross-compiles with `CGO_ENABLED=0`.
+Run `make build` to build Tauri desktop packages for the current platform. In GitHub
+Actions, a manual **Desktop Release** run with the default inputs tests the Rust kernel
+and renderer and builds unsigned desktop packages. Turn on `tauri_signed_candidate`
+to verify signed desktop packages, and also turn on `tauri_full_candidate` to verify
+the complete release inventory before publishing.
 
-Pushing a `v*` tag triggers GitHub Actions:
-1. tests,
-2. packaging, then building the NSIS installer on a Windows runner and checking installation,
-   file replacement, uninstallation and user-data retention,
-3. creating the Release with desktop and standalone CLI ZIPs, the Windows Setup.exe, and SHA256SUMS. The tag annotation becomes the release notes.
+Pushing an annotated `v*` tag runs the full verification and publishes Tauri packages
+for macOS arm64/x64, Windows x64 and Linux x64, plus Rust CLI ZIPs, the Android APK,
+the unsigned iOS IPA and `SHA256SUMS.txt`. The tag annotation supplies the release notes.
 
 The **Publish release to zhouyimo.cn** job verifies the final files against the GitHub asset digests and uploads them to the Shanghai OSS bucket under `goaiclaw/releases/<tag>/`. The website refreshes its update manifest only after all packages are publicly readable and verified. Desktop and CLI downloads go directly to OSS. The website streams APK and IPA downloads from the regional OSS internal endpoint without storing the installers. This workflow also accepts an existing stable tag for a retry. Configure `AICLAW_OSS_ACCESS_KEY_ID` and `AICLAW_OSS_ACCESS_KEY_SECRET` as repository secrets with access limited to the release prefix.
 
 After publishing the OSS manifest, the workflow POSTs the release tag (for example `v3.15.10`) to `https://zhouyimo.cn/api/releases/refresh` with an `Authorization: Bearer <token>` header. Set the website service token in the repository Actions secret `AICLAW_RELEASE_API_TOKEN`. The website verifies the GitHub and OSS manifests before updating the release information. Requests are idempotent.
 
-To build the installer locally, run `make package-win` followed by `npm run package:win-installer`.
-Use Windows for native installation acceptance checks.
+Run `make build` on Windows for the NSIS installer and native installation checks.
 
 macOS packages are unsigned:
 - If you install with the script above, there's nothing to do.

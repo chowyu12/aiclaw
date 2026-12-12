@@ -178,6 +178,8 @@ export const plugins: Record<string, string> = {
 
   // ---------- 插件页：微信扫码 ----------
   "首次来信会登记为待放行。选择模型并放行后，可接收文字、图片和文件。": "First-time senders await approval. Choose a model and approve the conversation to receive text, images, and files.",
+  "首次来信会登记为待放行。选择模型并放行后，机器人会回复后续文本消息。": "First-time senders await approval. Choose a model and approve the conversation so the bot can reply to subsequent text messages.",
+  "此渠道的消息收发正在迁移。": "Messaging for this channel is being migrated.",
   "正在向中继要二维码…": "Requesting a QR code from the relay…",
   "用微信扫一扫": "Scan with WeChat",
   "微信登录成功，已保存连接凭据。": "Signed in to WeChat. The connection credentials are saved.",

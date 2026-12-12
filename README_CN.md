@@ -220,10 +220,15 @@ make check    # 检查 TypeScript 并测试 Rust 内核和桌面宿主
 
 ## 打包与发布
 
-`make package` 用 `@electron/packager` 在一台机器上出四个包（macOS arm64 / x64、
-Windows x64、Linux x64），内核 `CGO_ENABLED=0` 交叉编译。推 `v*` tag 触发
-GitHub Actions：测试 → 打包 → Windows runner 生成 NSIS 安装包并验证安装/覆盖/卸载和数据保留 →
-建 Release（tag 注释作发布说明，附桌面和 CLI ZIP、Windows Setup.exe 和 SHA256SUMS）。
+本机运行 `make build` 构建当前平台的 Tauri 桌面安装包。在 GitHub Actions 手动运行
+**Desktop Release** 时，默认验证 Rust 内核和界面，并构建未签名的桌面测试包。
+启用 `tauri_signed_candidate` 可验收签名桌面候选包，同时启用 `tauri_full_candidate`
+可验收完整的发布文件。
+
+推送带注释的 `v*` 标签会运行完整验收并发布 macOS arm64/x64、Windows x64 和 Linux x64 的
+Tauri 安装包、Rust CLI ZIP、Android APK、未签名的 iOS IPA 和 `SHA256SUMS.txt`。
+标签注释作为发布说明。
+
 官网发布任务按 GitHub Release 的 SHA-256 校验文件，将桌面、CLI 和移动端安装包上传至上海 OSS 的 `goaiclaw/releases/<tag>/`。所有文件公开可读并通过校验后才写入该版本的 `manifest.json`。网站同步任务核对这份清单后更新 `/downloads/latest.json` 和首页，桌面与 CLI 包直连 OSS。APK 和 IPA 由 `zhouyimo.cn` 从同地域 OSS 内网流式转发，网站无需保存安装包。可以在 Actions 的 **Publish release to zhouyimo.cn** 中指定已发布的稳定标签重试。
 
 上传使用仓库 Secrets `AICLAW_OSS_ACCESS_KEY_ID`、`AICLAW_OSS_ACCESS_KEY_SECRET`，为发布前缀授予 GetObject、PutObject；若对象默认私有，还需要 PutObjectAcl 以公开已校验的发布文件。网站使用 `scripts/sync-release-mirror.py 下载目录 首页路径` 定时同步公开清单。
@@ -231,11 +236,7 @@ GitHub Actions：测试 → 打包 → Windows runner 生成 NSIS 安装包并�
 如果 OSS 桶已开通传输加速，可以将 GitHub Actions 仓库变量 `AICLAW_OSS_TRANSFER_ACCELERATION` 设为 `true`，让发布任务通过加速域名上传。传输加速单独计费，下载地址和校验流程保持原样。
 
 OSS 清单发布成功后，流水线通过 HTTPS POST 调用 `https://zhouyimo.cn/api/releases/refresh`。请求体为版本标签（例如 `v3.15.10`），请求头为 `Authorization: Bearer <token>`。将官网服务使用的令牌配置在 GitHub Actions 仓库 Secret `AICLAW_RELEASE_API_TOKEN` 中。官网核对 GitHub 和 OSS 清单后更新首页及版本信息，重复请求可安全重试。
-本地可在 `make package-win` 后运行 `npm run package:win-installer`；推荐在 Windows 上构建和验收安装器。
-
-macOS 包未签名：用上面的安装脚本装不用管；手动解压的话第一次打开要右键「打开」，
-或 `xattr -dr com.apple.quarantine /Applications/AIClaw.app`。本机 `make install-mac`
-会构建并装进「应用程序」。
+在 Windows 上运行 `make build` 可生成 NSIS 安装包并进行原生安装验收。
 
 未选择工作区时，新会话默认使用用户 Home 下的 `aiclaw` 目录（自动创建）。手动选择的工作区优先；将工作区设为空会恢复此默认目录，已有会话保留原工作区。
 
