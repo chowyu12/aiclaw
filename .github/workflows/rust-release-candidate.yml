@@ -23,7 +23,6 @@ jobs:
   mobile:
     uses: ./.github/workflows/mobile.yml
     with:
-      rust_kernel: true
       signed_packages: true
     secrets: inherit
 

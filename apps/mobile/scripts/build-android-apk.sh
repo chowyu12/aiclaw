@@ -1,22 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
-for argument in "$@"; do
-  if [[ "$argument" == *rust-kernel* && -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]]; then
-    ndk=${NDK_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}
-    if [[ -z "$ndk" && -n "${ANDROID_HOME:-}" ]]; then
-      ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1 || true)
-    fi
-    if [[ -n "$ndk" ]]; then
-      for sysroot in "$ndk"/toolchains/llvm/prebuilt/*/sysroot; do
-        if [[ -d "$sysroot" ]]; then
-          export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=\"$sysroot\""
-          break
-        fi
-      done
-    fi
-    break
+if [[ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]]; then
+  ndk=${NDK_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}
+  if [[ -z "$ndk" && -n "${ANDROID_HOME:-}" ]]; then
+    ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1 || true)
   fi
-done
+  if [[ -n "$ndk" ]]; then
+    for sysroot in "$ndk"/toolchains/llvm/prebuilt/*/sysroot; do
+      if [[ -d "$sysroot" ]]; then
+        export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=\"$sysroot\""
+        break
+      fi
+    done
+  fi
+fi
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 for attempt in 1 2 3; do

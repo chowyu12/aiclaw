@@ -253,6 +253,8 @@ jobs:
   mobile:
     if: startsWith(github.ref, 'refs/tags/v') && !inputs.tauri_signed_candidate
     uses: ./.github/workflows/mobile.yml
+    with:
+      signed_packages: true
     secrets: inherit
 
   release:

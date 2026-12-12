@@ -4,19 +4,12 @@ on:
     branches: ['codex/mobile-local-agent', 'codex/tauri-rust-migration']
   workflow_dispatch:
     inputs:
-      rust_kernel:
-        description: Build the embedded Rust kernel preview
-        type: boolean
-        default: false
       signed_packages:
         description: Sign the Android release APK with the existing release key
         type: boolean
         default: false
   workflow_call:
     inputs:
-      rust_kernel:
-        type: boolean
-        default: false
       signed_packages:
         type: boolean
         default: false
@@ -27,7 +20,6 @@ permissions:
 jobs:
   mobile:
     env:
-      AICLAW_MOBILE_KERNEL: ${{ (inputs.rust_kernel || (github.event_name == 'push' && github.ref == 'refs/heads/codex/tauri-rust-migration')) && 'rust' || 'go' }}
       AICLAW_ANDROID_SIGN: ${{ inputs.signed_packages && 'true' || 'false' }}
     strategy:
       fail-fast: false
@@ -39,10 +31,6 @@ jobs:
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        if: env.AICLAW_MOBILE_KERNEL == 'go'
-        with:
-          go-version-file: go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -53,7 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/mobile/src-tauri -> target
-          key: ${{ env.AICLAW_MOBILE_KERNEL }}
+          key: rust
           cache-on-failure: true
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Configure the Maven Central mirror on the Android runner
@@ -62,20 +50,14 @@ jobs:
           gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
           mkdir -p "$gradle_home/init.d"
           cp apps/mobile/scripts/gradle-central-mirror.init.gradle "$gradle_home/init.d/"
-      - name: Prepare Android tools
-        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'go'
-        run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
       - name: Install Android Rust binding generator dependencies
-        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'rust'
+        if: matrix.platform == 'android'
         run: |
           sudo apt-get update
           sudo apt-get install -y libclang-dev
       - name: Build embedded kernel and frontend
         working-directory: apps/mobile
         run: |
-          if [[ "$AICLAW_MOBILE_KERNEL" == go ]]; then
-            bash scripts/build-kernel.sh ${{ matrix.platform }}
-          fi
           npm run build
           npx --no-install tauri ${{ matrix.platform }} init --ci
           if [[ "${{ matrix.platform }}" == android ]]; then
@@ -90,31 +72,22 @@ jobs:
           set -euo pipefail
           options=(--target aarch64)
           build=release
-          if [[ "$AICLAW_MOBILE_KERNEL" == go ]]; then
-            libs=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
-            mkdir -p "$libs"
-            cp src-tauri/native/aarch64-linux-android/libagent.so "$libs/"
-          else
-            options+=(--features rust-kernel)
-            if [[ "$AICLAW_ANDROID_SIGN" != true ]]; then
-              build=debug
-              options+=(--debug)
-            fi
+          if [[ "$AICLAW_ANDROID_SIGN" != true ]]; then
+            build=debug
+            options+=(--debug)
           fi
           bash scripts/build-android-apk.sh "${options[@]}"
           apk=$(find src-tauri/gen/android/app/build/outputs/apk -name "*$build*.apk" -print -quit)
           test -s "$apk"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/aiclaw-apk-entries.txt"
           grep -Fx lib/arm64-v8a/libaiclaw_mobile_lib.so "$RUNNER_TEMP/aiclaw-apk-entries.txt"
-          if [[ "$AICLAW_MOBILE_KERNEL" == go ]]; then
-            grep -Fx lib/arm64-v8a/libagent.so "$RUNNER_TEMP/aiclaw-apk-entries.txt"
-          elif grep -Eq '^lib/[^/]+/libagent\.so$' "$RUNNER_TEMP/aiclaw-apk-entries.txt"; then
+          if grep -Eq '^lib/[^/]+/libagent\.so$' "$RUNNER_TEMP/aiclaw-apk-entries.txt"; then
             echo "The Rust APK contains the legacy Go library" >&2
             exit 1
           fi
           cp "$apk" "$RUNNER_TEMP/aiclaw-arm64.apk"
       - name: Sign the Android release APK
-        if: matrix.platform == 'android' && (env.AICLAW_MOBILE_KERNEL == 'go' || inputs.signed_packages)
+        if: matrix.platform == 'android' && inputs.signed_packages
         working-directory: apps/mobile
         env:
           KEYSTORE: ${{ secrets.AICLAW_ANDROID_KEYSTORE }}
@@ -129,7 +102,7 @@ jobs:
           "$build_tools" sign --ks "$RUNNER_TEMP/mobile.p12" --ks-pass env:STORE_PASSWORD --out packages/AIClaw-android-arm64.apk "$RUNNER_TEMP/aiclaw-arm64.apk"
           "$build_tools" verify packages/AIClaw-android-arm64.apk
       - name: Verify the Android Rust preview APK
-        if: matrix.platform == 'android' && env.AICLAW_MOBILE_KERNEL == 'rust' && !inputs.signed_packages
+        if: matrix.platform == 'android' && !inputs.signed_packages
         working-directory: apps/mobile
         run: |
           set -euo pipefail
@@ -147,11 +120,7 @@ jobs:
           fi
           ruby scripts/test-configure-ios.rb
           ruby scripts/configure-ios.rb
-          options=(--ci --no-sign --archive-only)
-          if [[ "$AICLAW_MOBILE_KERNEL" == rust ]]; then
-            options+=(--features rust-kernel)
-          fi
-          npx --no-install tauri ios build "${options[@]}"
+          npx --no-install tauri ios build --ci --no-sign --archive-only
           app=$(find src-tauri/gen/apple -path '*.xcarchive/Products/Applications/*.app' -type d -print -quit)
           test -d "$app"
           mkdir -p packages Payload
