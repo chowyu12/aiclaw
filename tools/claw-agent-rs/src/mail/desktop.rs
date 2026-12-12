@@ -217,7 +217,7 @@ impl Desktop {
         method: &str,
         params: Value,
         verified: Option<&Fields>,
-        protect_saved_password: bool,
+        from_card: bool,
     ) -> Result<Value, String> {
         match method {
             "plugin/list" => return Ok(json!({"plugins":[self.load()?.view()]})),
@@ -259,10 +259,8 @@ impl Desktop {
                 if changes.get("password").is_some_and(String::is_empty) {
                     changes.remove("password");
                 }
-                if protect_saved_password
-                    && !saved.field("password").is_empty()
-                    && !changes.contains_key("password")
-                    && [
+                if from_card {
+                    let changed_endpoint = [
                         "address",
                         "username",
                         "imap_host",
@@ -275,9 +273,19 @@ impl Desktop {
                         changes
                             .get(*key)
                             .is_some_and(|value| value != saved.field(key))
-                    })
-                {
-                    return Err("更改邮箱账号或服务器后，请重新输入邮箱授权码".into());
+                    });
+                    if changed_endpoint
+                        && !saved.field("password").is_empty()
+                        && !changes.contains_key("password")
+                    {
+                        return Err("更改邮箱账号或服务器后，请重新输入邮箱授权码".into());
+                    }
+                    let changed_password = changes
+                        .get("password")
+                        .is_some_and(|value| value != saved.field("password"));
+                    if changed_endpoint || changed_password {
+                        saved.enabled = false;
+                    }
                 }
                 saved.fields.extend(changes.clone());
                 saved.account()?;
@@ -397,8 +405,13 @@ mod tests {
             .unwrap();
         let verified = desktop.load().unwrap();
         desktop
+            .request("plugin/toggle", json!({"uuid":UUID,"enabled":true}))
+            .unwrap();
+        assert!(desktop.load().unwrap().enabled);
+        desktop
             .save_from_card(json!({"uuid":UUID,"changes":{"password":"second-test-code"}}))
             .unwrap();
+        assert!(!desktop.load().unwrap().enabled);
         let toggle = json!({"uuid":UUID,"enabled":true});
         assert!(
             desktop
