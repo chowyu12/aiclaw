@@ -12,7 +12,7 @@ on:
       - 'scripts/smoke-packaged-computer.mjs'
       - 'scripts/package-app.mjs'
       - 'tools/claw-agent/internal/agent/computer*'
-      - 'internal/plugins/bundled/computer-use/**'
+      - 'assets/bundled-plugins/computer-use/**'
       - '.github/workflows/computer-platforms.yml'
   workflow_dispatch:
 permissions:

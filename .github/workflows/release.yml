@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps/desktop/src-tauri/**'
       - 'tools/claw-agent-rs/**'
+      - 'assets/bundled-plugins/**'
       - '.github/workflows/release.yml'
       - '.github/workflows/rust-release-candidate.yml'
       - '.github/workflows/tauri-desktop.yml'

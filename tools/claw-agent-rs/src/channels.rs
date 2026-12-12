@@ -46,23 +46,23 @@ static BUNDLES: LazyLock<Vec<Bundle>> = LazyLock::new(|| {
     [
         (
             "440d7d8a-0672-5ee7-a0b8-088c0ca201b6",
-            include_str!("../../../internal/plugins/bundled/dingtalk/plugin.json"),
+            include_str!("../../../assets/bundled-plugins/dingtalk/plugin.json"),
         ),
         (
             "d1862d79-492c-515a-83e9-234cc83ee71a",
-            include_str!("../../../internal/plugins/bundled/feishu/plugin.json"),
+            include_str!("../../../assets/bundled-plugins/feishu/plugin.json"),
         ),
         (
             "fa92674e-9103-55f4-892b-08e590d18975",
-            include_str!("../../../internal/plugins/bundled/telegram/plugin.json"),
+            include_str!("../../../assets/bundled-plugins/telegram/plugin.json"),
         ),
         (
             "06fc568e-2acb-50b7-85df-081b738f61b3",
-            include_str!("../../../internal/plugins/bundled/wechat/plugin.json"),
+            include_str!("../../../assets/bundled-plugins/wechat/plugin.json"),
         ),
         (
             "5b2dd864-9c00-53ad-a5fa-54be53cd65bb",
-            include_str!("../../../internal/plugins/bundled/wecom/plugin.json"),
+            include_str!("../../../assets/bundled-plugins/wecom/plugin.json"),
         ),
     ]
     .into_iter()

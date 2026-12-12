@@ -11,6 +11,7 @@ on:
     branches: [codex/tauri-rust-migration]
     paths:
       - 'tools/claw-agent-rs/**'
+      - 'assets/bundled-plugins/**'
       - 'scripts/package-cli.py'
       - '.github/workflows/rust-cli.yml'
 

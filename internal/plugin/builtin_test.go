@@ -9,8 +9,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/chowyu12/aiclaw/assets/bundled-plugins"
 	"github.com/chowyu12/aiclaw/internal/model"
-	"github.com/chowyu12/aiclaw/internal/plugins/bundled"
 )
 
 const bundledComputerUse = `{"schema_version":1,"id":"aiclaw.computer-use","name":"Computer Use",

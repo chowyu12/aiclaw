@@ -18,7 +18,7 @@ use super::{
 const ID: &str = "aiclaw.email";
 // Same namespace and bundle identifier used by the Go installer.
 const UUID: &str = "260c1267-f7d9-593c-b6bf-b29260fbb4d4";
-const MANIFEST: &str = include_str!("../../../../internal/plugins/bundled/email/plugin.json");
+const MANIFEST: &str = include_str!("../../../../assets/bundled-plugins/email/plugin.json");
 static BUNDLE: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(MANIFEST).expect("valid bundled email manifest"));
 const ERROR: &str = "无法读取或保存桌面邮箱配置";

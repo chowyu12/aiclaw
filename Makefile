@@ -25,6 +25,7 @@ VITE_PORT ?= 5173
 # 内核是根模块的一部分：它 import 了 internal/ 下的插件系统与存储层，
 # 所以这几处任何一个 .go 变了都要重编。
 GO_SOURCES := $(shell find $(AGENT_DIR) $(ROOT)/internal $(ROOT)/pkg -name '*.go' -not -name '*_test.go' 2>/dev/null)
+BUNDLED_PLUGINS := $(wildcard assets/bundled-plugins/*.go assets/bundled-plugins/*/plugin.json)
 
 .PHONY: help deps deps-electron build build-go build-client build-desktop build-desktop-electron dev dev-ui dev-electron \
         test test-rust test-go test-renderer smoke smoke-desktop scenarios smoke-browser icon \
@@ -74,7 +75,7 @@ build-cli: ## 构建可独立运行的 Rust AIClaw CLI
 # 实现，正是为此选的。make nocgo 守着这条。
 # Tool schemas are embedded into the Go binary; changing only JSON must rebuild
 # the legacy kernel too, so its desktop comparison uses the current tool contract.
-$(AGENT_BIN): $(GO_SOURCES) go.mod $(AGENT_DIR)/internal/agent/computer-tools.json
+$(AGENT_BIN): $(GO_SOURCES) $(BUNDLED_PLUGINS) go.mod $(AGENT_DIR)/internal/agent/computer-tools.json
 	CGO_ENABLED=0 go build -o $(AGENT_BIN) ./tools/claw-agent
 
 test-computer-native: ## Verify Cua background policy, MCP leases and cancellation

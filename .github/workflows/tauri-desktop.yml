@@ -23,6 +23,7 @@ on:
       - 'apps/desktop/**'
       - 'packages/**'
       - 'tools/claw-agent-rs/**'
+      - 'assets/bundled-plugins/**'
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
       - 'scripts/smoke-tauri-mac-upgrade.mjs'
@@ -161,6 +162,7 @@ jobs:
           fi
           AICLAW_INSTALL_DIR="$smoke_dir/installed" AICLAW_NO_OPEN=1 \
             bash scripts/install-mac.sh "$smoke_dir/mount/AIClaw.app"
+          python3 scripts/verify-tauri-candidate.py --native-tree "$smoke_dir/installed/AIClaw.app"
           installed="$smoke_dir/installed/AIClaw.app/Contents/MacOS/$executable"
           cmp "$contents/MacOS/$executable" "$installed"
           if [[ "$SIGNED_CANDIDATE" == true ]]; then
@@ -234,6 +236,8 @@ jobs:
           }
           $executable = Join-Path $destination 'aiclaw-desktop.exe'
           if (!(Test-Path $executable)) { throw 'Installed executable missing' }
+          python scripts/verify-tauri-candidate.py --native-tree $destination
+          if ($LASTEXITCODE -ne 0) { throw 'Installed application contains a legacy kernel' }
           node scripts/smoke-tauri-code-worker.mjs $executable
           if ($LASTEXITCODE -ne 0) { throw "Installed Code Mode worker failed ($LASTEXITCODE)" }
           $stdout = Join-Path $env:RUNNER_TEMP 'aiclaw-desktop.stdout.log'
@@ -276,6 +280,13 @@ jobs:
           test -x "${appimage[0]}"
           version=$(node -p "require('./apps/desktop/package.json').version")
           test "$(dpkg-deb --field "${deb[0]}" Version)" = "$version"
+          payload=$(mktemp -d)
+          trap 'rm -rf "$payload"' EXIT
+          dpkg-deb --extract "${deb[0]}" "$payload/deb"
+          python3 scripts/verify-tauri-candidate.py --native-tree "$payload/deb"
+          appimage_path=$(realpath "${appimage[0]}")
+          (cd "$payload" && "$appimage_path" --appimage-extract >/dev/null)
+          python3 scripts/verify-tauri-candidate.py --native-tree "$payload/squashfs-root"
           APPIMAGE_EXTRACT_AND_RUN=1 node scripts/smoke-tauri-code-worker.mjs "${appimage[0]}"
           APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run --auto-servernum bash -euc '
             "$1" >"$RUNNER_TEMP/aiclaw-desktop.log" 2>&1 &

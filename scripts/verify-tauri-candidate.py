@@ -3,7 +3,7 @@
 
 import hashlib
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import plistlib
 import re
 import sys
@@ -15,6 +15,15 @@ SUFFIXES = {
     "tauri-linux-x64.deb", "tauri-linux-x64.AppImage",
     "mac-arm64.zip", "mac-x64.zip", "win-x64-setup.exe", "win-x64.zip", "linux-x64.zip",
 }
+
+LEGACY_KERNEL_FILES = {"claw-agent", "claw-agent.exe", "libagent.so"}
+
+
+def verify_native_payload(entries):
+    for entry in entries:
+        name = PurePosixPath(entry.replace("\\", "/")).name.casefold()
+        if name in LEGACY_KERNEL_FILES:
+            raise ValueError(f"Tauri package contains the legacy Go kernel: {entry}")
 
 
 def digest(handle):
@@ -52,6 +61,7 @@ def verify(directory, version):
     for architecture in ("arm64", "x64"):
         name = prefix + f"mac-{architecture}.zip"
         with archive(directory, name) as contents:
+            verify_native_payload(contents.namelist())
             bundle = "AIClaw.app/Contents/"
             plist = plistlib.loads(contents.read(bundle + "Info.plist"))
             # Installed Electron updaters look for the name of the running app's executable.
@@ -67,6 +77,7 @@ def verify(directory, version):
     if checksums[prefix + "win-x64-setup.exe"] != checksums[prefix + "tauri-win-x64-setup.exe"]:
         raise ValueError("Legacy and native Windows installers differ")
     with archive(directory, prefix + "win-x64.zip") as contents:
+        verify_native_payload(contents.namelist())
         for entry in ("aiclaw-desktop.exe", "browser-extension/manifest.json"):
             if contents.getinfo(entry).file_size == 0:
                 raise ValueError(f"Windows portable ZIP lacks {entry}")
@@ -87,7 +98,13 @@ def verify(directory, version):
 
 if __name__ == "__main__":
     try:
-        package_directory, package_version = sys.argv[1:]
-        verify(Path(package_directory), package_version)
+        directory, version_or_path = sys.argv[1:]
+        if directory == "--native-tree":
+            root = Path(version_or_path)
+            if not root.is_dir():
+                raise ValueError(f"Missing Tauri application tree: {root}")
+            verify_native_payload(path.relative_to(root).as_posix() for path in root.rglob("*"))
+        else:
+            verify(Path(directory), version_or_path)
     except (BadZipFile, OSError, KeyError, ValueError) as error:
         sys.exit(str(error))

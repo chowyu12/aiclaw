@@ -20,10 +20,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chowyu12/aiclaw/assets/bundled-plugins"
 	"github.com/chowyu12/aiclaw/internal/i18n"
 	"github.com/chowyu12/aiclaw/internal/model"
 	pluginpkg "github.com/chowyu12/aiclaw/internal/plugin"
-	"github.com/chowyu12/aiclaw/internal/plugins/bundled"
 	"github.com/chowyu12/aiclaw/internal/plugins/dingtalk"
 	"github.com/chowyu12/aiclaw/internal/plugins/feishu"
 	"github.com/chowyu12/aiclaw/internal/plugins/telegram"

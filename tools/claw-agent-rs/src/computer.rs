@@ -19,7 +19,7 @@ use crate::{
 
 const ID: &str = "aiclaw.computer-use";
 const UUID: &str = "edb50659-0dad-5bb1-87b7-bb2994f6133b";
-const BUNDLE: &str = include_str!("../../../internal/plugins/bundled/computer-use/plugin.json");
+const BUNDLE: &str = include_str!("../../../assets/bundled-plugins/computer-use/plugin.json");
 const ERROR: &str = "无法读取或保存电脑操作插件设置";
 
 pub type Observation<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
