@@ -25,7 +25,7 @@
     "dev": "npm run dev -w @aiclaw/desktop",
     "build": "npm run build -w @aiclaw/desktop",
     "build:go": "cd tools/claw-agent && CGO_ENABLED=0 go build -o claw-agent .",
-    "package:win-installer": "node scripts/package-win-installer.mjs",
+    "package:win-installer": "npm run build:tauri -w @aiclaw/desktop -- --target x86_64-pc-windows-msvc --bundles nsis -- --locked",
     "test:updater": "node --test --experimental-test-module-mocks --experimental-strip-types --import ./scripts/ts-resolve.mjs scripts/test-updater.ts",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test:go": "go test ./tools/claw-agent/... ./internal/...",

@@ -28,10 +28,6 @@ async function sha256(path) {
   return hash.digest("hex");
 }
 
-function getBundle(appParent) {
-  return execute("/usr/bin/find", [appParent, "-maxdepth", "3", "-name", "AIClaw.app", "-print", "-quit"]);
-}
-
 function plist(bundle, key) {
   return execute("/usr/bin/plutil", ["-extract", key, "raw", join(bundle, "Contents", "Info.plist")]);
 }
@@ -121,11 +117,9 @@ async function main(candidateZip, version) {
       `https://github.com/chowyu12/aiclaw/releases/download/${legacyTag}/AIClaw-${legacyTag}-mac-${process.arch}.zip`,
     ]);
     assert.equal(await sha256(archive), legacyDigest[process.arch], "Published Electron archive digest");
-    const extracted = join(temp, "legacy-extracted");
-    execute("/usr/bin/ditto", ["-x", "-k", archive, extracted]);
-    const legacyBundle = getBundle(extracted);
-    assert(legacyBundle, "Published archive is missing AIClaw.app");
-    execute("/usr/bin/ditto", [legacyBundle, bundle]);
+    execute("/bin/bash", ["scripts/install-mac.sh", archive], {
+      env: { ...env, AICLAW_INSTALL_DIR: dirname(bundle), AICLAW_NO_OPEN: "1" },
+    });
     assert.equal(plist(bundle, "CFBundleExecutable"), "AIClaw");
     assert.equal(plist(bundle, "CFBundleShortVersionString"), legacyTag.slice(1));
     assert.equal(plist(bundle, "CFBundleIdentifier"), "com.github.chowyu12.aiclaw");

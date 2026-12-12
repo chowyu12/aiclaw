@@ -2,10 +2,10 @@
 #
 # 日常只要记两个：
 #   make dev     起整个应用，手动测功能
-#   make check   交付前全量预检（格式、vet、测试、类型、冒烟）
+#   make check   检查 Rust 内核和桌面应用
 #
 # 其余 target 是这两个的组成部分，单独跑用来定位问题。
-# 真正的构建规则在各自的 package.json 与 go build 里，这里只做编排。
+# 构建规则由 Cargo 和各工作区的 package.json 管理。
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -26,7 +26,7 @@ VITE_PORT ?= 5173
 # 所以这几处任何一个 .go 变了都要重编。
 GO_SOURCES := $(shell find $(AGENT_DIR) $(ROOT)/internal $(ROOT)/pkg -name '*.go' -not -name '*_test.go' 2>/dev/null)
 
-.PHONY: help deps build build-go build-client build-desktop build-desktop-electron dev dev-ui dev-electron \
+.PHONY: help deps deps-electron build build-go build-client build-desktop build-desktop-electron dev dev-ui dev-electron \
         test test-rust test-go test-renderer smoke smoke-desktop scenarios smoke-browser icon \
         package package-mac package-mac-intel package-win package-linux install-mac \
         typecheck fmt fmt-check vet nocgo check check-electron doctor clean distclean build-computer test-computer-native
@@ -46,8 +46,11 @@ deps: $(STAMP) ## 安装 npm 依赖（已装则跳过）
 # 用戳文件而不是 node_modules 目录本身：目录的 mtime 会被任何一次
 # 安装子包改掉，拿它当依据会反复重装。
 $(STAMP): package.json package-lock.json
-	npm install
+	npm ci --ignore-scripts --no-audit --no-fund
 	@mkdir -p $(dir $(STAMP)) && touch $(STAMP)
+
+deps-electron: deps ## 为旧版对照命令下载 Electron
+	npm run setup:electron
 
 # ---------- 构建 ----------
 
@@ -83,7 +86,7 @@ build-computer: ## Stage the pinned official Cua Driver
 build-desktop: deps ## 构建 Tauri 桌面应用
 	npm run build -w @aiclaw/desktop
 
-build-desktop-electron: deps build-client build-computer ## 编译旧版 Electron 应用以作迁移对照
+build-desktop-electron: deps-electron build-client build-computer ## 编译旧版 Electron 应用以作迁移对照
 	npm run build:electron -w @aiclaw/desktop
 
 # ---------- 起应用 ----------
@@ -93,7 +96,7 @@ dev: deps ## 启动 Tauri 桌面应用，支持 Vue 热更新
 
 dev-ui: dev ## 启动桌面应用并启用热更新
 
-dev-electron: deps build-go build-client build-computer ## 启动旧版 Electron 应用以作迁移对照
+dev-electron: deps-electron build-go build-client build-computer ## 启动旧版 Electron 应用以作迁移对照
 	@cd $(DESKTOP) && npm run build:main && npm run build:preload
 	@set -e; \
 	cd $(DESKTOP); \
@@ -152,7 +155,7 @@ endif
 smoke-browser: deps build-desktop-electron ## 旧版浏览器扩展端到端测试（需图形会话）
 	./scripts/e2e-browser-extension.sh
 
-icon: deps ## 从品牌标识重新生成应用图标（产物要提交）
+icon: deps-electron ## 从品牌标识重新生成应用图标（产物要提交）
 	npx electron scripts/make-icon.cjs
 
 typecheck: build-client ## 检查各端的 TypeScript 类型
@@ -178,44 +181,33 @@ nocgo: ## 确认内核不依赖 cgo（交叉编译到 Windows 验证）
 	@echo "内核不需要 cgo。"
 
 doctor: ## 检查本机环境与构建产物
-	@echo "go        : $$(go version 2>/dev/null || echo '未安装')"
+	@echo "rustc     : $$(rustc --version 2>/dev/null || echo '未安装')"
+	@echo "cargo     : $$(cargo --version 2>/dev/null || echo '未安装')"
 	@echo "node      : $$(node --version 2>/dev/null || echo '未安装')"
 	@echo "npm       : $$(npm --version 2>/dev/null || echo '未安装')"
 	@echo "依赖      : $$([ -d $(ROOT)/node_modules ] && echo 已安装 || echo '未安装，跑 make deps')"
-	@echo "claw-agent: $$([ -x $(AGENT_BIN) ] && echo $(AGENT_BIN) || echo '未编译，跑 make build-go')"
+	@echo "AIClaw CLI: $$([ -x build/cli/$(CLI_EXE) ] && echo build/cli/$(CLI_EXE) || echo '未编译，跑 make build-cli')"
 
 # ---------- 打包 ----------
 #
-# 四个目标：macOS Apple Silicon / macOS Intel / Windows x64 / Linux x64。
-# Go 内核交叉编译到 build/bin/<平台>-<架构>/，Electron 那边由
-# scripts/package-app.mjs 用 @electron/packager 组装成目录，CI 再打成 zip
-# 挂到 GitHub Release。一台 Linux 就能出全部四个包——这就是 CGO_ENABLED=0 的回报。
+package-mac: deps ## 在 macOS 上构建 Apple Silicon Tauri 应用和 DMG
+	npm run build:tauri -w @aiclaw/desktop -- --target aarch64-apple-darwin --bundles app,dmg -- --locked
 
-define cross_build
-	mkdir -p build/bin/$(1)-$(2)
-	CGO_ENABLED=0 GOOS=$(3) GOARCH=$(4) go build -trimpath -ldflags "-s -w -X main.version=$(CLI_VERSION)" \
-		-o build/bin/$(1)-$(2)/claw-agent$(5) ./tools/claw-agent
-	node scripts/package-app.mjs --platform=$(1) --arch=$(2)
-endef
+package-mac-intel: deps ## 在 macOS 上构建 Intel Tauri 应用和 DMG
+	npm run build:tauri -w @aiclaw/desktop -- --target x86_64-apple-darwin --bundles app,dmg -- --locked
 
-package-mac: deps build-desktop-electron ## 打旧版 Electron macOS arm64 包（未签名）
-	@if [ "$$(uname -s)" = Darwin ]; then node scripts/stage-computer-runtime.mjs; fi
-	$(call cross_build,darwin,arm64,darwin,arm64,)
+package-win: deps ## 在 Windows 上构建 x64 NSIS 安装包
+	npm run package:win-installer
 
-package-mac-intel: deps build-desktop-electron ## 打旧版 Electron macOS x64 包（未签名）
-	@if [ "$$(uname -s)" = Darwin ]; then node scripts/stage-computer-runtime.mjs; fi
-	$(call cross_build,darwin,x64,darwin,amd64,)
-
-package-win: deps build-desktop-electron ## 打旧版 Electron Windows x64 包
-	$(call cross_build,win32,x64,windows,amd64,.exe)
-
-package-linux: deps build-desktop-electron ## 打旧版 Electron Linux x64 包
-	$(call cross_build,linux,x64,linux,amd64,)
+package-linux: deps ## 在 Linux 上构建 x64 DEB 与 AppImage
+	npm run build:tauri -w @aiclaw/desktop -- --target x86_64-unknown-linux-gnu --bundles deb,appimage -- --locked
 
 package: build ## 打本平台的 Tauri 安装包
 
-install-mac: package-mac ## 本机构建并装进「应用程序」（不需要网络与凭据）
-	./scripts/install-mac.sh release/AIClaw-darwin-arm64
+TAURI_TARGET_DIR = $(abspath $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),apps/desktop/src-tauri/target))
+install-mac: deps ## 在本机架构构建 Tauri 应用并安装到「应用程序」
+	CARGO_TARGET_DIR="$(TAURI_TARGET_DIR)" npm run build:tauri -w @aiclaw/desktop -- --bundles app -- --locked
+	./scripts/install-mac.sh "$(TAURI_TARGET_DIR)/release/bundle/macos/AIClaw.app"
 
 # ---------- 清理 ----------
 

@@ -27,6 +27,7 @@ on:
       - 'scripts/smoke-tauri-code-worker.mjs'
       - 'scripts/smoke-tauri-mac-upgrade.mjs'
       - 'scripts/smoke-tauri-windows-upgrade.ps1'
+      - 'scripts/install-mac.sh'
       - 'scripts/verify-tauri-candidate.py'
       - '.github/workflows/tauri-desktop.yml'
 
@@ -158,13 +159,20 @@ jobs:
             ditto -c -k --keepParent "$smoke_dir/mount/AIClaw.app" \
               "desktop-packages/AIClaw-v$version-mac-$label.zip"
           fi
-          node scripts/smoke-tauri-code-worker.mjs "$contents/MacOS/$executable"
+          AICLAW_INSTALL_DIR="$smoke_dir/installed" AICLAW_NO_OPEN=1 \
+            bash scripts/install-mac.sh "$smoke_dir/mount/AIClaw.app"
+          installed="$smoke_dir/installed/AIClaw.app/Contents/MacOS/$executable"
+          cmp "$contents/MacOS/$executable" "$installed"
+          if [[ "$SIGNED_CANDIDATE" == true ]]; then
+            codesign --verify --deep --strict "$smoke_dir/installed/AIClaw.app"
+          fi
+          node scripts/smoke-tauri-code-worker.mjs "$installed"
           agent_home="$smoke_dir/home/Library/Application Support/aiclaw/agent-home"
           mkdir -p "$agent_home"
           db="$agent_home/sessions.db"
           sqlite3 "$db" "CREATE TABLE work_state(kind TEXT, body TEXT);
             INSERT INTO work_state VALUES ('goal','{\"status\":\"active\"}');"
-          HOME="$smoke_dir/home" "$contents/MacOS/$executable" >"$smoke_dir/app.log" 2>&1 &
+          HOME="$smoke_dir/home" "$installed" >"$smoke_dir/app.log" 2>&1 &
           pid=$!
           for attempt in {1..30}; do
             kill -0 "$pid" || { cat "$smoke_dir/app.log"; exit 1; }

@@ -330,11 +330,9 @@ After publishing the OSS manifest, the workflow POSTs the release tag (for examp
 
 Run `make build` on Windows for the NSIS installer and native installation checks.
 
-macOS packages are unsigned:
-- If you install with the script above, there's nothing to do.
-- If you unzip by hand, right-click → Open the first time, or run
-  `xattr -dr com.apple.quarantine /Applications/AIClaw.app`.
-- `make install-mac` builds locally and installs into Applications.
+`make install-mac` builds for the local Rust toolchain's architecture and installs
+the Tauri application into Applications. The installation script also accepts
+downloaded release ZIPs.
 
 New chats without a selected workspace use `aiclaw` inside the user's home directory, creating it automatically. Explicit workspace choices take priority; clearing a workspace restores this default. Existing chats retain their saved workspace.
 

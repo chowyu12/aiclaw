@@ -25,6 +25,7 @@
 set -euo pipefail
 
 APP_NAME="AIClaw"
+APP_ID="com.github.chowyu12.aiclaw"
 REPO="chowyu12/aiclaw"
 RELEASES_URL="https://github.com/${REPO}/releases"
 MIRROR_URL="https://zhouyimo.cn/downloads"
@@ -156,28 +157,62 @@ fi
 
 # ---------- 取出 .app ----------
 #
-# 参数可以是 zip，也可以是一个目录（本机 `make package-mac` 的产物就是目录）。
-# 目录那条路要 cp 不能 mv：那是用户自己的构建产物，装一次不该把它搬走。
+# 可传 ZIP、构建目录或 .app。构建产物保留在原地。
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-keep_source=0
+stage=""
+dest=""
+cleanup() {
+  if [ -n "$stage" ]; then
+    if { [ -e "$stage/previous.app" ] || [ -L "$stage/previous.app" ]; } &&
+       [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+      if ! mv "$stage/previous.app" "$dest"; then
+        say_err "The previous app is still available at $stage/previous.app."
+        rm -rf "$work"
+        return
+      fi
+    fi
+    rm -rf "$stage"
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+bundle_executable() {
+  local name identifier
+  identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null) || return 1
+  [ "$identifier" = "$APP_ID" ] || return 1
+  name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$1/Contents/Info.plist" 2>/dev/null) || return 1
+  case "$name" in
+    ""|.*|*/*) return 1 ;;
+  esac
+  [ -f "$1/Contents/MacOS/$name" ] && [ -x "$1/Contents/MacOS/$name" ] || return 1
+  printf '%s' "$name"
+}
+find_app() {
+  local candidate
+  while IFS= read -r -d '' candidate; do
+    if bundle_executable "$candidate" >/dev/null; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done < <(find "$1" -maxdepth 3 -name '*.app' -type d -prune -print0)
+  return 1
+}
 
 if [ -d "$zip_path" ]; then
   say_ok "Source directory: $zip_path"
-  app_src=$(find "$zip_path" -maxdepth 3 -name "*.app" -type d | head -1)
-  [ -n "$app_src" ] || die "No .app bundle found in $zip_path."
-  keep_source=1
+  app_src=$(find_app "$zip_path") || die "No valid AIClaw bundle found in $zip_path."
 else
   [ -f "$zip_path" ] || die "File not found: $zip_path"
   say_ok "Installation package: $zip_path"
   say "Extracting..."
   # ditto 保留 .app 里的符号链接与资源分叉；unzip 也行，但 ditto 是系统自带里最稳的。
   ditto -x -k "$zip_path" "$work" || die "Extraction failed. The download may be incomplete."
-  app_src=$(find "$work" -maxdepth 3 -name "*.app" -type d | head -1)
-  [ -n "$app_src" ] || die "No .app bundle found in the archive. This does not appear to be an ${APP_NAME} package."
+  app_src=$(find_app "$work") || die "No valid AIClaw bundle found in the archive."
 fi
 
-[ -x "$app_src/Contents/MacOS/${APP_NAME}" ] || die "The package is incomplete: the app executable is missing."
 
 # 用 PlistBuddy 而不是 defaults：defaults 只认绝对路径，给相对路径会说「域不存在」。
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_src/Contents/Info.plist" 2>/dev/null || echo "unknown")
@@ -195,33 +230,46 @@ if [ ! -w "$dest_dir" ]; then
     say "/Applications is not writable. Installing to ${dest_dir} instead."
   fi
 fi
+dest_dir=$(cd "$dest_dir" && pwd -P)
 dest="${dest_dir}/${APP_NAME}.app"
 
-# 退掉正在运行的实例。
-#
-# **按进程名匹配（pgrep -x），不能按命令行（pgrep -f）。** -f 匹配整条命令行，
-# 会误伤任何命令行里恰好含这个名字的进程——包括正在跑这个脚本的终端。
+# Stage on the destination filesystem before replacing the existing app.
+stage=$(mktemp -d "$dest_dir/.aiclaw-install.XXXXXXXX")
+/bin/cp -ac "$app_src" "$stage/${APP_NAME}.app"
+bundle_executable "$stage/${APP_NAME}.app" >/dev/null || die "The staged application is incomplete."
+
+installed_processes() {
+  local executable="$1" pid command directory
+  for pid in $(pgrep -x "$executable" 2>/dev/null || true); do
+    command=$(ps -ww -p "$pid" -o comm= 2>/dev/null | sed 's/^[[:blank:]]*//') || continue
+    [ "${command##*/}" = "$executable" ] || continue
+    directory=$(cd "${command%/*}" 2>/dev/null && pwd -P) || continue
+    if [ "$directory" = "$dest/Contents/MacOS" ]; then
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
 quit_running() {
-  pgrep -x "$APP_NAME" >/dev/null 2>&1 || return 0
-  say "Quitting the running ${APP_NAME} app..."
-  osascript -e "tell application \"${APP_NAME}\" to quit" >/dev/null 2>&1 || true
-  sleep 2
-  local pid
-  for pid in $(pgrep -x "$APP_NAME" 2>/dev/null); do
+  local executable pid attempt
+  executable=$(bundle_executable "$dest") || return 0
+  for pid in $(installed_processes "$executable"); do
     kill "$pid" 2>/dev/null || true
   done
-  sleep 1
+  for attempt in 1 2 3 4 5; do
+    [ -n "$(installed_processes "$executable")" ] || return 0
+    sleep 1
+  done
+  [ -z "$(installed_processes "$executable")" ] || die "Please close the running app at $dest and retry."
 }
 
 quit_running
 
 say "Installing to ${dest}..."
-rm -rf "$dest"
-if [ "$keep_source" = "1" ]; then
-  cp -R "$app_src" "$dest"
-else
-  mv "$app_src" "$dest"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  mv "$dest" "$stage/previous.app"
 fi
+mv "$stage/${APP_NAME}.app" "$dest"
 
 # 用 /usr/bin/xattr 而不是 xattr：装过 Homebrew 的机器上 xattr 可能指向一个
 # 跟着旧 Python 一起坏掉的版本，写全路径省得排查。
