@@ -73,14 +73,13 @@ try {
   bridge.stderr.on("data", (chunk) => bridgeError += chunk);
   await waitUntil(async () => bridgeOutput.includes("EXTENSION_FIXTURE_LISTENING"), "Rust listener");
   browser = spawn(browserBinary, [
-    "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-sync",
+    "--headless=new", "--window-size=1280,800", "--no-first-run", "--no-default-browser-check", "--disable-sync",
     "--disable-background-networking", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
     `--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`, page,
   ]);
   browser.on("error", error => { debuggerOutput += String(error); });
   browser.stderr.on("data", (chunk) => debuggerOutput += chunk);
   const port = await waitUntil(async () => (await readFile(resolve(profile,"DevToolsActivePort"),"utf8")).split("\n")[0], "Edge test debugger");
-  const code = await waitUntil(async () => bridgeOutput.match(/EXTENSION_FIXTURE_PAIR (\d{4})/)?.[1], "pair code", 20000);
   const pair = await waitUntil(async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json())
     .find((tab) => tab.url === "chrome-extension://doofgbncfflbmekanpfocimbideeiadd/pair.html"), "extension pairing page");
   async function requestCdp(method, params, target = pair.webSocketDebuggerUrl) {
@@ -100,7 +99,14 @@ try {
   const devtools = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
   await requestCdp("Browser.setDownloadBehavior", {behavior:"allow",downloadPath:downloads}, devtools.webSocketDebuggerUrl);
   const evaluate = async (expression) => (await requestCdp("Runtime.evaluate",{expression,returnByValue:true}))?.result?.value;
-  await waitUntil(async () => (await evaluate("document.getElementById('code').textContent")) === code, "matching pairing codes");
+  await waitUntil(async () => {
+    const shown = await evaluate("document.getElementById('code').textContent");
+    const latest = Array.from(bridgeOutput.matchAll(/EXTENSION_FIXTURE_PAIR (\d{4})/g)).at(-1)?.[1];
+    return latest && shown === latest;
+  }, "matching pairing codes");
+  // Pairing opens its own tab. Bring the fixture forward so Chromium delivers its scroll events.
+  const fixtureTab = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(tab => tab.url === page);
+  await requestCdp("Page.bringToFront", {}, fixtureTab.webSocketDebuggerUrl);
   await evaluate("document.getElementById('allow').click(); true");
   await waitUntil(async () => bridgeOutput.includes("EXTENSION_FIXTURE_DISCONNECT"),
     "adopt, read, navigate, go back and scoped close", 115000);
@@ -110,7 +116,7 @@ try {
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     return targets.some((tab) => tab.url === page) && !targets.some((tab) => tab.url === page + "second");
   }, "disconnect cleaned up only AIClaw's tab", 12000, false);
-  console.log("Verified browser pairing, tab operations, screenshots, authenticated downloads, cancellation and disconnect cleanup.");
+  console.log("Verified browser pairing, tab operations, scrolling, screenshots, authenticated downloads, cancellation and disconnect cleanup.");
 
 } catch (error) {
   console.error(debuggerOutput.slice(-800), String(error));

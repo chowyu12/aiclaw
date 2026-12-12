@@ -216,10 +216,24 @@ async fn native_extension_actions_and_cleanup() {
         .await
         .unwrap();
     assert!(clicked.contains("Clicked twice"));
-    let jumped = action("existing", Action::Scroll(2000)).await.unwrap();
-    assert!(jumped.contains("Scrolled down"));
-    let keyed = action("existing", Action::Key("Home")).await.unwrap();
-    assert!(keyed.contains("At top"));
+    let scroll_position = |value: &str| {
+        Action::Check(Condition {
+            target: ConditionTarget::Text {
+                selector: Some("#scroll".into()),
+                value: value.into(),
+            },
+            timeout: Duration::from_secs(4),
+        })
+    };
+    action("existing", scroll_position("At top")).await.unwrap();
+    action("existing", Action::Scroll(2000)).await.unwrap();
+    action("existing", scroll_position("Scrolled down"))
+        .await
+        .expect("the browser did not scroll down");
+    action("existing", Action::Key("Home")).await.unwrap();
+    let keyed = action("existing", scroll_position("At top"))
+        .await
+        .expect("Home did not scroll back to the top");
     let png = sessions.capture(&bridge, "existing").await.unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 100);
     let downloads =
