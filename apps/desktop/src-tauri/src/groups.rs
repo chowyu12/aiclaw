@@ -6,6 +6,15 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
+pub(crate) fn mark_scheduled(saved: &mut Value, session: &str) -> bool {
+    let assignments = record(saved, "assignments");
+    if assignments.contains_key(session) {
+        return false;
+    }
+    assignments.insert(session.into(), json!("__scheduled__"));
+    true
+}
+
 pub(crate) fn normalize(mut saved: Map<String, Value>) -> Value {
     if !saved.get("groups").is_some_and(Value::is_array) {
         saved.insert("groups".into(), json!([]));
@@ -206,6 +215,19 @@ fn fresh_id(prefix: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_session_label_does_not_replace_a_project() {
+        let mut saved = normalize(Map::new());
+        record(&mut saved, "assignments").insert("in_project".into(), json!("p_keep"));
+        assert!(mark_scheduled(&mut saved, "scheduled"));
+        assert!(!mark_scheduled(&mut saved, "scheduled"));
+        assert!(!mark_scheduled(&mut saved, "in_project"));
+        assert_eq!(
+            saved["assignments"],
+            json!({"scheduled":"__scheduled__", "in_project":"p_keep"})
+        );
+    }
 
     #[test]
     fn desktop_groups_adopt_sessions_and_preserve_existing_project_membership() {

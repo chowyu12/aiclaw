@@ -4493,6 +4493,7 @@ async fn desktop_schedules_run_in_background_reuse_sessions_and_finish_followups
             .run_schedule(cron_id, false, model.clone(), &workspace)
             .unwrap();
         assert_ne!(session, original);
+        assert_eq!(pending.created_schedule_session(), previous.is_none());
         if let Some(prior) = &previous {
             assert_eq!(&session, prior);
         }
@@ -4519,6 +4520,7 @@ async fn desktop_schedules_run_in_background_reuse_sessions_and_finish_followups
         .run_schedule(&followup_id, false, model.clone(), &workspace)
         .unwrap();
     assert_eq!(session, original);
+    assert!(!pending.created_schedule_session());
     let running = tasks()
         .into_iter()
         .find(|task| task["id"] == followup_id)

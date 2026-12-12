@@ -838,7 +838,7 @@ async fn run_scheduled(
         let host = native.state::<DesktopHost>();
         let runtime = host.runtime.clone();
         let mut chinese = false;
-        let result = (|| {
+        let result = (|| -> Result<_, String> {
             if host.exiting.load(Ordering::Acquire) {
                 return Err("应用正在退出".into());
             }
@@ -854,7 +854,23 @@ async fn run_scheduled(
                     "reasoningEffort":merged.get("reasoningEffort").and_then(Value::as_str).unwrap_or("medium")
                 })
             };
-            runtime.run_schedule(&id, automatic, model, &host.default_workspace)
+            let (session, pending) =
+                runtime.run_schedule(&id, automatic, model, &host.default_workspace)?;
+            if pending.created_schedule_session() {
+                let tag_session = || -> Result<(), String> {
+                    let _config = host.config_write.lock().map_err(|_| "无法读取会话分组")?;
+                    let path = host.legacy_dir.join("session-groups.json");
+                    let mut saved = groups::normalize(read_object(&path)?);
+                    if groups::mark_scheduled(&mut saved, &session) {
+                        write_preferences(&path, saved.as_object().ok_or("会话分组无效")?)?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = tag_session() {
+                    eprintln!("无法标记定时任务会话：{error}");
+                }
+            }
+            Ok((session, pending))
         })();
         runtime.emit_schedules(&|event| {
             let _ = native.emit_to("main", AGENT_EVENT, &event);

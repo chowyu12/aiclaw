@@ -90,6 +90,7 @@ pub struct PendingTurn {
     runtime: Runtime,
     session_id: String,
     schedule_run: bool,
+    new_schedule_session: bool,
 }
 
 pub struct Dispatch {
@@ -271,6 +272,7 @@ impl Runtime {
                     session = Some(previous.to_owned());
                 }
             }
+            let new_session = session.is_none() && !run.followup();
             let session = match session {
                 Some(session) => session,
                 None if run.followup() => return Err("原会话不存在或已归档".into()),
@@ -306,6 +308,7 @@ impl Runtime {
             store.bind(&run, &session, turn_id)?;
             let mut pending = dispatch.pending.take().ok_or("任务没有启动")?;
             pending.schedule_run = true;
+            pending.new_schedule_session = new_session;
             Ok((session, pending))
         })();
         if let Err(error) = &result {
@@ -1582,6 +1585,7 @@ impl Runtime {
                 runtime: self.clone(),
                 session_id,
                 schedule_run: false,
+                new_schedule_session: false,
             }),
         }
     }
@@ -1704,6 +1708,10 @@ impl Runtime {
 }
 
 impl PendingTurn {
+    pub fn created_schedule_session(&self) -> bool {
+        self.new_schedule_session
+    }
+
     /// The host can send its RPC acknowledgement before starting the event stream.
     pub async fn run(mut self, notify: Notify) {
         let mut turn = self.turn.take().expect("unstarted turn");
