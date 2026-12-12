@@ -30,6 +30,7 @@ use crate::{
     mcp::{self, Mounted, MountedTool},
     memory::{self, Scope},
     question::{Question, Questions},
+    runtime::Runtime,
     schedule,
     session_store::{has_column, open_existing_for_write},
     skills, tool_output, usage, vision,
@@ -1186,7 +1187,7 @@ impl Turn {
         mcp: Option<&mcp::Config>,
         active_thread: ActiveThread,
         questions: &Questions,
-        configuration_cards: &app_config::Cards,
+        configuration_runtime: &Runtime,
         attachments: Option<&MobileAttachments>,
         goal_clock: &goal::Clock,
         code_state: Option<code_mode::State>,
@@ -1420,7 +1421,7 @@ impl Turn {
             session_id: &session_id,
             active_thread,
             questions: user_input.then_some(questions),
-            configuration_cards: desktop_configuration.then_some(configuration_cards),
+            configuration_runtime: desktop_configuration.then_some(configuration_runtime),
             direct_images,
             attachments,
             schedules,
@@ -2394,7 +2395,7 @@ struct ToolContext<'a> {
     session_id: &'a str,
     active_thread: ActiveThread,
     questions: Option<&'a Questions>,
-    configuration_cards: Option<&'a app_config::Cards>,
+    configuration_runtime: Option<&'a Runtime>,
     direct_images: bool,
     attachments: Option<&'a MobileAttachments>,
     schedules: Option<schedule::Store>,
@@ -3404,25 +3405,36 @@ impl ToolContext<'_> {
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<String, ToolError> {
         let unavailable = || ToolError::Failed("此会话无法显示应用配置卡片".into());
-        let cards = self.configuration_cards
+        let runtime = self.configuration_runtime
             .filter(|_| self.approval.with_policy(self.policy, |policy| policy != Policy::Never))
             .ok_or_else(unavailable)?;
-        let schedules = self.schedules.as_ref().ok_or_else(unavailable)?;
+        let schedules = self.schedules.clone().ok_or_else(unavailable)?;
         if self.approval.stopped() {
             return Err(ToolError::Canceled);
         }
-        if call.name == "app_config_list" {
-            return app_config::list(schedules, self.tools.app_db_path(), &call.arguments)
-                .map_err(ToolError::Failed);
+        let lookup = runtime.clone();
+        let db = self.tools.app_db_path().map(Path::to_owned);
+        let arguments = call.arguments.clone();
+        let session = self.session_id.to_owned();
+        let turn = self.approval.turn.clone();
+        let listing = call.name == "app_config_list";
+        let prepared = tokio::task::spawn_blocking(move || {
+            if listing {
+                app_config::list(&schedules, db.as_deref(), Some(&lookup), &arguments).map(Value::String)
+            } else {
+                app_config::prepare(&schedules, db.as_deref(), Some(&lookup), &arguments, &session, &turn)
+            }
+        });
+        let card = tokio::select! {
+            biased;
+            _ = &mut *stop => return Err(ToolError::Canceled),
+            result = prepared => result.map_err(|_| ToolError::Failed("无法读取应用配置".into()))?
+                .map_err(ToolError::Failed)?,
+        };
+        if let Value::String(list) = card {
+            return Ok(list);
         }
-        let card = app_config::prepare(
-            schedules,
-            self.tools.app_db_path(),
-            &call.arguments,
-            self.session_id,
-            &self.approval.turn,
-        ).map_err(ToolError::Failed)?;
-        app_config::wait(cards, card, stop, &*self.notify)
+        app_config::wait(runtime.configuration_cards(), card, stop, &*self.notify)
             .await
             .map_err(|error| match error {
                 WaitError::Stopped => ToolError::Canceled,

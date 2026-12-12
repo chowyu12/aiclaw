@@ -161,6 +161,15 @@ pub(crate) fn set(
     key: &str,
     value: &str,
 ) -> Result<(), String> {
+    set_many(db_path, uuid, connection, &[(key, value)])
+}
+
+pub(crate) fn set_many(
+    db_path: &Path,
+    uuid: &str,
+    connection: &str,
+    changes: &[(&str, &str)],
+) -> Result<(), String> {
     if !connection.is_empty() {
         return Err("本地插件使用插件级配置".into());
     }
@@ -172,14 +181,9 @@ pub(crate) fn set(
         .map_err(|_| ERROR)?;
     let plugin = plugin(&tx, uuid)?.ok_or("找不到本地插件")?;
     let fields = definitions(&plugin.manifest)?;
-    write_scope(
-        db_path,
-        &tx,
-        Key(uuid, "", key.trim()),
-        value,
-        &fields,
-        plugin.enabled,
-    )?;
+    for &(key, value) in changes {
+        write_scope(db_path, &tx, Key(uuid, "", key.trim()), value, &fields, plugin.enabled)?;
+    }
     tx.commit().map_err(|_| ERROR.into())
 }
 

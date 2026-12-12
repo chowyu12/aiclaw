@@ -229,6 +229,15 @@ impl Store {
         key: &str,
         value: &str,
     ) -> Result<bool, String> {
+        self.set_many(uuid, connection, &[(key, value)])
+    }
+
+    pub(crate) fn set_many(
+        &self,
+        uuid: &str,
+        connection: &str,
+        changes: &[(&str, &str)],
+    ) -> Result<bool, String> {
         let db = self.open(false)?;
         let known = match db.as_ref() {
             Some(db) => lookup(db, uuid)?.is_some(),
@@ -241,14 +250,11 @@ impl Store {
             let plugin = lookup(db, uuid)?.ok_or(NOT_FOUND)?;
             account_for(db, &plugin, connection)?;
             let fields = settings::definitions(&plugin.bundle.manifest)?;
-            settings::write_scope(
-                &self.0,
-                db,
-                Key(&plugin.uuid, connection, key.trim()),
-                value,
-                &fields,
-                plugin.enabled,
-            )?;
+            for &(key, value) in changes {
+                settings::write_scope(
+                    &self.0, db, Key(&plugin.uuid, connection, key.trim()), value, &fields, plugin.enabled,
+                )?;
+            }
             Ok(true)
         })
     }

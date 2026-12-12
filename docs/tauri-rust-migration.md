@@ -40,5 +40,6 @@
 - 移动 MCP 实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib public_mobile_mcp_catalogs_and_connections -- --ignored --nocapture`，覆盖目录查询、带请求头的配置提示、公开服务工具发现、启用、实际工具调用和停用。
 - 公共模型目录实网测试用 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib live_public_catalog_sync_marks_configured_models -- --ignored`，验证两个目录能为已配置的模型补全能力。
 - 桌面搜索引擎配置卡片的回归测试覆盖本地模拟搜索服务的认证成功与失败、默认引擎切换及跨地址重填 API Key。保存缺少已验证连接的配置时保持停用。
+- 邮箱与插件配置卡片可使用已保存的账号和插件。更换邮箱账号或服务器必须重新填写授权码。普通插件和渠道账号的多字段修改使用同一笔事务，失败时回滚。
 - 迁移过程中用旧内核与 Rust 内核读取同一份测试库，比较 JSON-RPC 结果。添加写入后，用旧版应用产生的测试库副本验证读写、升级和回退。
 - 发布验收覆盖现有入口、自动化测试、真实安装包和升级。桌面、移动与 CLI 全部切换后，移除 Go 源码、构建任务及发布依赖。

@@ -292,11 +292,11 @@ impl Runtime {
                     } else {
                         Path::new(run.workspace())
                     };
-                    let response = self.dispatch_schedule_request("session/start", json!({
+                    let response = self.dispatch_local_request("session/start", json!({
                         "workdir":workspace, "model":model, "title":format!("⏰ {}", run.name()),
                         "enableAppConfig":false
                     }));
-                    let result = schedule_result(&response)?;
+                    let result = local_result(&response)?;
                     result["sessionId"]
                         .as_str()
                         .ok_or("无法创建任务会话")?
@@ -308,13 +308,13 @@ impl Runtime {
             scheduled_runtime.browser = None;
             scheduled_runtime.computer = None;
             scheduled_runtime.desktop_configuration = false;
-            let mut dispatch = scheduled_runtime.dispatch_schedule_request(
+            let mut dispatch = scheduled_runtime.dispatch_local_request(
                 "turn/start",
                 json!({
                     "sessionId":session,"text":run.prompt(),"requestId":run.id,"idleOnly":true
                 }),
             );
-            let receipt = schedule_result(&dispatch)?;
+            let receipt = local_result(&dispatch)?;
             let turn_id = receipt["turnId"].as_str().ok_or("任务没有启动")?;
             store.bind(&run, &session, turn_id)?;
             let mut pending = dispatch.pending.take().ok_or("任务没有启动")?;
@@ -328,7 +328,7 @@ impl Runtime {
         result
     }
 
-    fn dispatch_schedule_request(&self, method: &str, params: Value) -> Dispatch {
+    fn dispatch_local_request(&self, method: &str, params: Value) -> Dispatch {
         self.dispatch(
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
                 .to_string()
@@ -827,7 +827,7 @@ impl Runtime {
         })
     }
 
-    fn active_configuration_turn(&self, card: &Value) -> bool {
+    pub(crate) fn active_configuration_turn(&self, card: &Value) -> bool {
         let Some(session) = card["sessionId"].as_str() else {
             return false;
         };
@@ -836,6 +836,48 @@ impl Runtime {
                 && !turn.stopped.load(Ordering::Acquire)
                 && !turn.retired.load(Ordering::Acquire)
         })
+    }
+
+    pub(crate) fn configuration_cards(&self) -> &app_config::Cards {
+        &self.configuration_cards
+    }
+
+    pub(crate) fn configuration_plugin(&self, method: &str, params: Value) -> Result<Value, String> {
+        let response = self.dispatch_local_request(method, params);
+        local_result(&response).cloned()
+    }
+
+    pub(crate) fn save_plugin_card_fields(
+        &self,
+        uuid: &str,
+        connection: &str,
+        changes: &[(&str, &str)],
+    ) -> Result<(), String> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if let Some(channels) = &self.channels
+            && channels.set_many(uuid, connection, changes)?
+        {
+            return Ok(());
+        }
+        let db = self.app_db.as_deref().ok_or("插件配置库未启用")?;
+        desktop_plugins::settings::set_many(db, uuid, connection, changes)
+    }
+
+    pub(crate) async fn test_mail_card(
+        &self,
+        uuid: &str,
+        enable: bool,
+        card: Value,
+    ) -> Result<bool, String> {
+        let mail = self.desktop_mail.as_ref().ok_or("插件配置库未启用")?;
+        let runtime = self.clone();
+        mail.test_from_card(uuid, enable, move || runtime.active_configuration_turn(&card)).await
+    }
+
+    pub(crate) fn save_mail_card(&self, params: Value) -> Result<Value, String> {
+        self.desktop_mail.as_ref().ok_or("插件配置库未启用")?.save_from_card(params)
     }
 
     pub fn configuration_request(
@@ -847,19 +889,27 @@ impl Runtime {
             return None;
         }
         let id = frame["params"]["id"].as_str()?.to_owned();
-        if self.configuration_cards.snapshot(&id)?["category"] != "search" {
+        let card = self.configuration_cards.snapshot(&id)?;
+        let category = card["category"].as_str()?.to_owned();
+        if !matches!(category.as_str(), "search" | "email" | "plugin") {
             return None;
         }
         let request = frame.get("id").filter(|id| id.is_i64() || id.is_string())?.clone();
         let params = frame["params"].clone();
         let runtime = self.clone();
         Some(async move {
-            let Some(db) = runtime.app_db.clone() else {
-                return failure(&request, -32603, "搜索引擎配置库未启用");
+            let result = if category == "search" {
+                let Some(db) = runtime.app_db.clone() else {
+                    return failure(&request, -32603, "搜索引擎配置库未启用");
+                };
+                app_config::search_card::respond(
+                    db, runtime.configuration_cards.clone(), id, params,
+                    move |card| runtime.active_configuration_turn(card),
+                ).await
+            } else {
+                app_config::plugin_card::respond(runtime, id, params).await
             };
-            match app_config::search_card::respond(db, runtime.configuration_cards.clone(), id, params,
-                move |card| runtime.active_configuration_turn(card)).await
-            {
+            match result {
                 Ok(text) => reply(&request, json!({"text":text})),
                 Err(error) => failure(&request, -32602, &error),
             }
@@ -1849,7 +1899,7 @@ impl PendingTurn {
                             .is_some_and(|turn| !turn.retired.load(Ordering::Acquire))
                     }),
                     &self.runtime.questions,
-                    &self.runtime.configuration_cards,
+                    &self.runtime,
                     self.runtime.mobile_attachments.as_ref(),
                     &goal_clock,
                     code_state,
@@ -1970,14 +2020,14 @@ fn answer(response: Value) -> Dispatch {
     }
 }
 
-fn schedule_result(dispatch: &Dispatch) -> Result<&Value, String> {
-    let response = dispatch.response.as_ref().ok_or("任务未收到内核响应")?;
+fn local_result(dispatch: &Dispatch) -> Result<&Value, String> {
+    let response = dispatch.response.as_ref().ok_or("未收到内核响应")?;
     if let Some(message) = response["error"]["message"].as_str() {
         return Err(message.into());
     }
     response
         .get("result")
-        .ok_or_else(|| "任务未收到内核结果".into())
+        .ok_or_else(|| "未收到内核结果".into())
 }
 
 fn queue_result(id: &Value, result: Result<Value, TurnError>, changed: Option<&str>) -> Dispatch {

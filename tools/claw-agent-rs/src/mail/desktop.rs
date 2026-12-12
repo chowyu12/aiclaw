@@ -205,6 +205,20 @@ impl Desktop {
     }
 
     pub(crate) fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_checked(method, params, None, false)
+    }
+
+    pub(crate) fn save_from_card(&self, params: Value) -> Result<Value, String> {
+        self.request_checked("plugin/saveEmail", params, None, true)
+    }
+
+    fn request_checked(
+        &self,
+        method: &str,
+        params: Value,
+        verified: Option<&Fields>,
+        protect_saved_password: bool,
+    ) -> Result<Value, String> {
         match method {
             "plugin/list" => return Ok(json!({"plugins":[self.load()?.view()]})),
             _ => {}
@@ -227,6 +241,9 @@ impl Desktop {
             .map_err(|_| ERROR)?;
         let mut saved = self.read_from(&tx)?;
         saved.check_uuid(&input.uuid)?;
+        if verified.is_some_and(|fields| fields != &saved.fields) {
+            return Err("邮箱配置已更改，请重新测试连接".into());
+        }
         match method {
             "plugin/saveEmail" => {
                 let mut changes = input.changes;
@@ -241,6 +258,26 @@ impl Desktop {
                 }
                 if changes.get("password").is_some_and(String::is_empty) {
                     changes.remove("password");
+                }
+                if protect_saved_password
+                    && !saved.field("password").is_empty()
+                    && !changes.contains_key("password")
+                    && [
+                        "address",
+                        "username",
+                        "imap_host",
+                        "imap_port",
+                        "smtp_host",
+                        "smtp_port",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        changes
+                            .get(*key)
+                            .is_some_and(|value| value != saved.field(key))
+                    })
+                {
+                    return Err("更改邮箱账号或服务器后，请重新输入邮箱授权码".into());
                 }
                 saved.fields.extend(changes.clone());
                 saved.account()?;
@@ -278,6 +315,47 @@ impl Desktop {
         let input: Input = serde_json::from_value(params).map_err(|_| "邮箱参数无效")?;
         let saved = self.load()?;
         saved.check_uuid(&input.uuid)?;
+        Self::probe(&saved).await
+    }
+
+    pub(crate) async fn test_from_card(
+        &self,
+        uuid: &str,
+        enable: bool,
+        active: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<bool, String> {
+        let reader = self.clone();
+        let uuid = uuid.to_owned();
+        let saved = tokio::task::spawn_blocking(move || {
+            let saved = reader.load()?;
+            saved.check_uuid(&uuid)?;
+            Ok::<_, String>(saved)
+        })
+        .await
+        .map_err(|_| ERROR)??;
+        let ok = Self::probe(&saved)
+            .await
+            .is_ok_and(|status| status["ok"] == true);
+        if ok && enable {
+            let writer = self.clone();
+            tokio::task::spawn_blocking(move || {
+                if !active() {
+                    return Err("配置请求已结束或正在保存".into());
+                }
+                writer.request_checked(
+                    "plugin/toggle",
+                    json!({"uuid":saved.uuid,"enabled":true}),
+                    Some(&saved.fields),
+                    false,
+                )
+            })
+            .await
+            .map_err(|_| ERROR)??;
+        }
+        Ok(ok)
+    }
+
+    async fn probe(saved: &Saved) -> Result<Value, String> {
         let account = match saved.account() {
             Ok(account) => super::resolve_desktop_account(account).await?,
             Err(error) => return Ok(json!({"ok":false,"error":error})),
@@ -307,6 +385,28 @@ mod tests {
 
     use super::*;
     use crate::runtime::Runtime;
+
+    #[test]
+    fn a_card_cannot_enable_mail_after_the_verified_credentials_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = Desktop::new(dir.path().join("app.db"));
+        desktop
+            .save_from_card(json!({"uuid":UUID,"changes":{
+                "address":"reader@example.com","password":"first-test-code"
+            }}))
+            .unwrap();
+        let verified = desktop.load().unwrap();
+        desktop
+            .save_from_card(json!({"uuid":UUID,"changes":{"password":"second-test-code"}}))
+            .unwrap();
+        let toggle = json!({"uuid":UUID,"enabled":true});
+        assert!(
+            desktop
+                .request_checked("plugin/toggle", toggle, Some(&verified.fields), false)
+                .is_err()
+        );
+        assert!(!desktop.load().unwrap().enabled);
+    }
 
     #[tokio::test]
     async fn desktop_mail_plugin_reads_go_rows_and_updates_them_atomically() {

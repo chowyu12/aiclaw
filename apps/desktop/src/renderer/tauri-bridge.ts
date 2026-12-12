@@ -56,14 +56,14 @@ function scheduleView(task: ScheduledTaskData): ScheduledTaskView {
   return { ...task, describe: describeRule(task.rule) };
 }
 
-type NativeConfigurationCard = ConfigurationCard & { categoryLabel: string; operationLabel: string; targetName?: string | null };
+type NativeConfigurationCard = ConfigurationCard & { categoryLabel: string; operationLabel: string; targetName?: string | null; noteDetails?: string[] };
 
 async function pendingConfigurations(): Promise<ConfigurationCard[]> {
   const cards = await rpc<NativeConfigurationCard[]>("configuration/pending");
   return cards.map(card => ({
     ...card,
     title: [t(card.title), t(card.categoryLabel), t(card.operationLabel), card.targetName].filter(Boolean).join(" · "),
-    note: t(card.note),
+    note: [t(card.note), ...(card.noteDetails ?? [])].join(" · "),
     fields: card.fields.map(field => ({ ...field, label: t(field.label) })),
   }));
 }
