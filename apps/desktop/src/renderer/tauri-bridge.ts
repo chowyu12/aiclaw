@@ -15,6 +15,7 @@ type ScheduledTaskData = Omit<ScheduledTaskView, "describe">;
 const EVENTS = "aiclaw://agent-event";
 const UPDATE_PROGRESS = "aiclaw://update-progress";
 const BROWSER_BRIDGE = "aiclaw://browser-bridge";
+const COMMAND = "aiclaw://command";
 const emptyGroups: SessionGroupsView = { groups: [], assignments: {}, collapsed: {}, seenAt: {} };
 
 const rpc = <T>(method: string, params: unknown = {}) =>
@@ -78,6 +79,7 @@ export async function installTauriBridge(): Promise<void> {
   const scheduleHandlers = new Set<EventHandler>();
   const updateProgressHandlers = new Set<EventHandler>();
   const browserBridgeHandlers = new Set<EventHandler>();
+  const commandHandlers = new Set<EventHandler>();
   const unlisten = await listen<AgentEventPayload & { id?: string }>(EVENTS, ({ payload }) => {
     if (payload.method === "approval/request" && payload.id) {
       const approval = approvalView({ ...(payload.params as Omit<ApprovalPayload, "id">), id: payload.id });
@@ -102,11 +104,23 @@ export async function installTauriBridge(): Promise<void> {
   const unlistenBrowser = await listen(BROWSER_BRIDGE, ({ payload }) => {
     for (const handler of browserBridgeHandlers) handler(payload);
   }, { target: "main" });
+  const unlistenCommand = await listen(COMMAND, ({ payload }) => {
+    for (const handler of commandHandlers) handler(payload);
+  }, { target: "main" });
   window.addEventListener("pagehide", () => {
-    void Promise.allSettled([Promise.resolve().then(unlisten), Promise.resolve().then(unlistenUpdate), Promise.resolve().then(unlistenBrowser)]);
+    void Promise.allSettled([Promise.resolve().then(unlisten), Promise.resolve().then(unlistenUpdate), Promise.resolve().then(unlistenBrowser), Promise.resolve().then(unlistenCommand)]);
   }, { once: true });
 
   const namespaces: Partial<Record<keyof AiclawApi, object>> = {
+    command: {
+      run: (input: { id: string; sessionId: string; command: string }) => {
+        if (!navigator.userActivation?.isActive) {
+          return Promise.reject(new Error("A direct user action is required to run a command"));
+        }
+        return invoke<boolean>("desktop_run_command", input);
+      },
+      stop: (id: string, sessionId: string) => invoke<boolean>("desktop_stop_command", { id, sessionId }),
+    },
     config: { read: () => readConfig(), write: readConfig },
     runtime: {
       start: () => rpc("initialize", { clientName: "aiclaw-tauri" }),
@@ -335,6 +349,10 @@ export async function installTauriBridge(): Promise<void> {
       prepare: () => invoke("desktop_update", { action: "prepare" }),
     },
     on: {
+      command: (handler: EventHandler) => {
+        commandHandlers.add(handler);
+        return () => commandHandlers.delete(handler);
+      },
       browserBridge: (handler: EventHandler) => {
         browserBridgeHandlers.add(handler);
         return () => browserBridgeHandlers.delete(handler);

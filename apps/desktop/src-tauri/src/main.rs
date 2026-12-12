@@ -25,6 +25,7 @@ mod computer;
 #[path = "computer/windows.rs"]
 mod computer;
 mod browser_install;
+mod command_runner;
 mod diagnostics;
 mod groups;
 mod stop_shortcut;
@@ -52,6 +53,7 @@ const BROWSER_BRIDGE_EVENT: &str = "aiclaw://browser-bridge";
 
 struct DesktopHost {
     runtime: Runtime,
+    commands: command_runner::Runner,
     browser: Arc<browser::DesktopBrowser>,
     legacy_dir: PathBuf,
     preferences: PathBuf,
@@ -59,6 +61,42 @@ struct DesktopHost {
     default_workspace: PathBuf,
     exiting: AtomicBool,
     stop_shortcut_registered: bool,
+}
+
+#[tauri::command]
+async fn desktop_run_command(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    id: String,
+    session_id: String,
+    command: String,
+) -> Result<bool, String> {
+    verify_window(&window)?;
+    let runtime = host.runtime.clone();
+    let workspace_session = session_id.clone();
+    let cwd = tauri::async_runtime::spawn_blocking(move || runtime.command_workspace(&workspace_session))
+        .await
+        .map_err(|_| "无法读取会话工作区")??;
+    verify_window(&window)?;
+    if host.exiting.load(Ordering::Acquire) {
+        return Err("应用正在退出".into());
+    }
+    host.commands.start(window, id, session_id, &command, &cwd)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn desktop_stop_command(
+    window: WebviewWindow,
+    host: State<'_, DesktopHost>,
+    id: String,
+    session_id: String,
+) -> Result<bool, String> {
+    verify_window(&window)?;
+    let commands = host.commands.clone();
+    tauri::async_runtime::spawn_blocking(move || commands.stop(&id, &session_id))
+        .await
+        .map_err(|_| "无法停止命令".into())
 }
 
 #[tauri::command]
@@ -939,6 +977,7 @@ fn main() {
             let stop_shortcut_registered = stop_shortcut::install(app.handle(), runtime.clone());
             app.manage(DesktopHost {
                 runtime,
+                commands: command_runner::Runner::default(),
                 browser,
                 legacy_dir,
                 preferences,
@@ -952,6 +991,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
+            desktop_run_command,
+            desktop_stop_command,
             diagnostics::desktop_diagnostics,
             updater::desktop_update,
             desktop_preferences,
@@ -978,6 +1019,7 @@ fn main() {
                     stop_shortcut::unregister(app);
                 }
                 host.runtime.interrupt_all();
+                host.commands.stop_all();
                 host.browser.configure(false);
                 host.browser.extension.configure(None);
             }

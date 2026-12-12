@@ -99,6 +99,14 @@ pub(crate) fn session_workspace(
     app_db: Option<&Path>,
     session: &str,
 ) -> Result<Option<Workspace>, String> {
+    Ok(Workspace::open(
+        &session_workdir(home, session)?,
+        home,
+        app_db,
+    ))
+}
+
+pub(crate) fn session_workdir(home: &Path, session: &str) -> Result<String, String> {
     use rusqlite::{Connection, OpenFlags};
     use std::time::Duration;
 
@@ -114,12 +122,11 @@ pub(crate) fn session_workspace(
     } else {
         "SELECT workdir FROM sessions WHERE id=?"
     };
-    let workdir: String = database
+    database
         .query_row(query, [session], |row| row.get(0))
         .optional()
         .map_err(|_| "无法读取会话工作区")?
-        .ok_or("找不到可用的会话")?;
-    Ok(Workspace::open(&workdir, home, app_db))
+        .ok_or_else(|| "找不到可用的会话".into())
 }
 
 impl Workspace {

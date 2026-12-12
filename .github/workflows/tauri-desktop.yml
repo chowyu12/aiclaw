@@ -188,6 +188,12 @@ jobs:
         run: |
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol desktop_groups_adopt_sessions_and_preserve_existing_project_membership
+      - name: Verify desktop command output in the native workspace
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --target "$TARGET" --features custom-protocol direct_command_runs_in_workspace_and_reports_bounded_unicode
       - name: Verify in-place upgrade using the published Electron updater
         if: runner.os == 'macOS' && inputs.signed_candidate
         shell: bash

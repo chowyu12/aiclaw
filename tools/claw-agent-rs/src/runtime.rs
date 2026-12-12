@@ -467,6 +467,17 @@ impl Runtime {
         files::open_target(&self.data_home, self.app_db.as_deref(), session, path)
     }
 
+    pub fn command_workspace(&self, session: &str) -> Result<PathBuf, String> {
+        let workspace = files::session_workdir(&self.data_home, session)?;
+        if workspace.trim().is_empty() {
+            return std::env::home_dir().ok_or_else(|| "无法读取用户目录".into());
+        }
+        std::fs::canonicalize(workspace)
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| "无法访问会话工作区".into())
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub async fn workspace_git(&self, session: String, request: Value) -> Result<Value, String> {
         let home = self.data_home.clone();
