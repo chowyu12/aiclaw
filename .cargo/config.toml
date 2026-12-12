@@ -1,0 +1,4 @@
+[env]
+# Rust's simulator triple is not a valid Clang deployment triple. Override
+# QuickJS bindgen for this simulator only, using Tauri's minimum iOS version.
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim = "--target=arm64-apple-ios15.0-simulator"
