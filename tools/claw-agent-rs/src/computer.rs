@@ -413,7 +413,7 @@ pub(crate) fn definitions(
                 {"required":["x","y"],"not":{"required":["element_token"]}}
             ]);
             click["description"] = json!(
-                "Click one accessibility element by token, or a point in the exact foreground window. Coordinates are window-local logical points from the frame in get_window_state. The desktop can bring the exact visible target window forward after approval."
+                "Click one accessibility element by token, or a point in the exact foreground window. Use offsets from the top-left in the units of the frame returned by get_window_state. The desktop can bring the exact visible target window forward after approval."
             );
         } else {
             tools.push(input_definition(
@@ -454,7 +454,7 @@ pub(crate) fn definitions(
         let point = json!({"type":"object","properties":position(),"required":["x","y"],"additionalProperties":false});
         tools.push(input_definition(
             "computer_drag",
-            "Drag inside the exact foreground window using window-local logical points.",
+            "Drag inside the exact foreground window using offsets from the top-left in the units of the observed window frame.",
             json!({"from":point,"to":point}),
             &["from", "to"],
         ));
@@ -469,8 +469,8 @@ pub(crate) fn definitions(
 }
 
 fn position() -> Value {
-    json!({"x":{"type":"number","minimum":0,"description":"Horizontal position in window-local logical points"},
-        "y":{"type":"number","minimum":0,"description":"Vertical position in window-local logical points"}})
+    json!({"x":{"type":"number","minimum":0,"description":"Horizontal offset from the left of the observed window frame"},
+        "y":{"type":"number","minimum":0,"description":"Vertical offset from the top of the observed window frame"}})
 }
 
 fn input_definition(name: &str, description: &str, mut fields: Value, required: &[&str]) -> Value {

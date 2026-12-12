@@ -3159,7 +3159,7 @@ impl ToolContext<'_> {
             let image = self
                 .show_capture(bytes, "桌面窗口截图", fallback, evidence, stop)
                 .await?;
-            let frame = frame.map(|frame| format!("\n窗口逻辑尺寸：{} × {} 点。截图可能已缩放，操作坐标请换算为窗口内逻辑点。", frame.width, frame.height)).unwrap_or_default();
+            let frame = frame.map(|frame| format!("\n窗口框大小：{} × {}。如果截图已缩放，请将操作坐标按窗口框大小换算为相对左上角的偏移。", frame.width, frame.height)).unwrap_or_default();
             return Ok(format!("{tree}{frame}\n{image}"));
         }
         tokio::select! {

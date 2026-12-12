@@ -27,6 +27,8 @@ mod accessibility;
 mod capture;
 #[path = "element_snapshots.rs"]
 mod element_snapshots;
+#[path = "windows_input.rs"]
+mod input;
 #[path = "worker.rs"]
 mod worker;
 
@@ -60,6 +62,10 @@ impl ComputerHost for Desktop {
     }
 
     fn supports_elements(&self) -> bool {
+        true
+    }
+
+    fn supports_window_input(&self) -> bool {
         true
     }
 
@@ -119,7 +125,22 @@ impl ComputerHost for Desktop {
                         snapshot,
                     )
                 }
-                Action::Input(..) => Err("当前系统暂不支持窗口鼠标和键盘输入".into()),
+                Action::Input(target, action) => {
+                    let permit = self
+                        .native
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "电脑操作服务已关闭")?;
+                    let cancel = CancellationToken::new();
+                    let _stop_on_drop = cancel.clone().drop_guard();
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        input::apply(target, action, &cancel)
+                    })
+                    .await
+                    .map_err(|_| "Windows 窗口输入失败".to_owned())?
+                }
                 Action::Element(target, operation) => {
                     let _permit = self
                         .native
@@ -234,20 +255,37 @@ fn target_window(parent: u32, pid: u32, id: u32) -> Result<(HWND, u32), &'static
 fn overlay_frame(pid: u32, id: u32) -> Option<WindowFrame> {
     // Use the same user and ownership checks as other native target queries.
     let (window, thread) = target_window(std::process::id(), pid, id).ok()?;
+    visible_frame(window, pid, thread)
+}
+
+fn visible_frame(window: HWND, pid: u32, thread: u32) -> Option<WindowFrame> {
     if unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() } {
         return None;
     }
     let mut cloaked = 0_u32;
     let mut rect = RECT::default();
     unsafe {
-        DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32).ok()?;
-        DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut rect as *mut RECT).cast(), size_of::<RECT>() as u32).ok()?;
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .ok()?;
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .ok()?;
     }
     if cloaked != 0 || target_thread(window, pid) != Some(thread) {
         return None;
     }
     Some(WindowFrame {
-        x: f64::from(rect.left), y: f64::from(rect.top),
+        x: f64::from(rect.left),
+        y: f64::from(rect.top),
         width: f64::from(rect.right) - f64::from(rect.left),
         height: f64::from(rect.bottom) - f64::from(rect.top),
     })
@@ -391,7 +429,9 @@ fn windows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aiclaw_app_server::computer::{ElementOperation, ElementTarget};
+    use aiclaw_app_server::computer::{
+        ElementOperation, ElementTarget, InputTarget, Point, WindowInput,
+    };
     use std::{
         process::{Child, Command, Stdio},
         thread,
@@ -414,10 +454,12 @@ mod tests {
             "Add-Type -AssemblyName System.Windows.Forms; \
              $form = New-Object System.Windows.Forms.Form; \
              $form.Text = '{TITLE}'; \
+             $form.Add_Shown({{ $this.Activate() }}); \
              $form.BackColor = [System.Drawing.Color]::FromArgb(23, 145, 76); \
              $edit = New-Object System.Windows.Forms.TextBox; \
              $edit.Text = 'Readable Fixture Value'; \
              $edit.Top = 12; $edit.Left = 12; $form.Controls.Add($edit); \
+             $edit.Add_TextChanged({{ if ($this.Text -eq ('Windows ' + [char]0x4e2d)) {{ $this.FindForm().Text = 'Keyboard fixture verified' }} }}); \
              $password = New-Object System.Windows.Forms.TextBox; \
              $password.UseSystemPasswordChar = $true; \
              $password.Text = 'Fixture Password Must Stay Private'; \
@@ -628,6 +670,71 @@ mod tests {
                     break;
                 }
                 assert!(Instant::now() < end, "fixture did not receive the click");
+                thread::sleep(Duration::from_millis(50));
+            }
+            let address = InputTarget { pid, window_id };
+            let live = CancellationToken::new();
+            let field_frame: WindowFrame = serde_json::from_value(
+                after_stale.state["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["value"] == "Updated fixture")
+                    .unwrap()["frame"]
+                    .clone(),
+            )
+            .unwrap();
+            let point = Point {
+                x: field_frame.x + field_frame.width / 2.0 - frame.x,
+                y: field_frame.y + field_frame.height / 2.0 - frame.y,
+            };
+            let click = || WindowInput::Click {
+                point,
+                count: 1,
+                right: false,
+            };
+            assert!(
+                input::apply(
+                    InputTarget {
+                        pid: pid + 1,
+                        ..address
+                    },
+                    click(),
+                    &live
+                )
+                .is_err()
+            );
+            assert!(input::apply(address, click(), &cancel).is_err());
+            assert_eq!(
+                input::apply(address, click(), &live).unwrap()["dispatched"],
+                true
+            );
+            thread::sleep(Duration::from_millis(100));
+            input::apply(
+                address,
+                WindowInput::Key {
+                    key: "a".into(),
+                    modifiers: vec!["ctrl".into()],
+                },
+                &live,
+            )
+            .unwrap();
+            input::apply(address, WindowInput::TypeText("Windows 中".into()), &live).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            loop {
+                let observed = windows(None, Some(pid), &live).unwrap();
+                if observed["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["title"] == "Keyboard fixture verified")
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "fixture did not receive click, hotkey and Unicode text"
+                );
                 thread::sleep(Duration::from_millis(50));
             }
         }
