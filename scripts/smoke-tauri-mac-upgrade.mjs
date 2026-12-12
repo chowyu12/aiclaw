@@ -67,7 +67,7 @@ async function stop(instance, signal = "SIGTERM") {
   await instance.result.catch(() => {});
 }
 
-function loadLegacyUpdater(app, launch, pid) {
+function loadLegacyUpdater(app, launch, pid, logStatus) {
   const source = execute("git", ["show", `${legacyCommit}:apps/desktop/src/main/updater.ts`]);
   const file = ts.createSourceFile("updater.ts", source, ts.ScriptTarget.ESNext, true);
   const updater = file.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === "Updater");
@@ -75,11 +75,11 @@ function loadLegacyUpdater(app, launch, pid) {
   assert(method, "The pinned Electron updater must expose its macOS replacement method");
   const context = createContext({
     app, resolve, dirname, basename, join, openSync, closeSync,
-    spawn: launch, process: { pid },
+    spawn: launch, process: { pid }, logStatus,
   });
   // Execute the replacement method from the published source with only Electron's
   // file locations and child-process launcher supplied by the isolated harness.
-  const input = `class LegacyUpdater {${method.getText(file)}}; globalThis.updater = new LegacyUpdater();`;
+  const input = `class LegacyUpdater { log = logStatus; ${method.getText(file)} }; globalThis.updater = new LegacyUpdater();`;
   const { outputText } = ts.transpileModule(input, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   });
@@ -151,8 +151,10 @@ async function main(candidateZip, version) {
       replacement = watch(spawn(command, args, { ...options, env }));
       return replacement.child;
     };
-    const updater = loadLegacyUpdater(app, launcher, previous.child.pid);
+    const statuses = [];
+    const updater = loadLegacyUpdater(app, launcher, previous.child.pid, (message) => statuses.push(message));
     updater.replaceAndRelaunch(candidateZip);
+    assert(statuses.some((message) => message.endsWith(log)), "Old updater reports the replacement log");
     await until("Electron upgrade helper to begin", () => existsSync(log) && readFileSync(log, "utf8").includes("Starting application replacement"));
     assert.equal(await sha256(executable), before, "Replacement must wait for the old process");
     previous.child.stdin.end();
