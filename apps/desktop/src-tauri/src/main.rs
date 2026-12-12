@@ -24,6 +24,7 @@ mod computer;
 #[cfg(windows)]
 #[path = "computer/windows.rs"]
 mod computer;
+mod browser_install;
 mod groups;
 mod stop_shortcut;
 mod updater;
@@ -511,7 +512,7 @@ fn browser_extension_path(app: &tauri::AppHandle) -> Option<PathBuf> {
 
 fn extension_view(app: &tauri::AppHandle, mut state: Value) -> Value {
     state["extensionManualSetup"] = json!(true);
-    state["browsers"] = json!([]);
+    state["browsers"] = json!(browser_install::installed());
     state["extensionDir"] = json!(
         browser_extension_path(app)
             .and_then(|path| path.into_os_string().into_string().ok())
@@ -557,6 +558,17 @@ fn desktop_browser_bridge(
         }
         _ => Err("无效的浏览器扩展操作".into()),
     }
+}
+
+#[tauri::command]
+async fn desktop_open_browser_extensions(
+    window: WebviewWindow,
+    browser_id: String,
+) -> Result<(), String> {
+    verify_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || browser_install::open_extensions(&browser_id))
+        .await
+        .map_err(|_| "无法打开浏览器扩展页")?
 }
 
 fn valid_roles(value: &Value) -> bool {
@@ -942,6 +954,7 @@ fn main() {
             updater::desktop_update,
             desktop_preferences,
             desktop_browser_bridge,
+            desktop_open_browser_extensions,
             desktop_groups,
             desktop_pick_directory,
             desktop_workspace_open,

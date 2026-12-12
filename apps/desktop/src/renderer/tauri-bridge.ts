@@ -131,6 +131,12 @@ export async function installTauriBridge(): Promise<void> {
       status: () => invoke("desktop_browser_bridge", { action: "status" }),
       repair: () => invoke("desktop_browser_bridge", { action: "repair" }),
       reveal: () => invoke("desktop_browser_bridge", { action: "reveal" }),
+      openPage: (browserId: string) => {
+        if (!navigator.userActivation?.isActive) {
+          return Promise.reject(new Error(t("请点击按钮打开浏览器扩展页。")));
+        }
+        return invoke("desktop_open_browser_extensions", { browserId });
+      },
     },
     groups: {
       read: readGroups,

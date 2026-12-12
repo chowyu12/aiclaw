@@ -237,6 +237,8 @@ export const settings: Record<string, string> = {
   "请在浏览器配对页核对代码后点「允许」。": "Check the code on the browser pairing page and select Allow.",
   "在 Chrome／Edge 的扩展管理页打开开发者模式，选择「加载已解压的扩展程序」，再选择此目录。": "On the Chrome or Edge extensions page, turn on Developer mode, select Load unpacked, and choose this folder.",
   "打开扩展目录": "Open extension folder",
+  "在 {name} 中打开扩展页": "Open extensions in {name}",
+  "请点击按钮打开浏览器扩展页。": "Click the button to open the browser extensions page.",
   "网页在独立窗口打开。切换到关闭后会关闭这些窗口。": "Pages open in separate windows. Turning this off closes those windows.",
   "浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）":
     "Browser: the model opens pages and clicks, fills, and reads by element number (once on, you can use your own Chrome / Edge)",

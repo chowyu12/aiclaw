@@ -589,6 +589,9 @@ async function purge(): Promise<void> {
             <div class="row links">
               <button class="link" @click="copyExtensionPath">{{ extensionPathCopied ? t("已复制") : t("复制目录路径") }}</button>
               <button class="link" @click="revealExtension">{{ t("打开扩展目录") }}</button>
+              <button v-for="item in bridge.browsers" :key="item.id" class="link" @click="openInBrowser(item.id)">
+                {{ t("在 {name} 中打开扩展页", { name: item.name }) }}
+              </button>
             </div>
           </div>
           <div class="row links">
