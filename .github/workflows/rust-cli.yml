@@ -2,6 +2,10 @@ name: Rust CLI
 
 on:
   workflow_call:
+    inputs:
+      use_desktop_version:
+        type: boolean
+        default: false
   workflow_dispatch:
   push:
     branches: [codex/tauri-rust-migration]
@@ -80,10 +84,14 @@ jobs:
             --target "$CLI_TARGET" --lib workspace_git_review_bounds_diffs_and_disables_filters
       - name: Build, package, and verify the extracted CLI
         shell: bash
+        env:
+          USE_DESKTOP_VERSION: ${{ inputs.use_desktop_version }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
+          elif [[ "$USE_DESKTOP_VERSION" == true ]]; then
+            tag="v$(python -c 'import json; print(json.load(open("apps/desktop/package.json"))["version"])')"
           else
             tag="v0.0.${GITHUB_RUN_NUMBER}"
           fi

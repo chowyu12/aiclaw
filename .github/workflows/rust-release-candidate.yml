@@ -1,0 +1,55 @@
+name: Rust release candidate
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    uses: ./.github/workflows/tauri-desktop.yml
+    with:
+      signed_candidate: true
+    secrets:
+      AICLAW_MAC_SIGNING_P12_BASE64: ${{ secrets.AICLAW_MAC_SIGNING_P12_BASE64 }}
+      AICLAW_MAC_SIGNING_PASSWORD: ${{ secrets.AICLAW_MAC_SIGNING_PASSWORD }}
+
+  cli:
+    uses: ./.github/workflows/rust-cli.yml
+    with:
+      use_desktop_version: true
+
+  mobile:
+    uses: ./.github/workflows/mobile.yml
+    with:
+      rust_kernel: true
+      signed_packages: true
+    secrets: inherit
+
+  release-assets:
+    needs: [desktop, cli, mobile]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: aiclaw-tauri-desktop-candidate
+          path: candidate-input/desktop
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: aiclaw-cli-*
+          path: candidate-input/cli
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: aiclaw-mobile-*
+          path: candidate-input/mobile
+          merge-multiple: true
+      - name: Assemble and verify the release inventory
+        run: python3 scripts/assemble-rust-release.py candidate-input dist-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiclaw-rust-release-candidate
+          path: dist-release/*
+          if-no-files-found: error
