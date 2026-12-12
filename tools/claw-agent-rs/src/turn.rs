@@ -23,7 +23,7 @@ use crate::{
         ChatModel, Image, Message, ModelError, StreamDelta, TOOL_PREVIEW_TEXT, TokenUsage, Tokens,
         ToolCall, is_legacy_tool_preview, read_images, replay_tool_previews,
     },
-    app_config, code_mode, command_sandbox, command_tool, computer, context, goal,
+    app_config, code_mode, command_review, command_sandbox, command_tool, computer, context, goal,
     history::thread,
     host_request::WaitError,
     image_generation, mail,
@@ -150,6 +150,7 @@ pub struct Turn {
     tools: Arc<Tools>,
     policy: Policy,
     command_sandbox: bool,
+    command_review_requests: Vec<String>,
     vision: Option<vision::Fallback>,
     audio: Vec<String>,
     mobile_audio: bool,
@@ -787,6 +788,12 @@ fn prepare_turn(
             |row| row.get(0),
         )
         .map_err(TurnError::internal)?;
+    let command_review_requests = if tools.supports_commands() {
+        capture_command_review_requests(transaction, &input.session_id, has_transcript, &history, &input.text)
+            .map_err(TurnError::internal)?
+    } else {
+        Vec::new()
+    };
     if !has_transcript {
         for (index, message) in history.iter().enumerate() {
             let fallback = format!("rust-legacy-{index}");
@@ -840,6 +847,7 @@ fn prepare_turn(
         tools,
         policy,
         command_sandbox: config["disableSandbox"] != true,
+        command_review_requests,
         vision,
         audio: audio_paths,
         mobile_audio: services.mobile_workspace_media,
@@ -857,6 +865,50 @@ fn prepare_turn(
         external_text: text_only,
         external_tools,
     }))
+}
+
+fn capture_command_review_requests(
+    transaction: &Transaction<'_>,
+    session: &str,
+    has_transcript: bool,
+    history: &[Value],
+    current: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let limit = command_review::MAX_REQUESTS - 1;
+    let mut prior: Vec<String> = if has_transcript {
+        // A compacted model checkpoint can omit recent restrictions. Read the
+        // visible input records from the transcript before adding this turn.
+        let mut query = transaction.prepare(
+            "SELECT body FROM transcript WHERE session_id = ? AND json_valid(body)
+              AND json_extract(body, '$.Role') = 'user'
+              AND coalesce(json_extract(body, '$.ID'), '') != ''
+              AND coalesce(json_extract(body, '$.Shown.Hidden'), 0) = 0
+            ORDER BY sequence DESC LIMIT ?",
+        )?;
+        query
+            .query_map(params![session, limit], |row| row.get::<_, String>(0))?
+            .filter_map(|row| match row {
+                Ok(body) => serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|message| {
+                        command_review::visible_request(&message).map(str::to_owned)
+                    })
+                    .map(Ok),
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        history
+            .iter()
+            .rev()
+            .filter_map(command_review::visible_request)
+            .take(limit)
+            .map(str::to_owned)
+            .collect()
+    };
+    prior.reverse();
+    prior.push(current.to_owned());
+    Ok(prior)
 }
 
 fn device_zone(zone: Option<&str>, offset: Option<i32>) -> jiff::tz::TimeZone {
@@ -1211,6 +1263,7 @@ impl Turn {
             tools,
             policy,
             command_sandbox,
+            command_review_requests,
             vision,
             audio: audio_tokens,
             mobile_audio,
@@ -1424,6 +1477,8 @@ impl Turn {
         let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
             command_credential: model.credential().map(str::to_owned),
+            command_review_model: tools.supports_commands().then(|| model.command_review_client()),
+            command_review_requests,
             command_runtime: configuration_runtime,
             command_sandbox,
             tools,
@@ -2249,7 +2304,7 @@ async fn run_tool(
             result = &mut job => result.unwrap_or_else(|_| Err("无法读取会话".into())),
         }
     } else if call.name == "run_command" {
-        match context.run_command(&call.arguments, stop).await {
+        match context.run_command(&call.arguments, &mut evidence, stop, emit).await {
             Ok(output) => {
                 complete_output = output.complete;
                 if output.timed_out {
@@ -2423,6 +2478,8 @@ async fn run_tool(
 
 struct ToolContext<'a> {
     command_credential: Option<String>,
+    command_review_model: Option<ChatModel>,
+    command_review_requests: Vec<String>,
     command_runtime: &'a Runtime,
     command_sandbox: bool,
     tools: Arc<Tools>,
@@ -3514,10 +3571,97 @@ impl ToolContext<'_> {
             })
     }
 
+    async fn review_command(
+        &self,
+        input: &command_tool::Input,
+        cwd: &Path,
+        evidence: &mut CodeEvidence,
+        stop: &mut oneshot::Receiver<()>,
+        emit: &(dyn Fn(&str, Value) + Sync),
+    ) -> Result<bool, ToolError> {
+        let Some(model) = &self.command_review_model else {
+            return Ok(false);
+        };
+        let Some(payload) = command_review::payload(
+            &self.command_review_requests,
+            &input.command,
+            cwd,
+            input.reason.as_deref(),
+            input.shell_session(),
+        ) else {
+            return Ok(false);
+        };
+        let at = Utc::now().timestamp_millis();
+        let started = Instant::now();
+        let mut item = json!({
+            "id":format!("approval_review_{}", Uuid::new_v4().simple()),
+            "kind":"notice", "text":"AI 正在审查命令", "startedAt":at
+        });
+        emit("item/started", json!({"item":item}));
+        let mut usage = TokenUsage::default();
+        let review = tokio::select! {
+            biased;
+            _ = &mut *stop => None,
+            result = tokio::time::timeout(Duration::from_secs(8),
+                model.review_completion(command_review::INSTRUCTIONS, &payload, &mut usage)
+            ) => Some(result),
+        };
+        let (decision, status, failed) = match review {
+            Some(Ok(Ok(text))) => match command_review::parse(&text) {
+                Some(true) => (Ok(true), "AI 审查通过", false),
+                Some(false) => (Ok(false), "AI 审查需要人工确认", false),
+                None => (Ok(false), "AI 审查结果无效，转为人工确认", true),
+            },
+            Some(Ok(Err(_))) => (Ok(false), "AI 审查失败，转为人工确认", true),
+            Some(Err(_)) => (Ok(false), "AI 审查超时，转为人工确认", true),
+            None => (Err(ToolError::Canceled), "AI 审查已取消", true),
+        };
+        let duration_ms = started.elapsed().as_millis() as i64;
+        item["text"] = json!(status);
+        item["durationMs"] = json!(duration_ms);
+        emit("item/completed", json!({"item":item}));
+        evidence.extra_tokens.add(usage.tokens());
+        evidence.accounting.push(usage::Event {
+            at,
+            operation: usage::Operation::Model {
+                name: model.model_name().into(),
+                tokens: usage.tokens(),
+            },
+            detail: "approval-review".into(),
+            failed,
+            duration_ms,
+        });
+        if self.goal_clock.active() {
+            let state = self
+                .goal_clock
+                .account(
+                    self.data_home,
+                    self.session_id,
+                    usage.budget_tokens(),
+                    true,
+                    true,
+                )
+                .map_err(|error| ToolError::Failed(error.message))?;
+            if let Some(goal) = state {
+                (self.notify)(json!({
+                    "jsonrpc":"2.0","method":"session/workUpdated","params":{"sessionId":self.session_id,"goal":goal}
+                }));
+                if decision.is_ok()
+                    && let Some(reason) = goal.limit_message()
+                {
+                    return Err(ToolError::Failed(reason.into()));
+                }
+            }
+        }
+        decision
+    }
+
     async fn run_command(
         &self,
         arguments: &str,
+        evidence: &mut CodeEvidence,
         stop: &mut oneshot::Receiver<()>,
+        emit: &(dyn Fn(&str, Value) + Sync),
     ) -> Result<command_tool::Output, ToolError> {
         if !self.tools.supports_commands() {
             return Err(ToolError::Failed("当前会话不支持桌面命令".into()));
@@ -3561,20 +3705,34 @@ impl ToolContext<'_> {
             .tools
             .command_directory(requested)
             .map_err(ToolError::Failed)?;
+        let risk = command_review::manual_reason(&input.command);
+        let auto_allowed = policy == Policy::Auto
+            && risk.is_none()
+            && self
+                .review_command(&input, &cwd, evidence, stop, emit)
+                .await?
+            && self
+                .approval
+                .with_policy(self.policy, |current| current == Policy::Auto);
+        let needs_confirmation = !auto_allowed && policy != Policy::Bypass;
+        let reason = match (input.reason.as_deref(), risk) {
+            (Some(reason), Some(risk)) => Some(Cow::Owned(format!("{reason}（{risk}）"))),
+            (reason, risk) => reason.or(risk).map(Cow::Borrowed),
+        };
         let sandbox_enabled = self
             .command_runtime
             .with_command_sandbox(self.command_sandbox, |enabled| enabled);
         let sandboxed = lease.as_ref().map_or_else(
-            || sandbox_enabled && (input.shell_session().is_some() || policy == Policy::Bypass),
+            || sandbox_enabled && (input.shell_session().is_some() || !needs_confirmation),
             shell_sessions::Lease::sandboxed,
         );
-        if policy != Policy::Bypass
+        if needs_confirmation
             && !self
                 .approval
                 .confirm_command(
                     &input.command,
                     &cwd,
-                    input.reason.as_deref(),
+                    reason.as_deref(),
                     sandboxed,
                     stop,
                     &*self.notify,
@@ -3622,9 +3780,7 @@ impl ToolContext<'_> {
                     {
                         return Err(ToolError::Canceled);
                     }
-                    if current == Policy::Never
-                        || policy == Policy::Bypass && current != Policy::Bypass
-                    {
+                    if current == Policy::Never || !needs_confirmation && current != policy {
                         return Err(ToolError::Failed("审批策略已更新，请重新发起命令".into()));
                     }
                     match input.shell_session() {

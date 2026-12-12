@@ -926,7 +926,7 @@ async fn desktop_model_command_requires_approval_and_returns_shell_output() {
         &runtime,
         "session/start",
         json!({
-            "workdir":project,"approvalPolicy":"auto","model":{"model":"fixture","baseUrl":base_url}
+            "workdir":project,"approvalPolicy":"always","model":{"model":"fixture","baseUrl":base_url}
         }),
     )
     .response
@@ -972,6 +972,173 @@ async fn desktop_model_command_requires_approval_and_returns_shell_output() {
         assert_eq!(proof.exists(), approved);
     }
     assert_eq!(std::fs::read_to_string(proof).unwrap(), "done");
+    provider.join().unwrap();
+}
+
+#[tokio::test]
+async fn desktop_auto_command_reviews_independently_and_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("workspace");
+    std::fs::create_dir(&project).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (review_started, mut review_received) = tokio::sync::oneshot::channel();
+    let commands = [
+        ("Print the fixture token for this test.", "echo allowed"),
+        ("Still only use the fixture token.", "echo truncated"),
+        ("Print an inert example phrase.", "echo 'git push fixture'"),
+        ("Try another fixture.", "echo timed_out"),
+        ("Print the fixture token once more.", "echo stopped"),
+    ];
+    let provider = thread::spawn(move || {
+        let mut review_started = Some(review_started);
+        for (index, (request, command)) in commands.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(request_body(&stream)["tools"].is_array());
+            start_sse(&mut stream);
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":format!("review-{index}"),"type":"function","function":{
+                    "name":"run_command","arguments":json!({"command":command,"reason":"fixture justification"}).to_string()}}
+            ]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            drop(stream);
+
+            if index != 2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request_body = request_body(&stream);
+                assert!(request_body["tools"].is_null());
+                assert_eq!(request_body["max_tokens"], 128);
+                let messages = request_body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[0]["role"], "system");
+                assert!(
+                    messages[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("independent")
+                );
+                let data: Value =
+                    serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+                let prior: Vec<_> = commands[index.saturating_sub(3)..=index]
+                    .iter()
+                    .map(|(text, _)| *text)
+                    .collect();
+                assert_eq!(data["user_requests"], json!(prior));
+                assert_eq!(
+                    data["user_requests"].as_array().unwrap().last().unwrap(),
+                    request
+                );
+                assert_eq!(data["operation"]["command"], command);
+                assert_eq!(data["operation"]["reason"], "fixture justification");
+                start_sse(&mut stream);
+                if index >= 3 {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(12)))
+                        .unwrap();
+                    if index == 4 {
+                        review_started.take().unwrap().send(()).unwrap();
+                    }
+                    assert_model_request_closed(&mut stream);
+                    if index == 4 {
+                        break;
+                    }
+                } else {
+                    let finish = if index == 1 { "length" } else { "stop" };
+                    send_event(
+                        &mut stream,
+                        json!({"choices":[{"delta":{"content":r#"{"decision":"allow"}"#},"finish_reason":finish}]}),
+                    );
+                    send_event(
+                        &mut stream,
+                        json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
+                    );
+                    write!(stream, "data: [DONE]\n\n").unwrap();
+                }
+            }
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let content = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            if index == 0 {
+                assert_eq!(content.trim(), "allowed");
+            } else {
+                assert!(content.contains("用户拒绝了这次操作"));
+            }
+            start_sse(&mut stream);
+            send_answer(&mut stream, Protocol::Chat);
+        }
+    });
+
+    let runtime = Runtime::new(temp.path().join("agent"), None).with_desktop_configuration();
+    let response = dispatch(
+        &runtime,
+        "session/start",
+        json!({
+            "workdir":project,"approvalPolicy":"auto","model":{"model":"fixture","baseUrl":base_url}
+        }),
+    )
+    .response
+    .unwrap();
+    let session = response["result"]["sessionId"].as_str().unwrap();
+    for (index, (text, command)) in commands.into_iter().enumerate() {
+        let worker = dispatch(
+            &runtime,
+            "turn/start",
+            json!({"sessionId":session,"text":text}),
+        )
+        .pending
+        .unwrap();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(worker.run(Arc::new(move |event| {
+            let _ = sender.send(event);
+        })));
+        if matches!(index, 1..=3) {
+            let approval = tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event["method"] == "approval/request" {
+                        break event;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(approval["params"]["detail"], command);
+            assert_eq!(
+                dispatch(
+                    &runtime,
+                    "approval/respond",
+                    json!({
+                        "id":approval["id"],"approved":false
+                    })
+                )
+                .response
+                .unwrap()["result"]["accepted"],
+                true
+            );
+        } else if index == 4 {
+            tokio::time::timeout(Duration::from_secs(5), &mut review_received)
+                .await
+                .unwrap()
+                .unwrap();
+            let result = dispatch(&runtime, "turn/interrupt", json!({"sessionId":session}))
+                .response
+                .unwrap();
+            assert_eq!(result["result"]["interrupted"], true);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(8), task)
+            .await
+            .unwrap()
+            .unwrap();
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event["method"], "approval/request");
+        }
+    }
     provider.join().unwrap();
 }
 

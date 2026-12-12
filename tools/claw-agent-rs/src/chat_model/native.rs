@@ -350,6 +350,7 @@ impl AnthropicStream {
                     return Err(ANTHROPIC_INCOMPLETE.into());
                 }
                 tool_calls::validate(&round.calls)?;
+                round.normal_stop = stop_reason == "end_turn";
                 return Ok(true);
             }
             _ => {}
@@ -441,6 +442,7 @@ impl GeminiStream {
             match candidate["finishReason"].as_str() {
                 Some("STOP") => {
                     tool_calls::validate(&round.calls)?;
+                    round.normal_stop = true;
                     return Ok(true);
                 }
                 Some(reason) if !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED" => {

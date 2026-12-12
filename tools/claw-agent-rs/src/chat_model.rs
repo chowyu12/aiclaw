@@ -308,6 +308,69 @@ impl ChatModel {
         crate::context::estimate_value(&self.body)
     }
 
+    pub(crate) fn command_review_client(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            endpoint: self.endpoint.clone(),
+            key: self.key.clone(),
+            body: Value::Null,
+            protocol: self.protocol,
+            tools_enabled: false,
+            generated_preview_bytes: None,
+            provider_scope: self.provider_scope.clone(),
+            model_config: self.model_config.clone(),
+            request_chat_usage: AtomicBool::new(self.request_chat_usage.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub(crate) fn model_name(&self) -> &str {
+        self.model_config["model"].as_str().unwrap_or_default()
+    }
+
+    pub(crate) async fn review_completion(
+        &self,
+        instructions: &str,
+        data: &str,
+        usage: &mut TokenUsage,
+    ) -> Result<String, ModelError> {
+        let config = json!({"model": self.model_name(), "maxTokens": 128});
+        let effort = crate::reasoning::wire_effort(&self.model_config, "none", false)?;
+        let body = Self::encode(
+            self.protocol,
+            &config,
+            vec![
+                Message::Text {
+                    role: "system",
+                    text: Cow::Borrowed(instructions),
+                    images: Vec::new(),
+                },
+                Message::Text {
+                    role: "user",
+                    text: Cow::Borrowed(data),
+                    images: Vec::new(),
+                },
+            ],
+            effort.as_deref(),
+            &self.provider_scope,
+        )?;
+        let mut text = String::new();
+        let mut overflow = false;
+        let round = self
+            .stream_body(&body, usage, |event| {
+                if let StreamDelta::Text(delta) = event {
+                    overflow |= text.len().saturating_add(delta.len()) > 1024;
+                    if !overflow {
+                        text.push_str(delta);
+                    }
+                }
+            })
+            .await?;
+        if overflow || !round.normal_stop || !round.calls.is_empty() {
+            return Err("命令审查未正常完成".into());
+        }
+        Ok(text)
+    }
+
     pub(crate) async fn summarize(
         &self,
         usage: &mut TokenUsage,
@@ -952,6 +1015,7 @@ fn handle_response(
             }
             tool_calls::validate(&round.calls)?;
             round.output = output.clone();
+            round.normal_stop = true;
             return Ok(true);
         }
         _ => {}

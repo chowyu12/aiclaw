@@ -28,6 +28,7 @@ impl ToolCall {
 
 #[derive(Default)]
 pub(crate) struct Round {
+    pub normal_stop: bool,
     pub calls: Vec<ToolCall>,
     pub output: Vec<Value>,
 }
@@ -36,6 +37,7 @@ pub(crate) struct Round {
 pub(super) struct ChatCalls {
     pending: BTreeMap<u64, ToolCall>,
     tool_finish: bool,
+    normal_stop: bool,
 }
 
 impl ChatCalls {
@@ -83,8 +85,12 @@ impl ChatCalls {
         if let Some(text) = choice["delta"]["content"].as_str() {
             delta(text);
         }
-        self.tool_finish |= choice["finish_reason"] == "tool_calls";
-        Ok(choice["finish_reason"].is_string())
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.tool_finish |= reason == "tool_calls";
+            self.normal_stop = reason == "stop";
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn finish(self, mut round: Round) -> Result<Round, String> {
@@ -95,6 +101,7 @@ impl ChatCalls {
             round.calls = self.pending.into_values().collect();
             validate(&round.calls)?;
         }
+        round.normal_stop = self.normal_stop;
         Ok(round)
     }
 }
