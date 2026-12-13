@@ -11,6 +11,7 @@ const MAX_IMAGES: usize = 4;
 pub(crate) const MAX_TOOL_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const TOOL_PREVIEW_TEXT: &str = "Image output from the previous tool calls.";
 
+#[derive(Clone)]
 pub(crate) struct Image<'a> {
     data: &'a str,
     mime: &'static str,
@@ -63,6 +64,10 @@ pub(crate) fn replay_tool_previews<'a>(
     let mut encoded_bytes = 0;
     // Prioritize recent images without changing the order of the tool results.
     for (index, message) in history.iter().enumerate().rev() {
+        if message["contextPreviewsArchived"] == true
+            && (message["Role"] == "tool" || is_legacy_tool_preview(message)) {
+            continue;
+        }
         let candidates = if message["Role"] == "tool" {
             if legacy_preview {
                 continue;

@@ -258,6 +258,12 @@ window.__TAURI_INTERNALS__ = {
       if(frame.method==='provider/models' && delayCatalog){
         delayCatalog = false
         finishCatalog = () => receive({payload:JSON.stringify({id:frame.id,result:{models:[]}})})
+      } else if(frame.method==='provider/discover' && frame.params.type === 'qwen-token-plan'){
+        assert.deepEqual(frame.params, {
+          baseUrl:'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+          type:'qwen-token-plan', apiKey:'sk-sp-fixture', apiProtocol:'chat-completions',
+        })
+        receive({payload:JSON.stringify({id:frame.id,result:{models:['token-fixture']}})})
       } else if(frame.method==='provider/discover' && frame.params.type !== 'ollama'){
         assert.equal(frame.params.apiKey,'mobile-test')
         assert.equal(frame.params.baseUrl,'https://example.test/v1')
@@ -317,7 +323,31 @@ try {
   const button=text=>[...doc.querySelectorAll('button')].find(b=>b.textContent.trim()===text)
   await until(()=>button('添加模型渠道')&&!button('添加模型渠道').disabled)
   button('添加模型渠道').click()
-  await until(()=>doc.querySelector('form'))
+  const service = name => [...doc.querySelectorAll('.provider-options button')].find(b =>
+    (b.querySelector('span') || b).textContent.trim() === name)
+  await until(()=>service('阿里云百炼') && service('百炼 Token Plan'))
+  for (const name of ['ChatGPT', 'GitHub Copilot', 'Google Vertex AI', 'Vertex AI Claude'])
+    assert.equal(service(name), undefined)
+  service('百炼 Token Plan').click()
+  await until(()=>doc.querySelector('form input[type=password]'))
+  assert.equal(doc.querySelector('form input[type=url]'), null)
+  input(doc.querySelector('form input[type=password]'), 'wrong-plan')
+  button('连接并拉取模型').click()
+  await until(()=>doc.querySelector('form [role=status]')?.textContent.includes('匹配'))
+  input(doc.querySelector('form input[type=password]'), 'sk-sp-fixture')
+  button('连接并拉取模型').click()
+  await until(()=>doc.querySelector('.channel-model')?.textContent.includes('token-fixture'))
+  pressBack()
+  await until(()=>service('Azure Foundry Claude'))
+  service('Azure Foundry Claude').click()
+  await until(()=>doc.querySelector('form details[open]'))
+  assert.ok(doc.querySelector('form').textContent.includes('Azure 资源名'))
+  assert.ok(doc.querySelector('form').textContent.includes('部署名称'))
+  assert.equal(button('连接并拉取模型'), undefined)
+  pressBack()
+  await until(()=>service('OpenAI 兼容服务'))
+  service('OpenAI 兼容服务').click()
+  await until(()=>doc.querySelector('form select'))
   const fields=doc.querySelectorAll('form input')
   input(fields[0],'Fixture channel')
   input(fields[1],'https://example.test/v1')
@@ -889,6 +919,12 @@ try {
   assert.ok(!mediaLoads.some(name=>name.includes('private.png')))
   turnId = 'failed-turn'
   emit('turn/started',{turnId})
+  emit('turn/runtime',{turnId,estimatedTokens:250,window:1000,elapsedMs:5000,
+    usage:{inputTokens:100,outputTokens:20,totalTokens:120},remainingBudget:{tokens:500,timeMs:7500}})
+  await until(()=>doc.querySelector('.runtime-meter')?.textContent.includes('上下文约 25%'))
+  assert.match(doc.querySelector('.runtime-meter').textContent,/预算剩余 500 Token/)
+  assert.equal(button('停止').disabled,false)
+
   deliver({kind:'toolCall', id:'script', toolName:'exec'})
   await until(()=>[...doc.querySelectorAll('.tool-activity')].at(-1)?.open)
   const thread = doc.querySelector('.thread')
@@ -930,10 +966,8 @@ try {
   doc.querySelector('.sidebar-settings').click()
   await until(()=>button('＋ 添加'))
   button('＋ 添加').click()
-  await until(()=>doc.querySelector('form select'))
-  const source = doc.querySelector('form select')
-  source.value = 'ollama'
-  source.dispatchEvent(new window.Event('change',{bubbles:true}))
+  await until(()=>service('Ollama'))
+  service('Ollama').click()
   await until(()=>doc.querySelector('form input[placeholder*="11434"]'))
   input(doc.querySelector('form input[type=url]'), 'http://127.0.0.1:'+fixture.address().port+'/v1')
   const markCallsBeforeLocal = autoMarkCalls
@@ -941,11 +975,10 @@ try {
   button('连接并拉取模型').click()
   await until(()=>modelRow('local-fixture:8b')?.querySelector('input').checked)
   assert.equal((await kernelRPC('provider/list', {})).providers.length, savedBeforeLocal)
+  doc.querySelector('.provider-default input').click()
   button('保存渠道').click()
-  await until(()=>doc.querySelector('[aria-label="新对话默认模型"]')?.querySelector('option[value*="local-fixture"]'))
-  const defaults = doc.querySelector('[aria-label="新对话默认模型"]')
-  defaults.value = defaults.querySelector('option[value*="local-fixture"]').value
-  defaults.dispatchEvent(new window.Event('change',{bubbles:true}))
+  await until(()=>doc.querySelector('[aria-label="新对话默认模型"]')?.value.includes('local-fixture'))
+  assert.ok(window.localStorage.getItem('mobile-model').includes('local-fixture'))
   assert.equal(autoMarkCalls, markCallsBeforeLocal, 'local setup should not fetch an internet catalog')
   pressBack()
   await until(()=>doc.querySelector('[aria-label="会话历史"]'))

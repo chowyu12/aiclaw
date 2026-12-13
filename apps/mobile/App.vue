@@ -20,6 +20,7 @@ import { preparePhoto } from './photo.js'
 import UpdateCheck from './UpdateCheck.vue'
 import ToolSettings from './ToolSettings.vue'
 import ChannelEditor from './ChannelEditor.vue'
+import { manualCatalog } from './provider-presets.js'
 import { onBackButtonPress } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { start, rpc, send } from './kernel.js'
@@ -36,6 +37,24 @@ const current = ref(''),
   busy = ref(false),
   ready = ref(false)
 const activeTurnId = ref('')
+const runtimeStatus = ref(null)
+const runtimeOffset = ref(0)
+watch(runtimeStatus, (status, _previous, cleanup) => {
+  runtimeOffset.value = 0
+  if (!status) return
+  const received = performance.now()
+  const timer = setInterval(() => { runtimeOffset.value = performance.now() - received }, 1000)
+  cleanup(() => clearInterval(timer))
+})
+const runtimeSeconds = ms => Math.floor(ms / 1000).toLocaleString()
+const runtimeTokens = count => count.toLocaleString()
+const liveContext = computed(() => {
+  const status = runtimeStatus.value
+  if (!status) return ''
+  return status.window
+    ? t('上下文约 {percent}%', {percent:Math.min(100, Math.round(status.estimatedTokens / status.window * 100))})
+    : t('上下文约 {tokens} Token', {tokens:runtimeTokens(status.estimatedTokens)})
+})
 const isActiveStep = item => Boolean(activeTurnId.value && item.turnId === activeTurnId.value)
 const timingDuration = ms => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`
 const draft = ref(''),
@@ -545,8 +564,10 @@ async function markProvider(id) {
   let endpointError = ''
   try {
     try {
-      const { provider } = await rpc('provider/models', { id })
-      providers.value = providers.value.map(p => p.id === id ? provider : p)
+      if (!manualCatalog(providers.value.find(p => p.id === id)?.type)) {
+        const { provider } = await rpc('provider/models', { id })
+        providers.value = providers.value.map(p => p.id === id ? provider : p)
+      }
     } catch (e) {
       endpointError = String(e.message || e)
     }
@@ -563,9 +584,10 @@ async function markProvider(id) {
     marking.value.delete(id)
   }
 }
-function saved(c, keyChanged) {
+function saved(c, keyChanged, asDefault) {
   const previous = providers.value.find(p => p.id === c.id)
   providers.value = [...providers.value.filter(p => p.id !== c.id), c]
+  if (asDefault && c.models[0]) setDefault(modelId(c.id, parseModelMark(c.models[0]).name))
   if (!current.value) selected.value = defaultChoice.value?.key || ''
   navigate('settings')
   if (keyChanged || !previous || previous.baseUrl !== c.baseUrl || JSON.stringify(previous.models) !== JSON.stringify(c.models))
@@ -673,7 +695,12 @@ function event(f) {
   }
   if (p.sessionId !== current.value) return
   if (f.method === 'session/queueUpdated' || f.method === 'turn/completed') updateWork(p.sessionId).catch(e => { error.value = String(e) })
+  if (f.method === 'turn/runtime') {
+    if (p.turnId === activeTurnId.value) runtimeStatus.value = p
+    return
+  }
   if (f.method === 'turn/started') {
+    runtimeStatus.value = null
     activeTurnId.value = p.turnId || ''
     active.value = true
     void sendStop()
@@ -681,6 +708,7 @@ function event(f) {
   if (f.method === 'turn/completed') {
     activeTurnId.value = ''
     active.value = false
+    runtimeStatus.value = null
     approvals.value = approvals.value.filter(request => request.params.turnId !== p.turnId)
     if (p.error) error.value = p.error
     else if (autoRead.value && latestReply && latestReply.turnId === p.turnId)
@@ -714,6 +742,7 @@ function configureRestoredModel(session, model) {
   })
 }
 async function select(id, keyword = '', matchItemId) {
+  runtimeStatus.value = null
   latestReply = null
   silence()
   panel.value = ''
@@ -952,6 +981,7 @@ async function answer(f, approved) {
       ref="settingsView"
       v-else-if="page === 'channel'"
       :channel="editing"
+      :has-models="choices.length > 0"
       @back="navigate('settings')"
       @saved="saved"
     />
@@ -1097,6 +1127,13 @@ async function answer(f, approved) {
           @continue="action(() => recover(r,true))" @dismiss="action(() => recover(r,false))" />
       </section>
       <footer>
+        <div v-if="active && runtimeStatus" class="runtime-meter" :aria-label="t('运行状态')">
+          <span>{{ liveContext }}</span>
+          <span>{{ t('用时 {seconds} 秒', {seconds:runtimeSeconds(runtimeStatus.elapsedMs + runtimeOffset)}) }}</span>
+          <span v-if="runtimeStatus.usage.totalTokens > 0">{{ t('本轮 {tokens} Token', {tokens:runtimeTokens(runtimeStatus.usage.totalTokens)}) }}</span>
+          <span v-if="runtimeStatus.remainingBudget?.tokens != null">{{ t('预算剩余 {tokens} Token', {tokens:runtimeTokens(runtimeStatus.remainingBudget.tokens)}) }}</span>
+          <span v-if="runtimeStatus.remainingBudget?.timeMs != null">{{ t('预算剩余 {seconds} 秒', {seconds:runtimeSeconds(Math.max(0, runtimeStatus.remainingBudget.timeMs - runtimeOffset))}) }}</span>
+        </div>
         <div class="composer">
           <button v-for="(photo,index) in photos" :key="index" class="composer-attachment" :disabled="busy" :aria-label="t('移除照片')" @click="photos.splice(index,1)"><img class="photo-thumb" :src="'data:image/png;base64,'+photo" alt=""> {{ t('照片 ×') }}</button>
           <button v-for="a in attachments" :key="a.id" class="composer-attachment" :disabled="busy" @click="attachments.splice(attachments.indexOf(a),1)">{{ a.file.name }} ×</button>

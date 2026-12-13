@@ -1,18 +1,46 @@
 <script setup>
 import { t } from './locale.js'
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { describeModel } from './model-labels.js'
 import { parseModelMark } from '../desktop/src/renderer/model-roles.ts'
+import { API_MODEL_PROVIDERS } from '../desktop/src/shared/api-model-providers.ts'
 import { LOCAL_MODEL_PROVIDERS } from '../desktop/src/shared/local-model-providers.ts'
+import { enterprise, manualCatalog } from './provider-presets.js'
 import { rpc } from './kernel.js'
-const props = defineProps({ channel: Object })
+const props = defineProps({ channel: Object, hasModels: Boolean })
 const emit = defineEmits(['saved', 'back'])
 const c = props.channel
-const providerType = ref(c?.type || 'openai-compatible')
-const local = computed(() => c?.apiKeyOptional === true || LOCAL_MODEL_PROVIDERS.some(preset => preset.id === providerType.value))
+const cloudPresets = [...API_MODEL_PROVIDERS, ...enterprise]
+const customPreset = { id: 'openai-compatible', label: 'OpenAI 兼容服务', baseUrl: '' }
+const localPresets = LOCAL_MODEL_PROVIDERS.map(preset => ({
+  ...preset, label: preset.name || '自定义本地服务', local: true,
+}))
+const currentPreset = ref(null)
+const providerType = computed(() => c?.type || currentPreset.value?.id)
+const local = computed(() => c ? c.apiKeyOptional === true || localPresets.some(p => p.id === c.type) : currentPreset.value?.local)
 const name = ref(c?.name || ''),
   url = ref(c?.baseUrl || ''),
-  key = ref('')
+  key = ref(''),
+  location = ref('')
+const protocol = ref(c?.apiProtocol || 'chat-completions')
+const asDefault = ref(false)
+const heading = ref(null)
+const cloudLocation = computed(() => !c && currentPreset.value?.location)
+const manualOnly = computed(() => manualCatalog(providerType.value))
+const showAddress = computed(() => !!c || local.value || currentPreset.value?.id === customPreset.id)
+const tokenPlan = computed(() => providerType.value === 'qwen-token-plan')
+const effectiveAddress = computed(() => {
+  if (!cloudLocation.value) return url.value.trim()
+  const input = location.value.trim().toLowerCase()
+  if (!input) return ''
+  switch (providerType.value) {
+    case 'azure': return `https://${input}.openai.azure.com/openai/v1`
+    case 'azure-foundry-claude': return `https://${input}.services.ai.azure.com/anthropic/v1`
+    case 'bedrock': return `https://bedrock-runtime.${input}.amazonaws.com/anthropic/v1`
+    case 'bedrock-openai': return `https://bedrock-runtime.${input}.amazonaws.com/openai/v1`
+    default: return ''
+  }
+})
 const available = ref([...(c?.models || [])]),
   selected = ref([...(c?.models || [])]),
   msg = ref(''),
@@ -24,7 +52,7 @@ const reported = ref(null)
 let mounted = true
 onUnmounted(() => { mounted = false })
 const modelRows = computed(() => available.value.map(entry => ({ entry, ...describeModel(entry, routes.value) })))
-watch([url, key], ([address]) => {
+watch([effectiveAddress, key, protocol], ([address]) => {
   routes.value = {}
   reported.value = null
   if (!c || address !== c.baseUrl) {
@@ -33,26 +61,48 @@ watch([url, key], ([address]) => {
   }
   msg.value = ''
 })
+function presetLabel(preset) {
+  return ['qwen', 'qwen-token-plan', 'openai-compatible', 'local'].includes(preset.id) ? t(preset.label) : preset.label
+}
 function endpoint() {
-  const raw = url.value.trim(),
-    u = new URL(raw)
-  if ((u.protocol !== 'https:' && !(local.value && u.protocol === 'http:')) || u.username || u.password)
-    throw Error(t('请输入 HTTPS 服务地址'))
+  if (cloudLocation.value) {
+    const patterns = { region: /^[a-z]{2}(?:-[a-z0-9]+)+-\d{1,2}$/i, resource: /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/i }
+    if (!patterns[cloudLocation.value].test(location.value.trim()))
+      throw Error(t('请输入有效的服务位置'))
+  }
+  const raw = effectiveAddress.value
+  let u
+  try { u = new URL(raw) } catch { throw Error(t(local.value ? '请输入有效的服务地址' : '请输入 HTTPS 服务地址')) }
+  if ((u.protocol !== 'https:' && !(local.value && u.protocol === 'http:')) || u.username || u.password || u.search || u.hash)
+    throw Error(t(local.value ? '请输入有效的服务地址' : '请输入 HTTPS 服务地址'))
   if (c && raw !== c.baseUrl && !key.value.trim() && (!local.value || c.apiKeySet))
     throw Error(t('更换地址后，请重新填写 API Key'))
   return raw
 }
-function selectProvider(type) {
-  const preset = LOCAL_MODEL_PROVIDERS.find(item => item.id === type)
-  providerType.value = type
-  name.value = preset ? preset.name || t('本地模型') : ''
-  // The desktop defaults point to the desktop itself. Ask phone users for
-  // their server address while showing the selected preset's port.
-  url.value = ''
+function checkedKey() {
+  const value = key.value.trim()
+  if (!c && !local.value && !value) throw Error(t('请填写 API Key'))
+  if (value && ['qwen', 'qwen-global', 'qwen-token-plan'].includes(providerType.value)
+    && value.startsWith('sk-sp-') !== tokenPlan.value)
+    throw Error(t('请使用与所选百炼渠道匹配的 API Key。'))
+  return value
+}
+function selectProvider(preset) {
+  currentPreset.value = preset
+  name.value = preset.id === customPreset.id ? '' : presetLabel(preset)
+  url.value = preset.local ? '' : preset.baseUrl || ''
+  location.value = preset.location === 'region' ? 'us-east-1' : ''
+  protocol.value = preset.protocol || 'chat-completions'
   key.value = ''
+  available.value = []
+  selected.value = []
+  manual.value = ''
+  msg.value = ''
+  asDefault.value = false
+  nextTick(() => heading.value?.focus())
 }
 const addressHint = computed(() => {
-  const preset = LOCAL_MODEL_PROVIDERS.find(item => item.id === providerType.value)
+  const preset = localPresets.find(item => item.id === providerType.value)
   if (!preset) return 'https://api.deepseek.com/v1'
   return preset.baseUrl.replace('127.0.0.1', '192.168.1.10') || 'http://192.168.1.10:8080/v1'
 })
@@ -72,15 +122,15 @@ async function run(fn) {
 }
 async function discover() {
   const address = endpoint()
-  if (!c && !local.value && !key.value.trim()) throw Error(t('请填写 API Key'))
-  const stored = c && !key.value && address === c.baseUrl
+  const credential = checkedKey()
+  const stored = c && !credential && address === c.baseUrl
   const data = stored
     ? await rpc('provider/models', { id: c.id })
     : await rpc('provider/discover', {
         baseUrl: address,
         type: providerType.value,
-        apiKey: key.value.trim(),
-        apiProtocol: c?.apiProtocol || 'chat-completions',
+        apiKey: credential,
+        apiProtocol: protocol.value,
       })
   if (!mounted) return
   routes.value = {
@@ -118,63 +168,93 @@ async function save() {
   }
   if (!fields.name || !fields.models.length)
     throw Error(t('请填写渠道名称并启用至少一个模型'))
-  if (!c && !local.value && !key.value.trim()) throw Error(t('请填写 API Key'))
-  if (key.value.trim()) fields.apiKey = key.value.trim()
+  const credential = checkedKey()
+  if (credential) fields.apiKey = credential
   const saved = c
     ? await rpc('provider/update', { id: c.id, ...fields })
     : await rpc('provider/create', {
         ...fields,
         type: providerType.value,
-        apiProtocol: 'chat-completions',
+        apiProtocol: protocol.value,
         enabled: true,
       })
   key.value = ''
-  emit('saved', saved, !!fields.apiKey)
+  emit('saved', saved, !!fields.apiKey, asDefault.value)
 }
 function back() {
-  if (!busy.value || discovering.value) emit('back')
+  if (busy.value && !discovering.value) return
+  if (!c && currentPreset.value && !busy.value) {
+    currentPreset.value = null
+    key.value = ''
+    nextTick(() => heading.value?.focus())
+    return
+  }
+  emit('back')
 }
 defineExpose({ back })
 </script>
 <template>
-  <header>
-    <button :disabled="busy && !discovering" @click="back">{{ t('‹ 设置') }}</button
-    ><small>{{ t('渠道管理') }}</small>
+  <header class="settings-topbar">
+    <button :disabled="busy && !discovering" @click="back">
+      {{ !channel && currentPreset && !discovering ? t('‹ 服务列表') : t('‹ 设置') }}
+    </button>
+    <h1>{{ t('渠道管理') }}</h1>
   </header>
-  <form class="page" @submit.prevent="run(save)">
-    <h1>{{ channel ? t('编辑模型渠道') : t('添加模型渠道') }}</h1>
+  <div v-if="!channel && !currentPreset" class="page provider-page">
+    <h2 ref="heading" tabindex="-1">{{ t('选择模型服务') }}</h2>
+    <section>
+      <h3>{{ t('云端服务') }}</h3>
+      <div class="provider-options">
+        <button v-for="preset in cloudPresets" :key="preset.id" type="button" @click="selectProvider(preset)">
+          <span>{{ presetLabel(preset) }}</span>
+          <small v-if="preset.id === 'qwen'">{{ t('按量付费') }}</small>
+          <small v-else-if="preset.id === 'qwen-token-plan'">{{ t('套餐专属密钥') }}</small>
+        </button>
+      </div>
+    </section>
+    <section>
+      <h3>{{ t('自定义与局域网') }}</h3>
+      <div class="provider-options">
+        <button type="button" @click="selectProvider(customPreset)">{{ presetLabel(customPreset) }}</button>
+        <button v-for="preset in localPresets" :key="preset.id" type="button" @click="selectProvider(preset)">
+          {{ presetLabel(preset) }}
+        </button>
+      </div>
+    </section>
+  </div>
+  <form v-else class="page provider-page" @submit.prevent="run(save)">
+    <h2 ref="heading" tabindex="-1">{{ channel ? t('编辑模型渠道') : presetLabel(currentPreset) }}</h2>
     <fieldset :disabled="busy">
-      <label v-if="!channel">
-        {{ t('服务类型') }}
-        <select :value="providerType" @change="selectProvider($event.target.value)">
-          <option value="openai-compatible">{{ t('OpenAI 兼容服务') }}</option>
-          <option v-for="preset in LOCAL_MODEL_PROVIDERS" :key="preset.id" :value="preset.id">
-            {{ preset.name || t('自定义本地服务') }}
-          </option>
+      <label v-if="channel || showAddress">
+        {{ t('渠道名称') }}<input v-model="name" required :placeholder="t('例如：DeepSeek')" />
+      </label>
+      <label v-if="showAddress">
+        {{ t('服务地址') }}
+        <input v-model="url" type="url" required :placeholder="addressHint" autocapitalize="off" spellcheck="false" />
+      </label>
+      <small v-if="local">{{ t('填写运行模型服务的电脑在局域网中的地址。电脑和手机需要在同一网络。') }}</small>
+      <label v-if="cloudLocation">
+        {{ cloudLocation === 'region' ? t('AWS 区域') : t('Azure 资源名') }}
+        <input v-model.trim="location" required autocapitalize="off" spellcheck="false" />
+      </label>
+      <label v-if="!channel && currentPreset.id === customPreset.id">
+        {{ t('API 协议') }}
+        <select v-model="protocol">
+          <option value="chat-completions">OpenAI Chat Completions</option>
+          <option value="responses">OpenAI Responses</option>
+          <option value="anthropic-messages">Anthropic Messages</option>
+          <option value="gemini">Google Gemini</option>
         </select>
       </label>
-      <label
-        >{{ t('渠道名称') }}<input v-model="name" required :placeholder="t('例如：DeepSeek')"
-      /></label>
-      <label
-        >{{ t('服务地址') }}<input
-          v-model="url"
-          type="url"
-          required
-          :placeholder="addressHint"
-      /></label>
-      <small v-if="local">{{ t('填写运行模型服务的电脑在局域网中的地址。电脑和手机需要在同一网络。') }}</small>
-      <label
-        >{{ local ? t('API Key（可选）') : 'API Key' }}<input
-          v-model="key"
-          type="password"
-          autocomplete="off"
-          :placeholder="channel?.apiKeySet ? t('留空保留已保存的密钥') : (local ? '' : t('输入渠道密钥'))"
-      /></label>
-      <button type="button" class="solid" @click="run(discover)">
-        {{ busy ? t('处理中…') : t('连接并拉取模型') }}
+      <label>
+        {{ local ? t('API Key（可选）') : 'API Key' }}
+        <input v-model="key" type="password" autocomplete="new-password"
+          :placeholder="channel?.apiKeySet ? t('留空保留已保存的密钥') : (tokenPlan ? 'sk-sp-…' : local ? '' : t('输入渠道密钥'))" />
+      </label>
+      <button v-if="!manualOnly" type="button" class="solid" @click="run(discover)">
+        {{ discovering ? t('处理中…') : t('连接并拉取模型') }}
       </button>
-      <p role="status">{{ msg }}</p>
+      <p v-if="msg" role="status">{{ msg }}</p>
       <div v-if="available.length" class="group">
         <small>{{ t('启用的模型') }}</small>
         <label v-for="m in modelRows" class="row channel-model" :key="m.name">
@@ -184,15 +264,41 @@ defineExpose({ back })
           <input type="checkbox" v-model="selected" :value="m.entry" />
         </label>
       </div>
-      <details>
+      <details :open="manualOnly || undefined">
         <summary>{{ t('手动添加模型 ID') }}</summary>
-        <label
-          >{{ t('模型 ID') }}<input
-            v-model="manual"
-            @keydown.enter.prevent="addManual" /></label
-        ><button type="button" @click="addManual">{{ t('添加到列表') }}</button>
+        <label>
+          {{ ['azure', 'azure-foundry-claude'].includes(providerType) ? t('部署名称') : t('模型 ID') }}
+          <input v-model="manual" autocapitalize="off" spellcheck="false" @keydown.enter.prevent="addManual" />
+        </label>
+        <button type="button" @click="addManual">{{ t('添加到列表') }}</button>
       </details>
+      <label v-if="!channel && hasModels" class="row provider-default">
+        {{ t('将首个启用模型用于新对话') }}<input type="checkbox" v-model="asDefault" />
+      </label>
       <button class="solid wide" :disabled="!selected.length">{{ t('保存渠道') }}</button>
     </fieldset>
   </form>
 </template>
+
+<style scoped>
+.provider-page h2 { font-size: 22px; line-height: 1.25; margin: 0 0 16px; }
+.provider-page h3 { color: var(--muted); font-size: 14px; margin: 18px 0 8px; }
+.provider-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 8px; }
+.provider-options button {
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  gap: 3px;
+  min-height: 52px;
+  padding: 10px 12px;
+  text-align: start;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 13px;
+  overflow-wrap: anywhere;
+}
+.provider-options button:active { background: var(--accent-soft); }
+.provider-options small { font-size: 12px; }
+.provider-default { margin-bottom: 12px; min-height: 44px; }
+.provider-default input { flex: none; }
+</style>

@@ -12,6 +12,10 @@ AIClaw 的 Rust Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上
 
 ChatGPT 和 GitHub Copilot 在浏览器中授权。Copilot 需要本机安装兼容的 [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli)。Vertex AI 使用本机的 [Google Cloud 应用默认凭据](https://cloud.google.com/docs/authentication/provide-credentials-adc)。请在渠道中选择账号可用的模型或部署。
 
+## Agent 执行
+
+开启 **Code Mode** 后，模型可以按需搜索工具、读取参数定义和等待脚本完成。桌面与移动端会显示上下文估算、本轮用量、耗时和已配置的任务预算。Agent 可以归档长工具输出或旧工具图片，原始执行记录仍可查看。桌面命令支持按任务指定等待时间。
+
 ## 手机本机 Agent
 
 Android 和 iPhone 客户端把 Rust 内核嵌入 App。会话和模型设置保存在手机上，手机直接请求配置的 HTTPS 模型服务，电脑关机也能使用。从 [Releases](https://github.com/chowyu12/aiclaw/releases) 下载 ARM64 APK 或未签名 iPhone IPA。iPhone 需要为设备签名后安装。 手机和桌面客户端检查更新时优先从 [zhouyimo.cn 官网](https://zhouyimo.cn/) 获取版本和安装包，官网不可用时回退到 GitHub Releases。

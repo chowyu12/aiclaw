@@ -365,3 +365,93 @@ pub(crate) fn save_compaction(
     .map_err(TurnError::internal)?;
     tx.commit().map_err(TurnError::internal)
 }
+
+pub(crate) fn archive_definition() -> Value {
+    json!({"name":"context_archive","description":"Manage only tool observations in the model's working context. List candidate IDs, archive one verbose result with a short summary, or drop tool image previews. User messages and execution history remain available to the user. Reopen archived text with read_tool_output.",
+        "parameters":{"type":"object","properties":{
+            "action":{"type":"string","enum":["list","archive","drop_previews"]},
+            "id":{"type":"string","description":"A candidate ID from list"},
+            "summary":{"type":"string","maxLength":1000},
+            "keep_recent":{"type":"integer","minimum":0,"maximum":16,"description":"Keep this many recent tool-image observations when dropping previews (default 1)."}
+        },"required":["action"],"additionalProperties":false}})
+}
+
+fn archivable(message: &Value) -> bool {
+    message["Role"] == "tool"
+        && message["contextArchived"] != true
+        && message["ID"].is_string()
+        && message["ToolCallID"].is_string()
+        && message["Content"].as_str().is_some_and(|text| text.len() >= 512)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum ArchiveRequest {
+    List,
+    Archive { id: String, summary: String },
+    DropPreviews { keep_recent: Option<usize> },
+}
+
+pub(crate) fn archive(home: &Path, session: &str, input: &str) -> Result<(String, bool), String> {
+    let request = serde_json::from_str::<ArchiveRequest>(input).map_err(|_| "无效的上下文整理参数")?;
+    if matches!(request, ArchiveRequest::List) {
+        let db = open_read(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
+        let (_, messages, _) = snapshot(&db, session).map_err(|e| e.message)?;
+        let candidates = messages.iter().rev().filter(|item| archivable(item)).take(16)
+            .map(|item| json!({"id":item["ID"],"tool":item["sampling"]["toolName"],
+                "bytes":item["Content"].as_str().unwrap_or_default().len()})).collect::<Vec<_>>();
+        return Ok((json!({"candidates":candidates}).to_string(), false));
+    }
+    let mut db = open_existing_for_write(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let (_, mut messages, _) = snapshot(&tx, session).map_err(|e| e.message)?;
+    let reply = match request {
+        ArchiveRequest::Archive { id, summary } => {
+            let summary = summary.trim();
+            if summary.is_empty() || summary.len() > 1000 {
+                return Err("摘要不能为空或超过 1000 字节".into());
+            }
+            let message = messages.iter_mut().find(|item| item["ID"] == id && archivable(item))
+                .ok_or("当前会话中没有可整理的工具结果")?;
+            let previous = message["Content"].as_str().unwrap_or_default().to_owned();
+            if summary.len() + 140 >= previous.len() {
+                return Err("请使用更短的摘要以减少上下文".into());
+            }
+            let complete = !previous.contains("retained_complete=") && !previous.contains("[输出已截断]");
+            let (output_id, _) = crate::tool_output::retain_in(&tx, session, &previous, complete)?;
+            let replacement = format!("[Model summary of archived tool output. Read output_id={output_id} for the original observation.]
+{summary}");
+            message["Content"] = json!(replacement);
+            message["contextArchived"] = json!(true);
+            json!({"archived":id,"output_id":output_id})
+        }
+        ArchiveRequest::DropPreviews { keep_recent } => {
+            let keep_recent = keep_recent.unwrap_or(1);
+            if keep_recent > 16 {
+                return Err("最多保留最近 16 组工具图片".into());
+            }
+            let has_image = |items: &Value| items.as_array().is_some_and(|items|
+                items.iter().any(|item| matches!(item["type"].as_str(), Some("image" | "generatedImage"))));
+            let mut candidates = messages.iter_mut().rev().filter(|message| {
+                message["contextPreviewsArchived"] != true
+                    && (crate::chat_model::is_legacy_tool_preview(message)
+                        || (message["Role"] == "tool"
+                            && (has_image(&message["outputContent"])
+                                || message["sampling"]["codeChildren"].as_array().is_some_and(|children|
+                                    children.iter().any(|child| has_image(&child["content"]))))))
+            });
+            let archived = candidates.by_ref().skip(keep_recent).map(|message| {
+                message["contextPreviewsArchived"] = json!(true);
+            }).count();
+            if archived == 0 {
+                return Ok((json!({"toolPreviewsArchived":0}).to_string(), false));
+            }
+            json!({"toolPreviewsArchived":archived})
+        }
+        ArchiveRequest::List => unreachable!(),
+    };
+    tx.execute("UPDATE sessions SET messages=?,config=json_remove(config,'$.contextUsage') WHERE id=?",
+        params![json!(messages).to_string(), session]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((reply.to_string(), true))
+}

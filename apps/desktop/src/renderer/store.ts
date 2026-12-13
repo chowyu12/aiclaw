@@ -319,6 +319,7 @@ export const actions = {
         }
         return;
       }
+      if (event.method === "turn/runtime") return;
       const applied = applyAgentEvent(state.live, payload as AgentEventPayload, state.sessionId, state.view === "chat" ? [state.sessionId, state.sideSessionId] : []);
       // 错误条是全局的：后台那个会话出错也要让人看见，不然它就静静地停了。
       if (applied.error) {

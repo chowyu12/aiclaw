@@ -680,6 +680,16 @@ export interface TurnNotification {
   errorCode?: "api_key_spend_limit_exceeded" | "project_spend_limit_exceeded" | "organization_spend_limit_exceeded";
 }
 
+export interface TurnRuntimeStatus {
+  sessionId: string;
+  turnId: string;
+  estimatedTokens: number;
+  window: number;
+  usage: Usage;
+  elapsedMs: number;
+  remainingBudget: { tokens: number | null; timeMs: number | null } | null;
+}
+
 export type ApprovalKind = "exec" | "write" | "tool";
 
 export interface ApprovalRequestParams {
@@ -703,7 +713,8 @@ export type AgentNotification =
  | { method: "session/reasoningUpdated"; params: {sessionId: string; reasoningEffort: string} }
  | { method: "session/toolsUpdated"; params: {sessionId: string; tools: string[]; mcpStatus: Record<string,string>; foldedTools: string[]} }
  | { method: "session/workUpdated"; params: {sessionId: string; goal: Goal} }
-  | { method: "turn/started"; params: TurnNotification }
+  | { method: "turn/runtime"; params: TurnRuntimeStatus }
+ | { method: "turn/started"; params: TurnNotification }
   | { method: "turn/completed"; params: TurnNotification }
   | { method: "item/started"; params: ItemNotification }
   | { method: "item/delta"; params: ItemDeltaNotification }

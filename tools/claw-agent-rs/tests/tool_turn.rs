@@ -7245,7 +7245,7 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
                     .iter()
                     .map(|tool| tool["function"]["name"].as_str().unwrap())
                     .collect::<Vec<_>>(),
-                ["exec", "wait", "read_tool_output"]
+                ["exec", "wait", "tool_search", "tool_describe", "read_tool_output", "context_archive"]
             );
             let messages = body["messages"].as_array().unwrap();
             if stage >= 11 {
@@ -7395,7 +7395,7 @@ async fn code_mode_resumes_cells_and_uses_normal_approval_and_history() {
     let session = start["result"]["sessionId"].as_str().unwrap().to_owned();
     assert_eq!(
         start["result"]["tools"],
-        json!(["exec", "wait", "read_tool_output"])
+        json!(["exec", "wait", "tool_search", "tool_describe", "read_tool_output", "context_archive"])
     );
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {

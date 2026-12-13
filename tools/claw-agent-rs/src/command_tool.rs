@@ -9,6 +9,8 @@ use tokio::{
     time,
 };
 
+const MAX_TIMEOUT_SECONDS: u64 = 1800;
+
 use crate::{
     command_process::{kill_tree, model_shell, stream},
     command_sandbox::Sandbox,
@@ -108,7 +110,7 @@ pub(crate) fn definition() -> Value {
             "properties": {
                 "command": {"type": "string", "description": "Full command line"},
                 "cwd": {"type": "string", "description": "Working directory. Defaults to the session workspace or the user's home directory"},
-                "timeout_seconds": {"type": "integer", "description": "Time limit in seconds, default 60, maximum 600"},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECONDS, "description": "Wait up to this many seconds for completion. Defaults to 60. Set it to suit the task; the user can stop while it runs."},
                 "reason": {"type": "string", "description": "Explain why this command is needed to the user"}
             },
             "required": ["command"],
@@ -204,7 +206,7 @@ impl Input {
             self.timeout_seconds
                 .filter(|n| *n > 0)
                 .unwrap_or(60)
-                .min(600),
+                .min(MAX_TIMEOUT_SECONDS),
         )
     }
 

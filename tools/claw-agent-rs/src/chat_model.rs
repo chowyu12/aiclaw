@@ -834,6 +834,33 @@ impl ChatModel {
         self.stream_body(&self.body, usage, delta).await
     }
 
+    pub(crate) async fn stream_with_runtime(
+        &self,
+        runtime: Option<&Value>,
+        usage: &mut TokenUsage,
+        delta: impl FnMut(StreamDelta<'_>),
+    ) -> Result<Round, ModelError> {
+        let Some(runtime) = runtime else { return self.stream_with_summary(usage, delta).await };
+        let mut body = self.body.clone();
+        let note = format!("[AIClaw runtime state. Context is estimated. A zero window or null budget denotes an unknown or unconfigured limit.] {runtime}");
+        let input = body[self.input_field()].as_array_mut().expect("model input");
+        if let Some(message) = input.iter_mut().rev().find(|message| message["role"] == "user") {
+            // Keep the earlier request prefix and tool-call/result ordering intact.
+            let key = if self.protocol == Protocol::Gemini { "parts" } else { "content" };
+            if let Some(text) = message[key].as_str() {
+                message[key] = json!(format!("{text}\n\n{note}"));
+            } else if let Some(parts) = message[key].as_array_mut() {
+                if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
+                    parts.extend(native::text_parts(self.protocol, &note));
+                } else {
+                    let kind = if self.protocol == Protocol::Responses { "input_text" } else { "text" };
+                    parts.push(json!({"type":kind,"text":note}));
+                }
+            }
+        }
+        self.stream_body(&body, usage, delta).await
+    }
+
     async fn stream_body(
         &self,
         body: &Value,

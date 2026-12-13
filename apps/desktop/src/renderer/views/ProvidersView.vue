@@ -6,6 +6,7 @@ import type { CopilotConnectionRequest } from "../../shared/types";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
 import { t } from "../i18n";
+import { API_MODEL_PROVIDERS } from "../../shared/api-model-providers";
 import { LOCAL_MODEL_PROVIDERS } from "../../shared/local-model-providers";
 import {
   MODEL_ROLES,
@@ -32,23 +33,14 @@ type ProviderPreset = { id: string; label: string; baseUrl: string; protocol?: P
 const TYPES: ProviderPreset[] = [
   { id: "chatgpt-plan", label: "ChatGPT", baseUrl: "https://api.openai.com/v1", protocol: "responses" },
   { id: "github-copilot", label: "GitHub Copilot", baseUrl: "" },
-  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", protocol: "responses" },
-  { id: "claude", label: "Anthropic", baseUrl: "https://api.anthropic.com/v1", protocol: "anthropic-messages" },
-  { id: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
-  { id: "gemini", label: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", protocol: "gemini" },
-  { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
-  { id: "kimi-global", label: "Moonshot Kimi", baseUrl: "https://api.moonshot.ai/v1" },
-  { id: "kimi", label: "Moonshot Kimi (CN)", baseUrl: "https://api.moonshot.cn/v1" },
-  { id: "qwen-global", label: "Alibaba Qwen", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
-  { id: "qwen", get label() { return t("阿里云百炼"); }, baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
-  { id: "qwen-token-plan", get label() { return t("百炼 Token Plan"); }, baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" },
-  { id: "zai", label: "Z.ai GLM", baseUrl: "https://api.z.ai/api/paas/v4" },
-  { id: "zhipu", label: "Zhipu GLM (CN)", baseUrl: "https://open.bigmodel.cn/api/paas/v4" },
-  { id: "minimax", label: "MiniMax", baseUrl: "https://api.minimax.io/v1" },
-  { id: "minimax-cn", label: "MiniMax (CN)", baseUrl: "https://api.minimax.cn/v1" },
-  { id: "xai", label: "xAI", baseUrl: "https://api.x.ai/v1" },
-  { id: "groq", label: "Groq", baseUrl: "https://api.groq.com/openai/v1" },
-  { id: "mistral", label: "Mistral", baseUrl: "https://api.mistral.ai/v1" },
+  ...API_MODEL_PROVIDERS.map(preset => ({
+    ...preset,
+    get label() {
+      if (preset.id === "qwen") return t("阿里云百炼");
+      if (preset.id === "qwen-token-plan") return t("百炼 Token Plan");
+      return preset.label;
+    },
+  })),
   { id: "azure", label: "Azure OpenAI", baseUrl: "", protocol: "responses" },
   { id: "azure-foundry-claude", label: "Azure Foundry Claude", baseUrl: "", protocol: "anthropic-messages" },
   { id: "bedrock", label: "Amazon Bedrock", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1", protocol: "anthropic-messages" },

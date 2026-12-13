@@ -59,6 +59,7 @@ export type {
   SessionStartResult,
   SessionSummary,
   TurnNotification,
+  TurnRuntimeStatus,
   Usage,
   WeChatLoginPollResult,
   WeChatLoginStartResult,

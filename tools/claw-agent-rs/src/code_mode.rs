@@ -106,25 +106,23 @@ impl Catalog {
         Self(Arc::new(entries))
     }
 
-    pub(crate) fn definitions(&self) -> Vec<Value> {
-        let names = self
-            .0
-            .iter()
-            .take(65)
-            .map(|e| e.ident.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let description = format!(
-            "Run JavaScript with top-level await and return. Call await tools.NAME({{...}}); inspect complete input schemas using tools.tool_describe({{name:'NAME'}}) or tools.tool_search({{query:'...'}}). Results are parsed JSON or text. Use Promise.all for independent read-only calls. Other calls run in submission order under the usual approval policy. Helpers: text(value), image(dataUrlOrBlock), generatedImage(dataUrlOrBlock), audio(dataUrlOrBlockOrLocalFile), store(key,value), load(key), notify(value), yield_control(), exit(), setTimeout(), clearTimeout(), ALL_TOOLS. On a running cell use wait with its cell_id. Use read_tool_output for retained output references; do not repeat actions to recreate output. Tools include {names}."
-        );
+    pub(crate) fn definitions() -> Vec<Value> {
+        let description = "Run JavaScript with top-level await. Call await tools.NAME({...}); use tool_search for names and tool_describe for schemas. Use Promise.all for independent reads. Other calls use the current approval policy. Helpers: text, image, generatedImage, audio, store, load, notify, yield_control, exit, setTimeout, clearTimeout, ALL_TOOLS. Use wait to collect a running cell and read_tool_output to recover retained output.";
         vec![
             json!({"name":"exec","description":description,"parameters":{"type":"object","properties":{
                 "title":{"type":"string","minLength":1},"code":{"type":"string"},
                 "yield_time_ms":{"type":"integer","minimum":0,"maximum":60000},"max_output_tokens":{"type":"integer","minimum":1,"maximum":6144}
             },"required":["title","code"],"additionalProperties":false}}),
-            json!({"name":"wait","description":"Collect further output from a running Code Mode cell. Set terminate to cancel it.","parameters":{
+            json!({"name":"wait","description":"Wait for a running cell. Use until_complete to wait through text yields up to the cell lifetime. Images and audio return early. Use terminate to cancel.","parameters":{
                 "type":"object","properties":{"cell_id":{"type":"string"},"yield_time_ms":{"type":"integer","minimum":0,"maximum":60000},
-                "max_output_tokens":{"type":"integer","minimum":1,"maximum":6144},"terminate":{"type":"boolean"}},"required":["cell_id"],"additionalProperties":false
+                "max_output_tokens":{"type":"integer","minimum":1,"maximum":6144},"terminate":{"type":"boolean"},
+                "until_complete":{"type":"boolean"}},"required":["cell_id"],"additionalProperties":false
+            }}),
+            json!({"name":"tool_search","description":"Find tools available to this session by task keywords. Use tool_describe for the exact input schema.","parameters":{
+                "type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false
+            }}),
+            json!({"name":"tool_describe","description":"Return the input schema and execution name for one tool that is available to this session.","parameters":{
+                "type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false
             }}),
             crate::tool_output::definition(),
         ]
@@ -154,26 +152,47 @@ impl Catalog {
         })).collect())
     }
 
-    fn discover(&self, name: &str, input: &Value) -> Option<Result<String, String>> {
+    pub(crate) fn discover(&self, name: &str, input: &Value) -> Option<Result<String, String>> {
         let query = match name {
-            "tool_search" => input["query"].as_str().unwrap_or("").to_lowercase(),
-            "tool_describe" => input["name"].as_str().unwrap_or("").to_owned(),
+            "tool_search" => input["query"].as_str().unwrap_or("").trim().to_lowercase(),
+            "tool_describe" => input["name"].as_str().unwrap_or("").trim().to_owned(),
             _ => return None,
         };
-        let limit = input["limit"].as_u64().unwrap_or(8).clamp(1, 40) as usize;
-        let tools = self.0.iter().filter(|entry| {
+        if query.is_empty() || query.len() > 512 {
+            return Some(Err("请输入工具名称或搜索关键词".into()));
+        }
+        let describe = name == "tool_describe";
+        let limit = input["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+        let words: Vec<_> = query.split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-')
+            .filter(|word| !word.is_empty()).collect();
+        let mut found = Vec::new();
+        for entry in self.0.iter() {
             let description = entry.definition["description"].as_str().unwrap_or_default();
             let original = entry.definition["name"].as_str().unwrap_or_default();
-            if name == "tool_describe" {
+            let exact = if describe {
                 entry.ident == query || original == query
             } else {
-                let combined = format!("{} {original} {description}", entry.ident).to_lowercase();
-                query.split_whitespace().all(|token| combined.contains(token))
+                entry.ident.eq_ignore_ascii_case(&query) || original.eq_ignore_ascii_case(&query)
+            };
+            let label = format!("{} {original}", entry.ident).to_lowercase();
+            let detail = description.to_lowercase();
+            let score: usize = words.iter().map(|word| {
+                if label.contains(word) { 3 } else { usize::from(detail.contains(word)) }
+            }).sum();
+            if exact || (!describe && score > 0) {
+                found.push((exact, score, entry, description));
             }
-        }).take(limit).map(|entry| json!({
-            "name":entry.ident,"rawName":entry.definition["name"],"description":entry.definition["description"],
-            "inputSchema":entry.definition["parameters"], "parallelRead":entry.parallel_read
-        })).collect::<Vec<_>>();
+        }
+        found.sort_by_key(|(exact, score, _, _)| (std::cmp::Reverse(*exact), std::cmp::Reverse(*score)));
+        let tools = found.into_iter().take(if describe { 1 } else { limit }).map(|(_, _, entry, description)| {
+            let mut tool = json!({
+                "name":entry.ident,"rawName":entry.definition["name"],
+                "description":if describe { description } else { limit_text(description, 240) },
+                "parallelRead":entry.parallel_read
+            });
+            if describe { tool["inputSchema"] = entry.definition["parameters"].clone(); }
+            tool
+        }).collect::<Vec<_>>();
         let output = json!({"tools":tools}).to_string();
         Some(if output.len() > VALUE_BYTES {
             Err("工具查询结果过长，请缩小范围".into())
@@ -181,6 +200,7 @@ impl Catalog {
             Ok(output)
         })
     }
+
 }
 
 #[derive(Deserialize)]
@@ -198,6 +218,8 @@ pub(crate) struct Wait {
     pub cell_id: String,
     #[serde(default)]
     pub terminate: bool,
+    #[serde(default)]
+    pub until_complete: bool,
     yield_time_ms: Option<u64>,
     max_output_tokens: Option<usize>,
 }

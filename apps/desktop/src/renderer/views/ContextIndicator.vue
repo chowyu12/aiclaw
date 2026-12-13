@@ -1,9 +1,19 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from "vue";
-import type { ContextStatus } from "@aiclaw/agent-client";
+import type { ContextStatus, TurnRuntimeStatus } from "@aiclaw/agent-client";
 import { store } from "../store";
 import { t } from "../i18n";
 const status=ref<ContextStatus|null>(null),opened=ref(false);
+const runtime = ref<TurnRuntimeStatus | null>(null);
+const running = ref(false);
+const runtimeOffset = ref(0);
+watch([runtime, running, opened], ([value, active, visible], _previous, cleanup) => {
+  runtimeOffset.value = 0;
+  if (!value || !active || !visible) return;
+  const received = performance.now();
+  const timer = setInterval(() => { runtimeOffset.value = performance.now() - received; }, 1000);
+  cleanup(() => clearInterval(timer));
+});
 const control = ref<HTMLElement | null>(null);
 let generation=0,timer:ReturnType<typeof setTimeout>|undefined;
 async function load():Promise<void>{
@@ -12,7 +22,7 @@ async function load():Promise<void>{
  try{const value=await window.aiclaw.session.context(id) as ContextStatus;if(ticket===generation&&id===store.sessionId)status.value=value;}
  catch{if(ticket===generation)status.value=null;}
 }
-watch(()=>[store.sessionId,store.sessionInfo],()=>{clearTimeout(timer);status.value=null;opened.value=false;void load();},{immediate:true});
+watch(()=>[store.sessionId,store.sessionInfo],()=>{clearTimeout(timer);status.value=null;runtime.value=null;running.value=false;opened.value=false;void load();},{immediate:true});
 watch(opened, (visible, _previous, onCleanup) => {
   if (!visible) return;
   const dismissOutside = (event: MouseEvent) => {
@@ -22,12 +32,17 @@ watch(opened, (visible, _previous, onCleanup) => {
   onCleanup(() => document.removeEventListener("click", dismissOutside, true));
 });
 const unsubscribe=window.aiclaw.on.agentEvent((raw:unknown)=>{
- const event=raw as {method?:string;params?:{sessionId?:string}};
+ const event=raw as {method?:string;params?:TurnRuntimeStatus};
+ if (event.params?.sessionId===store.sessionId) {
+  if (event.method==="turn/started") { runtime.value=null; running.value=true; }
+  if (event.method==="turn/runtime") { runtime.value=event.params; running.value=true; }
+  if (event.method==="turn/completed") running.value=false;
+ }
  if(event.params?.sessionId===store.sessionId&&["item/completed","turn/completed"].includes(event.method??"")){clearTimeout(timer);timer=setTimeout(()=>void load(),200);}
 });
 onUnmounted(()=>{generation++;clearTimeout(timer);unsubscribe();});
-const remaining=computed(()=>status.value&&status.value.window>0?Math.max(0,status.value.window-status.value.estimatedTokens):null);
-const percent=computed(()=>status.value&&status.value.window>0?Math.round(status.value.estimatedTokens/status.value.window*100):null);
+const remaining=computed(()=>status.value&&status.value.window>0?Math.max(0,status.value.window-(runtime.value?.estimatedTokens ?? status.value.estimatedTokens)):null);
+const percent=computed(()=>status.value&&status.value.window>0?Math.round((runtime.value?.estimatedTokens ?? status.value.estimatedTokens)/status.value.window*100):null);
 const label=computed(()=>`${t('上下文')} · ${status.value ? (percent.value===null?t('窗口未知'):t('约 {percent}%',{percent:percent.value})) : t('未知')}`);
 const number=(value:number)=>value.toLocaleString();
 </script>
@@ -42,9 +57,14 @@ const number=(value:number)=>value.toLocaleString();
   </button>
   <div v-if="opened" class="context-details">
    <header><strong>{{ t('上下文用量') }}</strong><button @click="load">{{ t('刷新') }}</button><button :aria-label="t('关闭上下文详情')" @click="opened=false">×</button></header>
+   <template v-if="runtime">
+    <p>{{ t('用时 {seconds} 秒', {seconds:number(Math.floor((runtime.elapsedMs+runtimeOffset)/1000))}) }} · {{ t('本轮 {tokens} Token', {tokens:number(runtime.usage.totalTokens)}) }}</p>
+    <p v-if="runtime.remainingBudget?.tokens != null">{{ t('预算剩余 {tokens} Token', {tokens:number(runtime.remainingBudget.tokens)}) }}</p>
+    <p v-if="runtime.remainingBudget?.timeMs != null">{{ t('预算剩余 {seconds} 秒', {seconds:number(Math.floor(Math.max(0,runtime.remainingBudget.timeMs-runtimeOffset)/1000))}) }}</p>
+   </template>
    <template v-if="status">
     <p v-if="status.apiProtocol" :title="status.protocolSource">{{ t('实际调用协议') }}：{{ status.apiProtocol }} · {{ status.serviceProfile }}</p>
-    <p>{{ t('当前文本及工具定义估算：约 {tokens} Token',{tokens:number(status.estimatedTokens)}) }}</p>
+    <p>{{ t('当前文本及工具定义估算：约 {tokens} Token',{tokens:number(runtime?.estimatedTokens ?? status.estimatedTokens)}) }}</p>
     <p>{{ status.window>0?t('配置的上下文窗口：{tokens} Token',{tokens:number(status.window)}):t('上下文窗口未配置，无法计算剩余空间。') }}</p>
     <p v-if="remaining!==null">{{ t('估算剩余：约 {tokens} Token',{tokens:number(remaining)}) }}</p>
     <progress v-if="percent!==null" :value="Math.min(percent,100)" max="100" />

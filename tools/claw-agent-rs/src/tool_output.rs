@@ -43,17 +43,20 @@ pub(crate) fn retain(
     text: &str,
     complete: bool,
 ) -> Result<(String, bool), String> {
-    let boundary = text.floor_char_boundary(text.len().min(RETAINED_BYTES));
-    let complete = complete && boundary == text.len();
-    let value = RetainedOutput {
-        text: (&text[..boundary]).into(),
-        complete,
-    };
     let db = open_existing_for_write(data_home)
         .map_err(|error| error.to_string())?
         .ok_or("会话数据库不可用")?;
     db.pragma_update(None, "foreign_keys", true)
         .map_err(|error| error.to_string())?;
+    retain_in(&db, session, text, complete)
+}
+
+pub(crate) fn retain_in(
+    db: &rusqlite::Connection, session: &str, text: &str, complete: bool,
+) -> Result<(String, bool), String> {
+    let boundary = text.floor_char_boundary(text.len().min(RETAINED_BYTES));
+    let complete = complete && boundary == text.len();
+    let value = RetainedOutput { text: (&text[..boundary]).into(), complete };
     let id = Uuid::new_v4().simple().to_string();
     let body = serde_json::to_string(&value).map_err(|error| error.to_string())?;
     db.execute(

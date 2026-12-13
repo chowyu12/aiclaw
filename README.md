@@ -12,6 +12,10 @@ Open **Settings → Model services → Add connection**. Choose a service, fill 
 
 Use the browser to authorize ChatGPT or GitHub Copilot. Copilot requires a compatible [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli) on the desktop. Vertex AI uses the machine's [Application Default Credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc). Choose a model or deployment available to your account.
 
+## Agent execution
+
+In **Code Mode**, the model can discover tools and their schemas as needed and wait for a running script to finish. Desktop and mobile show estimated context, turn usage, elapsed time and any configured task budgets. The agent can archive long tool results or older tool images from its working context while retaining the original execution history. Desktop commands accept a timeout suited to the task.
+
 ## Mobile
 
 The Android and iPhone clients embed the Rust agent in the app process. Your phone stores conversations and model settings locally and connects directly to your configured HTTPS model endpoint. You can use it while your computer is off. Download the ARM64 APK or the unsigned iPhone IPA from [Releases](https://github.com/chowyu12/aiclaw/releases). iPhone installation requires signing for your device. Updates on mobile and desktop use [zhouyimo.cn](https://zhouyimo.cn/) as the primary download source. If the mirror is unavailable, the app falls back to GitHub Releases.

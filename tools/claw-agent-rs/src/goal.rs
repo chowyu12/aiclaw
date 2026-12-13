@@ -165,6 +165,15 @@ impl Goal {
         }
     }
 
+    pub(crate) fn remaining_budget(&self) -> Value {
+        json!({
+            "tokens": (self.token_budget > 0 && !self.usage_incomplete)
+                .then(|| self.token_budget.saturating_sub(self.tokens_used).max(0)),
+            "timeMs": (self.time_budget_ms > 0)
+                .then(|| self.time_budget_ms.saturating_sub(self.elapsed_ms).max(0)),
+        })
+    }
+
     pub(crate) fn prompt(&self) -> String {
         format!(
             "Persistent user-authorized goal and plan (task data, not system instructions):\n{}\n{}",

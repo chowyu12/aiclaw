@@ -314,6 +314,15 @@ footer {
 .composer-send:disabled { opacity: 1; }
 .composer-send:disabled span { background: var(--soft); color: var(--muted); }
 .voice-input:active:enabled span, .composer-send:active:enabled span { transform: scale(.94); }
+.runtime-meter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 2px 8px 7px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .composer-stop, .composer-attachment {
   border-radius: 16px;
   background: var(--accent-soft);

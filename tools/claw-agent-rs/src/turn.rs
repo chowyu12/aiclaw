@@ -182,6 +182,31 @@ impl Checkpoint {
             && self.previous_input.max(model.estimate()) >= self.window.saturating_mul(9) / 10
     }
 
+    fn project_context(&self, model: &ChatModel, tools: &ToolContext<'_>, user: &Value) -> Result<Value, String> {
+        let home = tools.data_home;
+        let session = tools.session_id;
+        let db = crate::session_store::open_read(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
+        let (_, history, _) = context::snapshot(&db, session).map_err(|e| e.message)?;
+        let id = user["ID"].as_str().ok_or("当前消息缺少 ID")?;
+        let current = history.iter().find(|item| item["ID"] == id).ok_or("当前消息不在工作上下文中")?;
+        let mut text = self.current.clone();
+        for field in ["visionDescription", "audioTranscript"] {
+            if let Some(extra) = current[field].as_str() {
+                text.push_str("\n\n");
+                text.push_str(extra);
+            }
+        }
+        if let Some(goal) = tools.goal_clock.read(home, session).map_err(|e| e.message)? {
+            text.push_str("\n\n");
+            text.push_str(&goal.prompt());
+        }
+        let images = current["Images"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+        let messages = wire_messages(&history, &self.instructions, &text, &images,
+            self.direct_images, &self.effective_model, Some(id)).map_err(|e| e.message)?;
+        model.compacted_body(messages)
+    }
+
     async fn compact(
         &mut self,
         model: &mut ChatModel,
@@ -314,6 +339,7 @@ impl Checkpoint {
             &images,
             self.direct_images,
             &self.effective_model,
+            None,
         )
         .map_err(|error| error.message)?;
         let body = model.compacted_body(wire)?;
@@ -903,6 +929,7 @@ fn prepare_turn(
         images,
         direct_images,
         &resolved.config,
+        None,
     )?;
     let checkpoint = Checkpoint {
         instructions: instructions.clone(),
@@ -1123,6 +1150,7 @@ fn wire_messages<'a>(
     images: &'a [String],
     direct_images: bool,
     model: &Value,
+    current_id: Option<&str>,
 ) -> Result<Vec<Message<'a>>, TurnError> {
     let current_images = if direct_images {
         read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?
@@ -1141,6 +1169,12 @@ fn wire_messages<'a>(
         }
         let role = message["Role"].as_str().unwrap_or("");
         if role == "system" || is_legacy_tool_preview(message) {
+            continue;
+        }
+        if current_id.is_some_and(|id| message["ID"].as_str() == Some(id)) {
+            messages.push(Message::Text {
+                role: "user", text: Cow::Borrowed(current), images: current_images.clone(),
+            });
             continue;
         }
         let text = message["Content"].as_str().unwrap_or("");
@@ -1221,11 +1255,13 @@ fn wire_messages<'a>(
     if let Some(images) = previews.remove(&history.len()) {
         messages.push(tool_preview_message(images));
     }
-    messages.push(Message::Text {
-        role: "user",
-        text: Cow::Borrowed(current),
-        images: current_images,
-    });
+    if current_id.is_none() {
+        messages.push(Message::Text {
+            role: "user",
+            text: Cow::Borrowed(current),
+            images: current_images,
+        });
+    }
     Ok(messages)
 }
 
@@ -1272,6 +1308,13 @@ pub(crate) fn context_tools(
         session,
         device_zone(None, None),
     );
+    let code_enabled = services.desktop_chat_preferences
+        .map_or(config["codeMode"] == true, |preferences| preferences.code_mode);
+    if code_enabled {
+        let mut visible = code_mode::Catalog::definitions();
+        visible.push(context::archive_definition());
+        return visible;
+    }
     tool_definitions(
         &tools,
         services.user_input && policy != Policy::Never,
@@ -1363,6 +1406,7 @@ fn tool_definitions(
         ));
     }
     definitions.push(tool_output::definition());
+    definitions.push(context::archive_definition());
     if policy != Policy::Never {
         definitions.extend(tools.skill_tools.definitions());
         if tools.supports_commands() {
@@ -1445,6 +1489,7 @@ impl Turn {
             params["turnId"] = json!(turn_id);
             notify(json!({"jsonrpc":"2.0","method":method,"params":params}));
         };
+        let turn_started = Instant::now();
         emit("turn/started", json!({}));
         let mut turn_tokens = Tokens::default();
         if model.tools_enabled()
@@ -1614,10 +1659,12 @@ impl Turn {
                     .chain(mounted.definitions())
                     .collect::<Vec<_>>();
             let (definitions, folded, catalog) = if code_enabled {
-                let catalog = code_mode::Catalog::new(definitions, |name| {
-                    parallel_code_read(name, mounted, direct_images)
-                });
-                (catalog.definitions(), catalog.names(), Some(catalog))
+                let catalog = code_mode::Catalog::new(definitions.into_iter()
+                    .filter(|definition| definition["name"] != "context_archive").collect(),
+                    |name| parallel_code_read(name, mounted, direct_images));
+                let mut visible = code_mode::Catalog::definitions();
+                visible.push(context::archive_definition());
+                (visible, catalog.names(), Some(catalog))
             } else {
                 (definitions, Vec::new(), None)
             };
@@ -1665,6 +1712,12 @@ impl Turn {
                 cells: std::sync::Mutex::new(code_mode::Cells::default()),
             }),
         };
+        let meter = |model: &ChatModel, tokens: Tokens, window: u64| {
+            let budget = goal_clock.read(&data_home, &session_id).ok().flatten()
+                .filter(|goal| goal.status == "active" || goal.status == "budget_exhausted").map(|goal| goal.remaining_budget());
+            json!({"estimatedTokens":model.estimate(),"window":window,"usage":tokens,
+                "elapsedMs":turn_started.elapsed().as_millis() as u64,"remainingBudget":budget})
+        };
         let mut sequence = 0;
         let mut reply_bytes = 0;
         let mut final_result = Ok(());
@@ -1672,6 +1725,7 @@ impl Turn {
         let mut last_revision = None;
         let mut stalls = 0;
         let mut compactions = 0;
+        let mut agent_mail = Vec::new();
         for round_number in 1..=GOAL_CHECKPOINT_SAMPLES {
             if round_number > 1 {
                 let refreshed = tokio::select! {
@@ -1721,9 +1775,19 @@ impl Turn {
             let mail_context = (!mail.is_empty()).then(|| collaboration::Mail::context(&mail));
             if let Some(text) = &mail_context {
                 model.append_agent_mail(text);
+                agent_mail.push(text.clone());
             }
             sequence += 1;
             let goal_was_active = goal_clock.active();
+            let status = (!external_text).then(|| meter(&model, turn_tokens, checkpoint.window));
+            if let Some(status) = &status {
+                emit("turn/runtime", status.clone());
+            }
+            let model_status = status.as_ref().filter(|state| {
+                let estimate = state["estimatedTokens"].as_u64().unwrap_or_default();
+                model.tools_enabled() && (goal_was_active || round_number % 5 == 0
+                    || (checkpoint.window > 0 && estimate >= checkpoint.window.saturating_mul(7) / 10))
+            });
             let mut retries = 0;
             let mut recovered_context = false;
             let mut attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
@@ -1731,7 +1795,7 @@ impl Turn {
                 let result = tokio::select! {
                     biased;
                     _ = &mut stop => Err("已中断".into()),
-                    result = model.stream_with_summary(&mut attempt.usage, |event| {
+                    result = model.stream_with_runtime(model_status, &mut attempt.usage, |event| {
                         let delta = match event {
                             StreamDelta::Text(text) => text,
                             StreamDelta::ReasoningSummary(text) => {
@@ -1942,6 +2006,7 @@ impl Turn {
                 let mut outputs = Vec::with_capacity(round.calls.len());
                 let mut previews = Vec::new();
                 let mut interrupted = false;
+                let mut context_changed = false;
                 for call in &round.calls {
                     let tool = run_tool(
                         call,
@@ -1953,6 +2018,7 @@ impl Turn {
                         false,
                     )
                     .await;
+                    context_changed |= tool.context_changed;
                     records.push(tool.record);
                     outputs.push(tool.output);
                     accounting.extend(tool.usage);
@@ -1979,9 +2045,26 @@ impl Turn {
                     final_result = Err("已中断".into());
                     break;
                 }
-                model.follow_tools(output, round, &outputs);
-                for preview in previews {
-                    model.attach_generated_preview(&preview);
+                if context_changed {
+                    match checkpoint.project_context(&model, &tool_context, &user) {
+                        Ok(body) => {
+                            model.install_checkpoint(body);
+                            checkpoint.previous_input = 0;
+                            for text in &agent_mail {
+                                model.append_agent_mail(text);
+                            }
+                        }
+                        Err(error) => {
+                            final_result = finish(&data_home, &session_id, &turn_id, &[], Some("uncertain"))
+                                .map_err(|err| err.to_string()).and(Err(error));
+                            break;
+                        }
+                    }
+                } else {
+                    model.follow_tools(output, round, &outputs);
+                    for preview in previews {
+                        model.attach_generated_preview(&preview);
+                    }
                 }
                 continue;
             }
@@ -2047,6 +2130,9 @@ impl Turn {
         // Error and interruption paths may exit before writing the final sampling checkpoint.
         if let Some(code) = tool_context.code.as_mut() {
             code.finish().await;
+        }
+        if !external_text {
+            emit("turn/runtime", meter(&model, turn_tokens, checkpoint.window));
         }
         let mut params = json!({"sessionId":session_id,"turnId":turn_id,"usage":turn_tokens});
         if let Err(error) = final_result {
@@ -2164,6 +2250,7 @@ struct ToolResult {
     usage: Option<usage::Event>,
     child_usage: Vec<usage::Event>,
     extra_tokens: Tokens,
+    context_changed: bool,
 }
 
 async fn run_tool(
@@ -2189,8 +2276,12 @@ async fn run_tool(
     let mut outcome = None;
     let mut evidence = CodeEvidence::default();
     let mut complete_output = true;
+    let mut context_changed = false;
     let result = if *interrupted {
         Err("已中断".into())
+    } else if !nested && call.name == "context_archive" {
+        context::archive(context.data_home, context.session_id, &call.arguments)
+            .map(|(output, changed)| { context_changed = changed; output })
     } else if call.name == "read_tool_output" {
         let data_home = context.data_home.to_owned();
         let session = context.session_id.to_owned();
@@ -2207,6 +2298,14 @@ async fn run_tool(
             }
             result = &mut job => result.unwrap_or_else(|_| Err("无法读取已保留的输出".into())),
         }
+    } else if !nested && matches!(call.name.as_str(), "tool_search" | "tool_describe") {
+        context.code.as_ref()
+            .ok_or_else(|| "当前会话未启用 Code Mode".to_owned())
+            .and_then(|code| {
+                let input: Value = serde_json::from_str(&call.arguments)
+                    .map_err(|_| "无效的工具查询参数")?;
+                code.catalog.discover(&call.name, &input).ok_or("未知的工具查询")?
+            })
     } else if !nested && context.code.is_some() {
         if let Some(title) = code_title(call) {
             item["title"] = json!(title);
@@ -2676,6 +2775,7 @@ async fn run_tool(
         usage,
         child_usage: evidence.accounting,
         extra_tokens: evidence.extra_tokens,
+        context_changed,
     }
 }
 
@@ -2852,14 +2952,13 @@ async fn run_code(
     evidence: &mut CodeEvidence,
 ) -> Result<String, String> {
     let code = context.code.as_ref().ok_or("当前会话未启用 Code Mode")?;
-    let (id, mut cell, limits) = match call.name.as_str() {
+    let (id, mut cell, limits, until_complete) = match call.name.as_str() {
         "exec" => {
             let input =
                 serde_json::from_str(&call.arguments).map_err(|_| "无效的 Code Mode 参数")?;
-            code.cells
-                .lock()
-                .unwrap()
-                .start(input, code.catalog.clone(), code.state.clone())?
+            let (id, cell, limits) = code.cells.lock().unwrap()
+                .start(input, code.catalog.clone(), code.state.clone())?;
+            (id, cell, limits, false)
         }
         "wait" => {
             let input: code_mode::Wait =
@@ -2875,11 +2974,15 @@ async fn run_code(
                 cell.stop().await;
                 return Ok("Code Mode 脚本已停止".into());
             }
-            (input.cell_id, cell, limits)
+            (input.cell_id, cell, limits, input.until_complete)
         }
         _ => return Err("Code Mode 已启用，请通过 exec 中的 tools 调用工具".into()),
     };
-    let deadline = tokio::time::Instant::now() + limits.wait;
+    let deadline = if until_complete {
+        cell.deadline()
+    } else {
+        (tokio::time::Instant::now() + limits.wait).min(cell.deadline())
+    };
     let mut output = String::new();
     let mut media = Vec::new();
     let mut truncated = false;
@@ -2891,7 +2994,14 @@ async fn run_code(
                 cell.stop().await;
                 return Err("已中断".into());
             }
-            _ = tokio::time::sleep_until(deadline) => Some(code_mode::Event::Yield),
+            _ = tokio::time::sleep_until(deadline) => {
+                if tokio::time::Instant::now() >= cell.deadline() {
+                    cell.stop().await;
+                    return Err("Code Mode 脚本达到运行时限".into());
+                }
+                code.cells.lock().unwrap().insert(id.clone(), cell);
+                break None;
+            },
             event = cell.events.recv() => event,
         };
         match event {
@@ -2908,7 +3018,15 @@ async fn run_code(
                     truncated = worker_truncated || keep < text.len();
                 }
             }
-            Some(code_mode::Event::Media(item)) => media.push(item),
+            Some(code_mode::Event::Media(item)) => {
+                media.push(item);
+                // Return media to the caller before a cell can block on its observation quota.
+                if until_complete {
+                    code.cells.lock().unwrap().insert(id.clone(), cell);
+                    break None;
+                }
+            }
+            Some(code_mode::Event::Yield) if until_complete => continue,
             Some(code_mode::Event::Yield) => {
                 code.cells.lock().unwrap().insert(id.clone(), cell);
                 break None;

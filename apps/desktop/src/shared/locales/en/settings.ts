@@ -506,4 +506,8 @@ export const settings: Record<string, string> = {
   "导出中…": "Exporting…",
   "导出诊断 ZIP": "Export diagnostics ZIP",
   "图片过大": "Image is too large",
+  "用时 {seconds} 秒": "{seconds} sec elapsed",
+  "本轮 {tokens} Token": "{tokens} tokens this turn",
+  "预算剩余 {tokens} Token": "{tokens} tokens left in budget",
+  "预算剩余 {seconds} 秒": "{seconds} sec left in budget",
 };
