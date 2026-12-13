@@ -367,7 +367,6 @@ function when(iso: string): string {
     <div class="brand">
       <strong><BrandLogo compact size="sm" />AIClaw</strong>
       <div class="sidebar-header-actions">
-
         <button ref="searchButton" class="icon tiny search-toggle" :aria-label="t('搜索会话与内容')" :title="`${t('搜索与快捷操作')} (${commandShortcutHint})`" :aria-expanded="searchOpen" aria-controls="command-results" aria-haspopup="dialog" @click="openCommands"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg></button>
       </div>
     </div>
@@ -568,13 +567,12 @@ function when(iso: string): string {
   background: var(--sidebar);
 }
 
-/* 会话态使用品牌标题与轻量操作，设置态继续显示分类标题。 */
 .brand {
   display:flex;
   align-items:center;
   justify-content:space-between;
-  min-height:56px;
-  padding:8px 16px;
+  min-height:46px;
+  padding:5px 14px 5px 16px;
   -webkit-app-region:drag;
 }
 .brand strong { display:flex; align-items:center; gap:9px; font-size:21px; font-weight:680; letter-spacing:-1px; }
@@ -583,21 +581,20 @@ function when(iso: string): string {
 .sidebar-header-actions{display:flex;align-items:center;gap:9px}.sidebar-header-actions .icon{width:26px;height:28px;box-shadow:none;color:var(--muted)}.sidebar-header-actions .icon:hover{background:var(--hover);color:var(--ink)}.sidebar-header-actions svg,.new svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
 .sidebar.is-chat{width:var(--session-sidebar-width,240px);flex-basis:var(--session-sidebar-width,240px);background:var(--sidebar)}
 .sidebar.resizing{user-select:none}.sidebar-resizer{position:absolute;top:0;bottom:0;right:-4px;width:8px;z-index:3;cursor:col-resize;touch-action:none}.sidebar-resizer::after{content:"";position:absolute;top:50%;left:3px;width:2px;height:64px;transform:translateY(-50%);border-radius:2px;background:var(--accent);opacity:0;transition:opacity .15s ease}.sidebar-resizer:hover::after,.sidebar-resizer:focus-visible::after,.resizing .sidebar-resizer::after{opacity:1}.sidebar-resizer:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
-.list-heading{display:flex;align-items:center;padding:14px 16px 4px;color:var(--muted);font-size:12px;font-weight:550}
+.list-heading{display:flex;align-items:center;padding:8px 16px 4px;color:var(--muted);font-size:12px;font-weight:550}
 
 .head {
   display: flex;
-  flex-direction:column;
-  gap: 2px;
-  padding: 0 9px 6px;
+  padding: 0 9px 4px;
 }
 
 .new {
   flex: 1;
   display: flex;
   align-items: center;
+  min-height: 32px;
   gap: 9px;
-  padding: 8px 10px;
+  padding: 4px 10px;
   border: 0;
   border-radius: var(--r-md);
   background:var(--new-fill, var(--surface));

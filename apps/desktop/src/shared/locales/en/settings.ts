@@ -23,7 +23,8 @@ export const settings: Record<string, string> = {
   "版本信息获取失败": "Could not load version information",
   "查看发布页": "View release",
 
- "使用系统代理（重启本地运行时后生效）": "Use the system proxy (restart the runtime to apply)",
+ "使用系统代理": "Use the system proxy",
+ "重启本地运行时后生效": "Applies after restarting the local runtime",
  "网络专项诊断": "Network diagnostics",
  "诊断中…": "Diagnosing…",
  "网络诊断未完成，请确认内核已启动后重试。": "Network diagnostics could not finish. Start the runtime and retry.",

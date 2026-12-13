@@ -93,7 +93,8 @@ onMounted(() => {
 });
 onUnmounted(() => detailsWidth.removeEventListener("change", updateDetailsWidth));
 const sessionsOpen = ref(true);
-const isMac = navigator.userAgent.includes("Macintosh");
+// The Electron fixture puts the macOS traffic lights inside the renderer.
+const hasInsetWindowControls = import.meta.env.MODE !== "tauri" && navigator.userAgent.includes("Macintosh");
 function toggleSessions(): void {
   sessionsOpen.value = !sessionsOpen.value;
   if (sessionsOpen.value) void nextTick(() => document.querySelector<HTMLElement>(".sidebar .head .new")?.focus());
@@ -141,8 +142,8 @@ onMounted(() => {
 
 <template>
   <!-- 按语言设 key：切换语言时整棵树重新挂载一次，纯函数算出来的文案也跟着换。 -->
-  <div :key="locale" class="shell" :class="{ mac: isMac, 'sidebar-collapsed': !sessionsOpen }">
-    <div v-if="isMac" class="window-titlebar" aria-hidden="true"></div>
+  <div :key="locale" class="shell" :class="{ 'inset-window-controls': hasInsetWindowControls, 'sidebar-collapsed': !sessionsOpen }">
+    <div v-if="hasInsetWindowControls" class="window-titlebar" aria-hidden="true"></div>
     <SessionSidebar v-show="sessionsOpen" id="session-sidebar" @keydown.esc="closeSessions"><ActivityRail /></SessionSidebar>
 
     <main class="pane chat-pane">
@@ -210,9 +211,8 @@ onMounted(() => {
   background: var(--sidebar);
 }
 
-.shell.mac { padding-top: 0; }
-.shell.mac.sidebar-collapsed .workspace-toolbar { padding-left:84px; }
-.shell.mac :deep(.sidebar) { padding-top: 36px; }
+.shell.inset-window-controls.sidebar-collapsed .workspace-toolbar { padding-left:84px; }
+.shell.inset-window-controls :deep(#session-sidebar) { padding-top:36px; }
 .window-titlebar { position:absolute; left:0; top:0; width:78px; height:34px; z-index:30; user-select:none; -webkit-app-region:drag; }
 .workspace-toolbar { display:flex; align-items:center; gap:8px; height:46px; flex:none; padding:0 14px; border-bottom:1px solid var(--chrome-rule); color:var(--muted); -webkit-app-region:drag; }
 .workspace-toolbar button { position:relative; display:grid; place-items:center; width:28px; height:28px; padding:5px; border:0; border-radius:6px; background:none; color:var(--muted); cursor:pointer; -webkit-app-region:no-drag; }

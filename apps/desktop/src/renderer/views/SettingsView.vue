@@ -746,7 +746,7 @@ async function purge(): Promise<void> {
       </div>
     </section>
 
-    <section>
+    <section class="diagnostics-settings">
       <header>
         <h2>{{ t("诊断") }}</h2>
         <p class="sub">
@@ -754,23 +754,34 @@ async function purge(): Promise<void> {
           {{ t("凭据已经抹掉，只会显示「已配置 / 未配置」。") }}
         </p>
       </header>
-      <label class="row">
-        <input type="checkbox" :checked="store.config.systemProxy" @change="saveField({ systemProxy: ($event.target as HTMLInputElement).checked })" />
-        <span>{{ t("使用系统代理（重启本地运行时后生效）") }}</span>
+      <label class="switch diagnostics-proxy">
+        <input
+          type="checkbox"
+          :checked="store.config.systemProxy"
+          aria-labelledby="diagnostics-proxy-title"
+          aria-describedby="diagnostics-proxy-note"
+          @change="saveField({ systemProxy: ($event.target as HTMLInputElement).checked })"
+        />
+        <span class="diagnostics-proxy-copy">
+          <strong id="diagnostics-proxy-title">{{ t("使用系统代理") }}</strong>
+          <small id="diagnostics-proxy-note" class="sub">{{ t("重启本地运行时后生效") }}</small>
+        </span>
       </label>
-      <div class="row">
+      <div class="diagnostics-actions">
         <button class="ghost" :disabled="networkBusy" @click="diagnoseNetwork()">{{ networkBusy ? t("诊断中…") : t("网络专项诊断") }}</button>
-        <button class="ghost" :disabled="networkBusy" @click="loadReport()">
+        <button class="ghost" :disabled="networkBusy" :aria-expanded="reportOpen" aria-controls="diagnostics-report" @click="loadReport()">
           {{ reportOpen ? t("收起") : t("查看诊断信息") }}
         </button>
         <button class="ghost" :disabled="exporting" @click="exportDiagnostics()">{{ exporting ? t("导出中…") : t("导出诊断 ZIP") }}</button>
-        <button v-if="reportOpen" class="ghost" @click="copyReport()">
-          {{ copied ? t("已复制") : t("复制") }}
-        </button>
       </div>
       <p class="sub">{{ t("网络诊断仅检查已配置模型服务的连接与模型列表，不发送生成请求，不显示凭据或响应正文。") }}</p>
-      <p v-if="exportStatus" role="status" class="sub">{{ exportStatus }}</p>
-      <pre v-if="reportOpen" class="report">{{ report }}</pre>
+      <p v-if="exportStatus" role="status" class="sub diagnostics-export-status">{{ exportStatus }}</p>
+      <div v-show="reportOpen" id="diagnostics-report" class="diagnostics-report">
+        <div class="diagnostics-report-actions">
+          <button class="ghost" @click="copyReport()">{{ copied ? t("已复制") : t("复制") }}</button>
+        </div>
+        <pre class="report">{{ report }}</pre>
+      </div>
     </section>
 
     <p class="saving" v-if="saving">{{ t("保存中…") }}</p>
@@ -778,6 +789,40 @@ async function purge(): Promise<void> {
 </template>
 
 <style scoped>
+.diagnostics-settings .diagnostics-proxy {
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.diagnostics-settings .diagnostics-proxy input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.diagnostics-proxy-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.diagnostics-proxy-copy strong { font-weight: 600; }
+
+.diagnostics-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.diagnostics-actions button { max-width: 100%; }
+.diagnostics-export-status { overflow-wrap: anywhere; }
+.diagnostics-report-actions { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+
 .report {
   max-height: 320px;
   margin: 0;

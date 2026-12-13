@@ -502,7 +502,8 @@ fn replace_macos_application(path: &Path, version: &str, log_dir: &Path) -> Resu
         .process_group(0)
         .spawn()
         .map_err(|error| error.to_string())?;
-    stage.keep();
+    // The replacement process still needs this directory and will clean it up.
+    let _ = stage.keep();
     Ok(true)
 }
 
