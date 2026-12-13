@@ -83,16 +83,46 @@ const recentChats = computed(() => sessions.value
   .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
   .slice(0, 3))
 const modelQuery = ref('')
-const matchingModels = computed(() => {
-  const words = modelQuery.value.toLowerCase().trim().split(/\s+/)
-  return choices.value.filter(m => {
-    const label = (m.name + ' ' + m.channel + ' ' + m.label).toLowerCase()
-    return words.every(word => label.includes(word))
-  })
+const modelTarget = ref('chat')
+const modelRole = ref(null)
+const modelPickerTitle = computed(() => {
+  if (modelTarget.value === 'default') return t('新对话默认模型')
+  if (modelTarget.value === 'role') return t(modelRole.value.label)
+  return t('切换模型')
 })
-function openModels() {
+const activeModelKey = computed(() => {
+  if (modelTarget.value === 'default') return defaultChoice.value?.key
+  if (modelTarget.value === 'role') return prefs.value.roles[modelRole.value.key] || ''
+  return chosen.value?.key
+})
+const modelCandidates = computed(() =>
+  modelTarget.value === 'role'
+    ? choices.value.filter(model => model.supportedRoles.includes(modelRole.value?.key))
+    : choices.value)
+const matchingModelGroups = computed(() => {
+  const words = modelQuery.value.toLowerCase().trim().split(/\s+/)
+  const groups = new Map()
+  for (const model of modelCandidates.value) {
+    const label = (model.name + ' ' + model.channel + ' ' + model.label).toLowerCase()
+    if (!words.every(word => label.includes(word))) continue
+    if (!groups.has(model.provider)) groups.set(model.provider, { id:model.provider, channel:model.channel, models:[] })
+    groups.get(model.provider).models.push(model)
+  }
+  return [...groups.values()]
+})
+function openModels(target = 'chat', role = null) {
+  modelTarget.value = target
+  modelRole.value = role
   modelQuery.value = ''
   panel.value = 'models'
+}
+function pickModel(model) {
+  if (modelTarget.value === 'chat') return action(() => choose(model))
+  if (modelTarget.value === 'default') setDefault(model.key)
+  else {
+    savePrefs({ ...prefs.value, roles: { ...prefs.value.roles, [modelRole.value.key]: model?.key || '' } })
+  }
+  panel.value = ''
 }
 function storedModelKey(key) {
   if (!key) return ''
@@ -475,6 +505,7 @@ watch([panel, () => approvals.value[0]?.id, shared, preview, mediaActions], () =
     dialogOpeners.set(topDialog, previous && !previous.isConnected ? opener : focused)
   }
   if (opener && topDialog.contains(opener)) opener.focus()
+  else if (panel.value === 'models' && modelTarget.value !== 'chat') topDialog.focus()
   else (topDialog.querySelector('.model-query') || focusable(topDialog)[0] || topDialog).focus()
 }, { flush: 'post' })
 function overlayKeys(event) {
@@ -985,7 +1016,7 @@ async function answer(f, approved) {
       @back="navigate('settings')"
       @saved="saved"
     />
-    <AgentPreferences v-else-if="page==='agent'" ref="settingsView" :choices="choices" :settings="prefs" @back="navigate('settings')" @update="savePrefs"/>
+    <AgentPreferences v-else-if="page==='agent'" ref="settingsView" :choices="choices" :settings="prefs" @back="navigate('settings')" @update="savePrefs" @pick-role="role => openModels('role', role)"/>
     <template v-else-if="page === 'settings'">
       <header class="settings-topbar">
         <button @click="navigate('chat')">{{ t('‹ 对话') }}</button><h1>{{ t('设置') }}</h1>
@@ -1014,18 +1045,11 @@ async function answer(f, approved) {
         <section>
           <h2>{{ t('对话偏好') }}</h2>
           <div class="group">
-            <label
-              >{{ t('新对话默认模型') }}<select
-                v-if="choices.length"
-                :aria-label="t('新对话默认模型')"
-                :value="defaultChoice?.key"
-                @change="setDefault($event.target.value)"
-              >
-                <option v-for="m in choices" :value="m.key" :key="m.key">
-                  {{ m.channel }} · {{ m.name }} · {{ m.label }}
-                </option>
-              </select></label
-            >
+            <button type="button" class="settings-model-trigger" :aria-label="t('新对话默认模型')" aria-haspopup="dialog"
+              @click="openModels('default')">
+              <span><b>{{ t('新对话默认模型') }}</b><small>{{ defaultChoice ? `${defaultChoice.name} · ${defaultChoice.channel}` : t('暂无已启用的模型') }}</small></span>
+              <span aria-hidden="true">›</span>
+            </button>
             <label class="row"
               >{{ t('工作区内写文件也需确认') }}<input
                 type="checkbox"
@@ -1086,7 +1110,7 @@ async function answer(f, approved) {
             <button @click="panel = 'tools'">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9"/></svg>{{ t('附件与文件') }}
             </button>
-            <button :disabled="active || busy" @click="openModels">
+            <button :disabled="active || busy" @click="openModels()">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 5v8l-8 5-8-5V8zm-8 5 8 5 8-5m-8 5v8"/></svg>{{ t('切换模型') }}
             </button>
           </div>
@@ -1149,7 +1173,7 @@ async function answer(f, approved) {
             <button class="composer-add" :aria-label="t('附件与文件')" @click="panel = 'tools'">
               <span aria-hidden="true">+</span>
             </button>
-            <button class="composer-model" :disabled="active || busy" @click="openModels">
+            <button class="composer-model" :disabled="active || busy" @click="openModels()">
               <span>{{ chosen?.name || t('选择模型') }}</span>
               <i aria-hidden="true"></i>
             </button>
@@ -1196,7 +1220,7 @@ async function answer(f, approved) {
               {
                 tools: t('附件与文件'),
                 files: t('工作区文件'),
-                models: t('切换模型'),
+                models: modelPickerTitle,
                 location: t('位置预览'),
               }[panel]
             }}
@@ -1208,12 +1232,20 @@ async function answer(f, approved) {
             :aria-label="t('搜索模型或渠道')" :placeholder="t('搜索模型或渠道')" autocomplete="off"
             autocapitalize="none" :spellcheck="false" />
           <div class="model-results">
-            <button v-for="m in matchingModels" :key="m.key" class="row wide"
-              :aria-pressed="chosen?.key === m.key" @click="action(() => choose(m))">
-              <span class="model-description">{{ m.name }}<small>{{ m.label }}</small></span>
-              <small>{{ m.channel }} {{ chosen?.key === m.key ? '✓' : '' }}</small>
+            <button v-if="modelTarget === 'role'" type="button" class="row wide model-option"
+              :aria-pressed="activeModelKey === ''" @click="pickModel(null)">
+              <b>{{ t('未指定') }}</b>
+              <span v-if="activeModelKey === ''" class="model-check" aria-hidden="true">✓</span>
             </button>
-            <p v-if="!matchingModels.length" role="status">{{ choices.length ? t('没有匹配的模型') : t('暂无已启用的模型') }}</p>
+            <section v-for="group in matchingModelGroups" :key="group.id" class="model-group">
+              <h3>{{ group.channel }}</h3>
+              <button v-for="m in group.models" :key="m.key" type="button" class="row wide model-option"
+                :aria-pressed="activeModelKey === m.key" @click="pickModel(m)">
+                <span class="model-description"><b>{{ m.name }}</b><small>{{ m.label }}</small></span>
+                <span v-if="activeModelKey === m.key" class="model-check" aria-hidden="true">✓</span>
+              </button>
+            </section>
+            <p v-if="!matchingModelGroups.length" role="status">{{ modelCandidates.length ? t('没有匹配的模型') : modelTarget === 'role' ? t('暂无具备该能力的模型') : t('暂无已启用的模型') }}</p>
           </div>
           <button @click="navigate('settings')">{{ t('管理模型渠道 ›') }}</button>
         </template>

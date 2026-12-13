@@ -4,7 +4,7 @@ import { ref, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { rpc } from './kernel.js'
 const props = defineProps({ choices: Array, settings: Object })
-const emit = defineEmits(['update', 'back'])
+const emit = defineEmits(['update', 'back', 'pick-role'])
 const set = (key, value) => emit('update', { ...props.settings, [key]: value })
 const roles = {
   vision: '图片理解',
@@ -88,20 +88,11 @@ function testSummary({imap, smtp}) {
     </div>
     <small>{{ t('多模态模型') }}</small>
     <div class="group">
-      <label v-for="(label, key) in roles" :key="key"
-        >{{ t(label) }}
-        <select
-          :value="settings.roles[key] || ''"
-          @change="
-            set('roles', { ...settings.roles, [key]: $event.target.value })
-          "
-        >
-          <option value="">{{ t('未指定') }}</option>
-          <option v-for="m in choices" :value="m.key" :key="m.key">
-            {{ m.channel }} · {{ m.name }} · {{ m.label }}
-          </option>
-        </select></label
-      >
+      <button v-for="(label, key) in roles" :key="key" type="button" class="settings-model-trigger"
+        :aria-label="t(label)" aria-haspopup="dialog" @click="emit('pick-role', {key, label})">
+        <span><b>{{ t(label) }}</b><small>{{ choices.find(model => model.key === settings.roles[key])?.name || t('未指定') }}</small></span>
+        <span aria-hidden="true">›</span>
+      </button>
     </div>
     <small>{{ t('工具执行') }}</small>
     <div class="group">

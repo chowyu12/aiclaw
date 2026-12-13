@@ -410,6 +410,40 @@ input[type='checkbox'] {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+.model-group h3 {
+  margin: 11px 0 4px;
+  padding-inline: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.model-results .model-option {
+  min-height: 52px;
+  text-align: start;
+  gap: 8px;
+}
+.model-option .model-description { min-width: 0; }
+.model-option .model-description > b {
+  display: block;
+  font-size: 15px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.model-option small { font-size: 12px; line-height: 1.35; }
+.model-check { flex: none; font-weight: 700; }
+.settings-model-trigger {
+  display: flex;
+  width: 100%;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  text-align: start;
+}
+.settings-model-trigger + .settings-model-trigger { border-top: 1px solid var(--border); border-radius: 0; }
+.settings-model-trigger span:first-child { min-width: 0; }
+.settings-model-trigger small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sheet h2 {
   margin: 0;
 }

@@ -21,6 +21,8 @@ export function describeModel(entry, routes) {
   if (!labels.size) labels.add(t('能力未标注'))
   const window = caps.contextWindow || context
   if (window) labels.add(t('{count} 上下文', {count:window.toLocaleString('en-US')}))
-  return { name, label: [...labels].join(' · '), vision, inferredVision: hint === 'vision' && !vision && !marks.includes('vision'),
-    seesImages: vision === 'supported' || (vision !== 'unsupported' && marks.includes('vision')) }
+  const seesImages = vision === 'supported' || (vision !== 'unsupported' && marks.includes('vision'))
+  const supportedRoles = [...marks.filter(role => role !== 'vision'), ...(seesImages ? ['vision'] : [])]
+  return { name, label: [...labels].join(' · '), vision, supportedRoles, inferredVision: hint === 'vision' && !vision && !marks.includes('vision'),
+    seesImages }
 }

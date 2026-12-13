@@ -121,6 +121,7 @@ const english = {
   "‹ 设置": "‹ Settings",
   "本机 Agent": "On-device agent",
   "多模态模型": "Multimodal models",
+  "暂无具备该能力的模型": "No models with this capability",
   "未指定": "Unassigned",
   "工具执行": "Tool execution",
   "本地技能": "Local skills",
