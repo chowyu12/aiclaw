@@ -534,7 +534,7 @@ async function purge(): Promise<void> {
 
       <label class="switch">
         <input
-          type="checkbox"
+          type="checkbox" role="switch" class="settings-switch"
           :checked="store.config.sandboxCommands"
           @change="
             saveField({ sandboxCommands: ($event.target as HTMLInputElement).checked })
@@ -549,7 +549,7 @@ async function purge(): Promise<void> {
 
       <label class="switch">
         <input
-          type="checkbox"
+          type="checkbox" role="switch" class="settings-switch"
           :checked="store.config.codeMode"
           @change="saveField({ codeMode: ($event.target as HTMLInputElement).checked })"
         />
@@ -565,11 +565,11 @@ async function purge(): Promise<void> {
       </p>
       <label class="switch">
         <input
-          type="checkbox"
+          type="checkbox" role="switch" class="settings-switch"
           :checked="store.config.browser"
           @change="saveField({ browser: ($event.target as HTMLInputElement).checked })"
         />
-        <span>{{ t("浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）") }}</span>
+        <span>{{ t("浏览器：模型按元素编号打开网页、点、填、读（开启后可以选用你自己的 Chrome / Edge）") }}</span>
       </label>
       <div v-if="store.config.browser && bridge?.extensionManualSetup" class="field backend">
         <template v-if="store.config.browserBackend === 'extension'">
@@ -756,7 +756,7 @@ async function purge(): Promise<void> {
       </header>
       <label class="switch diagnostics-proxy">
         <input
-          type="checkbox"
+          type="checkbox" role="switch" class="settings-switch"
           :checked="store.config.systemProxy"
           aria-labelledby="diagnostics-proxy-title"
           aria-describedby="diagnostics-proxy-note"
@@ -798,11 +798,7 @@ async function purge(): Promise<void> {
 }
 
 .diagnostics-settings .diagnostics-proxy input {
-  flex: none;
-  width: 15px;
-  height: 15px;
-  margin: 2px 0 0;
-  accent-color: var(--accent);
+  margin-top: 2px;
 }
 
 .diagnostics-proxy-copy {
@@ -930,10 +926,6 @@ label > span:first-child {
   align-items: center;
   gap: 8px;
   cursor: pointer;
-}
-
-.switch input {
-  width: auto;
 }
 
 .switch > span {

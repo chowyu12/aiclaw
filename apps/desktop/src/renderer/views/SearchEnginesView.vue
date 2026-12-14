@@ -147,7 +147,7 @@ function summary(engine: EngineRow): string {
           </button>
           <label class="toggle">
             <input
-              type="checkbox"
+              type="checkbox" role="switch" class="settings-switch"
               :checked="engine.enabled"
               @change="patch(engine.id, { enabled: ($event.target as HTMLInputElement).checked })"
             />
@@ -315,10 +315,6 @@ section {
   color: var(--ink-2);
   cursor: pointer;
   white-space: nowrap;
-}
-
-.toggle input {
-  width: auto;
 }
 
 .icon {

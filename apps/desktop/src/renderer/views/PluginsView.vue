@@ -516,14 +516,12 @@ async function pollWeChat(): Promise<void> {
           </button>
           <label class="toggle">
             <input
-              type="checkbox"
-              :role="connectionsOnly ? 'switch' : undefined"
-              :aria-label="connectionsOnly ? t('启用 {name}', { name: manifestText(plugin, plugin.name) }) : undefined"
+              type="checkbox" role="switch" class="settings-switch"
+              :aria-label="t('启用 {name}', { name: manifestText(plugin, plugin.name) })"
               :checked="plugin.enabled"
               :disabled="plugin.transportAvailable === false && !plugin.enabled"
               @change="onToggle(plugin, $event)"
             />
-            <span v-if="connectionsOnly" class="switch-track" aria-hidden="true"></span>
             <span>{{ t("启用") }}</span>
           </label>
           <!-- 内置的只能停用：删了下次启动又会回来。 -->
@@ -864,10 +862,6 @@ section {
   white-space: nowrap;
 }
 
-.toggle input {
-  width: auto;
-}
-
 .refresh-connections {
   padding-inline: 14px;
 }
@@ -978,53 +972,9 @@ section {
 }
 
 .connections-page .toggle {
-  position: relative;
   gap: 7px;
   min-height: 32px;
   color: var(--muted);
-}
-
-.connections-page .toggle input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.switch-track {
-  display: flex;
-  align-items: center;
-  width: 30px;
-  height: 17px;
-  padding: 2px;
-  border: 1px solid var(--rule);
-  border-radius: var(--r-full);
-  background: var(--surface-2);
-}
-
-.switch-track::before {
-  content: "";
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: var(--muted);
-}
-
-.toggle input:checked + .switch-track {
-  justify-content: flex-end;
-  border-color: var(--brand);
-  background: var(--brand);
-}
-
-.toggle input:checked + .switch-track::before {
-  background: #fff;
-}
-
-.toggle input:focus-visible + .switch-track {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
 }
 
 .connections-page .card > :not(.card-head) {

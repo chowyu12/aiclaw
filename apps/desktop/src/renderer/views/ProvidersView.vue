@@ -553,14 +553,14 @@ function summary(provider: ProviderRow): string {
             <div v-if="copilotCode" class="copilot-device" role="status">
               <span>{{ t("在 GitHub 浏览器页面输入设备码。") }}</span>
               <div><code>{{ copilotCode }}</code><button type="button" class="ghost" @click="copyCopilotCode">{{ copiedCode ? t("已复制") : t("复制设备码") }}</button></div>
-              <label class="connection-default"><input v-model="copilotAllowPlaintext" type="checkbox" :disabled="creating" />{{ t("系统密钥库不可用时，允许 Copilot CLI 将凭据以明文保存在本机。") }}</label>
+              <label class="connection-default"><input v-model="copilotAllowPlaintext" type="checkbox" role="switch" class="settings-switch" :disabled="creating" />{{ t("系统密钥库不可用时，允许 Copilot CLI 将凭据以明文保存在本机。") }}</label>
             </div>
           </template>
           <p v-if="selectedPreset.id === 'chatgpt-plan'" class="hint">{{ t("将在浏览器中打开 ChatGPT 登录。") }}</p>
           <label v-if="!selectedPreset.googleCloud && !accountPreset(selectedPreset.id) && !localPreset(selectedPreset.id)">API Key
             <input v-model="draft.apiKey" type="password" autocomplete="new-password" :placeholder="selectedPreset.id === 'qwen-token-plan' ? 'sk-sp-…' : ''" :disabled="creating" />
           </label>
-          <label class="connection-default"><input v-model="draft.useForNew" type="checkbox" :disabled="creating" />{{ t("用于新会话") }}</label>
+          <label class="connection-default"><input v-model="draft.useForNew" type="checkbox" role="switch" class="settings-switch" :disabled="creating" />{{ t("用于新会话") }}</label>
           <p v-if="creating && selectedPreset.id === 'chatgpt-plan'" class="hint" role="status">{{ t("请在打开的浏览器中完成 ChatGPT 授权。") }}</p>
           <p v-if="createError" class="hint bad" role="alert">{{ createError }}</p>
           <footer><button type="submit" class="primary" :disabled="creating">{{ creating ? t("保存中…") : selectedPreset.id === "chatgpt-plan" ? t("使用 ChatGPT 继续") : selectedPreset.id === "github-copilot" ? (copilotCode ? t("打开 GitHub 授权") : t("连接 GitHub Copilot")) : t("添加连接") }}</button></footer>
@@ -592,7 +592,7 @@ function summary(provider: ProviderRow): string {
           </button>
           <label class="toggle">
             <input
-              type="checkbox"
+              type="checkbox" role="switch" class="settings-switch"
               :checked="provider.enabled"
               @change="patch(provider.id, { enabled: ($event.target as HTMLInputElement).checked })"
             />
@@ -730,7 +730,7 @@ function summary(provider: ProviderRow): string {
               </select>
               <label v-for="role in MODEL_ROLES" :key="role" class="cap" :title="ROLE_LABELS[role]">
                 <input
-                  type="checkbox"
+                  type="checkbox" role="switch" class="settings-switch"
                   :checked="parseModelMark(entry).roles.includes(role)"
                   @change="toggleRole(provider, entry, role, ($event.target as HTMLInputElement).checked)"
                 />
@@ -825,12 +825,11 @@ section {
 .connection-form label { display: grid; gap: 5px; }
 .connection-form .connection-back { justify-self: start; }
 .connection-form .connection-default { display: flex; align-items: center; gap: 8px; }
-.connection-form .connection-default input { width: auto; }
 .copilot-device { display: grid; gap: 8px; padding: 12px; border-radius: 10px; background: var(--surface-2); }
 .copilot-device div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .copilot-device code { font-size: 16px; font-weight: 650; letter-spacing: .08em; }
 .connection-form footer { justify-content: flex-end; }
-.connection-form input { min-width: 0; width: 100%; box-sizing: border-box; }
+.connection-form input:not(.settings-switch) { min-width: 0; width: 100%; box-sizing: border-box; }
 
 .card {
   display: flex;
@@ -908,10 +907,6 @@ section {
   color: var(--ink-2);
   cursor: pointer;
   white-space: nowrap;
-}
-
-.toggle input {
-  width: auto;
 }
 
 .icon {
@@ -1076,9 +1071,6 @@ label > span em {
   margin-left: 2px;
 }
 
-.cap input {
-  width: auto;
-}
 
 button.small {
   padding: 3px 10px;

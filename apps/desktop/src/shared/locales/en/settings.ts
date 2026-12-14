@@ -237,7 +237,7 @@ export const settings: Record<string, string> = {
   "在 {name} 中打开扩展页": "Open extensions in {name}",
   "请点击按钮打开浏览器扩展页。": "Click the button to open the browser extensions page.",
   "网页在独立窗口打开。切换到关闭后会关闭这些窗口。": "Pages open in separate windows. Turning this off closes those windows.",
-  "浏览器：模型按元素编号打开网页、点、填、读（勾上后可以选用你自己的 Chrome / Edge）":
+  "浏览器：模型按元素编号打开网页、点、填、读（开启后可以选用你自己的 Chrome / Edge）":
     "Browser: the model opens pages and clicks, fills, and reads by element number (once on, you can use your own Chrome / Edge)",
   "在你的 {browser} 里操作：后台标签页、用你已有的登录、不抢鼠标":
     "Working in your {browser}: background tabs, your existing logins, never takes over the mouse",

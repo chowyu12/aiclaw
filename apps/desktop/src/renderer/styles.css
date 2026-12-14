@@ -314,6 +314,61 @@ progress {
   accent-color: var(--accent);
 }
 
+input[type="checkbox"].settings-switch {
+  --switch-thumb: var(--muted);
+  appearance: none;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-full);
+  background-color: var(--surface-2);
+  background-image: radial-gradient(circle closest-side, var(--switch-thumb) 96%, transparent);
+  background-repeat: no-repeat;
+  background-size: 12px 12px;
+  background-position: left 2px center;
+  cursor: pointer;
+  transition: background-position 0.15s ease, background-color 0.15s ease;
+}
+
+input[type="checkbox"].settings-switch:checked {
+  --switch-thumb: var(--on-accent);
+  border-color: var(--accent);
+  background-color: var(--accent);
+  background-position: right 2px center;
+}
+
+input[type="checkbox"].settings-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+input[type="checkbox"].settings-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  input[type="checkbox"].settings-switch { transition: none; }
+}
+
+@media (forced-colors: active) {
+  input[type="checkbox"].settings-switch {
+    --switch-thumb: CanvasText;
+    forced-color-adjust: none;
+    border-color: CanvasText;
+    background-color: Canvas;
+  }
+  input[type="checkbox"].settings-switch:checked {
+    --switch-thumb: HighlightText;
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+  input[type="checkbox"].settings-switch:focus-visible { outline-color: Highlight; }
+}
+
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;

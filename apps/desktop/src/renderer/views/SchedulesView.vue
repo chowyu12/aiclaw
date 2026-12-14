@@ -318,7 +318,7 @@ function lastText(task: TaskRow): string {
           </div>
           <label class="toggle">
             <input
-              type="checkbox"
+              type="checkbox" role="switch" class="settings-switch"
               :checked="task.enabled"
               :disabled="!!store.schedulesError"
               @change="actions.toggleSchedule(task.id, ($event.target as HTMLInputElement).checked)"
@@ -459,10 +459,6 @@ section {
   color: var(--ink-2);
   cursor: pointer;
   white-space: nowrap;
-}
-
-.toggle input {
-  width: auto;
 }
 
 .icon {

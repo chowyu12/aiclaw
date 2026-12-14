@@ -212,7 +212,7 @@ function formatPairs(pairs: Record<string, string> | undefined): string {
           </button>
           <label class="toggle">
             <input
-              type="checkbox"
+              type="checkbox" role="switch" class="settings-switch"
               :checked="server.enabled"
               @change="patch(server.id, { enabled: ($event.target as HTMLInputElement).checked })"
             />
@@ -315,7 +315,7 @@ function formatPairs(pairs: Record<string, string> | undefined): string {
               />
             </label>
             <label class="toggle">
-              <input type="checkbox" :checked="server.oauth" @change="patch(server.id, {oauth: ($event.target as HTMLInputElement).checked})" />
+              <input type="checkbox" role="switch" class="settings-switch" :checked="server.oauth" @change="patch(server.id, {oauth: ($event.target as HTMLInputElement).checked})" />
               {{ t("OAuth 浏览器登录") }}
             </label>
             <div v-if="server.oauth" class="oauth">
@@ -433,12 +433,7 @@ section {
   font-size: 12px;
   color: var(--ink-2);
   cursor: pointer;
-  /* 不加这条「启用」会被挤到复选框下面一行。 */
   white-space: nowrap;
-}
-
-.toggle input {
-  width: auto;
 }
 
 .icon {

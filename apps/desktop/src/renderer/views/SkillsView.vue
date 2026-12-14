@@ -158,7 +158,7 @@ async function remove(id: string, name: string): Promise<void> {
           </div>
           <label class="toggle">
             <input
-              type="checkbox"
+              type="checkbox" role="switch" class="settings-switch"
               :checked="skill.enabled"
               @change="actions.toggleSkill(skill.id, ($event.target as HTMLInputElement).checked)"
             />
@@ -317,12 +317,7 @@ section {
   font-size: 12px;
   color: var(--ink-2);
   cursor: pointer;
-  /* 不加这条「启用」会被挤到复选框下面一行。 */
   white-space: nowrap;
-}
-
-.toggle input {
-  width: auto;
 }
 
 .icon {
