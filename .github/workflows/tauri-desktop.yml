@@ -132,7 +132,8 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          set -euo pipefail
+          set -eEuo pipefail
+          trap 'printf "::error::macOS disk image step failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
           version=$(node -p "require('./apps/desktop/package.json').version")
           arch="${TARGET%%-*}"
           if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
@@ -143,7 +144,19 @@ jobs:
           ditto "$BUNDLE_DIR/macos/AIClaw.app" "$smoke_dir/image/AIClaw.app"
           ln -s /Applications "$smoke_dir/image/Applications"
           dmg="desktop-packages/AIClaw-v$version-tauri-mac-$label.dmg"
-          hdiutil create -quiet -volname AIClaw -format UDZO -srcfolder "$smoke_dir/image" "$dmg"
+          # Disk image creation can temporarily fail on hosted macOS runners
+          # while system services are inspecting the staged application.
+          for attempt in {1..5}; do
+            echo "Creating $dmg (attempt $attempt/5)"
+            if hdiutil create -ov -volname AIClaw -format UDZO -srcfolder "$smoke_dir/image" "$dmg"; then
+              break
+            fi
+            if [[ "$attempt" == 5 ]]; then
+              echo "::error::hdiutil create failed after 5 attempts"
+              exit 1
+            fi
+            sleep "$((attempt * 3))"
+          done
           hdiutil verify "$dmg"
           hdiutil attach -nobrowse -readonly -mountpoint "$smoke_dir/mount" "$dmg"
           trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; hdiutil detach "$smoke_dir/mount"' EXIT
