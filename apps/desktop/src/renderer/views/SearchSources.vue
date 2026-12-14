@@ -51,8 +51,8 @@ function onKey(event: KeyboardEvent): void {
 
 <style scoped>
 .search-sources { min-width:0; }
-.sources-trigger { display:inline-flex; align-items:center; gap:6px; min-height:28px; border:0; background:transparent; color:var(--muted); border-radius:6px; padding:4px 6px; font:inherit; font-size:12px; line-height:20px; cursor:pointer; }
-.sources-trigger:hover { background: var(--accent-soft); color: var(--accent); }
+.sources-trigger { display:inline-flex; align-items:center; gap:6px; min-height:28px; border:1px solid var(--rule); background:transparent; color:var(--ink-2); border-radius:var(--r-sm); padding:3px 8px; font:inherit; font-size:12px; line-height:20px; cursor:pointer; }
+.sources-trigger:hover, .sources-trigger[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
 .source-symbol { width:14px; height:14px; flex:none; fill:none; stroke:currentColor; stroke-width:1.3; }
 .sources-overlay { position: fixed; inset: 0; z-index: 100; background: #00000012; display: flex; justify-content: flex-end; }
 .sources-drawer { width: min(360px, 100vw); height: 100%; display: flex; flex-direction: column; background: var(--ground); border-left: 1px solid var(--rule); box-shadow: -8px 0 24px #0000000c; }

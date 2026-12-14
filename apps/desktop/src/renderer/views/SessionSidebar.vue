@@ -557,6 +557,7 @@ function when(iso: string): string {
 .bucket.session-drop-target { outline: 1px solid var(--accent); outline-offset: -1px; border-radius: 8px; background: var(--hover); }
 
 .sidebar {
+  --sidebar-gutter: 12px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -569,32 +570,44 @@ function when(iso: string): string {
 
 .brand {
   display:flex;
+  flex: none;
   align-items:center;
   justify-content:space-between;
-  min-height:46px;
-  padding:5px 14px 5px 16px;
+  min-height:54px;
+  padding: 8px var(--sidebar-gutter) 8px calc(var(--sidebar-gutter) + 10px);
   -webkit-app-region:drag;
 }
 .brand strong { display:flex; align-items:center; gap:9px; font-size:21px; font-weight:680; letter-spacing:-1px; }
 .brand :deep(.mark) { width:23px; height:23px; }
 .brand button { -webkit-app-region:no-drag; }
-.sidebar-header-actions{display:flex;align-items:center;gap:9px}.sidebar-header-actions .icon{width:26px;height:28px;box-shadow:none;color:var(--muted)}.sidebar-header-actions .icon:hover{background:var(--hover);color:var(--ink)}.sidebar-header-actions svg,.new svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+.sidebar-header-actions{display:flex;align-items:center;gap:9px}.sidebar-header-actions .icon{width:28px;height:28px;box-shadow:none;color:var(--muted)}.sidebar-header-actions svg,.new svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
 .sidebar.is-chat{width:var(--session-sidebar-width,240px);flex-basis:var(--session-sidebar-width,240px);background:var(--sidebar)}
 .sidebar.resizing{user-select:none}.sidebar-resizer{position:absolute;top:0;bottom:0;right:-4px;width:8px;z-index:3;cursor:col-resize;touch-action:none}.sidebar-resizer::after{content:"";position:absolute;top:50%;left:3px;width:2px;height:64px;transform:translateY(-50%);border-radius:2px;background:var(--accent);opacity:0;transition:opacity .15s ease}.sidebar-resizer:hover::after,.sidebar-resizer:focus-visible::after,.resizing .sidebar-resizer::after{opacity:1}.sidebar-resizer:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
-.list-heading{display:flex;align-items:center;padding:8px 16px 4px;color:var(--muted);font-size:12px;font-weight:550}
+.list-heading {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+  padding: 0 var(--sidebar-gutter) 0 calc(var(--sidebar-gutter) + 10px);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
 
 .head {
   display: flex;
-  padding: 0 9px 4px;
+  flex: none;
+  padding: 2px var(--sidebar-gutter) 15px;
 }
 
 .new {
   flex: 1;
   display: flex;
   align-items: center;
-  min-height: 32px;
+  min-height: 38px;
   gap: 9px;
-  padding: 4px 10px;
+  padding: 6px 10px;
   border: 0;
   border-radius: var(--r-md);
   background:var(--new-fill, var(--surface));
@@ -645,9 +658,23 @@ function when(iso: string): string {
   padding: 0;
 }
 
-.project-create { margin-left: auto; }
+.icon.tiny.project-create { width: 28px; height: 28px; }
 
-.workspace-actions { display: flex; gap: 2px; }
+.sidebar-header-actions .icon:hover,
+.project-create:hover,
+.workspace-actions .icon:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.new:focus-visible,
+.icon.tiny:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.workspace-actions { display: flex; flex: none; gap: 4px; }
+.workspace-actions .icon.tiny { width: 24px; height: 26px; }
 .workspace-pin { color: var(--muted); font-size: 13px; }
 .workspace-menu-backdrop { position: fixed; inset: 0; z-index: 50; }
 .workspace-menu { position: fixed; z-index: 51; width: 192px; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 5px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow-3); }
@@ -672,7 +699,7 @@ function when(iso: string): string {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 8px;
+  padding: 4px var(--sidebar-gutter) 8px;
 }
 
 .empty {
@@ -689,8 +716,9 @@ function when(iso: string): string {
 .bucket-head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 10px;
+  min-height: 38px;
+  gap: 8px;
+  padding: 5px 6px 5px 10px;
   color: var(--ink);
   font-size: 14px;
   font-weight: 400;
@@ -698,6 +726,7 @@ function when(iso: string): string {
 
 .bucket-name {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -710,7 +739,7 @@ function when(iso: string): string {
   font-variant-numeric: tabular-nums;
 }
 
-.bucket .item { min-height: 32px; padding: 5px 10px 5px 33px; align-items: center; }
+.bucket .item { min-height: 34px; padding: 5px 10px 5px 34px; align-items: center; }
 .bucket .item-main { display:flex; align-items:center; gap:6px; }
 .bucket .item .title { flex:1; min-width:0; line-height:20px; }
 .sidebar.is-chat .item.active { background: var(--chat-selected, color-mix(in srgb,var(--ink) 6%,var(--surface))); }

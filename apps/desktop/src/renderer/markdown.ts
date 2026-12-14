@@ -344,6 +344,50 @@ export function renderMarkdown(source: string): string {
   return sanitizer().sanitize(md.render(source), PURIFY_CONFIG) as unknown as string;
 }
 
+/** Lay out a standalone list of source links without changing the copied answer. */
+export function renderAnswerMarkdown(source: string): string {
+  const fragment = sanitizer().sanitize(md.render(source), { ...PURIFY_CONFIG, RETURN_DOM_FRAGMENT: true });
+  for (const paragraph of Array.from(fragment.children)) {
+    if (paragraph.tagName !== "P") continue;
+    const nodes = Array.from(paragraph.childNodes);
+    const first = nodes.findIndex(node => node.nodeName === "A");
+    if (first < 1) continue;
+    const prefix = nodes.slice(0, first);
+    if (prefix.some(node => !["#text", "STRONG", "B", "BR"].includes(node.nodeName))) continue;
+    const label = prefix.map(node => node.textContent).join("").trim().match(/^(来源|参考来源|参考资料|Sources?|References)\s*[:：]$/i)?.[1];
+    if (!label) continue;
+
+    const links: HTMLAnchorElement[] = [];
+    const onlyLinks = nodes.slice(first).every(node => {
+      if (node.nodeName === "A" && /^https?:\/\//i.test((node as HTMLAnchorElement).getAttribute("href") ?? "") && node.textContent?.trim()) {
+        links.push(node as HTMLAnchorElement);
+        return true;
+      }
+      return node.nodeName === "BR" || (node.nodeName === "#text" && /^[\s、，,；;。.]*$/u.test(node.textContent ?? ""));
+    });
+    if (!onlyLinks) continue;
+
+    const doc = paragraph.ownerDocument;
+    const group = doc.createElement("div");
+    group.className = "answer-citations";
+    const heading = doc.createElement("p");
+    heading.className = "answer-citations-label";
+    heading.textContent = label;
+    const list = doc.createElement("ul");
+    list.setAttribute("role", "list");
+    for (const link of links) {
+      const item = doc.createElement("li");
+      item.append(link);
+      list.append(item);
+    }
+    group.append(heading, list);
+    paragraph.replaceWith(group);
+  }
+  const template = fragment.ownerDocument.createElement("template");
+  template.content.append(fragment);
+  return template.innerHTML;
+}
+
 /** File paths explicitly presented by a reply, independent of its HTML rendering. */
 export function reportedFilePaths(source: string): string[] {
   const paths: string[] = [];

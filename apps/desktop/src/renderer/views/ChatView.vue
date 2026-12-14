@@ -28,7 +28,7 @@ import {
 import ContextIndicator from "./ContextIndicator.vue";
 import { groupTurns, turnBlocks, finalMessage, turnSources, stepsElapsed, type Turn } from "../turns";
 import { activitySummary } from "../activity-summary";
-import { renderMarkdown } from "../markdown";
+import { renderAnswerMarkdown, renderMarkdown } from "../markdown";
 import { formatMessageTime, fullMessageTime } from "../message-meta";
 import { formatDuration as formatVoiceTime, MAX_SECONDS, VoiceRecorder } from "../voice";
 import {
@@ -1056,7 +1056,7 @@ const forking = ref(false);
             <MessageIdentity v-if="store.config?.theme === 'mint'" :at="finalMessage(turn)?.at" :steps="turn.steps" />
             <div v-else class="answer-byline"><BrandLogo compact />AIClaw</div>
             <div v-if="answerDone(turn)" class="msg agent">
-              <FileReferences class="prose" :html="renderMarkdown(finalMessage(turn)!.text)" :session-id="store.sessionId" :run-scope="finalMessage(turn)!.id" @loaded="turn.key === turns.at(-1)?.key && scrollToEnd()" />
+              <FileReferences class="prose" :html="renderAnswerMarkdown(finalMessage(turn)!.text)" :session-id="store.sessionId" :run-scope="finalMessage(turn)!.id" @loaded="turn.key === turns.at(-1)?.key && scrollToEnd()" />
             </div>
             <div v-if="answerDone(turn) || turnSources(turn).length > 0" class="answer-footer">
             <SearchSources v-if="turnSources(turn).length > 0" :key="`${store.sessionId}:${turn.key}`" :sources="turnSources(turn)" />
@@ -1633,7 +1633,7 @@ const forking = ref(false);
   cursor: default;
 }
 
-.answer-footer { display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; max-width:var(--content-width); margin:0 auto 6px; }
+.answer-footer { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; max-width:var(--content-width); margin:4px auto 6px; }
 .agent-meta { flex-wrap:wrap; margin:0; padding:0; gap:2px; opacity:1; font-size:12px; }
 .agent-meta time, .user-meta time { margin-right: 8px; font-size: 11px; font-variant-numeric: tabular-nums; }
 .agent-meta button, .user-meta button { display: inline-flex; align-items: center; justify-content: center; width: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
@@ -1683,6 +1683,55 @@ const forking = ref(false);
 
 .prose :deep(li) {
   margin: 0.25em 0;
+}
+
+.prose :deep(.answer-citations) {
+  margin-block: 1em;
+  padding-top: 0.75em;
+  border-top: 1px solid var(--rule);
+}
+
+.prose :deep(.answer-citations:last-child) {
+  margin-bottom: 0;
+}
+
+.prose :deep(.answer-citations-label) {
+  margin: 0 0 0.45em;
+  color: var(--muted);
+  font-size: 0.9em;
+  font-weight: 600;
+}
+
+.prose :deep(.answer-citations ul) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 6px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.prose :deep(.answer-citations li) {
+  display: flex;
+  min-width: 0;
+  margin: 0;
+}
+
+.prose :deep(.answer-citations a) {
+  display: block;
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  line-height: 1.45;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.prose :deep(.answer-citations a:hover),
+.prose :deep(.answer-citations a:focus-visible) {
+  background: var(--accent-soft);
+  text-decoration: underline;
 }
 
 .prose :deep(li::marker) {

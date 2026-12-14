@@ -23,7 +23,20 @@ if (!(globalThis as { window?: unknown }).window) {
   (globalThis as { document?: unknown }).document = dom.window.document;
 }
 
-const { renderQuestionMarkdown, renderMarkdown, looksLikePath, renderPreviewMarkdown } = await import("../apps/desktop/src/renderer/markdown.ts");
+const { renderQuestionMarkdown, renderMarkdown, renderAnswerMarkdown, looksLikePath, renderPreviewMarkdown } = await import("../apps/desktop/src/renderer/markdown.ts");
+
+test("final answers lay out standalone source links without changing prose or copied HTML", () => {
+  const source = "结论见 [正文链接](https://example.com/intro)。\n\n**来源：** [一篇很长的行业报道](https://example.com/a)、[另一篇报道](https://example.org/b)";
+  const root = new JSDOM(renderAnswerMarkdown(source)).window.document;
+  const links = Array.from(root.querySelectorAll(".answer-citations li a"));
+  assert.deepEqual(links.map(link => link.getAttribute("href")), ["https://example.com/a", "https://example.org/b"]);
+  assert.equal(root.querySelector(".answer-citations-label")?.textContent, "来源");
+  assert.ok(root.querySelector("body > p > a[href='https://example.com/intro']"));
+  assert.match(links[0]!.getAttribute("rel") ?? "", /noopener/);
+  assert.doesNotMatch(renderMarkdown(source), /answer-citations/);
+  assert.doesNotMatch(renderAnswerMarkdown("来源：[示例](https://example.com)提供了更多背景。"), /answer-citations/);
+  assert.doesNotMatch(renderAnswerMarkdown("来源：[不安全链接](javascript:alert(1))"), /answer-citations/);
+});
 
 /**
  * 把块之间的换行挤掉再比对。
