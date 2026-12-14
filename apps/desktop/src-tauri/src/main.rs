@@ -1041,6 +1041,71 @@ fn desktop_open_skills(
     Ok(path.to_string_lossy().into_owned())
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_tray(app: &tauri::AppHandle, chinese: bool) -> tauri::Result<()> {
+    use tauri::{
+        menu::{Menu, MenuItem},
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    };
+
+    let Some(icon) = app.default_window_icon() else {
+        return Ok(());
+    };
+    let open = MenuItem::with_id(
+        app,
+        "tray-open",
+        if chinese {
+            "打开 AIClaw"
+        } else {
+            "Open AIClaw"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(
+        app,
+        "tray-quit",
+        if chinese {
+            "退出 AIClaw"
+        } else {
+            "Quit AIClaw"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    TrayIconBuilder::new()
+        .icon(icon.clone())
+        .menu(&menu)
+        .tooltip("AIClaw")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-open" => show_main_window(app),
+            "tray-quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 fn main() {
     #[cfg(any(target_os = "linux", windows))]
     if let Some(code) = computer::worker_command() {
@@ -1060,6 +1125,15 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let legacy_dir = app.path().config_dir()?.join("aiclaw");
+            let window_size =
+                window_layout::WindowSizeStore::new(legacy_dir.join("window-size.json"));
+            let main_window = app
+                .get_webview_window("main")
+                .expect("main window is configured");
+            if let Err(error) = window_size.restore(&main_window) {
+                eprintln!("Could not restore window size: {error}");
+            }
+            app.manage(window_size);
             app.manage(updater::Updates::new(legacy_dir.join("release-notes.json")));
             let preferences = app
                 .path()
@@ -1144,6 +1218,13 @@ fn main() {
                     .await;
             });
             let stop_shortcut_registered = stop_shortcut::install(app.handle(), runtime.clone());
+            #[cfg(not(target_os = "macos"))]
+            if let Err(error) = install_tray(
+                app.handle(),
+                preference("language").and_then(Value::as_str) == Some("zh-CN"),
+            ) {
+                eprintln!("Could not create the system tray icon: {error}");
+            }
             app.manage(DesktopHost {
                 runtime,
                 commands: command_runner::Runner::default(),
@@ -1157,7 +1238,35 @@ fn main() {
             });
             tauri::async_runtime::spawn(poll_schedules(app.handle().clone()));
             tauri::async_runtime::spawn(computer_overlay::run(app.handle().clone()));
+            main_window.show()?;
+            let _ = main_window.set_focus();
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            let app = window.app_handle();
+            let size = app.state::<window_layout::WindowSizeStore>();
+            match event {
+                tauri::WindowEvent::Resized(physical) => {
+                    if let Some(main) = app.get_webview_window("main") {
+                        let _ = size.resized(
+                            &main,
+                            *physical,
+                            &app.state::<window_layout::PreviewLayout>(),
+                        );
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    size.flush();
+                    if !app.state::<DesktopHost>().exiting.load(Ordering::Acquire) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
@@ -1187,6 +1296,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to start AIClaw desktop host")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main_window(app);
+            }
             if let tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::Destroyed,
@@ -1197,6 +1310,7 @@ fn main() {
                 computer_overlay::destroy(app);
             }
             if let tauri::RunEvent::ExitRequested { .. } = event {
+                app.state::<window_layout::WindowSizeStore>().flush();
                 let host = app.state::<DesktopHost>();
                 if !host.exiting.swap(true, Ordering::AcqRel) && host.stop_shortcut_registered {
                     stop_shortcut::unregister(app);
