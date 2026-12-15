@@ -8886,3 +8886,225 @@ async fn desktop_stop_only_interrupts_active_computer_tools() {
         .unwrap();
     model.join().unwrap();
 }
+
+#[tokio::test]
+async fn steering_during_compaction_reaches_next_request_before_queued_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (started, compacting) = tokio::sync::oneshot::channel();
+    let (done, received) = mpsc::channel();
+    let fixture = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        request_body(&first);
+        context_reply(&mut first, &"long project history ".repeat(3000), 126);
+
+        let (mut blocked, _) = listener.accept().unwrap();
+        assert!(
+            request_body(&blocked)["messages"]
+                .to_string()
+                .contains("Write a concise handoff")
+        );
+        start_sse(&mut blocked);
+        started.send(()).unwrap();
+        assert_eq!(blocked.read(&mut [0]).unwrap(), 0);
+
+        let (mut retry, _) = listener.accept().unwrap();
+        assert!(
+            request_body(&retry)["messages"]
+                .to_string()
+                .contains("Write a concise handoff")
+        );
+        context_reply(&mut retry, "Verified handoff", 125);
+        for expected in ["priority-input", "waiting-input"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            assert!(body["tools"].is_array());
+            assert!(
+                messages.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("\n\n{expected}"))
+            );
+            assert_eq!(
+                body["messages"]
+                    .to_string()
+                    .matches("priority-input")
+                    .count(),
+                1
+            );
+            context_reply(&mut stream, "done", 200);
+        }
+        done.send(()).unwrap();
+    });
+    let start = dispatch(
+        &runtime,
+        "session/start",
+        json!({"model":{
+            "model":"fixture","baseUrl":base,"contextWindow":12000
+        }}),
+    )
+    .response
+    .unwrap();
+    let session = &start["result"]["sessionId"];
+    assert!(
+        run_context_turn(&runtime, session.as_str().unwrap(), "seed").await["params"]["error"]
+            .is_null()
+    );
+    let submit = |id: &str| {
+        dispatch(
+            &runtime,
+            "turn/start",
+            json!({
+                "sessionId":session,"requestId":id,"text":id,"mode":"queue"
+            }),
+        )
+    };
+    let task = tokio::spawn(submit("original").pending.unwrap().run(Arc::new(|_| {})));
+    tokio::time::timeout(Duration::from_secs(8), compacting)
+        .await
+        .unwrap()
+        .unwrap();
+    for id in ["waiting-input", "priority-input"] {
+        assert_eq!(submit(id).response.unwrap()["result"]["queued"], true);
+    }
+    let steer = dispatch(
+        &runtime,
+        "session/recover",
+        json!({
+            "sessionId":session,"requestId":"priority-input","action":"steer"
+        }),
+    )
+    .response
+    .unwrap();
+    assert_eq!(steer["result"]["queued"], true);
+    tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let status = dispatch(&runtime, "session/context", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    assert_eq!(status["result"]["compactions"], 1);
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    fixture.join().unwrap();
+}
+
+#[tokio::test]
+async fn queue_recovery_after_restart_preserves_edits_and_never_replays_completed_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let start = dispatch(
+        &runtime,
+        "session/start",
+        json!({"model":{"model":"fixture","baseUrl":base}}),
+    )
+    .response
+    .unwrap();
+    let session = &start["result"]["sessionId"];
+    let submit = |id: &str| {
+        dispatch(
+            &runtime,
+            "turn/start",
+            json!({
+                "sessionId":session,"requestId":id,"text":id,"mode":"queue"
+            }),
+        )
+    };
+    // Simulate process loss after admission but before the worker starts.
+    let active = submit("interrupted").pending.unwrap();
+    for id in ["one", "two"] {
+        assert_eq!(submit(id).response.unwrap()["result"]["queued"], true);
+    }
+    let edit = dispatch(
+        &runtime,
+        "session/queueEdit",
+        json!({
+            "sessionId":session,"requestId":"one","text":"edited-one","expectedText":"one"
+        }),
+    )
+    .response
+    .unwrap();
+    assert_eq!(edit["result"]["edited"], true);
+    // Snapshot before PendingTurn::drop can mark the running submission abandoned.
+    let recovered = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(temp.path().join("sessions.db"))
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [recovered.path().join("sessions.db").to_str().unwrap()],
+        )
+        .unwrap();
+    drop(active);
+    drop(runtime);
+
+    let (done, received) = mpsc::channel();
+    let fixture = thread::spawn(move || {
+        for expected in ["edited-one", "two"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            assert!(
+                body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("\n\n{expected}"))
+            );
+            context_reply(&mut stream, "done", 100);
+        }
+        done.send(()).unwrap();
+    });
+    let work = |rt: &Runtime| {
+        dispatch(rt, "session/work", json!({"sessionId":session}))
+            .response
+            .unwrap()["result"]["pending"]
+            .clone()
+    };
+    let recover = |rt: &Runtime, id: &str, action: &str| {
+        dispatch(
+            rt,
+            "session/recover",
+            json!({
+                "sessionId":session,"requestId":id,"action":action
+            }),
+        )
+    };
+    for (index, id) in ["one", "two"].into_iter().enumerate() {
+        let rt = Runtime::new(recovered.path().to_owned(), None);
+        if index == 0 {
+            assert_eq!(work(&rt)[0]["state"], "uncertain");
+            assert!(recover(&rt, id, "resume").response.unwrap()["error"].is_object());
+            assert_eq!(
+                recover(&rt, "interrupted", "dismiss").response.unwrap()["result"]["dismissed"],
+                true
+            );
+        }
+        let pending = work(&rt);
+        assert_eq!(pending.as_array().unwrap().len(), 2 - index);
+        assert_eq!(pending[0]["requestId"], id);
+        let job = recover(&rt, id, "resume").pending.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), job.run(Arc::new(|_| {})))
+            .await
+            .unwrap();
+        assert!(recover(&rt, id, "resume").response.unwrap()["error"].is_object());
+    }
+    let rt = Runtime::new(recovered.path().to_owned(), None);
+    assert_eq!(work(&rt), json!([]));
+    let history = dispatch(&rt, "session/history", json!({"sessionId":session}))
+        .response
+        .unwrap();
+    let texts: Vec<_> = history["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "userMessage")
+        .map(|item| &item["text"])
+        .collect();
+    // Admission already persisted the interrupted user message. Dismissal keeps its history.
+    assert_eq!(texts, ["interrupted", "edited-one", "two"]);
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    fixture.join().unwrap();
+}

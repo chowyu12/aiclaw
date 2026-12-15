@@ -110,6 +110,8 @@ pub(crate) fn resolve(app_db: Option<&Path>, config: &Value) -> Result<ResolvedM
         config["baseUrl"] = json!(chatgpt::RESOURCE);
         config["apiProtocol"] = json!("responses");
         config["serviceProfile"] = json!("chatgpt-plan");
+        let route = provider.route(config["model"].as_str().unwrap_or_default(), None);
+        config["capabilities"] = route["capabilities"].clone();
         return Ok(ResolvedModel {
             config,
             credential: Some(json!({"database":path,"providerId":provider.id}).to_string()),
@@ -402,6 +404,19 @@ impl Provider {
                 &source,
             );
         }
+        if matches!(profile, "openai" | "chatgpt-plan") && model == "gpt-6.3-astra" {
+            protocol = "responses";
+            source = format!("builtin:2026-12-15:{profile}");
+            // The compaction budget uses max input, excluding the 128k output reserve.
+            let mut defaults = json!({
+                "tools":"supported", "vision":"supported", "reasoning":"supported",
+                "reasoningEfforts":"low,medium,high,xhigh,max", "contextWindow":922000
+            });
+            if profile == "openai" {
+                defaults["audioInput"] = json!("supported");
+            }
+            merge_capabilities(&mut capabilities, &mut evidence, &defaults, &source);
+        }
         if metadata_matches {
             merge_capabilities(
                 &mut capabilities,
@@ -542,5 +557,67 @@ fn merge_capabilities(
             capabilities.insert(key.into(), value.clone());
             evidence.insert(key.into(), json!({"source":source}));
         }
+    }
+}
+
+#[cfg(test)]
+mod astra_tests {
+    use super::*;
+
+    #[test]
+    fn astra_routes_match_the_catalog_and_enforce_fixed_efforts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("app.db");
+        let model = "gpt-6.3-astra";
+        let api = create(
+            Some(&path),
+            json!({
+                "name":"OpenAI","type":"openai","baseUrl":"https://api.openai.com/v1",
+                "apiKey":"fixture","models":[model,"gpt-6.2-astra"],"enabled":true
+            }),
+        )
+        .unwrap();
+        let account = json!({"client_id":"fixture","subject":"test","label":"account",
+            "id_token":"id","access_token":"access","refresh_token":"refresh","expires_at":0});
+        let plan = mutations::save_account_provider(
+            &path,
+            json!({
+                "name":"ChatGPT","type":"chatgpt-plan","baseUrl":chatgpt::RESOURCE,
+                "apiProtocol":"responses","apiKey":account.to_string(),"models":[model]
+            }),
+            false,
+        )
+        .unwrap();
+        for provider in [&api, &plan] {
+            let config = resolve(
+                Some(&path),
+                &json!({"providerId":provider["id"],"model":model}),
+            )
+            .unwrap()
+            .config;
+            assert_eq!(config["apiProtocol"], "responses");
+            let caps = &config["capabilities"];
+            assert_eq!(caps, &provider["modelRoutes"][model]["capabilities"]);
+            assert_eq!(caps["contextWindow"], 922000);
+            for key in ["vision", "tools", "reasoning"] {
+                assert_eq!(caps[key], "supported");
+            }
+            assert_eq!(caps["reasoningEfforts"], "low,medium,high,xhigh,max");
+            assert_eq!(
+                crate::reasoning::wire_effort(&config, "max", true)
+                    .unwrap()
+                    .as_deref(),
+                Some("max")
+            );
+            assert!(crate::reasoning::wire_effort(&config, "ultra", true).is_err());
+        }
+        assert_eq!(
+            api["modelRoutes"][model]["capabilities"]["audioInput"],
+            "supported"
+        );
+        assert_eq!(
+            api["modelRoutes"]["gpt-6.2-astra"]["capabilities"]["audioInput"],
+            "unsupported"
+        );
     }
 }

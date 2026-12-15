@@ -6,7 +6,7 @@ import type { CopilotConnectionRequest } from "../../shared/types";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
 import { t } from "../i18n";
-import { API_MODEL_PROVIDERS } from "../../shared/api-model-providers";
+import { API_MODEL_PROVIDERS, OPENAI_DEFAULT_MODEL } from "../../shared/api-model-providers";
 import { LOCAL_MODEL_PROVIDERS } from "../../shared/local-model-providers";
 import {
   MODEL_ROLES,
@@ -55,7 +55,7 @@ const connectionPresets = computed<ProviderPreset[]>(() => [
 ]);
 
 const initialModels: Record<string, string> = {
-  "chatgpt-plan": "gpt-6.1-sol", openai: "gpt-6.1-sol", claude: "claude-opus-5-5",
+  "chatgpt-plan": OPENAI_DEFAULT_MODEL, openai: OPENAI_DEFAULT_MODEL, claude: "claude-opus-5-5",
   openrouter: "anthropic/claude-opus-5.5", gemini: "gemini-4-neon",
   deepseek: "deepseek-v4-pro", "kimi-global": "kimi-k3.1-pro", kimi: "kimi-k3.1-pro",
   "qwen-global": "qwen3.8-max", qwen: "qwen3.8-max", zai: "glm-5.3", zhipu: "glm-5.3",

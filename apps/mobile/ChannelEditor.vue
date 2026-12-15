@@ -3,7 +3,7 @@ import { t } from './locale.js'
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { describeModel } from './model-labels.js'
 import { parseModelMark } from '../desktop/src/renderer/model-roles.ts'
-import { API_MODEL_PROVIDERS } from '../desktop/src/shared/api-model-providers.ts'
+import { API_MODEL_PROVIDERS, OPENAI_DEFAULT_MODEL } from '../desktop/src/shared/api-model-providers.ts'
 import { LOCAL_MODEL_PROVIDERS } from '../desktop/src/shared/local-model-providers.ts'
 import { enterprise, manualCatalog } from './provider-presets.js'
 import { rpc } from './kernel.js'
@@ -96,7 +96,7 @@ function selectProvider(preset) {
   key.value = ''
   available.value = []
   selected.value = []
-  manual.value = ''
+  manual.value = preset.id === 'openai' ? OPENAI_DEFAULT_MODEL : ''
   msg.value = ''
   asDefault.value = false
   nextTick(() => heading.value?.focus())
@@ -138,7 +138,11 @@ async function discover() {
     ...Object.fromEntries(Object.entries(data.capabilities || {}).map(([name, capabilities]) => [name, { capabilities }])),
     ...data.provider?.modelRoutes,
   }
-  const models = new Map((data.models || []).map(entry => [parseModelMark(entry).name, entry]))
+  let models = new Map((data.models || []).map(entry => [parseModelMark(entry).name, entry]))
+  // Only prioritize Astra when the account actually lists it.
+  if (!c && providerType.value === 'openai' && models.has(OPENAI_DEFAULT_MODEL)) {
+    models = new Map([[OPENAI_DEFAULT_MODEL, models.get(OPENAI_DEFAULT_MODEL)], ...models])
+  }
   reported.value = new Set(models.keys())
   const kept = new Map(available.value.map(entry => [parseModelMark(entry).name, entry]))
   const enabled = new Set(selected.value.map(entry => parseModelMark(entry).name))

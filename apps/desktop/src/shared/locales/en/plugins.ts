@@ -133,6 +133,7 @@ export const plugins: Record<string, string> = {
   "安装和管理提供技能、MCP 或宿主能力的插件。": "Install and manage plugins that provide skills, MCP servers, or desktop capabilities.",
   "还没有连接。点「添加机器人」填写凭据。": "No connections yet. Click “Add bot” to enter its credentials.",
   "官方设置指南": "Official setup guide",
+  "无法打开设置指南：{reason}": "Could not open the setup guide: {reason}",
   "飞书": "Feishu",
   "钉钉": "DingTalk",
   "通过长连接收发飞书自建应用机器人的文本消息。": "Send and receive text with a custom Feishu app bot over a persistent connection.",

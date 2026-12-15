@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import SettingsIcon from "./SettingsIcon.vue";
 import SettingsHeading from "./SettingsHeading.vue";
+import { invoke } from "@tauri-apps/api/core";
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { actions, modelChoices, pluginConfigKey, store } from "../store";
 import { describeError } from "../errors";
@@ -31,14 +32,26 @@ const CHANNEL_MARKS: Record<string, string> = {
   "aiclaw.dingtalk": "钉",
   "aiclaw.feishu": "飞",
 };
+// Keep the guide URLs in sync with the desktop opener capability.
 const CONNECTION_GUIDES: Record<string, { url: string; hint: string }> = {
   "aiclaw.feishu": { url: "https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-", hint: "启用自建应用的机器人能力，选择长连接并订阅 im.message.receive_v1。" },
-  "aiclaw.dingtalk": { url: "https://opensource.dingtalk.com/developerpedia/docs/learn/stream/overview", hint: "启用应用的机器人能力，将消息接收模式设为 Stream。" },
+  "aiclaw.dingtalk": { url: "https://open.dingtalk.com/document/dingstart/configure-the-robot-application", hint: "启用应用的机器人能力，将消息接收模式设为 Stream。" },
   "aiclaw.telegram": { url: "https://core.telegram.org/bots/tutorial", hint: "用 BotFather 创建机器人并获取 Token。此连接使用长轮询，机器人需停用已有的 Webhook。" },
 };
 
 function connectionGuide(plugin: PluginRow) {
   return CONNECTION_GUIDES[plugin.pluginId ?? ""];
+}
+
+async function openConnectionGuide(event: MouseEvent): Promise<void> {
+  if (import.meta.env.MODE !== "tauri") return;
+  event.preventDefault();
+  const url = (event.currentTarget as HTMLAnchorElement).href;
+  try {
+    await invoke("plugin:opener|open_url", { url });
+  } catch (error) {
+    actions.showError(t("无法打开设置指南：{reason}", { reason: describeError(error) }));
+  }
 }
 
 /** 权限名给人看的说法。表在内核那边（internal/skills 的常量），这里只做翻译。 */
@@ -619,7 +632,7 @@ async function pollWeChat(): Promise<void> {
             <p v-if="plugin.transportAvailable === false" class="hint">{{ t("此渠道的消息收发正在迁移。") }}</p>
             <p v-if="connectionGuide(plugin)" class="hint">
               {{ t(connectionGuide(plugin)?.hint ?? "") }}
-              <a :href="connectionGuide(plugin)?.url" target="_blank" rel="noopener noreferrer">{{ t("官方设置指南") }}</a>
+              <a :href="connectionGuide(plugin)?.url" target="_blank" rel="noopener noreferrer" @click="openConnectionGuide">{{ t("官方设置指南") }}</a>
             </p>
             <div class="block-head">
               <span class="block-title">{{ t("连接") }}</span>

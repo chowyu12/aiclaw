@@ -1,5 +1,16 @@
 {
   "identifier": "desktop",
   "windows": ["main"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-" },
+        { "url": "https://open.dingtalk.com/document/dingstart/configure-the-robot-application" },
+        { "url": "https://core.telegram.org/bots/tutorial" }
+      ]
+    }
+  ]
 }

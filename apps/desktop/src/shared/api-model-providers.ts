@@ -1,3 +1,5 @@
+export const OPENAI_DEFAULT_MODEL = "gpt-6.3-astra";
+
 export const API_MODEL_PROVIDERS = [
   { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", protocol: "responses" },
   { id: "claude", label: "Anthropic", baseUrl: "https://api.anthropic.com/v1", protocol: "anthropic-messages" },

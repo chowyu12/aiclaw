@@ -258,6 +258,11 @@ window.__TAURI_INTERNALS__ = {
       if(frame.method==='provider/models' && delayCatalog){
         delayCatalog = false
         finishCatalog = () => receive({payload:JSON.stringify({id:frame.id,result:{models:[]}})})
+      } else if(frame.method==='provider/discover' && frame.params.type === 'openai'){
+        assert.equal(frame.params.apiProtocol, 'responses')
+        assert.equal(frame.params.baseUrl, 'https://api.openai.com/v1')
+        const models = frame.params.apiKey === 'astra-fixture' ? ['other','gpt-6.3-astra'] : ['other']
+        receive({payload:JSON.stringify({id:frame.id,result:{models}})})
       } else if(frame.method==='provider/discover' && frame.params.type === 'qwen-token-plan'){
         assert.deepEqual(frame.params, {
           baseUrl:'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
@@ -328,6 +333,18 @@ try {
   await until(()=>service('阿里云百炼') && service('百炼 Token Plan'))
   for (const name of ['ChatGPT', 'GitHub Copilot', 'Google Vertex AI', 'Vertex AI Claude'])
     assert.equal(service(name), undefined)
+  service('OpenAI').click()
+  await until(()=>doc.querySelector('form input[type=password]'))
+  assert.equal(doc.querySelector('form details input').value, 'gpt-6.3-astra')
+  for (const [key, expected] of [['astra-fixture',['gpt-6.3-astra','other']], ['limited-fixture',['other']]]) {
+    input(doc.querySelector('form input[type=password]'), key)
+    await delay(0)
+    button('连接并拉取模型').click()
+    await until(()=>doc.querySelectorAll('.channel-model').length === expected.length)
+    assert.deepEqual([...doc.querySelectorAll('.channel-model input:checked')].map(el=>el.value),expected)
+  }
+  pressBack()
+  await until(()=>service('百炼 Token Plan'))
   service('百炼 Token Plan').click()
   await until(()=>doc.querySelector('form input[type=password]'))
   assert.equal(doc.querySelector('form input[type=url]'), null)
