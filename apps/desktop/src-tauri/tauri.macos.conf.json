@@ -1,3 +1,16 @@
 {
-  "mainBinaryName": "AIClaw"
+  "mainBinaryName": "AIClaw",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "AIClaw",
+        "dragDropEnabled": false,
+        "visible": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 12, "y": 27 }
+      }
+    ]
+  }
 }

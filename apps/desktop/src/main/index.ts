@@ -174,7 +174,7 @@ function createWindow(): void {
     minWidth: WINDOW_MIN_SIZE.width,
     minHeight: WINDOW_MIN_SIZE.height,
     title: "AIClaw",
-    ...(process.platform === "darwin" ? { titleBarStyle: "hidden" as const, trafficLightPosition: { x: 12, y: 10 } } : {}),
+    ...(process.platform === "darwin" ? { titleBarStyle: "hidden" as const, trafficLightPosition: { x: 12, y: 18 } } : {}),
     backgroundColor: "#f3f8f4",
     // macOS 忽略这个字段（那边走 app.dock.setIcon），Windows 与 Linux 看它。
     icon: existsSync(iconPath) ? iconPath : undefined,

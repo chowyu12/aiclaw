@@ -173,7 +173,7 @@ app.whenReady().then(async()=>{
  handle('sessionRecover',(_e,id,requestId,action)=>{recoveries.push({requestId,action});const queued=queuedInputs.find(p=>p.requestId===requestId);if(queued){queuedInputs=queuedInputs.filter(p=>p.requestId!==requestId);if(action==='steer')win.webContents.send(IPC.onAgentEvent,{method:'item/completed',params:{sessionId:id,item:{id:'accepted-'+requestId,requestId,kind:'userMessage',text:queued.payload.text}}});pushQueue();}pending=pending.filter(p=>p.requestId!==requestId);return {};});
  handle('sessionFork',(_e,id,itemId)=>{forked=true;forks.push({id,itemId});return {sessionId:'fork'};});
  handle('changesUndo',(_e,id,changeId)=>{const change=changes.find(c=>c.id===changeId);if(change.conflict)throw Error('conflict');change.state='undone';return {};});
- win=new BrowserWindow({...(process.platform==='darwin'?{titleBarStyle:'hidden',trafficLightPosition:{x:12,y:10}}:{}),show:false,width:1200,height:900,webPreferences:{preload:join(desktop,'dist/preload/index.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+ win=new BrowserWindow({...(process.platform==='darwin'?{titleBarStyle:'hidden',trafficLightPosition:{x:12,y:18}}:{}),show:false,width:1200,height:900,webPreferences:{preload:join(desktop,'dist/preload/index.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
  const js=code=>win.webContents.executeJavaScript(code);
  const wait=async code=>{for(let i=0;i<60;i++){if(await js(code))return true;await new Promise(r=>setTimeout(r,50));}return false;};
  const click=async text=>{
@@ -190,9 +190,17 @@ app.whenReady().then(async()=>{
  await js("localStorage.removeItem('aiclaw.side-sessions');localStorage.setItem('aiclaw:session-grouping','groups');localStorage.removeItem('aiclaw:pinned-workspaces');localStorage.removeItem('aiclaw:session-sidebar-width')");
  await win.loadFile(join(desktop,'dist/renderer/index.html'));
  await wait("document.querySelectorAll('.bucket').length===3");
- check('sidebar loads the shared app icon',await wait("document.querySelector('.sidebar img.mark')?.naturalWidth > 0"));
+ check('sidebar reserves the macOS header for native controls',await wait("navigator.userAgent.includes('Macintosh') ? !document.querySelector('.sidebar img.mark') : document.querySelector('.sidebar img.mark')?.naturalWidth > 0"));
  check('studio opens with navigation and the conversation sidebar visible by default',await wait("document.querySelector('.sidebar')?.contains(document.querySelector('.activity-rail')) && document.querySelector('.activity-rail').getBoundingClientRect().width===240 && document.querySelector('.sidebar').getBoundingClientRect().width===240 && document.querySelector('.workspace-toolbar [aria-controls=\"session-sidebar\"]').getAttribute('aria-expanded')==='true' && !!document.querySelector('.workspace-toolbar .chat-header .chat-session-title') && !document.querySelector('.chat .chat-header')"));
- check('window title area keeps native controls clear and content below its drag region',await js("(()=>{const bar=document.querySelector('.window-titlebar'),sidebar=document.querySelector('.sidebar').getBoundingClientRect();return navigator.userAgent.includes('Macintosh') ? !!bar && bar.getBoundingClientRect().bottom<=document.querySelector('.brand').getBoundingClientRect().top && bar.getBoundingClientRect().right<=document.querySelector('.pane').getBoundingClientRect().left && getComputedStyle(bar).getPropertyValue('-webkit-app-region')==='drag' && getComputedStyle(bar).borderBottomWidth==='0px' : !bar})()"));
+ check('macOS window controls share the toolbar without blocking sidebar actions',await js(`(()=>{
+   const toggle=document.querySelector('.sidebar-toggle').getBoundingClientRect();
+   const search=document.querySelector('.search-toggle').getBoundingClientRect();
+   const toolbar=document.querySelector('.workspace-toolbar');
+   return !navigator.userAgent.includes('Macintosh') || (
+     toolbar.dataset.tauriDragRegion==='deep' && toggle.left>=80 && toggle.right<search.left &&
+     toggle.top+toggle.height/2===search.top+search.height/2 && document.elementFromPoint(toggle.left+toggle.width/2,toggle.top+toggle.height/2).closest('.sidebar-toggle')!==null
+   )
+ })()`));
  check('compact navigation offers one settings entry and no memory shortcut or version text',await js("document.querySelectorAll('.rail-bottom > button').length===1 && !!document.querySelector('.rail-bottom [data-view=settings]') && !document.querySelector('.activity-rail button[aria-label=\"记忆\"]') && !document.querySelector('.rail-version')"));
  const legacyDoc=readFileSync(join(__dirname,'fixtures/document-attachments/sample.doc')).toString('base64');
  await js(`(()=>{const dt=new DataTransfer();dt.items.add(new File([Uint8Array.from(atob(${JSON.stringify(legacyDoc)}),c=>c.charCodeAt(0))],'sample.doc',{type:'application/msword'}));const picker=document.querySelector('.composer input[type=file]');picker.files=dt.files;picker.dispatchEvent(new Event('change',{bubbles:true}));})()`);
@@ -466,7 +474,7 @@ app.whenReady().then(async()=>{
  check('closing the sidebar restores the chat width',await wait("document.querySelector('.sidebar').getClientRects().length===0")&&await js("document.querySelector('.chat').getBoundingClientRect().width")===chatBeforeDrawer);
  await openSessions();
 
- check('Codex-style sidebar uses a flat new-chat entry and projects heading without duplicate status',await js("document.querySelector('.sidebar').getBoundingClientRect().width===240 && document.querySelector('.brand strong').textContent==='AIClaw' && document.querySelector('.list-heading > span').textContent==='项目' && !document.querySelector('.sidebar .search') && !document.querySelector('.sidebar .foot') && getComputedStyle(document.querySelector('.sidebar .new')).borderTopStyle==='none'"));
+ check('Codex-style sidebar uses a flat new-chat entry and projects heading without duplicate status',await js("document.querySelector('.sidebar').getBoundingClientRect().width===240 && (navigator.userAgent.includes('Macintosh') || document.querySelector('.brand strong').textContent==='AIClaw') && document.querySelector('.list-heading > span').textContent==='项目' && !document.querySelector('.sidebar .search') && !document.querySelector('.sidebar .foot') && getComputedStyle(document.querySelector('.sidebar .new')).borderTopStyle==='none'"));
  await js("document.querySelector('.sidebar .search-toggle').click()");
  check('search replaces the header collapse button without a separate search row',await js("!!document.querySelector('.sidebar .brand .search-toggle') && !document.querySelector('.sidebar .head .search-toggle') && !document.querySelector('.sidebar button[aria-label=\"收起会话列表\"]')"));
  check('header search opens a centered command palette without changing sidebar groups',await wait("document.activeElement===document.querySelector('.command-search input')")&&await js("document.querySelector('.session-command-palette').getAttribute('role')==='dialog' && document.querySelector('.session-command-palette').getBoundingClientRect().width>500 && document.querySelectorAll('.bucket').length===3"));

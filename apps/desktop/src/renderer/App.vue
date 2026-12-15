@@ -93,8 +93,7 @@ onMounted(() => {
 });
 onUnmounted(() => detailsWidth.removeEventListener("change", updateDetailsWidth));
 const sessionsOpen = ref(true);
-// The Electron fixture puts the macOS traffic lights inside the renderer.
-const hasInsetWindowControls = import.meta.env.MODE !== "tauri" && navigator.userAgent.includes("Macintosh");
+const hasInsetWindowControls = navigator.userAgent.includes("Macintosh");
 function toggleSessions(): void {
   sessionsOpen.value = !sessionsOpen.value;
   if (sessionsOpen.value) void nextTick(() => document.querySelector<HTMLElement>(".sidebar .head .new")?.focus());
@@ -143,11 +142,10 @@ onMounted(() => {
 <template>
   <!-- 按语言设 key：切换语言时整棵树重新挂载一次，纯函数算出来的文案也跟着换。 -->
   <div :key="locale" class="shell" :class="{ 'inset-window-controls': hasInsetWindowControls, 'sidebar-collapsed': !sessionsOpen }">
-    <div v-if="hasInsetWindowControls" class="window-titlebar" aria-hidden="true"></div>
-    <SessionSidebar v-show="sessionsOpen" id="session-sidebar" @keydown.esc="closeSessions"><ActivityRail /></SessionSidebar>
+    <SessionSidebar :inset-controls="hasInsetWindowControls" v-show="sessionsOpen" id="session-sidebar" @keydown.esc="closeSessions"><ActivityRail /></SessionSidebar>
 
     <main class="pane chat-pane">
-      <header class="workspace-toolbar">
+      <header class="workspace-toolbar" :data-tauri-drag-region="hasInsetWindowControls ? 'deep' : undefined">
         <button class="sidebar-toggle" :aria-label="t('会话列表')" :title="t('会话列表')" :aria-expanded="sessionsOpen" aria-controls="session-sidebar" @click="toggleSessions">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
           <span v-if="Object.values(store.live).some(session => session.unread)" class="rail-unread" role="status" :aria-label="t('未读')" :title="t('未读')"></span>
@@ -211,9 +209,15 @@ onMounted(() => {
   background: var(--sidebar);
 }
 
-.shell.inset-window-controls.sidebar-collapsed .workspace-toolbar { padding-left:84px; }
-.shell.inset-window-controls :deep(#session-sidebar) { padding-top:36px; }
-.window-titlebar { position:absolute; left:0; top:0; width:78px; height:34px; z-index:30; user-select:none; -webkit-app-region:drag; }
+/* Keep the sidebar toggle beside the native controls even when the sidebar is hidden. */
+.inset-window-controls .workspace-toolbar { user-select:none; }
+.inset-window-controls.sidebar-collapsed .workspace-toolbar { padding-left:122px; }
+.inset-window-controls .workspace-toolbar .sidebar-toggle {
+  position:fixed;
+  top:11px;
+  left:84px;
+  z-index:4;
+}
 .workspace-toolbar { display:flex; align-items:center; gap:8px; height:46px; flex:none; padding:0 14px; border-bottom:1px solid var(--chrome-rule); color:var(--muted); -webkit-app-region:drag; }
 .workspace-toolbar button { position:relative; display:grid; place-items:center; width:28px; height:28px; padding:5px; border:0; border-radius:6px; background:none; color:var(--muted); cursor:pointer; -webkit-app-region:no-drag; }
 .workspace-toolbar button:hover { background:var(--hover); color:var(--ink); }

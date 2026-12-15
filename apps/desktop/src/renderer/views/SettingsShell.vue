@@ -79,6 +79,7 @@ watch(() => store.view, () => { if (body.value) body.value.scrollTop = 0; });
   overflow: hidden;
   box-shadow: 0 22px 72px #10152445;
 }
+.inset-window-controls .settings-dialog { max-height: calc(100vh - 88px); }
 .settings-dialog::backdrop { background: #11182766; }
 .settings-layout { display: grid; grid-template-columns: clamp(152px, 22%, 218px) minmax(0, 1fr); height: 100%; }
 .settings-navigation { overflow: auto; padding: 20px 12px; background: var(--sidebar); border-inline-end: 1px solid var(--rule); }

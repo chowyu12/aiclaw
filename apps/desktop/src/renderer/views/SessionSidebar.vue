@@ -360,12 +360,13 @@ function when(iso: string): string {
   if (days < 30) return t("{n} 天前", { n: days });
   return new Date(then).toLocaleDateString(locale.value === "en" ? "en-US" : "zh-CN");
 }
+defineProps<{ insetControls?: boolean }>();
 </script>
 
 <template>
   <aside class="sidebar is-chat" :class="{ resizing }" :style="{'--session-sidebar-width': `${sidebarWidth}px`}">
-    <div class="brand">
-      <strong><BrandLogo compact size="sm" />AIClaw</strong>
+    <div class="brand" :class="{ inset: insetControls }" :data-tauri-drag-region="insetControls ? 'deep' : undefined">
+      <strong v-if="!insetControls"><BrandLogo compact size="sm" />AIClaw</strong>
       <div class="sidebar-header-actions">
         <button ref="searchButton" class="icon tiny search-toggle" :aria-label="t('搜索会话与内容')" :title="`${t('搜索与快捷操作')} (${commandShortcutHint})`" :aria-expanded="searchOpen" aria-controls="command-results" aria-haspopup="dialog" @click="openCommands"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg></button>
       </div>
@@ -577,6 +578,7 @@ function when(iso: string): string {
   padding: 8px var(--sidebar-gutter) 8px calc(var(--sidebar-gutter) + 10px);
   -webkit-app-region:drag;
 }
+.brand.inset { min-height:50px; justify-content:flex-end; user-select:none; }
 .brand strong { display:flex; align-items:center; gap:9px; font-size:21px; font-weight:680; letter-spacing:-1px; }
 .brand :deep(.mark) { width:23px; height:23px; }
 .brand button { -webkit-app-region:no-drag; }
