@@ -984,6 +984,44 @@ async fn poll_schedules(app: tauri::AppHandle) {
     }
 }
 
+fn source_url(raw: &str) -> Result<url::Url, String> {
+    url::Url::parse(raw)
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+        .ok_or_else(|| "Invalid source URL".to_string())
+}
+
+#[tauri::command]
+fn desktop_open_source(window: WebviewWindow, url: String) -> Result<(), String> {
+    verify_window(&window)?;
+    let target = source_url(&url)?;
+    tauri_plugin_opener::open_url(target.as_str(), None::<&str>)
+        .map_err(|_| "Cannot open source URL".to_string())
+}
+
+#[test]
+fn source_links_only_open_web_pages_without_credentials() {
+    for raw in ["https://example.org/a?q=1#part", "http://news.example.org/"] {
+        assert_eq!(source_url(raw).unwrap().as_str(), raw);
+    }
+    for raw in [
+        "file:///tmp/example",
+        "javascript:alert(1)",
+        "data:text/plain,hello",
+        "custom://example.org",
+        "//example.org",
+        "https://user:pass@example.org/",
+        "https://",
+    ] {
+        assert!(source_url(raw).is_err(), "{raw}");
+    }
+}
+
 fn verify_window(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
         return Err("Desktop commands are limited to the main window".into());
@@ -1270,6 +1308,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_rpc,
+            desktop_open_source,
             desktop_computer_control,
             computer_overlay::desktop_overlay_status,
             computer_overlay::desktop_overlay_control,

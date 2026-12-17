@@ -744,3 +744,36 @@ test("only explicit supported local image syntax schedules inline previews", () 
   const doc = new JSDOM(renderMarkdown(source)).window.document;
   assert.equal(doc.querySelector(".local-image")?.getAttribute("data-local-image"), "/work/watch & strap.JPG");
 });
+
+test("desktop source clicks open once from details, drawer and answer, leaving other links alone", async () => {
+  const { sourceLinkClick } = await import("../apps/desktop/src/renderer/source-links.ts");
+  const root = document.createElement("div");
+  root.innerHTML = `
+    <details class="detail-sources" open><a class="source-link" href="https://example.org/news?q=1&amp;b=2"><small>example.org</small><svg><path/></svg></a></details>
+    <div class="sources-list"><a class="source-card" href="http://example.org/article"><strong>Article</strong></a></div>
+    ${renderAnswerMarkdown("来源：[新闻](https://example.org/report)")}
+    <a href="#note">Note</a>`;
+  const opened: string[] = [];
+  let failures = 0;
+  root.addEventListener("click", sourceLinkClick(async url => {
+    opened.push(url);
+    if (url.endsWith("/report")) throw new Error("browser unavailable");
+  }, () => failures++));
+  function click(selector: string, button = 0) {
+    const event = new window.MouseEvent("click", { bubbles: true, cancelable: true, button });
+    root.querySelector(selector)!.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  assert.equal(click("small", 2), false);
+  assert.equal(click("a[href='#note']"), false);
+  assert.equal(click("small"), true);
+  assert.equal(click("path"), true);
+  assert.equal(click("strong"), true);
+  assert.equal(click(".answer-citations a"), true);
+  await Promise.resolve();
+  assert.deepEqual(opened, [
+    "https://example.org/news?q=1&b=2", "https://example.org/news?q=1&b=2",
+    "http://example.org/article", "https://example.org/report",
+  ]);
+  assert.equal(failures, 1);
+});

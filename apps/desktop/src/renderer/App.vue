@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { sourceLinkClick } from "./source-links";
 import { actions, store } from "./store";
 import ImageViewer from "./views/ImageViewer.vue";
 import ChatView from "./views/ChatView.vue";
@@ -92,6 +94,16 @@ onMounted(() => {
   updateDetailsWidth();
 });
 onUnmounted(() => detailsWidth.removeEventListener("change", updateDetailsWidth));
+// The sources drawer is teleported to body, outside the app root.
+if (import.meta.env.MODE === "tauri") {
+  const openSource = sourceLinkClick(
+    url => invoke<void>("desktop_open_source", { url }),
+    () => actions.showError(t("无法打开来源，请检查链接或默认浏览器设置。")),
+  );
+  onMounted(() => document.addEventListener("click", openSource));
+  onUnmounted(() => document.removeEventListener("click", openSource));
+}
+
 const sessionsOpen = ref(true);
 const hasInsetWindowControls = navigator.userAgent.includes("Macintosh");
 function toggleSessions(): void {

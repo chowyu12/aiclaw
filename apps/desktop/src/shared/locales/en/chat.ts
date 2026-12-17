@@ -1,5 +1,6 @@
 /** 英文词典：chat 这一组界面（中文原文 → 英文）。 */
 export const chat: Record<string, string> = {
+  "无法打开来源，请检查链接或默认浏览器设置。": "Could not open the source. Check the link or your default browser settings.",
   "会话详情": "Chat details",
   "Git 工作区": "Git workspace",
   "Git 工作区不可读取。": "Unable to read this Git workspace.",

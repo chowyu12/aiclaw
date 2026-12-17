@@ -215,6 +215,7 @@ function openSource(source: typeof sources.value[number]): void {
           <template v-for="source in sources.slice(0, showAll.sources ? undefined : limit)" :key="source.key">
             <a v-if="source.url" class="detail-row source-link" :href="source.url" target="_blank" rel="noopener noreferrer" :title="source.label">
               <span class="detail-name">{{ source.label }}<small>{{ source.detail }}</small></span>
+              <svg class="external-link" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg>
             </a>
             <button v-else type="button" class="detail-row source-item" :title="source.label" @click="openSource(source)">
               <span class="detail-name">{{ source.label }}<small>{{ source.attachmentId ? t("保存原件") : source.detail }}</small></span>
@@ -256,6 +257,9 @@ button:focus-visible, a:focus-visible, summary:focus-visible { outline:2px solid
 .close-details { width:25px; height:25px; border-radius:6px; color:var(--muted); font-size:18px; }
 .detail-row { display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%; min-height:31px; padding:6px; border-radius:6px; text-align:left; text-decoration:none; }
 .detail-row:hover, .close-details:hover { background:var(--hover); }
+.source-link { cursor:pointer; }
+.external-link { flex:none; width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.4; stroke-linecap:round; stroke-linejoin:round; color:var(--muted); }
+.source-link:is(:hover, :focus-visible), .source-link:is(:hover, :focus-visible) .external-link { color:var(--accent); }
 .detail-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .changed-file-label { display:flex; align-items:center; gap:6px; min-width:0; }
 .change-kind { flex:none; padding:2px 5px; border-radius:4px; background:var(--surface-2); white-space:nowrap; }
