@@ -113,6 +113,7 @@ test("正确配对：双方都证明自己知道配对码，命令能往返", as
       }
     });
     await until(() => bridge.connected);
+    await until(() => client.state.serverProofOk);
     assert.equal(client.state.serverProofOk, true, "AIClaw 的证明扩展要能核对上");
     assert.deepEqual(bridge.status().connected, { userAgent: "TestBrowser/1", extension: "1.0.0" });
 
