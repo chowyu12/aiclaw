@@ -578,7 +578,12 @@ defineProps<{ insetControls?: boolean }>();
   padding: 8px var(--sidebar-gutter) 8px calc(var(--sidebar-gutter) + 10px);
   -webkit-app-region:drag;
 }
-.brand.inset { min-height:50px; padding-left:80px; user-select:none; }
+.brand.inset {
+  min-height:92px;
+  align-items:flex-end;
+  padding: 8px var(--sidebar-gutter) 13px 24px;
+  user-select:none;
+}
 .brand strong { display:flex; align-items:center; gap:9px; font-size:21px; font-weight:680; letter-spacing:-1px; }
 .brand :deep(.mark) { width:23px; height:23px; }
 .brand button { -webkit-app-region:no-drag; }

@@ -227,7 +227,7 @@ onMounted(() => {
 .inset-window-controls .workspace-toolbar .sidebar-toggle {
   position:fixed;
   top:11px;
-  left:84px;
+  left:204px;
   z-index:4;
 }
 .workspace-toolbar { display:flex; align-items:center; gap:8px; height:46px; flex:none; padding:0 14px; border-bottom:1px solid var(--chrome-rule); color:var(--muted); -webkit-app-region:drag; }
