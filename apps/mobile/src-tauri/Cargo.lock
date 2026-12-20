@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aiclaw-mobile"
-version = "3.18.5"
+version = "3.18.6"
 dependencies = [
  "aiclaw-app-server",
  "base64 0.22.1",
