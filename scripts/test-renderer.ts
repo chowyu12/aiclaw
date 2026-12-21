@@ -712,6 +712,17 @@ test("常见命令和无语言标记的命令块可辨认，普通代码保持�
  assert.equal(doc.querySelector("pre.code-block code")?.textContent,"print(1)\n");
 });
 
+test("Mermaid 图表代码块保留语言标记供图表组件渲染", () => {
+ const doc = new JSDOM(renderMarkdown("```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```" )).window.document;
+ assert.equal(doc.querySelector("pre[data-lang=mermaid] code")?.textContent, "flowchart TD\n  A[开始] --> B[结束]\n");
+});
+
+test("PlantUML、Graphviz 和 Vega-Lite 代码块保留图表语言标记", () => {
+ for (const language of ["plantuml", "puml", "dot", "graphviz", "vega-lite", "vegalite", "vl"]) {
+   const doc = new JSDOM(renderMarkdown(`\`\`\`${language}\nexample\n\`\`\``)).window.document;
+   assert.equal(doc.querySelector(`pre[data-lang="${language}"] code`)?.textContent, "example\n");
+ }
+});
 test("HTML report preview preserves document styles, tables and fragment links", async () => {
   const { htmlPreviewDocument } = await import("../apps/desktop/src/renderer/html-preview.ts");
   const html = htmlPreviewDocument('<!doctype html><html lang="zh-CN"><head><style>.card{background:#eef4ff;padding:20px}</style></head><body><h1>工作复盘报告</h1><a href="#result">结果</a><table id="result"><tr><td>完成</td></tr></table></body></html>');

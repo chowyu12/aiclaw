@@ -58,6 +58,7 @@ export const chat: Record<string, string> = {
   "命令输出": "Command output",
   "终端": "Terminal",
   "代码": "Code",
+  "图表语法无法渲染，已保留原始代码": "The diagram syntax could not be rendered. The original code is shown instead.",
   "在系统 Shell 中执行（不使用沙箱）": "Run in system shell without sandbox",
   "运行命令": "Run",
   "停止中…": "Stopping…",
