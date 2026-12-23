@@ -39,15 +39,7 @@ fail() {
 }
 for _ in {1..60}; do
   if kernel_ready; then
-    visible_message() {
-      adb shell uiautomator dump /sdcard/aiclaw-window.xml >/dev/null &&
-        adb shell cat /sdcard/aiclaw-window.xml | grep -F 'Restore this message' >/dev/null
-    }
-    for _ in {1..10}; do
-      if visible_message; then break; fi
-      sleep 1
-    done
-    visible_message || fail "The restored chat message did not appear in the WebView"
+    python3 scripts/android_restore.py || fail "The restored chat message did not appear in the WebView"
     echo "Android restored an existing chat in the WebView with its embedded Rust kernel"
     # At the root chat page, Back should background the app.
     home=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tail -1 | tr -d '\r')

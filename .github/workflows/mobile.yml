@@ -129,6 +129,9 @@ jobs:
           mkdir -p packages Payload
           cp -R "$app" Payload/
           /usr/bin/zip -qry packages/AIClaw-ios-arm64-unsigned.ipa Payload
+      - name: Test Android restore checks
+        if: matrix.platform == 'android'
+        run: python3 -B apps/mobile/scripts/test_android_restore.py
       - name: Enable Android emulator acceleration
         if: matrix.platform == 'android'
         run: sudo chmod 666 /dev/kvm
