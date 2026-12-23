@@ -399,3 +399,102 @@ fn cli_sigint_cancels_the_turn_and_returns_130() {
     assert_eq!(frames.last().unwrap()["error"], "interrupted");
     server.join().unwrap();
 }
+
+#[test]
+fn cli_run_overrides_reach_model_without_leaking_into_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("cli");
+    let workspace = temp.path();
+    std::fs::create_dir_all(workspace.join(".aiclaw")).unwrap();
+    std::fs::write(
+        workspace.join(".aiclaw/memory.md"),
+        "workspace-memory-marker",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut requests = vec![];
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            requests.push(request(&socket));
+            reply(&mut socket, "ok");
+        }
+        requests
+    });
+    success(
+        command(
+            &profile,
+            workspace,
+            &endpoint,
+            &[
+                "exec",
+                "--effort",
+                "high",
+                "--verbosity=low",
+                "--service-tier",
+                "flex",
+                "--approval",
+                "never",
+                "--memory-reads",
+                "off",
+                "--web-search",
+                "off",
+                "--reasoning-summary",
+                "none",
+                "first",
+            ],
+        )
+        .output()
+        .unwrap(),
+    );
+    success(
+        command(
+            &profile,
+            workspace,
+            &endpoint,
+            &["exec", "resume", "--last", "next"],
+        )
+        .output()
+        .unwrap(),
+    );
+    let requests = server.join().unwrap();
+    assert!(
+        !requests[0]["messages"]
+            .to_string()
+            .contains("workspace-memory-marker")
+    );
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("workspace-memory-marker")
+    );
+    for (key, expected) in [
+        ("reasoning_effort", "high"),
+        ("verbosity", "low"),
+        ("service_tier", "flex"),
+    ] {
+        assert_eq!(requests[0][key], expected);
+        assert!(requests[1].get(key).is_none());
+    }
+    for flag in [
+        "--effort",
+        "--approval",
+        "--web-search",
+        "--verbosity",
+        "--service-tier",
+        "--memory-reads",
+        "--reasoning-summary",
+    ] {
+        let bad = command(
+            &profile,
+            workspace,
+            &endpoint,
+            &["exec", flag, "bad", "hello"],
+        )
+        .output()
+        .unwrap();
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains(flag));
+    }
+}

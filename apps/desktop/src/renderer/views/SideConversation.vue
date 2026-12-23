@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { actions, store } from "../store";
 import { draftFor } from "../drafts";
 import { isChannelSession } from "../live-sessions";
-import { renderMarkdown } from "../markdown";
+import { renderAnswerMarkdown } from "../markdown";
 import { attachmentDisplayText } from "../attachments";
 import { t } from "../i18n";
 import FileReferences from "./FileReferences.vue";
@@ -87,8 +87,8 @@ onUnmounted(() => { end(); observer.disconnect(); });
     <div ref="history" class="side-history">
       <template v-for="entry in record?.timeline" :key="entry.id">
         <div v-if="entry.kind === 'user'" class="side-user">{{ attachmentDisplayText(entry.text) }}<span v-if="entry.queued"> · {{ t('已排队') }}</span><button v-for="(image, index) in entry.images" :key="index" type="button" class="image-preview" :aria-label="t('查看大图')"><img :src="image" :alt="t('附带的图片')" /></button></div>
-        <FileReferences v-else-if="entry.kind === 'agent'" class="prose" :html="renderMarkdown(entry.text)" :session-id="id" system-only @loaded="scrollBottom" />
-        <details v-else class="side-step" :class="entry.state"><summary>{{ entry.title }}</summary><pre>{{ entry.detail }}</pre></details>
+        <FileReferences v-else-if="entry.kind === 'agent'" class="prose" :html="renderAnswerMarkdown(entry.text)" :session-id="id" @loaded="scrollBottom" />
+        <details v-else class="side-step" :class="entry.state"><summary>{{ entry.title }}<template v-if="entry.state === 'running' && entry.progress"> · {{ entry.progress }}</template></summary><pre>{{ entry.detail }}</pre></details>
       </template>
     </div>
     <footer v-if="!isChannelSession(id)">

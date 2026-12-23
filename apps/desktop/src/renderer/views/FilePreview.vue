@@ -148,7 +148,7 @@ onUnmounted(() => { window.clearInterval(previewCheck);window.removeEventListene
         <button v-if="!mediaFile" :aria-label="t('查找文件内容')" :title="t('查找文件内容')" @click="openFind"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg></button>
         <button :disabled="preview.loading" :aria-label="t('刷新')" :title="t('重新读取当前文件')" @click="actions.refreshFilePreview()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span class="sr-only">{{ t('刷新') }}</span></button>
         <button v-if="!mediaFile" :disabled="preview.loading" :aria-label="t('对比')" :title="t('查看此文件最近一次记录的改动')" @click="actions.compareFilePreview()"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 9h3M15 15h3M16.5 13.5v3"/></svg><span class="sr-only">{{ t('对比') }}</span></button>
-        <button :disabled="preview.loading || (!!preview.error && !mediaFile)" :aria-label="t('用系统应用打开')" :title="t('用系统应用打开')" @click="actions.openSystemFile(preview.path)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M21 3l-9 9"/><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg><span class="sr-only">{{ t('用系统应用打开') }}</span></button>
+        <button :disabled="preview.loading || (!!preview.error && !mediaFile)" :aria-label="t('用系统应用打开')" :title="t('用系统应用打开')" @click="actions.openSystemFile(preview.path, preview.sessionId)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M21 3l-9 9"/><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg><span class="sr-only">{{ t('用系统应用打开') }}</span></button>
         <button ref="closeButton" class="preview-close" :aria-label="t('关闭文件预览')" @click="close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
     </header>
@@ -210,7 +210,7 @@ onUnmounted(() => { window.clearInterval(previewCheck);window.removeEventListene
         <p v-if="diff.length > 3000" class="preview-note">{{ t('差异超过显示范围，仅预览前 3000 行。') }}</p>
       </div>
       <div v-else-if="mode === 'rendered' && htmlFile" ref="body" class="preview-body html-preview"><iframe :title="t('文件预览')" sandbox="" referrerpolicy="no-referrer" :srcdoc="htmlDocument" /></div>
-      <div v-else-if="mode === 'rendered'" ref="body" class="preview-body markdown-preview prose" @scroll="saveReading(true)"><FileReferences :html="markup" :base-path="preview.path" /></div>
+      <div v-else-if="mode === 'rendered'" ref="body" class="preview-body markdown-preview prose" @scroll="saveReading(true)"><FileReferences :html="markup" :base-path="preview.path" :session-id="preview.sessionId" /></div>
       <div v-else ref="body" class="preview-body source-code" @scroll="saveReading(true)"><pre class="line-numbers" aria-hidden="true"><span v-for="(_,index) in visibleLines.slice(0,3000)" :key="index" :class="{current:index+1===activeLine}">{{ index+1 }}</span></pre><pre><code v-html="code" /></pre></div>
       <p v-if="mode !== 'diff' && truncated" class="preview-note">{{ t('内容超过显示范围，仅预览前 3000 行或 512 KB。') }}</p>
     </template>

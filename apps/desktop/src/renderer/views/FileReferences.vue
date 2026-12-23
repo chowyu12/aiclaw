@@ -2,7 +2,7 @@
 import { nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import CodeBlock from "./CodeBlock.vue";
 import GeneratedImages from "./GeneratedImages.vue";
-import { fileLanguage, previewReference } from "../../shared/file-preview";
+import { fileMediaType, fileLanguage, previewReference } from "../../shared/file-preview";
 import { actions } from "../store";
 import { t } from "../i18n";
 
@@ -86,7 +86,7 @@ onUnmounted(() => { window.removeEventListener("resize", close); document.remove
       <CodeBlock :code="target.code" :language="target.language" :runnable="target.runnable" :session-id="sessionId" :run-key="target.key" />
     </Teleport>
     <div ref="menu" popover="auto" class="file-open-menu" role="menu" :aria-label="t('打开方式')" :style="position" @keydown="menuKey">
-      <button v-if="!systemOnly && fileLanguage(path)" role="menuitem" @click="open(false)">{{ t('在 AIClaw 中预览') }}</button>
+      <button v-if="!systemOnly && (fileLanguage(path) || fileMediaType(path))" role="menuitem" @click="open(false)">{{ t('在 AIClaw 中预览') }}</button>
       <button role="menuitem" @click="open(true)">{{ t('用系统应用打开') }}</button>
     </div>
   </div>

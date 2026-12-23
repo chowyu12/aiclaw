@@ -23,6 +23,15 @@ pub(crate) fn tokens(text: &str) -> u64 {
 pub(crate) fn estimate_value(value: &Value) -> u64 {
     match value {
         Value::String(text) => tokens(text),
+        // Reserve a fixed image budget per content part, independent of base64 size.
+        Value::Object(fields)
+            if matches!(
+                fields.get("type").and_then(Value::as_str),
+                Some("input_image" | "image_url" | "image")
+            ) || fields.contains_key("inlineData") =>
+        {
+            1024
+        }
         Value::Object(fields) => fields
             .iter()
             .map(|(key, value)| {

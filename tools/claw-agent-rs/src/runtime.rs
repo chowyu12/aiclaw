@@ -32,8 +32,21 @@ pub const MAX_AUDIO_BYTES: usize = audio::MAX_AUDIO_BYTES;
 
 mod channel_reply;
 
+/// Per-process CLI overrides. Never store these on resumed desktop sessions.
+#[derive(Clone, Default)]
+pub struct RunOptions {
+    pub effort: Option<String>,
+    pub summary: Option<String>,
+    pub verbosity: Option<String>,
+    pub service_tier: Option<String>,
+    pub approval: Option<String>,
+    pub web_search: Option<bool>,
+    pub memory_reads: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct Runtime {
+    run_options: RunOptions,
     data_home: PathBuf,
     app_db: Option<PathBuf>,
     #[cfg(feature = "copilot")]
@@ -146,6 +159,7 @@ impl Runtime {
             configuration_cards: app_config::Cards::default(),
             desktop_configuration: false,
             schedules: None,
+            run_options: RunOptions::default(),
             user_input: Arc::new(AtomicBool::new(false)),
             searches: Searches::default(),
             skills: None,
@@ -378,6 +392,11 @@ impl Runtime {
         self
     }
 
+    pub fn with_run_options(mut self, options: RunOptions) -> Self {
+        self.run_options = options;
+        self
+    }
+
     pub fn with_cli_mcp_config(mut self, path: PathBuf) -> Self {
         self.mcp = Some(mcp::Config::cli(path, self.data_home.join("mcp-oauth.enc")));
         self
@@ -518,6 +537,7 @@ impl Runtime {
 
     fn turn_services(&self) -> turn::Services<'_> {
         turn::Services {
+            run_options: self.run_options.clone(),
             attachments: self.attachments.as_ref(),
             mail: self.mail.as_ref(),
             desktop_mail: self.desktop_mail.as_ref(),

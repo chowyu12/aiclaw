@@ -94,7 +94,7 @@ function llmSubline(step: Turn["steps"][number]): string {
       <svg v-if="turn.steps.some(step => step.step === 'tool')" class="activity-icon" viewBox="0 0 16 16" aria-hidden="true">
         <path d="M10 2a4 4 0 0 0-4.7 5L2 10.3a2 2 0 0 0 2.8 2.8L8.2 10A4 4 0 0 0 14 5.4l-2.5 2.1-2.2-2.2L11.4 3A4 4 0 0 0 10 2Z" />
       </svg>
-      <span class="steps-summary">{{ summary }}</span>
+      <span class="steps-summary">{{ summary }}<template v-if="live && turn.steps.at(-1)?.progress"> · {{ turn.steps.at(-1)?.progress }}</template></span>
       <span class="chev" :class="{ open }" aria-hidden="true">›</span>
     </button>
 
@@ -110,7 +110,7 @@ function llmSubline(step: Turn["steps"][number]): string {
             <span class="dot" :data-state="step.state" aria-hidden="true"><svg v-if="step.state === 'done'" viewBox="0 0 12 12"><path d="m2.5 6 2.3 2.3 4.7-5"/></svg><span v-else-if="step.state === 'failed'">×</span></span>
             <span class="kind" :data-kind="step.step">{{ stepLabel(step.step) }}</span>
             <span v-if="step.seq" class="seq">{{ step.seq }}</span>
-            <span class="name">{{ step.title }}</span>
+            <span class="name">{{ step.title }}<template v-if="step.state === 'running' && step.progress"> · {{ step.progress }}</template></span>
             <span v-if="step.durationMs !== undefined" class="pill">
               {{ formatDuration(step.durationMs) }}
             </span>

@@ -304,3 +304,33 @@ test('late completion does not replace the identity or busy state of a newer tur
  applyAgentEvent(live,event('turn/completed','A',{turnId:'new'}),'A');
  assert.equal(live.A!.turnId,undefined);assert.equal(live.A!.busy,false);
 });
+
+test("MCP progress replaces the current stage and ignores late events", () => {
+  const live = fresh();
+  const item = { id: "job", kind: "toolCall", toolName: "mcp__export" };
+  applyAgentEvent(live, event("item/started", "A", { item }), "A");
+  for (const message of ["10%", "50%"]) {
+    applyAgentEvent(live, event("item/progress", "A", { itemId: item.id, message }), "A");
+  }
+  const entries = live.A!.timeline;
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]?.kind === "step" && entries[0].progress, "50%");
+  applyAgentEvent(live, event("item/completed", "A", { item: { ...item, toolResult: "ok" } }), "A");
+  applyAgentEvent(live, event("item/progress", "A", { itemId: item.id, message: "late" }), "A");
+  assert.equal(entries[0]?.kind === "step" && entries[0].state, "done");
+  assert.notEqual(entries[0]?.kind === "step" && entries[0].progress, "late");
+});
+
+test("lost acknowledgement and repeated history snapshots reconcile by request ID", () => {
+  const record = newLive();
+  record.busy = true;
+  record.timeline.push({kind:"user",id:"optimistic",requestId:"unique",text:"same",pending:true});
+  const history = [{kind:"userMessage",id:"server",text:"same",requestId:"unique"}];
+  restoreSessionHistory(record, history, 0);
+  restoreSessionHistory(record, history, 0);
+  const live = { A: record };
+  applyAgentEvent(live, event("item/completed", "A", { item: { ...history[0], id:"replay" } }), "A");
+  assert.deepEqual(record.timeline.map(entry => entry.id), ["server"]);
+  applyAgentEvent(live, event("item/completed", "A", { item: { ...history[0], id:"new", requestId:"different" } }), "A");
+  assert.deepEqual(record.timeline.map(entry => entry.id), ["server", "new"]);
+});

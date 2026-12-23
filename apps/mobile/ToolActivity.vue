@@ -23,6 +23,7 @@ const failed = computed(() => props.steps.some(s => s.toolFailed))
         <g v-else><rect x="2.5" y="3" width="15" height="14" rx="3"/><path d="m6 8 2 2-2 2m4 0h4"/></g>
       </svg>
       {{ t(Object.hasOwn(names, action) ? names[action] : '使用工具') }}
+      <span v-if="expanded && steps.at(-1)?.progress">{{ steps.at(-1).progress }}</span>
       <span v-if="failed" class="activity-error">{{ t('未完成') }}</span>
       <i aria-hidden="true"></i>
     </summary>

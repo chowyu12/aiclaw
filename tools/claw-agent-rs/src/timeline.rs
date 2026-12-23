@@ -148,9 +148,16 @@ impl State {
                     self.generation = self.generation.wrapping_add(1);
                 }
             }
-            Some("item/started" | "item/completed" | "item/delta") => {
+            Some("item/started" | "item/completed" | "item/delta" | "item/progress") => {
                 if let Some(live) = self.turns.get_mut(session).filter(|live| live.id == turn) {
-                    if event["method"] == "item/delta" {
+                    if event["method"] == "item/progress" {
+                        if let Some(index) = params["itemId"]
+                            .as_str()
+                            .and_then(|id| live.indexes.get(id))
+                        {
+                            live.items[*index]["progress"] = params["message"].clone();
+                        }
+                    } else if event["method"] == "item/delta" {
                         live.delta(params);
                     } else {
                         live.item(&params["item"]);

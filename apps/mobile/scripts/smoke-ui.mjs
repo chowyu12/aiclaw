@@ -244,6 +244,10 @@ window.__TAURI_INTERNALS__ = {
         return
       }
       if(frame.method==='session/snapshot') sessionId = frame.params.sessionId
+      if(frame.method==='turn/start' && frame.params.text === 'Lost receipt fixture') {
+        await kernelRPC(frame.method, frame.params)
+        throw Error('lost start acknowledgement')
+      }
       if (interruptedFixture && frame.method === 'session/work') {
         receive({payload:JSON.stringify({id:frame.id,result:{pending:[interruptedFixture]}})})
         return
@@ -857,6 +861,15 @@ try {
   await until(()=>searchTarget?.classList.contains('search-hit'))
   delete window.HTMLElement.prototype.scrollIntoView
   await checkMarkdown()
+  dropTimeline = true
+  input(doc.querySelector('textarea'),'Lost receipt fixture')
+  await until(()=>!doc.querySelector('[aria-label="发送"]').disabled)
+  doc.querySelector('[aria-label="发送"]').click()
+  await until(()=>!doc.querySelector('textarea').value && doc.querySelector('section').textContent.includes('Lost receipt fixture'))
+  dropTimeline = false
+  window.dispatchEvent(new window.Event('focus'))
+  await until(()=>!button('停止'))
+  assert.equal(doc.querySelector('section').textContent.match(/Lost receipt fixture/g)?.length,1)
   const spokenBeforeResume = spoken.length
   dropTimeline = true
   input(doc.querySelector('textarea'),'Foreground stream fixture')
@@ -910,6 +923,11 @@ try {
   const activity = thumb().closest('article').querySelector('.tool-activity')
   const reasoning = [...doc.querySelectorAll('.reasoning-step')].at(-1)
   assert.equal(activity.querySelector('summary').textContent.trim(),'生成图片')
+  emit('item/progress',{turnId,itemId:'generate_image',message:'Rendering 50%'})
+  await until(()=>activity.querySelector('summary').textContent.includes('Rendering 50%'))
+  emit('item/progress',{turnId,itemId:'generate_image',message:'Rendering 90%'})
+  await until(()=>activity.querySelector('summary').textContent.includes('Rendering 90%'))
+  assert.ok(!activity.textContent.includes('Rendering 50%'))
   assert.ok(activity.open && reasoning.open, 'current turn details expand during execution')
   assert.ok(earlierReasoning.open, 'new turns preserve manually opened history')
   emit('item/completed',{turnId,item:{kind:'llm', id:'photo-think', text:'Fixture image planning', thinkMs:500}})

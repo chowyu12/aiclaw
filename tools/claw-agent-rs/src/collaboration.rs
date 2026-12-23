@@ -244,6 +244,18 @@ impl Hub {
         Ok(())
     }
 
+    // Budget messages before compaction, but leave them queued until sampling
+    // so an interrupted summary does not consume unread mail.
+    pub(crate) fn pending_tokens(&self, session: &str) -> u64 {
+        let mut boxes = self.mailboxes.lock().unwrap();
+        boxes
+            .get_mut(session)
+            .filter(|mail| !mail.is_empty())
+            .map_or(0, |mail| {
+                crate::context::tokens(&Mail::context(mail.make_contiguous()))
+            })
+    }
+
     pub(crate) fn take_mail(&self, session: &str) -> Vec<Mail> {
         self.mailboxes
             .lock()

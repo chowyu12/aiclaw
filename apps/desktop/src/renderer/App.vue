@@ -31,7 +31,12 @@ watch(() => [store.config?.theme, store.config?.font, store.config?.fontSize] as
   root.style.setProperty("--conversation-font-size", `${normalizeFontSize(fontSize)}px`);
 }, { immediate: true });
 
-watch(() => store.fileBrowser || !!store.filePreview, open => { if (open) actions.closeSideSession(); });
+watch(() => store.fileBrowser, open => { if (open) actions.closeSideSession(); });
+watch(() => store.sideSessionId, (_, previous) => {
+  if (previous) for (const tab of [...store.filePreviews]) {
+    if (tab.sessionId === previous && previous !== store.sessionId) actions.closePreviewTab(tab.request);
+  }
+});
 function openSide(): void {
   if (store.sideSessionId) { actions.closeSideSession(); return; }
   const target = store.sessions.find(session => session.id !== store.sessionId && !session.archivedAt);
@@ -193,10 +198,10 @@ onMounted(() => {
 
       <div class="content" @click="imageViewer?.openFrom($event)">
         <ChatView :restoring-workspace="restoringWorkspace" :configured="configured" :workspace-label="workspaceLabel" />
-        <SideConversation v-if="store.sideSessionId" />
+        <SideConversation v-if="store.sideSessionId" v-show="!store.filePreview" />
         <SessionDetails v-if="detailsAvailable && detailsOpen" v-show="detailsVisible" :key="store.sessionId" :session-id="store.sessionId" @close="closeDetails" />
         <WorkspaceFiles v-if="store.fileBrowser" />
-        <FilePreview v-else-if="store.filePreview && store.filePreview.sessionId === store.sessionId" :preview="store.filePreview" />
+        <FilePreview v-else-if="store.filePreview" :preview="store.filePreview" />
       </div>
       <ImageViewer ref="imageViewer" :key="JSON.stringify([store.sessionId, store.sideSessionId])" />
     </main>

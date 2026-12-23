@@ -3438,6 +3438,18 @@ done
 #[cfg(unix)]
 #[tokio::test]
 async fn stopping_an_inflight_mcp_call_reconnects_without_replay() {
+    check_inflight_mcp("sync").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn async_mcp_progress_completes_or_cancels_without_replay() {
+    check_inflight_mcp("complete").await;
+    check_inflight_mcp("cancel").await;
+}
+
+#[cfg(unix)]
+async fn check_inflight_mcp(mode: &'static str) {
     let temp = tempfile::tempdir().unwrap();
     let settings = temp.path().join("mcp-servers.json");
     let trace = temp.path().join("trace.log");
@@ -3447,14 +3459,29 @@ while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id"
       ;;
     *'"method":"tools/list"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"hold","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id"
       ;;
     *'"method":"tools/call"'*)
       printf 'call\n' >> "$TRACE_FILE"
-      sleep 30
+      if [ "$MODE" = sync ]; then sleep 30; else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"task","taskId":"job","status":"working","statusMessage":"stage-one","createdAt":"now","lastUpdatedAt":"now","ttlMs":null,"pollIntervalMs":250}}\n' "$id"
+      fi
+      ;;
+    *'"method":"tasks/get"'*)
+      printf 'poll\n' >> "$TRACE_FILE"
+      if [ -z "$polled" ]; then
+        polled=1
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","taskId":"job","status":"working","statusMessage":"stage-two","createdAt":"now","lastUpdatedAt":"now","ttlMs":null,"pollIntervalMs":250}}\n' "$id"
+        continue
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","taskId":"job","status":"completed","createdAt":"now","lastUpdatedAt":"now","ttlMs":null,"result":{"content":[{"type":"text","text":"remote-done"}]}}}\n' "$id"
+      ;;
+    *'"method":"tasks/cancel"'*)
+      printf 'cancel\n' >> "$TRACE_FILE"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
   esac
 done
@@ -3462,7 +3489,7 @@ done
     std::fs::write(
         &settings,
         json!([{"id":"local","label":"fixture","enabled":true,"transport":"stdio","command":"/bin/sh",
-            "args":["-c",script],"env":{"TRACE_FILE":trace}}]).to_string(),
+            "args":["-c",script],"env":{"TRACE_FILE":trace,"MODE":mode}}]).to_string(),
     ).unwrap();
 
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3491,13 +3518,23 @@ done
                 );
                 write!(stream, "data: [DONE]\n\n").unwrap();
             } else {
-                assert!(request["messages"].to_string().contains("结果待核对"));
+                assert!(
+                    request["messages"]
+                        .to_string()
+                        .contains(if mode == "complete" {
+                            "remote-done"
+                        } else {
+                            "结果待核对"
+                        })
+                );
                 send_answer(&mut stream, Protocol::Chat);
             }
         }
     });
 
-    let runtime = Runtime::new(temp.path().join("agent-home"), None).with_mcp_config(settings);
+    let runtime = Runtime::new(temp.path().join("agent-home"), None)
+        .with_mcp_config(settings)
+        .with_live_timeline();
     let opened = dispatch(
         &runtime,
         "session/start",
@@ -3506,11 +3543,16 @@ done
     .response
     .unwrap();
     let session = opened["result"]["sessionId"].as_str().unwrap();
-    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(|_| {});
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let notify: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |event| {
+        if event["method"] == "item/progress" {
+            tx.send(event).unwrap();
+        }
+    });
     let turn = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"Start a slow operation"}),
+        json!({"sessionId":session,"text":"Start a slow operation","requestId":"lost-ack"}),
     );
     let running = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3525,6 +3567,89 @@ done
     })
     .await
     .unwrap();
+    let retry = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"Start a slow operation","requestId":"lost-ack"}),
+    );
+    assert!(retry.pending.is_none());
+    assert_eq!(
+        retry.response.unwrap()["result"]["turnId"],
+        turn.response.unwrap()["result"]["turnId"]
+    );
+    if mode == "sync" {
+        // Copy the database while the remote side effect is outstanding, before
+        // dropping the worker can clean up. Reopening must never run it again.
+        let recovered = tempfile::tempdir().unwrap();
+        rusqlite::Connection::open(temp.path().join("agent-home/sessions.db"))
+            .unwrap()
+            .execute(
+                "VACUUM INTO ?1",
+                [recovered.path().join("sessions.db").to_str().unwrap()],
+            )
+            .unwrap();
+        let restarted = Runtime::new(recovered.path().to_owned(), None);
+        let work = dispatch(&restarted, "session/work", json!({"sessionId":session}))
+            .response
+            .unwrap();
+        assert_eq!(work["result"]["pending"][0]["state"], "uncertain");
+        let replay = dispatch(
+            &restarted,
+            "turn/start",
+            json!({
+                "sessionId":session,"text":"Start a slow operation","requestId":"lost-ack"
+            }),
+        );
+        assert!(replay.pending.is_none());
+        assert!(replay.response.unwrap()["result"]["turnId"].is_string());
+        let conflict = dispatch(
+            &restarted,
+            "turn/start",
+            json!({
+                "sessionId":session,"text":"different","requestId":"lost-ack"
+            }),
+        );
+        assert!(conflict.response.unwrap()["error"].is_object());
+    }
+    if mode != "sync" {
+        let progress = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress["params"]["message"], "stage-one");
+        let next = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next["params"]["message"], "stage-two");
+        assert_eq!(progress["params"]["itemId"], next["params"]["itemId"]);
+        assert!(
+            runtime.write_timeline_snapshot(
+                json!({"id":10,"method":"session/snapshot","params":{"sessionId":session}})
+                    .to_string()
+                    .as_bytes(),
+                &|snapshot| assert!(
+                    snapshot["result"]["liveItems"]
+                        .to_string()
+                        .contains("stage-two"),
+                    "{snapshot}"
+                ),
+            )
+        );
+    }
+    if mode == "complete" {
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap();
+        model.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(trace).unwrap(),
+            "start\ncall\npoll\npoll\n"
+        );
+        runtime.interrupt_all();
+        return;
+    }
     let response = dispatch(&runtime, "turn/interrupt", json!({"sessionId":session}))
         .response
         .unwrap();
@@ -3545,7 +3670,11 @@ done
     model.join().unwrap();
     assert_eq!(
         std::fs::read_to_string(trace).unwrap(),
-        "start\ncall\nstart\n"
+        if mode == "sync" {
+            "start\ncall\nstart\n"
+        } else {
+            "start\ncall\npoll\ncancel\n"
+        }
     );
     runtime.interrupt_all();
 }
@@ -6334,7 +6463,7 @@ fn assert_model_request_closed(stream: &mut TcpStream) {
 
 #[tokio::test]
 async fn desktop_context_compacts_after_threshold_or_provider_rejection() {
-    for reactive in [false, true] {
+    for (reactive, near_limit) in [(false, false), (true, false), (false, true)] {
         let temp = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(temp.path().to_owned(), None);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6347,9 +6476,9 @@ async fn desktop_context_compacts_after_threshold_or_provider_rejection() {
                 &mut first,
                 &format!(
                     "Original full reply: {}",
-                    "记录 a project detail. ".repeat(2600)
+                    "记录 a project detail. ".repeat(if near_limit { 30 } else { 2600 })
                 ),
-                126,
+                if near_limit { 10_700 } else { 126 },
             );
             if reactive {
                 for summarized in [false, true] {
@@ -6402,7 +6531,10 @@ async fn desktop_context_compacts_after_threshold_or_provider_rejection() {
             let messages = request["messages"].to_string();
             assert!(request["tools"].is_array());
             assert!(messages.contains("Handoff: project progress verified."));
-            assert!(messages.contains("Latest request must stay"));
+            assert_eq!(messages.matches("Latest request must stay").count(), 1);
+            if near_limit {
+                assert_eq!(messages.matches("attached report ").count(), 100);
+            }
             assert!(!messages.contains("Original full reply"));
             context_reply(&mut next, "Continued from handoff.", 315);
         });
@@ -6417,10 +6549,21 @@ async fn desktop_context_compacts_after_threshold_or_provider_rejection() {
         let status = dispatch(&runtime, "session/context", json!({"sessionId":session}))
             .response
             .unwrap();
-        assert_eq!(status["result"]["lastInputTokens"], 126);
+        assert_eq!(
+            status["result"]["lastInputTokens"],
+            if near_limit { 10_700 } else { 126 }
+        );
         assert_eq!(status["result"]["window"], window);
         assert_eq!(status["result"]["compactions"], 0);
-        let completion = run_context_turn(&runtime, session, "Latest request must stay").await;
+        let latest = format!(
+            "{}Latest request must stay",
+            if near_limit {
+                "attached report ".repeat(100)
+            } else {
+                String::new()
+            }
+        );
+        let completion = run_context_turn(&runtime, session, &latest).await;
         assert!(completion["params"]["error"].is_null(), "{completion}");
         fixture.join().unwrap();
         let reopened = Runtime::new(temp.path().to_owned(), None);
@@ -8908,7 +9051,12 @@ async fn steering_during_compaction_reaches_next_request_before_queued_input() {
         );
         start_sse(&mut blocked);
         started.send(()).unwrap();
-        assert_eq!(blocked.read(&mut [0]).unwrap(), 0);
+        // A cancelled SSE connection may close via FIN or RST on macOS.
+        match blocked.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected interrupted stream, got {other:?}"),
+        }
 
         let (mut retry, _) = listener.accept().unwrap();
         assert!(

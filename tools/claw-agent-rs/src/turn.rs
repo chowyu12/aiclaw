@@ -166,6 +166,20 @@ pub struct Turn {
     external_tools: Vec<String>,
 }
 
+fn append_pending_mail(
+    model: &mut ChatModel,
+    hub: &collaboration::Hub,
+    session: &str,
+    delivered: &mut Vec<String>,
+) {
+    let mail = hub.take_mail(session);
+    if !mail.is_empty() {
+        let text = collaboration::Mail::context(&mail);
+        model.append_agent_mail(&text);
+        delivered.push(text);
+    }
+}
+
 struct Checkpoint {
     instructions: String,
     current: String,
@@ -177,9 +191,10 @@ struct Checkpoint {
 }
 
 impl Checkpoint {
-    fn due(&self, model: &ChatModel) -> bool {
+    fn due(&self, estimated: u64, added: u64) -> bool {
         self.window > 0
-            && self.previous_input.max(model.estimate()) >= self.window.saturating_mul(9) / 10
+            && estimated.max(self.previous_input.saturating_add(added))
+                >= self.window.saturating_mul(9) / 10
     }
 
     fn project_context(&self, model: &ChatModel, tools: &ToolContext<'_>, user: &Value) -> Result<Value, String> {
@@ -376,6 +391,7 @@ pub(crate) struct DesktopChatPreferences {
 
 #[derive(Default)]
 pub(crate) struct Services<'a> {
+    pub(crate) run_options: crate::runtime::RunOptions,
     pub(crate) attachments: Option<&'a Store>,
     pub(crate) mail: Option<&'a mail::Settings>,
     pub(crate) desktop_mail: Option<&'a mail::Desktop>,
@@ -778,8 +794,14 @@ fn prepare_turn(
     let (config, checkpoint) = active_session(transaction, &input.session_id)?;
     let images = input.images();
     let config: Value = serde_json::from_str(&config).map_err(TurnError::internal)?;
-    let policy = Policy::parse(config["approvalPolicy"].as_str().unwrap_or_default())
-        .map_err(TurnError::invalid)?;
+    let run = &services.run_options;
+    let policy = Policy::parse(
+        run.approval
+            .as_deref()
+            .or(config["approvalPolicy"].as_str())
+            .unwrap_or_default(),
+    )
+    .map_err(TurnError::invalid)?;
     let text_only = services.external_text || input.session_id.starts_with("c_");
     let user_input = !text_only && services.user_input && policy != Policy::Never;
     let desktop_configuration = !text_only && configuration_available(&services, &config, policy);
@@ -796,6 +818,10 @@ fn prepare_turn(
     let roles = services.desktop_roles.as_ref().unwrap_or(&config["roles"]);
     let mut resolved =
         crate::providers::resolve(app_db, &config["model"]).map_err(TurnError::invalid)?;
+    if let Some(effort) = &run.effort {
+        resolved.config["reasoningEffort"] = json!(effort);
+        resolved.config["reasoningExplicit"] = json!(true);
+    }
     let direct_images = vision::use_direct_images(&resolved.config, &config["modelSeesImages"]);
     let vision = if !direct_images && !images.is_empty() {
         read_images(images.iter().map(String::as_str)).map_err(TurnError::invalid)?;
@@ -901,7 +927,9 @@ fn prepare_turn(
         session_instructions(&history, &config, &clock, english)
     };
     if !text_only {
-        instructions.push_str(&tools.memory.instructions());
+        if run.memory_reads != Some(false) {
+            instructions.push_str(&tools.memory.instructions());
+        }
         instructions.push_str(
             &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
         );
@@ -963,7 +991,9 @@ fn prepare_turn(
     )
     .map_err(TurnError::invalid)?;
     model.set_tool_previews(direct_images);
-    model.request_reasoning_summary(&config["reasoningSummary"]);
+    model
+        .apply_run_options(run, &config["reasoningSummary"])
+        .map_err(TurnError::invalid)?;
     // Older databases contain only a checkpoint. Seed the complete transcript
     // once before appending the first Rust turn so history does not lose it.
     let has_transcript: bool = transaction
@@ -1369,6 +1399,9 @@ fn session_tools(
     )
     .with_host_attachments(services.mobile_workspace_media && config["enableAttachments"] == true)
     .with_protected_paths(services.protected_paths);
+    if services.run_options.web_search == Some(false) {
+        tools.disable_search();
+    }
     if services.desktop_configuration && !services.external_text && !session.starts_with("c_") {
         tools = tools.with_external_files(data_home, app_db, services.protected_paths);
     }
@@ -1726,6 +1759,11 @@ impl Turn {
         let mut stalls = 0;
         let mut compactions = 0;
         let mut agent_mail = Vec::new();
+        // Provider usage covers the previous sample only. Count newly appended
+        // input even when the local tokenizer underestimates the older history.
+        let mut sampled_estimate = model
+            .estimate()
+            .saturating_sub(model.latest_input_estimate());
         for round_number in 1..=GOAL_CHECKPOINT_SAMPLES {
             if round_number > 1 {
                 let refreshed = tokio::select! {
@@ -1745,7 +1783,14 @@ impl Turn {
                     }
                 }
             }
-            if !external_text && compactions < 2 && checkpoint.due(&model) {
+            let hub = &configuration_runtime.collaboration;
+            let estimated = model
+                .estimate()
+                .saturating_add(hub.pending_tokens(&session_id));
+            if !external_text
+                && compactions < 2
+                && checkpoint.due(estimated, estimated.saturating_sub(sampled_estimate))
+            {
                 match checkpoint
                     .compact(
                         &mut model,
@@ -1771,12 +1816,8 @@ impl Turn {
                     }
                 }
             }
-            let mail = configuration_runtime.collaboration.take_mail(&session_id);
-            let mail_context = (!mail.is_empty()).then(|| collaboration::Mail::context(&mail));
-            if let Some(text) = &mail_context {
-                model.append_agent_mail(text);
-                agent_mail.push(text.clone());
-            }
+            let mail_start = agent_mail.len();
+            append_pending_mail(&mut model, hub, &session_id, &mut agent_mail);
             sequence += 1;
             let goal_was_active = goal_clock.active();
             let status = (!external_text).then(|| meter(&model, turn_tokens, checkpoint.window));
@@ -1792,6 +1833,7 @@ impl Turn {
             let mut recovered_context = false;
             let mut attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
             let result = loop {
+                sampled_estimate = model.estimate();
                 let result = tokio::select! {
                     biased;
                     _ = &mut stop => Err("已中断".into()),
@@ -1866,9 +1908,10 @@ impl Turn {
                         Ok(Some(item)) => {
                             recovered_context = true;
                             compactions += 1;
-                            if let Some(text) = &mail_context {
+                            for text in &agent_mail[mail_start..] {
                                 model.append_agent_mail(text);
                             }
+                            append_pending_mail(&mut model, hub, &session_id, &mut agent_mail);
                             emit("item/completed", json!({"item":item}));
                         }
                         Ok(None) => break Err(error),
@@ -2625,7 +2668,12 @@ async fn run_tool(
             Err(ToolError::Failed(error)) => Err(error),
         }
     } else if let Some(tool) = context.mcp.get(&call.name) {
-        match context.call_mcp(tool, &call.arguments, nested, stop).await {
+        match context
+            .call_mcp(tool, &call.arguments, nested, stop, &|message| {
+                emit("item/progress", json!({"itemId":id,"message":message}));
+            })
+            .await
+        {
             Ok(output) => {
                 complete_output = output.complete;
                 if output.failed {
@@ -4311,6 +4359,7 @@ impl ToolContext<'_> {
         input: &str,
         preserve_envelope: bool,
         stop: &mut oneshot::Receiver<()>,
+        progress: &(dyn Fn(&str) + Sync),
     ) -> Result<mcp::MountedOutput, ToolError> {
         tool.check_available().map_err(ToolError::Failed)?;
         let arguments = serde_json::from_str(input)
@@ -4344,13 +4393,14 @@ impl ToolContext<'_> {
                 ));
             }
         }
+        let mut task_id = None;
         tokio::select! {
             biased;
             _ = stop => {
-                tool.interrupt();
+                tool.cancel(task_id).await;
                 Err(ToolError::Canceled)
             },
-            result = tool.call(arguments, preserve_envelope) => result.map_err(ToolError::Failed),
+            result = tool.call(arguments, preserve_envelope, &mut task_id, progress) => result.map_err(ToolError::Failed),
         }
     }
 
@@ -4853,4 +4903,77 @@ fn finish_accounted(
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn pending_mail_and_tool_results_count_before_sampling_and_survive_checkpoint() {
+        let hub = collaboration::Hub::default();
+        let post = |text: &str| {
+            hub.post(
+                "parent",
+                collaboration::Mail {
+                    from: "child".into(),
+                    text: text.into(),
+                    followup: false,
+                },
+            )
+            .unwrap()
+        };
+        let config = json!({"model":"fixture","baseUrl":"http://localhost/v1"});
+        let checkpoint = Checkpoint {
+            instructions: String::new(),
+            current: "latest".into(),
+            configured_model: config.clone(),
+            effective_model: config.clone(),
+            direct_images: false,
+            window: 10_000,
+            previous_input: 8_800,
+        };
+        let latest = || Message::Text {
+            role: "user",
+            text: Cow::Borrowed("latest"),
+            images: vec![],
+        };
+        let tool = "tool output ".repeat(1000);
+        let mut model = ChatModel::prepare(
+            &config,
+            vec![
+                latest(),
+                Message::Result {
+                    call_id: "tool",
+                    text: &tool,
+                    failed: false,
+                },
+            ],
+            None,
+            true,
+            vec![],
+        )
+        .unwrap();
+        assert!(checkpoint.due(model.estimate(), model.latest_input_estimate()));
+        assert!(!checkpoint.due(100, 0));
+        post(&"mail-before ".repeat(100));
+        assert!(checkpoint.due(100, hub.pending_tokens("parent")));
+        let body = model.compacted_body(vec![latest()]).unwrap();
+        post("arrived-during-summary");
+        model.install_checkpoint(body);
+        let mut delivered = vec![];
+        for _ in 0..2 {
+            append_pending_mail(&mut model, &hub, "parent", &mut delivered);
+        }
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].matches("mail-before").count(), 100);
+        assert_eq!(delivered[0].matches("arrived-during-summary").count(), 1);
+        assert_eq!(hub.pending_tokens("parent"), 0);
+        assert!(checkpoint.due(
+            100,
+            context::estimate_value(
+                &json!({"type":"input_image","image_url":"data:image/png;base64,AA"})
+            )
+        ));
+    }
 }

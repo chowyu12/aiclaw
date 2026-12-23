@@ -224,9 +224,12 @@ app.whenReady().then(async()=>{
  await js("(()=>{const input=document.querySelector('.side-conversation textarea');input.value='side-only draft';input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.side-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));})()");
  check('side chat keyboard resize retains an independent draft',await js("document.querySelector('.side-conversation').getBoundingClientRect().width>=420 && document.querySelector('.side-conversation textarea').value==='side-only draft' && !document.querySelector('.composer textarea').value.includes('side-only draft')"));
  await js("document.querySelector('.side-conversation .file-open-trigger').click()");
- check('side file menu does not offer main-only previews',await wait("!!document.querySelector('.side-conversation .file-open-menu:popover-open')")&&await js("document.querySelector('.side-conversation .file-open-menu:popover-open').querySelectorAll('button').length===1"));
- await js("document.querySelector('.side-conversation .file-open-menu:popover-open').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
-
+ check('side file menu offers local preview',await wait("document.querySelector('.side-conversation .file-open-menu:popover-open')?.querySelectorAll('button').length===2"));
+ await js("document.querySelector('.side-conversation .file-open-menu:popover-open button').click()");
+ check('side preview reads its own workspace',await wait("!!document.querySelector('.file-preview .preview-close')")&&previewReads.at(-1)?.sessionId==='other');
+ await js("document.querySelector('.file-preview .preview-close').click()");
+ check('closing preview restores side draft',await wait("document.querySelector('.side-conversation textarea')?.value==='side-only draft' && !!document.querySelector('.side-conversation').offsetWidth"));
+ previewReads.length=0;
  check('side image stays pending while its media response is delayed',await js("!document.querySelector('.side-conversation .image-preview img')"));
  if(!await wait("!!document.querySelector('.side-conversation .local-image')"))throw Error('side image placeholder unavailable');
  await js("document.querySelector('.side-conversation .local-image').scrollIntoView({block:'center'})");

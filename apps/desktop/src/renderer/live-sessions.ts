@@ -65,6 +65,7 @@ export type TimelineEntry =
       title: string;
       /** 工具结果、推理正文或失败原因，折叠在条目里。 */
       detail: string;
+      progress?: string;
       state: "running" | "done" | "failed";
       /** 轮次内的序号，从 1 开始。notice 没有。 */
       seq?: number;
@@ -178,7 +179,8 @@ function adoptOrAppendUser(
   requestId?: string,
 ): void {
   // Replayed notifications must not claim a second optimistic echo.
-  if (record.timeline.some((entry) => entry.kind === "user" && entry.id === id)) return;
+  if (record.timeline.some(entry => entry.kind === "user" &&
+    (entry.id === id || (!!requestId && !entry.pending && entry.requestId === requestId)))) return;
   for (let index = 0; index < record.timeline.length; index++) {
     const entry = record.timeline[index]!;
     if (entry.kind !== "user" || !entry.pending) continue;
@@ -193,7 +195,7 @@ function adoptOrAppendUser(
     } else record.timeline[index] = adopted;
     return;
   }
-  record.timeline.push({ kind: "user", id, text, at, references });
+  record.timeline.push({ kind: "user", id, text, at, references, ...(requestId ? { requestId } : {}) });
 }
 
 function pushStep(
@@ -289,6 +291,11 @@ export function applyAgentEvent(
           return applied;
       }
     }
+    case "item/progress": {
+      const entry = findEntry(record, String(params.itemId ?? ""));
+      if (entry?.kind === "step" && entry.step === "tool" && entry.state === "running") entry.progress = String(params.message ?? "");
+      return applied;
+    }
     case "item/delta": {
       const id = String(params.itemId ?? "");
       const delta = String(params.delta ?? "");
@@ -334,6 +341,7 @@ export function applyAgentEvent(
             return applied;
           }
           entry.state = item.toolFailed ? "failed" : "done";
+          delete entry.progress;
           entry.detail = detail;
           entry.title = describeTool(item);
           entry.artifacts = artifacts;

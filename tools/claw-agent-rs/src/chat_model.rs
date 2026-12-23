@@ -99,6 +99,42 @@ impl ChatModel {
         self.key.as_deref()
     }
 
+    pub(crate) fn apply_run_options(
+        &mut self,
+        run: &crate::runtime::RunOptions,
+        summary: &Value,
+    ) -> Result<(), String> {
+        if let Some(level) = &run.verbosity {
+            match self.protocol {
+                Protocol::Responses => self.body["text"]["verbosity"] = json!(level),
+                Protocol::ChatCompletions => self.body["verbosity"] = json!(level),
+                _ => return Err("--verbosity requires Responses or Chat Completions".into()),
+            }
+        }
+        if let Some(tier) = &run.service_tier {
+            if !matches!(
+                self.protocol,
+                Protocol::Responses | Protocol::ChatCompletions
+            ) {
+                return Err("--service-tier requires Responses or Chat Completions".into());
+            }
+            self.body["service_tier"] = json!(tier);
+        }
+        if let Some(mode) = &run.summary {
+            if mode != "none" {
+                self.request_reasoning_summary(&json!(mode));
+                if !self.body["reasoning"]["summary"].is_string() {
+                    return Err(
+                        "--reasoning-summary requires Responses with reasoning enabled".into(),
+                    );
+                }
+            }
+        } else {
+            self.request_reasoning_summary(summary);
+        }
+        Ok(())
+    }
+
     pub(crate) fn request_reasoning_summary(&mut self, preference: &Value) {
         if self.protocol == Protocol::Responses
             && self.body["reasoning"]["effort"] != "none"
@@ -359,6 +395,14 @@ impl ChatModel {
             Protocol::Gemini => "contents",
             _ => "messages",
         }
+    }
+
+    pub(crate) fn latest_input_estimate(&self) -> u64 {
+        self.body[self.input_field()]
+            .as_array()
+            .and_then(|items| items.last())
+            .map(crate::context::estimate_value)
+            .unwrap_or_default()
     }
 
     pub(crate) fn estimate(&self) -> u64 {
@@ -1158,8 +1202,29 @@ fn handle_response(
 }
 
 #[cfg(test)]
-mod vertex_tests {
+mod request_tests {
     use super::*;
+
+    #[test]
+    fn responses_controls_survive_compaction() {
+        let config = json!({"model":"fixture", "baseUrl":"http://localhost/v1", "apiProtocol":"responses",
+            "reasoningExplicit":true, "reasoningEffort":"high"});
+        let mut client = ChatModel::prepare(&config, vec![], None, true, vec![]).unwrap();
+        let options = crate::runtime::RunOptions {
+            verbosity: Some("low".into()),
+            summary: Some("detailed".into()),
+            service_tier: Some("priority".into()),
+            ..Default::default()
+        };
+        client.apply_run_options(&options, &Value::Null).unwrap();
+        let body = client.compacted_body(vec![]).unwrap();
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort":"high","summary":"detailed"})
+        );
+        assert_eq!(body["service_tier"], "priority");
+        assert_eq!(body["text"]["verbosity"], "low");
+    }
 
     #[test]
     fn vertex_requests_use_bearer_auth_and_the_expected_provider_routes() {

@@ -717,6 +717,7 @@ export type AgentNotification =
  | { method: "turn/started"; params: TurnNotification }
   | { method: "turn/completed"; params: TurnNotification }
   | { method: "item/started"; params: ItemNotification }
+  | { method: "item/progress"; params: Omit<ItemDeltaNotification, "delta"> & { message: string } }
   | { method: "item/delta"; params: ItemDeltaNotification }
   | { method: "item/completed"; params: ItemNotification }
   | { method: "error"; params: { sessionId?: string; message: string } };

@@ -215,6 +215,10 @@ function updateQueue(id: string, pending: PendingSubmission[], automatic: string
 }
 
 
+function previewSession(id: string): boolean {
+  return id === state.sessionId || (!!id && id === state.sideSessionId);
+}
+
 function putFilePreview(preview: FilePreviewState, activate = true, previousRequest = preview.request): void {
   let index = state.filePreviews.findIndex(tab => tab.request === previousRequest);
   if (index < 0) index = state.filePreviews.findIndex(tab => tab.sessionId === preview.sessionId && tab.path === preview.path);
@@ -856,7 +860,7 @@ export const actions = {
 
   activateFilePreview(request: number): void {
     state.fileBrowser = false;
-    const preview = state.filePreviews.find(tab => tab.request === request && tab.sessionId === state.sessionId);
+    const preview = state.filePreviews.find(tab => tab.request === request && previewSession(tab.sessionId));
     if (preview) state.filePreview = preview;
   },
 
@@ -876,25 +880,25 @@ export const actions = {
 
   async compareFilePreview(): Promise<void> {
     const preview = state.filePreview;
-    if (!preview || preview.loading || preview.sessionId !== state.sessionId) return;
+    if (!preview || preview.loading || !previewSession(preview.sessionId)) return;
     const request = ++previewRequest;
     putFilePreview({ ...preview, request, loading: true, error: "", notice: "" });
     try {
       const changes = await window.aiclaw.session.changes(preview.sessionId) as FileChange[];
       const tab = state.filePreviews.find(tab => tab.request === request);
-      if (!tab || state.sessionId !== preview.sessionId) return;
+      if (!tab || !previewSession(preview.sessionId)) return;
       const change = changes.filter(change => change.path === preview.path).sort((a, b) => b.createdAt - a.createdAt)[0];
       if (change) putFilePreview({ ...tab, content: change.after, language: fileLanguage(change.path) ?? "plaintext", loading: false, change: plain(change), reading: { mode: "diff", layout: tab.reading?.layout ?? "split", positions: {} } }, false);
       else { tab.loading = false; tab.notice = t("暂无改动记录"); }
     } catch (error) {
       const tab = state.filePreviews.find(tab => tab.request === request);
-      if (tab && state.sessionId === preview.sessionId) { tab.loading = false; tab.error = describeError(error); }
+      if (tab && previewSession(preview.sessionId)) { tab.loading = false; tab.error = describeError(error); }
     }
   },
 
   async refreshFilePreview(): Promise<void> {
     const preview = state.filePreview;
-    if (preview && !preview.loading && preview.sessionId === state.sessionId) await actions.openFile(preview.path, true);
+    if (preview && !preview.loading && previewSession(preview.sessionId)) await actions.openFile(preview.path, true, preview.sessionId);
   },
 
   async checkFilePreviews(): Promise<void> {
@@ -902,8 +906,8 @@ export const actions = {
     checkingPreviews = true;
     try {
       await Promise.all(state.filePreviews.map(async tab => {
-        if (tab.loading || tab.change || tab.version === undefined || tab.sessionId !== state.sessionId) return;
-        const current = () => state.sessionId === tab.sessionId && state.filePreviews.includes(tab);
+        if (tab.loading || tab.change || tab.version === undefined || !previewSession(tab.sessionId)) return;
+        const current = () => previewSession(tab.sessionId) && state.filePreviews.includes(tab);
         try {
           const result = await window.aiclaw.files.preview(tab.referencePath ?? tab.path, tab.sessionId, tab.version) as TextFilePreview | null | false;
           if (!current() || result === false) return;
@@ -917,25 +921,26 @@ export const actions = {
   },
 
   async openFile(path: string, refresh = false, targetSessionId?: string): Promise<void> {
-    if (targetSessionId && targetSessionId !== state.sessionId) return actions.openSystemFile(path, targetSessionId);
+    const sessionId = targetSessionId || state.sessionId;
+    if (!previewSession(sessionId)) return;
     state.fileBrowser = false;
     const language = fileLanguage(path);
     const mediaType = fileMediaType(path);
-    if ((!language && !mediaType) || !state.sessionId) return actions.openSystemFile(path, state.sessionId);
-    const existing = state.filePreviews.find(tab => tab.sessionId === state.sessionId && (tab.path === path || tab.referencePath === path));
+    if ((!language && !mediaType) || !sessionId) return actions.openSystemFile(path, sessionId);
+    const existing = state.filePreviews.find(tab => tab.sessionId === sessionId && (tab.path === path || tab.referencePath === path));
     if (existing && !refresh) { actions.activateFilePreview(existing.request); return; }
-    const sessionId = state.sessionId, request = ++previewRequest;
+    const request = ++previewRequest;
     putFilePreview({ request, sessionId, path, referencePath: existing?.referencePath ?? path, content: "", language: language ?? "", loading: true, error: "" });
     try {
       const result = mediaType ? { media: await actions.readMedia(path, sessionId) }
         : (await window.aiclaw.files.preview(path, sessionId)) as TextFilePreview | null;
       const tab = state.filePreviews.find(tab => tab.request === request);
-      if (!tab || sessionId !== state.sessionId) return;
+      if (!tab || !previewSession(sessionId)) return;
       if (!result) { actions.closePreviewTab(request); await actions.openSystemFile(path, sessionId); return; }
       putFilePreview({ ...tab, ...result, loading: false }, false);
     } catch (error) {
       const tab = state.filePreviews.find(tab => tab.request === request);
-      if (tab && sessionId === state.sessionId) { tab.error = describeError(error); tab.loading = false; if (!mediaType) tab.version = ""; }
+      if (tab && previewSession(sessionId)) { tab.error = describeError(error); tab.loading = false; if (!mediaType) tab.version = ""; }
     }
   },
 
@@ -1569,6 +1574,25 @@ export const actions = {
       void actions.refreshQueue(sessionId);
       return true;
     } catch (error) {
+      // A lost RPC response may precede even the first live event. Reconcile
+      // against the owning session without sending the turn a second time.
+      const pending = () => record.timeline.some(entry => entry.kind === "user" && entry.id === optimisticId && entry.pending);
+      if (!pending()) return true;
+      const revision = record.revision ?? 0;
+      await actions.refreshQueue(sessionId);
+      if (state.queuedInputs[sessionId]?.some(input => input.requestId === optimisticId)) return true;
+      try {
+        const info = await window.aiclaw.session.resume(sessionId, undefined, false) as SessionStartView;
+        if (info.history?.some(item => item.kind === "userMessage" && item.requestId === optimisticId)) {
+          restoreSessionHistory(record, info.history, revision);
+          if ((record.revision ?? 0) === revision) {
+            record.turnId = info.turnId;
+            record.busy = !!info.turnId;
+          }
+          if (initialSend.stop && info.turnId && !wasBusy) await actions.interrupt(sessionId);
+          return true;
+        }
+      } catch { /* Preserve the original submission error. */ }
       // A userMessage event can confirm delivery before the RPC response is lost.
       const index = record.timeline.findIndex((entry) => entry.id === optimisticId && entry.kind === "user" && entry.pending);
       if (index < 0) return true;

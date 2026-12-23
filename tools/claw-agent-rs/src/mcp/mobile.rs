@@ -569,7 +569,7 @@ mod tests {
                     .as_object()
                     .unwrap()
                     .clone(),
-                false,
+                false, &mut None, &|_| {},
             )
             .await
             .unwrap();

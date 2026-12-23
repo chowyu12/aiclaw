@@ -15,7 +15,11 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
     ClientHandler, ServiceExt,
-    model::{CallToolRequestParams, ClientConfig, PaginatedRequestParams, ProtocolVersion, Tool},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientConfig,
+        GetTaskParams, PaginatedRequestParams, ProtocolVersion, TASKS_EXTENSION_ID, Task,
+        TaskPayload, Tool,
+    },
     service::{NotificationContext, RoleClient, RunningService, ServiceError},
     transport::{
         TokioChildProcess,
@@ -40,6 +44,8 @@ const MAX_TOOLS_PER_SERVER: usize = 128;
 const MAX_TOOL_BYTES: usize = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const TASK_TIMEOUT: Duration = Duration::from_secs(3600);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 
 const TOOL_CATALOG_TTL: Duration = Duration::from_secs(120);
 const TOOL_REFRESH_BACKOFF: Duration = Duration::from_secs(10);
@@ -550,6 +556,10 @@ impl Server {
     async fn connect(&self, bearer: Option<&oauth::Bearer>) -> Result<Client, String> {
         // This client uses initialize. The SDK's newer stateless protocol needs server/discover.
         let mut info = ClientConfig::default().with_protocol_version(ProtocolVersion::V_2025_11_25);
+        info.capabilities
+            .extensions
+            .get_or_insert_with(Default::default)
+            .insert(TASKS_EXTENSION_ID.into(), Default::default());
         info.client_info.name = "AIClaw".into();
         let handler = CatalogClient {
             info,
@@ -981,21 +991,125 @@ impl MountedTool {
         Ok(())
     }
 
+    pub(crate) async fn cancel(&self, task: Option<String>) {
+        if let Some(id) = task {
+            // Cooperative cancellation. Never retry the original tool invocation.
+            let _ = timeout(
+                CANCEL_TIMEOUT,
+                self.connection
+                    .client
+                    .peer()
+                    .cancel_task(CancelTaskParams::new(id)),
+            )
+            .await;
+        } else {
+            self.interrupt();
+        }
+    }
+
+    async fn poll_task(
+        &self,
+        mut task: Task,
+        progress: &(dyn Fn(&str) + Sync),
+    ) -> Result<CallToolResult, String> {
+        let mut previous = String::new();
+        loop {
+            if !task.status.is_terminal() {
+                let message = self.redact(task.status_message.as_deref().unwrap_or("执行中"));
+                let message = message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect::<String>();
+                if message != previous {
+                    progress(&message);
+                    previous = message;
+                }
+                tokio::time::sleep(Duration::from_millis(
+                    task.poll_interval_ms.unwrap_or(1000).max(250),
+                ))
+                .await;
+            }
+            // A tools/list_changed notification must not abandon an accepted job.
+            if self.slot.is_retired() || self.connection.is_closed() {
+                return Err("MCP 服务已断开，任务结果待核对".into());
+            }
+            let next = timeout(
+                CALL_TIMEOUT,
+                self.connection
+                    .client
+                    .peer()
+                    .get_task(GetTaskParams::new(task.task_id.clone())),
+            )
+            .await
+            .map_err(|_| "MCP 任务查询超时，结果待核对")?
+            .map_err(|error| {
+                if error.is_authorization_required()
+                    && let Some(bearer) = &self.connection.bearer
+                {
+                    bearer.reject();
+                }
+                "MCP 任务查询失败，结果待核对"
+            })?
+            .task;
+            if next.task.task_id != task.task_id {
+                return Err("MCP 任务标识不匹配".into());
+            }
+            task = next.task;
+            match next.payload {
+                TaskPayload::Working => continue,
+                TaskPayload::Completed { result } => {
+                    return serde_json::from_value(Value::Object(result))
+                        .map_err(|_| "无法读取 MCP 任务结果".into());
+                }
+                TaskPayload::Failed { .. } => return Err("MCP 任务失败".into()),
+                TaskPayload::Cancelled => return Err("MCP 任务已取消".into()),
+                _ => {
+                    self.cancel(Some(task.task_id)).await;
+                    return Err("MCP 任务需要额外输入，已请求取消".into());
+                }
+            }
+        }
+    }
+
     pub(crate) async fn call(
         &self,
         arguments: serde_json::Map<String, Value>,
         preserve_envelope: bool,
+        task_id: &mut Option<String>,
+        progress: &(dyn Fn(&str) + Sync),
     ) -> Result<MountedOutput, String> {
         self.check_available()?;
-        let result = timeout(
-            CALL_TIMEOUT,
-            self.connection.client.call_tool(
-                CallToolRequestParams::new(self.spec.name.clone()).with_arguments(arguments),
-            ),
-        )
+        let client = &self.connection.client;
+        let params = CallToolRequestParams::new(self.spec.name.clone()).with_arguments(arguments);
+        let result = timeout(CALL_TIMEOUT, async {
+            if client
+                .peer_info()
+                .is_some_and(|info| info.capabilities.supports_tasks())
+            {
+                client.call_tool_once(params).await
+            } else {
+                // Keep the SDK's multi-round input handling on ordinary servers.
+                client
+                    .call_tool(params)
+                    .await
+                    .map(CallToolResponse::Complete)
+            }
+        })
         .await;
         let result = match result {
-            Ok(Ok(result)) => result,
+            Ok(Ok(CallToolResponse::Complete(result))) => result,
+            Ok(Ok(CallToolResponse::Task(created))) => {
+                *task_id = Some(created.task.task_id.clone());
+                match timeout(TASK_TIMEOUT, self.poll_task(created.task, progress)).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        self.cancel(task_id.take()).await;
+                        return Err("MCP 任务超时，已请求取消，结果待核对".into());
+                    }
+                }
+            }
+            Ok(Ok(_)) => return Err("MCP 工具需要额外输入".into()),
             Ok(Err(ServiceError::McpError(_))) => return Err("MCP 服务返回了工具错误".into()),
             Ok(Err(error)) => {
                 if error.is_authorization_required()

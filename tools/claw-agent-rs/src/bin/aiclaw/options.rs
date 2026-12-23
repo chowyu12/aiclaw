@@ -17,6 +17,7 @@ pub enum Mode {
 
 #[derive(Default)]
 pub struct Options {
+    pub run: aiclaw_app_server::runtime::RunOptions,
     pub mode: Mode,
     pub resume: bool,
     pub last: bool,
@@ -96,7 +97,33 @@ impl Options {
                 Some("false" | "0") => Ok(false),
                 Some(_) => Err(format!("--{key} needs true or false")),
             };
+            let mut choice = |allowed: &[&str]| -> Result<String, String> {
+                let selected = value()?;
+                if !allowed.contains(&selected) {
+                    return Err(format!("--{key} expects {}", allowed.join("|")));
+                }
+                Ok(selected.into())
+            };
             match key {
+                "effort" => {
+                    options.run.effort = Some(choice(&[
+                        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                    ])?)
+                }
+                "verbosity" => options.run.verbosity = Some(choice(&["low", "medium", "high"])?),
+                "reasoning-summary" => {
+                    options.run.summary = Some(choice(&["none", "auto", "concise", "detailed"])?)
+                }
+                "service-tier" => {
+                    options.run.service_tier =
+                        Some(choice(&["auto", "default", "flex", "priority", "scale"])?)
+                }
+                "web-search" => options.run.web_search = Some(choice(&["on", "off"])? == "on"),
+                "memory-reads" => options.run.memory_reads = Some(choice(&["on", "off"])? == "on"),
+                "approval" | "approval-policy" => {
+                    options.run.approval =
+                        Some(choice(&["always", "on-write", "auto", "never", "bypass"])?)
+                }
                 "json" => options.json = flag()?,
                 "last" => options.last = flag()?,
                 "open" if options.mode == Mode::Sessions => options.open = flag()?,

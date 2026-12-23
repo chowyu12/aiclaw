@@ -159,6 +159,7 @@ aiclaw models use --provider 1 --model my-model
 ```bash
 aiclaw
 aiclaw exec "总结当前项目" --json
+aiclaw exec --effort high --verbosity low --memory-reads off --web-search off "审查当前变更"
 printf '%s\n' '总结当前项目' | aiclaw exec --json -
 aiclaw resume --last
 aiclaw resume SESSION_ID
@@ -172,11 +173,14 @@ aiclaw sessions show SESSION_ID
 aiclaw config show
 ```
 
+聊天、`exec` 和恢复会话时都可以临时覆盖参数。用 `--effort` 设置推理强度，`--verbosity` 设置回答详略，`--service-tier` 选择服务等级。Responses 模型支持 `--reasoning-summary auto|concise|detailed|none`。可用选项取决于模型和服务商。
+`--memory-reads on|off` 控制是否自动加入长期记忆，`--web-search on|off` 控制已配置的搜索工具。`--approval` 默认是 `always`，可选 `on-write`、`auto`、`never` 和 `bypass`。`never` 拒绝需要审批的操作，`bypass` 跳过审批。详见 `aiclaw --help`。
+
 `--cwd` 可指定新会话的工作目录，或配合 `--last` 查找该目录的最近会话。按 ID 恢复会使用已保存的工作目录和模型。
 `sessions search` 支持按标题、目录或 ID 搜索，带 `--open` 可直接选择结果。`sessions open` 接受会话链接或 ID，可查看归档会话和子 Agent，并列出关联会话链接。交互会话中用 `/open ID_OR_LINK` 查看历史。
 `exec resume` 接收提示词，也可用 `-` 从标准输入读取。CLI 的配置和会话保存在
 `~/.aiclaw/cli`，可用 `--data-home` 建立不同的 CLI 配置目录。单次运行也可用 `--app-db ~/.aiclaw/aiclaw.db` 复用桌面版的供应商，或用 `AICLAW_BASE_URL`、`AICLAW_MODEL` 和 `AICLAW_LLM_KEY` 直接指定模型。
-CLI 的 `config.json` 可添加 `mcpServers`，例如 `{"mcpServers":{"local":{"url":"http://localhost:3000/mcp"}}}`。HTTP MCP 启动失败会提示在标准错误流。
+CLI 的 `config.json` 可添加 `mcpServers`，例如 `{"mcpServers":{"local":{"url":"http://localhost:3000/mcp"}}}`。HTTP MCP 启动失败会提示在标准错误流。声明 Tasks 扩展的服务可返回异步任务。CLI 将阶段变化写入标准错误流，JSON 模式下发送 `tool.progress` 事件。普通调用限时 120 秒，异步任务限时 1 小时。中断后会请求远端取消，实际停止取决于服务端。
 `exec --json` 的标准输出每行一个 JSON 事件。供应商返回明确的费用上限范围时，错误事件携带 `error_code`。
 交互模式支持工具审批，`exec` 遇到需要用户审批或回答时会以错误退出。按 Ctrl+C 可中断当前轮次。
 

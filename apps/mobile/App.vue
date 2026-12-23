@@ -756,6 +756,10 @@ function event(f) {
     if (old < 0) items.value.push(item)
     else items.value.splice(old, 1, item)
   }
+  if (f.method === 'item/progress') {
+    const item = items.value.find(x => x.id === p.itemId && x.turnId === p.turnId)
+    if (item) item.progress = p.message
+  }
   if (f.method === 'item/delta') {
     const item = items.value.find((x) => x.id === p.itemId)
     if (item) item.text = (item.text || '') + p.delta
@@ -927,8 +931,8 @@ async function startTurn(text, images, documents=[], requestId=newId(), signal) 
   if (signal?.aborted) return false
   preparingSubmission.value = null
   active.value = true
+  const id = current.value
   try {
-    const id = current.value
     await rpc('turn/start', {
       sessionId: id,
       text,
@@ -946,8 +950,15 @@ async function startTurn(text, images, documents=[], requestId=newId(), signal) 
     bottom()
     return true
   } catch (e) {
-    activeTurnId.value = ''
-    active.value = false
+    if (current.value !== id) throw e
+    // The kernel can commit the user item before the bridge loses its reply.
+    // Reconcile the ordered snapshot, never resubmit the prompt on foreground.
+    const accepted = () => items.value.some(item => item.kind === 'userMessage' && item.requestId === requestId)
+    if (accepted()) return true
+    try { await refreshTimeline(id, true) } catch { /* Preserve the send error. */ }
+    if (current.value !== id) throw e
+    if (accepted()) return true
+    if (!activeTurnId.value) active.value = false
     throw e
   }
 }

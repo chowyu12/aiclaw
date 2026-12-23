@@ -32,7 +32,12 @@ export function send(frame) {
 export function rpc(method, params = {}, onResult) {
   const id = ++sequence
   return new Promise((resolve, reject) => {
-    pending.set(id, {resolve, reject, onResult})
-    send({id, method, params}).catch(error => { pending.delete(id); reject(error) })
+    // A dropped start receipt must not leave the composer permanently busy.
+    const timer = method === 'turn/start' ? setTimeout(() => {
+      if (pending.delete(id)) reject(new Error('turn/start timeout'))
+    }, 30000) : undefined
+    pending.set(id, {resolve: result => { clearTimeout(timer); resolve(result) },
+      reject: error => { clearTimeout(timer); reject(error) }, onResult})
+    send({id, method, params}).catch(error => { pending.delete(id); clearTimeout(timer); reject(error) })
   })
 }

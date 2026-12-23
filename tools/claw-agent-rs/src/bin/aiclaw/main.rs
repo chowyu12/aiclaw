@@ -30,6 +30,11 @@ Usage:
   aiclaw --version
 
 Options: --model ID · --provider ID · --data-home DIR · --app-db FILE · --config FILE
+Chat, exec and resume overrides:
+  --effort none|minimal|low|medium|high|xhigh|max|ultra · --verbosity low|medium|high
+  --reasoning-summary none|auto|concise|detailed (Responses) · --service-tier auto|default|flex|priority|scale
+  --web-search on|off (requires configured search) · --memory-reads on|off
+  --approval always|on-write|auto|never|bypass (default always, bypass skips approval)
 Interactive commands: /open ID_OR_LINK, /exit, /quit. Ctrl+C interrupts the active turn.
 Standalone model selection: AICLAW_BASE_URL, AICLAW_MODEL and AICLAW_LLM_KEY.
 ";
@@ -165,6 +170,7 @@ async fn run(options: &mut Options, out: &Console, input: &Input) -> Result<(), 
     let _lock = lock(&options.home)?;
     let mut runtime = Runtime::new(options.home.clone(), options.app_db.clone())
         .with_protected_paths(protected)
+        .with_run_options(options.run.clone())
         .with_cli_mcp_config(options.config.clone())
         .with_user_input();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -176,9 +182,7 @@ async fn run(options: &mut Options, out: &Console, input: &Input) -> Result<(), 
     if let Some(home) = env::home_dir() {
         runtime = runtime.with_skills(home, options.home.clone());
     }
-    // All mutations that request permission are handled by the terminal rather
-    // than silently bypassed in interactive or unattended runs.
-    runtime.set_desktop_policy("always")?;
+    runtime.set_desktop_policy(options.run.approval.as_deref().unwrap_or("always"))?;
     let _shutdown = Shutdown(&runtime);
     match options.mode {
         Mode::Sessions => {
@@ -503,6 +507,17 @@ impl Renderer<'_> {
                 event["type"] = json!("message.completed");
                 event["item_id"] = json!(id);
                 event["text"] = json!(text);
+            }
+            ("item/progress", _) => {
+                if !self.json {
+                    return self
+                        .out
+                        .write(true, format!("MCP {}\n", safe(field(params, "message"))))
+                        .await;
+                }
+                event["type"] = json!("tool.progress");
+                event["item_id"] = params["itemId"].clone();
+                event["message"] = params["message"].clone();
             }
             ("item/completed" | "item/started", "toolCall") => {
                 event["type"] = json!(if method == "item/started" {

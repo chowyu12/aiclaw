@@ -234,6 +234,7 @@ aiclaw models use --provider 1 --model my-model
 ```bash
 aiclaw
 aiclaw exec "Summarize the current project" --json
+aiclaw exec --effort high --verbosity low --memory-reads off --web-search off "Review current changes"
 printf '%s\n' 'Summarize this project' | aiclaw exec --json -
 aiclaw resume --last
 aiclaw resume SESSION_ID
@@ -246,6 +247,10 @@ aiclaw sessions open aiclaw://sessions/SESSION_ID
 aiclaw sessions show SESSION_ID
 aiclaw config show
 ```
+
+Chat, `exec`, and resumed sessions accept per-run overrides. Use `--effort`, `--verbosity`, and `--service-tier` with supported providers. Responses models also accept `--reasoning-summary auto|concise|detailed|none`.
+Use `--memory-reads on|off` for automatic memory inclusion and `--web-search on|off` for configured search tools. `--approval` defaults to `always`. Other choices are `on-write`, `auto`, `never` (decline operations requiring approval), and `bypass` (skip approval).
+MCP servers advertising the Tasks extension can return asynchronous jobs. Stage updates appear on stderr or as `tool.progress` JSON events. Standard calls time out after 120 seconds and asynchronous jobs after one hour. Interrupting a job requests cooperative cancellation from the server.
 
 `--cwd` selects the workspace for a new session or filters `--last` to that workspace.
 Resuming by ID uses the saved workspace and model. Use `sessions search` to find an ID

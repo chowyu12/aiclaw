@@ -90,6 +90,10 @@ impl Tools {
         }
     }
 
+    pub(crate) fn disable_search(&mut self) {
+        self.search_db = None;
+    }
+
     pub(crate) fn with_mailbox(mut self, mailbox: Option<mail::Mailbox>) -> Self {
         self.mailbox = mailbox;
         self
