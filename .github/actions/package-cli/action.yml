@@ -1,0 +1,103 @@
+name: Native Rust CLI
+description: Test, build, sign if requested, verify the extracted executable and upload its archive
+inputs:
+  platform:
+    description: CLI archive platform
+    required: true
+  sign_macos:
+    description: Sign with the pinned identity already loaded on this runner
+    default: 'false'
+  use_desktop_version:
+    description: Use the desktop version for untagged candidates
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+    - name: Install Rust toolchain
+      shell: bash
+      env:
+        CLI_PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -euo pipefail
+        case "$CLI_PLATFORM" in
+          darwin-arm64) arch=ARM64; target=aarch64-apple-darwin ;;
+          darwin-x64) arch=X64; target=x86_64-apple-darwin ;;
+          windows-x64) arch=X64; target=x86_64-pc-windows-msvc ;;
+          linux-x64) arch=X64; target=x86_64-unknown-linux-gnu ;;
+          *) exit 1 ;;
+        esac
+        test "$RUNNER_ARCH" = "$arch"
+        echo "CLI_TARGET=$target" >> "$GITHUB_ENV"
+        toolchain=1.100.1
+        echo "CLI_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+        echo "CLI_EXECUTABLE=$([[ $RUNNER_OS == Windows ]] && echo aiclaw.exe || echo aiclaw)" >> "$GITHUB_ENV"
+        rustup toolchain install "$toolchain" --profile minimal --target "$target"
+    - name: Test CLI behavior on the target platform
+      shell: bash
+      run: |
+        cargo "+$CLI_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+          --target "$CLI_TARGET" --test cli
+    - name: Verify desktop preferences on a restored Rust conversation
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        cargo "+$CLI_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+          --target "$CLI_TARGET" --test tool_turn code_mode_resumes_cells_and_uses_normal_approval_and_history
+    - name: Verify session recovery preserves settings and history
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        cargo "+$CLI_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+          --target "$CLI_TARGET" --test app_server session_start_and_resume_preserve_workspace_and_persist_refresh
+    - name: Verify pausing desktop control leaves ordinary chats running
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        cargo "+$CLI_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+          --target "$CLI_TARGET" --test tool_turn desktop_stop_only_interrupts_active_computer_tools
+    - name: Verify read-only workspace Git review
+      if: runner.os == 'Linux' || runner.os == 'Windows'
+      shell: bash
+      run: |
+        cargo "+$CLI_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+          --target "$CLI_TARGET" --lib workspace_git_review_bounds_diffs_and_disables_filters
+    - name: Verify network diagnostics use only the configured catalog
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        cargo "+$CLI_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
+          --target "$CLI_TARGET" --lib network_diagnostics_only_probes_the_configured_catalog
+    - name: Build, package, and verify the extracted CLI
+      shell: bash
+      env:
+        CLI_PLATFORM: ${{ inputs.platform }}
+        USE_DESKTOP_VERSION: ${{ inputs.use_desktop_version }}
+        SIGN_MACOS: ${{ inputs.sign_macos }}
+      run: |
+        set -euo pipefail
+        if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+          tag="$GITHUB_REF_NAME"
+        elif [[ "$USE_DESKTOP_VERSION" == true ]]; then
+          tag="v$(python -c 'import json; print(json.load(open("apps/desktop/package.json"))["version"])')"
+        else
+          tag="v0.0.${GITHUB_RUN_NUMBER}"
+        fi
+        export AICLAW_VERSION="${tag#v}"
+        cargo "+$CLI_TOOLCHAIN" build --locked --release --manifest-path tools/claw-agent-rs/Cargo.toml \
+          --target "$CLI_TARGET" --bin aiclaw
+        executable="$CARGO_TARGET_DIR/$CLI_TARGET/release/$CLI_EXECUTABLE"
+        if [[ "$RUNNER_OS" == macOS && "$SIGN_MACOS" == true ]]; then
+          node --input-type=module -e '
+            import { signMacBundle } from "./scripts/mac-signing.mjs";
+            signMacBundle(process.argv[1], "com.github.chowyu12.aiclaw.cli");
+          ' "$executable"
+        fi
+        python scripts/package-cli.py "$tag" "$CLI_PLATFORM" "$executable"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: aiclaw-cli-${{ inputs.platform }}
+        path: dist-release/AIClaw-CLI-v*-${{ inputs.platform }}.zip
+        if-no-files-found: error

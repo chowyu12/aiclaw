@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -23,6 +24,10 @@ ENDPOINT = "https://oss-cn-shanghai.aliyuncs.com"
 ACCELERATED_ENDPOINT = "https://oss-accelerate.aliyuncs.com"
 ORIGIN = "https://goaiclaw.oss-cn-shanghai.aliyuncs.com/releases"
 UPLOAD_WORKERS = 8
+# Bound both memory and concurrency: at most 8 files x 4 in-flight parts.
+PART_WORKERS = 4
+PART_SIZE = 2 * 1024 * 1024
+MULTIPART_THRESHOLD = 12 * 1024 * 1024
 
 # macOS and Windows have one download per architecture. Linux offers both
 # formats, with AppImage occupying the old portable-download slot.
@@ -186,6 +191,56 @@ def sync(root, index=None, requested_tag=None):
     print(tag, len(release["assets"]), "OSS assets published", flush=True)
 
 
+def multipart(bucket, key, source, size, digest, content_type, progress):
+    import oss2
+
+    upload_id = bucket.init_multipart_upload(key, headers={
+        "Content-Type": content_type, "x-oss-meta-sha256": digest,
+    }).upload_id
+    lock = Lock()
+    sent = 0
+
+    def send(offset):
+        nonlocal sent
+        length = min(PART_SIZE, size - offset)
+        data = os.pread(source.fileno(), length, offset)
+        if len(data) != length:
+            raise ValueError("Short read while uploading " + key)
+        number = offset // PART_SIZE + 1
+        md5 = hashlib.md5(data)
+        for attempt in range(3):
+            try:
+                part = bucket.upload_part(key, upload_id, number, data, headers={
+                    "Content-MD5": base64.b64encode(md5.digest()).decode(),
+                })
+                break
+            except (oss2.exceptions.RequestError, oss2.exceptions.ServerError) as err:
+                if attempt == 2 or (isinstance(err, oss2.exceptions.ServerError)
+                                    and err.status < 500 and err.status not in (408, 429)):
+                    raise
+                print(f"Retrying {key} part {number} after {type(err).__name__}", flush=True)
+                time.sleep(2 ** attempt)
+        if part.etag.strip('"').lower() != md5.hexdigest() or part.crc is None:
+            raise ValueError(f"OSS part checksum mismatch: {key} part {number}")
+        with lock:
+            sent += length
+            progress(sent, size)
+        return oss2.models.PartInfo(number, part.etag, size=length, part_crc=part.crc)
+
+    try:
+        with ThreadPoolExecutor(max_workers=PART_WORKERS) as pool:
+            parts = list(pool.map(send, range(0, size, PART_SIZE)))
+        # The SDK also compares the combined part CRC64 to the completion response.
+        bucket.complete_multipart_upload(key, upload_id, parts,
+                                         headers={"x-oss-forbid-overwrite": "true"})
+    except BaseException:
+        try:
+            bucket.abort_multipart_upload(key, upload_id)
+        except oss2.exceptions.OssError as err:
+            print(f"Could not abort {key}: {type(err).__name__}", flush=True)
+        raise
+
+
 def upload(release, directory):
     import oss2  # Only the GitHub runner needs the SDK.
     result = manifest(release)
@@ -194,15 +249,27 @@ def upload(release, directory):
     endpoint = ACCELERATED_ENDPOINT if os.environ.get("AICLAW_OSS_TRANSFER_ACCELERATION") == "true" else ENDPOINT
     bucket = oss2.Bucket(auth, endpoint, BUCKET, region=REGION)
 
-    def put(name, source, md5, size, content_type, download_url):
+    def put(name, source, md5, size, content_type, download_url, digest=None, crc=None):
         started = time.monotonic()
         key = "releases/" + tag + "/" + name
         headers = {"Content-MD5": base64.b64encode(md5.digest()).decode(),
                    "Content-Type": content_type, "x-oss-forbid-overwrite": "true"}
+
         def check(headers):
-            if (headers.get("ETag", "").strip('"').lower() != md5.hexdigest()
-                    or headers.get("Content-Length") != str(size)):
-                raise ValueError("OSS content differs from release: " + name)
+            etag = headers.get("ETag", "").strip('"').lower()
+            if headers.get("Content-Length") == str(size) and etag:
+                if etag == md5.hexdigest():
+                    return  # Original single-PUT packages remain reusable.
+                if crc is not None:
+                    # A multipart ETag is opaque. Match the public version to the
+                    # authenticated object and verify its full content checksum.
+                    stored = bucket.head_object(key).headers
+                    if (stored.get("ETag", "").strip('"').lower() == etag
+                            and stored.get("Content-Length") == str(size)
+                            and stored.get("x-oss-hash-crc64ecma") == str(crc)
+                            and stored.get("x-oss-meta-sha256") == digest):
+                        return
+            raise ValueError("OSS content differs from release: " + name)
 
         request = Request(download_url, method="HEAD")
 
@@ -233,7 +300,10 @@ def upload(release, directory):
                 next_progress = now + 60
 
         try:
-            bucket.put_object(key, source, headers=headers, progress_callback=progress)
+            if crc is not None:
+                multipart(bucket, key, source, size, digest, content_type, progress)
+            else:
+                bucket.put_object(key, source, headers=headers, progress_callback=progress)
         except oss2.exceptions.ServerError as err:
             if err.status != 409 or err.code != "FileAlreadyExists":
                 raise
@@ -255,15 +325,19 @@ def upload(release, directory):
         name = asset["name"]
         path = directory / name
         md5, sha = hashlib.md5(), hashlib.sha256()
+        crc = oss2.utils.Crc64() if asset["size"] >= MULTIPART_THRESHOLD else None
         with path.open("rb") as inp:
             for chunk in iter(lambda: inp.read(1024 * 1024), b""):
                 md5.update(chunk)
                 sha.update(chunk)
+                if crc is not None:
+                    crc.update(chunk)
             if path.stat().st_size != asset["size"] or "sha256:" + sha.hexdigest() != asset["digest"]:
                 raise ValueError("Local package differs from GitHub Release: " + name)
             inp.seek(0)
             put(name, inp, md5, asset["size"], "application/octet-stream",
-                asset.get("oss_download_url", asset["browser_download_url"]))
+                asset.get("oss_download_url", asset["browser_download_url"]),
+                sha.hexdigest(), crc.crc if crc is not None else None)
 
     # Schedule large uploads first without changing the published manifest order.
     assets = sorted(result["assets"], key=lambda asset: asset["size"], reverse=True)

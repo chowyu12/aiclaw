@@ -3,6 +3,9 @@ name: Rust CLI
 on:
   workflow_call:
     inputs:
+      desktop_builds_arm64_cli:
+        type: boolean
+        default: false
       use_desktop_version:
         type: boolean
         default: false
@@ -21,6 +24,7 @@ on:
       - 'tools/claw-agent-rs/**'
       - 'assets/bundled-plugins/**'
       - 'scripts/package-cli.py'
+      - '.github/actions/package-cli/**'
       - 'scripts/mac-signing.mjs'
       - 'tools/computer-use/signing-certificate.pem'
       - '.github/workflows/rust-cli.yml'
@@ -31,86 +35,17 @@ permissions:
 jobs:
   package:
     name: Build and verify ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON('{"darwin-arm64":"macos-15","darwin-x64":"macos-15-intel","windows-x64":"windows-2022","linux-x64":"ubuntu-22.04"}')[matrix.platform] }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: darwin-arm64
-            runner: macos-15
-            arch: ARM64
-            rust-target: aarch64-apple-darwin
-            executable: aiclaw
-          - platform: darwin-x64
-            runner: macos-15-intel
-            arch: X64
-            rust-target: x86_64-apple-darwin
-            executable: aiclaw
-          - platform: windows-x64
-            runner: windows-2022
-            arch: X64
-            rust-target: x86_64-pc-windows-msvc
-            executable: aiclaw.exe
-          - platform: linux-x64
-            runner: ubuntu-22.04
-            arch: X64
-            rust-target: x86_64-unknown-linux-gnu
-            executable: aiclaw
+        platform: ${{ fromJSON(inputs.desktop_builds_arm64_cli && '["darwin-x64","windows-x64","linux-x64"]' || '["darwin-arm64","darwin-x64","windows-x64","linux-x64"]') }}
     env:
-      RUST_TOOLCHAIN: "1.100.1"
-      CLI_ARCH: ${{ matrix.arch }}
-      CLI_PLATFORM: ${{ matrix.platform }}
-      CLI_TARGET: ${{ matrix.rust-target }}
-      CLI_EXECUTABLE: ${{ matrix.executable }}
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       CARGO_TARGET_DIR: build/rust-cli
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Install Rust toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$RUNNER_ARCH" = "$CLI_ARCH"
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$CLI_TARGET"
-      - name: Test CLI behavior on the target platform
-        shell: bash
-        run: |
-          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
-            --target "$CLI_TARGET" --test cli
-      - name: Verify desktop preferences on a restored Rust conversation
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
-            --target "$CLI_TARGET" --test tool_turn code_mode_resumes_cells_and_uses_normal_approval_and_history
-      - name: Verify session recovery preserves settings and history
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
-            --target "$CLI_TARGET" --test app_server session_start_and_resume_preserve_workspace_and_persist_refresh
-      - name: Verify pausing desktop control leaves ordinary chats running
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
-            --target "$CLI_TARGET" --test tool_turn desktop_stop_only_interrupts_active_computer_tools
-      - name: Verify read-only workspace Git review
-        if: runner.os == 'Linux' || runner.os == 'Windows'
-        shell: bash
-        run: |
-          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
-            --target "$CLI_TARGET" --lib workspace_git_review_bounds_diffs_and_disables_filters
-      - name: Verify network diagnostics use only the configured catalog
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo "+$RUST_TOOLCHAIN" test --locked --manifest-path tools/claw-agent-rs/Cargo.toml \
-            --target "$CLI_TARGET" --lib network_diagnostics_only_probes_the_configured_catalog
       - uses: actions/setup-node@v4
         if: runner.os == 'macOS' && inputs.sign_macos
         with:
@@ -121,33 +56,8 @@ jobs:
           AICLAW_MAC_SIGNING_P12_BASE64: ${{ secrets.AICLAW_MAC_SIGNING_P12_BASE64 }}
           AICLAW_MAC_SIGNING_PASSWORD: ${{ secrets.AICLAW_MAC_SIGNING_PASSWORD }}
         run: node scripts/mac-signing.mjs --setup
-      - name: Build, package, and verify the extracted CLI
-        shell: bash
-        env:
-          USE_DESKTOP_VERSION: ${{ inputs.use_desktop_version }}
-          SIGN_MACOS: ${{ inputs.sign_macos && 'true' || 'false' }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag="$GITHUB_REF_NAME"
-          elif [[ "$USE_DESKTOP_VERSION" == true ]]; then
-            tag="v$(python -c 'import json; print(json.load(open("apps/desktop/package.json"))["version"])')"
-          else
-            tag="v0.0.${GITHUB_RUN_NUMBER}"
-          fi
-          export AICLAW_VERSION="${tag#v}"
-          cargo "+$RUST_TOOLCHAIN" build --locked --release --manifest-path tools/claw-agent-rs/Cargo.toml \
-            --target "$CLI_TARGET" --bin aiclaw
-          executable="$CARGO_TARGET_DIR/$CLI_TARGET/release/$CLI_EXECUTABLE"
-          if [[ "$RUNNER_OS" == macOS && "$SIGN_MACOS" == true ]]; then
-            node --input-type=module -e '
-              import { signMacBundle } from "./scripts/mac-signing.mjs";
-              signMacBundle(process.argv[1], "com.github.chowyu12.aiclaw.cli");
-            ' "$executable"
-          fi
-          python scripts/package-cli.py "$tag" "$CLI_PLATFORM" "$executable"
-      - uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/package-cli
         with:
-          name: aiclaw-cli-${{ matrix.platform }}
-          path: dist-release/AIClaw-CLI-v*-${{ matrix.platform }}.zip
-          if-no-files-found: error
+          platform: ${{ matrix.platform }}
+          use_desktop_version: ${{ inputs.use_desktop_version && 'true' || 'false' }}
+          sign_macos: ${{ inputs.sign_macos && 'true' || 'false' }}

@@ -9,6 +9,10 @@ on:
         default: false
   workflow_call:
     inputs:
+      desktop_builds_arm64_cli:
+        description: Build the release CLI on the same native Apple Silicon runner
+        type: boolean
+        default: false
       signed_candidate:
         type: boolean
         default: false
@@ -39,7 +43,11 @@ jobs:
   desktop:
     name: Package and verify ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Avoid competing for Apple Silicon when master and its release tag land together.
+    concurrency:
+      group: tauri-${{ matrix.platform }}-${{ github.event_name == 'push' && matrix.platform == 'mac-arm64' && github.sha || github.run_id }}
+      cancel-in-progress: false
+    timeout-minutes: ${{ matrix.platform == 'mac-arm64' && inputs.desktop_builds_arm64_cli && 80 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -323,6 +331,15 @@ jobs:
           name: aiclaw-tauri-desktop-${{ matrix.platform }}
           path: desktop-packages/*
           if-no-files-found: error
+      - name: Build and verify signed darwin-arm64 CLI on the desktop runner
+        if: matrix.platform == 'mac-arm64' && inputs.desktop_builds_arm64_cli
+        uses: ./.github/actions/package-cli
+        env:
+          CARGO_TARGET_DIR: build/rust-cli
+        with:
+          platform: darwin-arm64
+          use_desktop_version: 'true'
+          sign_macos: 'true'
   verify-candidate:
     name: Verify combined desktop release candidate
     if: inputs.signed_candidate

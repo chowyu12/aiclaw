@@ -168,6 +168,91 @@ class MirrorTest(unittest.TestCase):
                 m["upload"](raw, Path(tmp))
             self.assertNotIn("releases/v3.15.3/manifest.json", stored)
 
+    def test_multipart_retries_only_failed_part_and_aborts_bad_checksum(self):
+        class Transient(Exception):
+            pass
+
+        sdk = SimpleNamespace(
+            exceptions=SimpleNamespace(RequestError=Transient, ServerError=RuntimeError),
+            models=SimpleNamespace(PartInfo=lambda number, etag, **kwargs: (number, etag, kwargs)))
+        bucket = MagicMock()
+        bucket.init_multipart_upload.return_value.upload_id = 'job'
+        received = {}
+        attempts = []
+
+        def send(key, upload_id, number, data, headers):
+            attempts.append(number)
+            self.assertEqual(headers["Content-MD5"], base64.b64encode(hashlib.md5(data).digest()).decode())
+            if number == 2 and attempts.count(number) == 1:
+                raise Transient()
+            received[number] = data
+            return SimpleNamespace(etag=hashlib.md5(data).hexdigest(), crc=number)
+
+        bucket.upload_part.side_effect = send
+        payload = b'0123456789'
+        with tempfile.TemporaryFile() as source, patch.dict(sys.modules, oss2=sdk), \
+                patch.dict(m["multipart"].__globals__, PART_SIZE=4), patch("time.sleep"):
+            source.write(payload)
+            source.flush()
+            args = (bucket, 'key', source, len(payload), hashlib.sha256(payload).hexdigest(),
+                    'application/octet-stream', MagicMock())
+            m["multipart"](*args)
+            self.assertEqual(sorted(attempts), [1, 2, 2, 3])
+            complete = bucket.complete_multipart_upload.call_args
+            self.assertEqual(complete.kwargs['headers']['x-oss-forbid-overwrite'], 'true')
+            self.assertEqual(b''.join(received[n] for n, _, _ in complete.args[2]), payload)
+            bucket.abort_multipart_upload.assert_not_called()
+            bucket.upload_part.side_effect = None
+            bucket.upload_part.return_value = SimpleNamespace(etag='wrong', crc=1)
+            with self.assertRaisesRegex(ValueError, 'part checksum'):
+                m["multipart"](*args)
+            bucket.abort_multipart_upload.assert_called_once_with('key', 'job')
+            self.assertEqual(bucket.complete_multipart_upload.call_count, 1)
+
+    def test_multipart_requires_matching_public_version_and_verified_oss_digest(self):
+        raw = release("v3.18.7")
+        asset = raw["assets"][0]
+        data = b"multipart"
+        sha = hashlib.sha256(data).hexdigest()
+        asset.update(size=len(data), digest="sha256:" + sha)
+        stored = {"Content-Length": str(len(data)), "ETag": '"multipart-1"',
+                  "x-oss-hash-crc64ecma": "123", "x-oss-meta-sha256": sha}
+        bucket = MagicMock()
+        bucket.head_object.return_value.headers = stored
+        sdk = MagicMock()
+        sdk.Bucket.return_value = bucket
+        sdk.utils.Crc64.return_value.crc = 123
+        receipt = json.dumps(m["manifest"](raw), sort_keys=True).encode()
+
+        def head(req, timeout):
+            response = MagicMock()
+            response.__enter__.return_value.headers = (
+                {"Content-Length": str(len(receipt)), "ETag": hashlib.md5(receipt).hexdigest()}
+                if req.full_url.endswith("/manifest.json") else
+                {"Content-Length": str(len(data)), "ETag": '"multipart-1"'}
+                if req.full_url.endswith(asset["name"]) else
+                {"Content-Length": "1", "ETag": hashlib.md5(b"x").hexdigest()})
+            return response
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, oss2=sdk), \
+                patch.dict("os.environ", OSS_ACCESS_KEY_ID="test", OSS_ACCESS_KEY_SECRET="test"), \
+                patch.dict(m["upload"].__globals__, urlopen=head, MULTIPART_THRESHOLD=8):
+            for entry in raw["assets"]:
+                (Path(tmp) / entry["name"]).write_bytes(data if entry is asset else b"x")
+            for key in stored:
+                bucket.head_object.return_value.headers = {**stored, key: 'corrupt'}
+                with self.assertRaisesRegex(ValueError, "OSS content differs"):
+                    m["upload"](raw, Path(tmp))
+            bucket.put_object.assert_not_called()
+            bucket.init_multipart_upload.assert_not_called()
+            bucket.put_object_acl.assert_not_called()
+
+            # A completed mirror can be verified on rerun without overwriting it.
+            bucket.head_object.return_value.headers = stored
+            m["upload"](raw, Path(tmp))
+            bucket.init_multipart_upload.assert_not_called()
+            bucket.put_object.assert_not_called()
+
     def test_site_checks_oss_manifest_and_never_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "downloads"
