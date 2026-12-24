@@ -2,6 +2,21 @@
 
 保留桌面 Vue 界面与客户端协议。桌面由 Tauri 2 提供窗口和系统集成，独立 CLI 通过 Rust app server 的 JSON-RPC 分发层在同一进程内调用内核，移动端继续把内核嵌入手机本机。参考 OpenAI Codex 的 app-server、协议、内核和持久化分层，沿用 AIClaw 当前的数据目录、会话和配置协议。
 
+## Freefall 桌面控制
+
+当前 Tauri 桌面端仅加载 [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1) 适配器。下表中旧版原生窗口控制的记录仅供迁移对照。浏览器扩展、内置浏览器、移动端和 CLI 不受影响。
+
+- 用户自行安装并运行 Freefall，选择共享对象和模式。官方 Mac 安装包要求 Apple Silicon 和 macOS 14 及以上，Windows、Linux 客户端仍处于预览阶段。不支持时不会切回原生控制。
+- AIClaw 使用 Freefall MCP 桥接器所用的本机控制协议。仅访问默认服务的控制端点，Unix 使用当前用户私有目录内的套接字，Windows 使用用户目录中的端口和令牌连接本机。此协议随上游版本可能变化，升级前需重新验证。
+- 连接检测只请求任务列表，不读取截图。Agent 只可请求一次观察或单条操作，不得切换模式或启动第二个规划器。每步都需审批。画面编号限当前会话使用一次，有效期 120 秒，重新观察会替换旧编号。操作前重新核对模式和 JPEG 内容，动态画面可能要求重读。协议不支持原子锁定目标窗口，核对后到执行前画面仍可能变化。
+- 暂停和停止时撤销画面编号，并对进行中的输入请求向 Freefall 发送停止信号。断线时请在 Freefall 客户端确认执行结果。AIClaw 的暂停不会终止用户独立开启的屏幕共享。
+
+常规测试运行 `cargo test --manifest-path tools/claw-agent-rs/Cargo.toml --lib computer::freefall`。在 Unix 上将 Freefall v0.3.1 源码安装到隔离的 Python 环境后，可额外运行上游协议测试。测试在临时目录使用模拟画面和演练模式。
+
+```sh
+FREEFALL_PYTHON=/path/to/venv/bin/python cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib computer::freefall -- --include-ignored
+```
+
 ## 功能对照
 
 | 范围 | 迁移状态 | 发布前验证 |

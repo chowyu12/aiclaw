@@ -12,6 +12,8 @@ Open **Settings → Model services → Add connection**. Choose a service, fill 
 
 Use the browser to authorize ChatGPT or GitHub Copilot. Copilot requires a compatible [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli) on the desktop. Vertex AI uses the machine's [Application Default Credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc). Choose a model or deployment available to your account.
 
+Desktop control requires a separately installed [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1). Start Freefall, choose the sharing scope and mode, and connect a single client to its default service. Check the connection in **Settings → Desktop control**, then enable Freefall in **Plugins**. Previous Computer Use grants do not carry over. Share only the target app when possible. Approved frames go to the model and are stored in chat history.
+
 ## Agent execution
 
 In **Code Mode**, the model can discover tools and their schemas as needed and wait for a running script to finish. Desktop and mobile show estimated context, turn usage, elapsed time and any configured task budgets. The agent can archive long tool results or older tool images from its working context while retaining the original execution history. Desktop commands accept a timeout suited to the task.

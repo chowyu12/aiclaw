@@ -1430,13 +1430,7 @@ fn tool_definitions(
     if policy != Policy::Never
         && let Some(host) = tools.computer.as_ref().filter(|host| host.enabled())
     {
-        definitions.extend(computer::definitions(
-            host.supports_capture(),
-            host.supports_tree(),
-            host.supports_elements(),
-            host.supports_window_input(),
-            host.supports_background_input(),
-        ));
+        definitions.extend(host.tools());
     }
     definitions.push(tool_output::definition());
     definitions.push(context::archive_definition());
@@ -2532,8 +2526,8 @@ async fn run_tool(
             }
             Err(ToolError::Failed(error)) => Err(error),
         }
-    } else if let Some(action) = computer::parse(&call.name, &call.arguments)
-        && let Some(host) = &context.tools.computer
+    } else if let Some(host) = &context.tools.computer
+        && let Some(action) = host.parse(&call.name, &call.arguments)
     {
         let controlling = action.as_ref().is_ok_and(|action| {
             action.execution_phase() == computer::ActivityPhase::Controlling
@@ -3303,7 +3297,7 @@ impl ToolContext<'_> {
         {
             return Err(ToolError::Failed("当前系统不支持向后台窗口发送输入".into()));
         }
-        let title = if matches!(action, computer::Action::Element(..) | computer::Action::Input(..)) {
+        let title = if action.execution_phase() == computer::ActivityPhase::Controlling {
             "操作电脑窗口"
         } else {
             "读取电脑状态"
@@ -3323,6 +3317,20 @@ impl ToolContext<'_> {
             return Err(ToolError::Canceled);
         }
         activity.executing(action.execution_phase());
+        if matches!(action, computer::Action::Freefall(None)) {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let fallback = self.image_fallback()?;
+            let mut state = tokio::select! {
+                biased;
+                _ = &mut *stop => return Err(ToolError::Canceled),
+                result = host.observe(self.session_id, action) => result.map_err(ToolError::Failed)?,
+            };
+            let encoded = state["jpeg"].take();
+            let bytes = STANDARD.decode(encoded.as_str().unwrap_or_default())
+                .map_err(|_| ToolError::Failed("Freefall 画面无效".into()))?;
+            let image = self.show_capture(bytes, "Freefall 共享画面", fallback, evidence, stop).await?;
+            return Ok(format!("{state}\n{image}"));
+        }
         if let computer::Action::WindowState(target) = &action
             && target.include_screenshot
         {

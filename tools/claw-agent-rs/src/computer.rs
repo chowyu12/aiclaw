@@ -17,6 +17,9 @@ use crate::{
     plugin_configs,
 };
 
+mod freefall;
+pub use freefall::Freefall;
+
 const ID: &str = "aiclaw.computer-use";
 const UUID: &str = "edb50659-0dad-5bb1-87b7-bb2994f6133b";
 const BUNDLE: &str = include_str!("../../../assets/bundled-plugins/computer-use/plugin.json");
@@ -35,6 +38,10 @@ pub struct WindowFrame {
 }
 
 pub trait ComputerHost: Send + Sync {
+    fn is_freefall(&self) -> bool {
+        false
+    }
+    fn invalidate(&self) {}
     fn observe<'a>(&'a self, action: Action) -> Observation<'a>;
     fn observe_in<'a>(&'a self, _session: &'a str, action: Action) -> Observation<'a> {
         self.observe(action)
@@ -64,6 +71,7 @@ pub trait ComputerHost: Send + Sync {
 
 #[derive(Debug)]
 pub enum Action {
+    Freefall(Option<freefall::Command>),
     Permissions,
     WindowState(WindowQuery),
     Element(ElementTarget, ElementOperation),
@@ -264,6 +272,12 @@ fn default_budget() -> u64 {
 impl Action {
     pub(crate) fn activity(&self) -> Activity {
         let (action, pid, window_id, app) = match self {
+            Self::Freefall(cmd) => (
+                if cmd.is_some() { "act" } else { "observe" },
+                None,
+                None,
+                Some("Freefall"),
+            ),
             Self::Permissions => ("check_permissions", None, None, None),
             Self::Windows { app, pid } => ("list_windows", *pid, None, app.as_deref()),
             Self::WindowState(target) => (
@@ -296,7 +310,10 @@ impl Action {
 
     #[must_use]
     pub(crate) fn execution_phase(&self) -> ActivityPhase {
-        if matches!(self, Self::Element(..) | Self::Input(..)) {
+        if matches!(
+            self,
+            Self::Element(..) | Self::Input(..) | Self::Freefall(Some(_))
+        ) {
             ActivityPhase::Controlling
         } else {
             ActivityPhase::Observing
@@ -349,6 +366,13 @@ impl Action {
                     target.pid, target.window_id, target.token
                 )
             }
+            Self::Freefall(None) => {
+                "读取 Freefall 当前共享画面（可能包含整个桌面），发送给模型并保存到会话历史".into()
+            }
+            Self::Freefall(Some(cmd)) => format!(
+                "重新核对 Freefall 共享画面并按当前模式执行一条指令（可能控制真实鼠标和键盘）\n{}",
+                cmd.line
+            ),
             Self::Permissions => "检查本机的辅助功能和屏幕录制权限".into(),
             Self::Windows { app: Some(app), .. } => format!("读取 {app} 的窗口列表"),
             Self::Windows { pid: Some(pid), .. } => format!("读取进程 {pid} 的窗口列表"),
@@ -889,7 +913,41 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn tools(&self) -> Vec<Value> {
+        if self.host.is_freefall() {
+            freefall::definitions()
+        } else {
+            definitions(
+                self.supports_capture(),
+                self.supports_tree(),
+                self.supports_elements(),
+                self.supports_window_input(),
+                self.supports_background_input(),
+            )
+        }
+    }
+
+    pub(crate) fn parse(&self, name: &str, arguments: &str) -> Option<Result<Action, String>> {
+        if !self.host.is_freefall() {
+            return parse(name, arguments);
+        }
+        match name {
+            "computer_observe" => Some(
+                if serde_json::from_str::<Value>(arguments).ok() == Some(json!({})) {
+                    Ok(Action::Freefall(None))
+                } else {
+                    Err("观察工具不接受参数".into())
+                },
+            ),
+            "computer_act" => {
+                Some(freefall::Command::parse(arguments).map(|cmd| Action::Freefall(Some(cmd))))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn control(&self, action: &str) -> Result<(), String> {
+        self.host.invalidate();
         match action {
             "pause" => {
                 let _ = self
@@ -913,6 +971,12 @@ impl Desktop {
 
     pub(crate) async fn diagnostics(&self) -> Result<Value, String> {
         let permissions = self.host.observe(Action::Permissions).await?;
+        if self.host.is_freefall() {
+            return Ok(
+                json!({"available":permissions["available"],"backend":"freefall","accessibility":null,
+                "screenCapture":null,"toolCount":self.tools().len(),"message":permissions["message"]}),
+            );
+        }
         Ok(json!({
             "available":true,
             "accessibility":permissions["accessibility"],
@@ -982,6 +1046,14 @@ impl Desktop {
 
     pub(crate) fn view(&self) -> Result<Value, String> {
         let (uuid, enabled) = self.load()?;
+        if self.host.is_freefall() {
+            return Ok(
+                json!({"uuid":uuid,"pluginId":ID,"source":"builtin","name":"Freefall",
+                "description":freefall::DESCRIPTION,
+                "enabled":enabled,"permissions":["computer.control"],"skills":0,"mcp":0,
+                "tools":self.tools().len(),"channels":0,"connections":[],"missingConfig":[]}),
+            );
+        }
         Ok(json!({
             "uuid":uuid,"pluginId":ID,"source":"builtin","name":"Computer Use",
             "description":if self.supports_window_input() {
@@ -1015,30 +1087,41 @@ impl Desktop {
     }
 
     pub(crate) fn toggle(&self, uuid: &str, enabled: bool) -> Result<(), String> {
+        self.host.invalidate();
         let mut db = plugin_configs::open(&self.db, true)?.ok_or(ERROR)?;
         db.execute_batch(PLUGINS).map_err(|_| ERROR)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ERROR)?;
-        let (current, _) = read(Some(&tx))?;
+        let (current, _) = read(Some(&tx), self.host.is_freefall())?;
         if current != uuid {
             return Err("找不到电脑操作插件".into());
         }
         let root = install_dir(&self.db);
-        let manifest: Value = serde_json::from_str(BUNDLE).map_err(|_| ERROR)?;
+        let mut manifest: Value = serde_json::from_str(BUNDLE).map_err(|_| ERROR)?;
+        if self.host.is_freefall() {
+            manifest["name"] = json!("Freefall");
+            manifest["version"] = json!("0.6.0");
+            manifest["description"] = json!(freefall::DESCRIPTION);
+            manifest["permissions"] = json!(["computer.control"]);
+        }
         let now = chrono::Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO plugins(uuid,plugin_id,source,name,description,version,install_dir,manifest,enabled,created_at,updated_at)
-             VALUES(?1,?2,'builtin','Computer Use',?3,?4,?5,?6,?7,?8,?8)
-             ON CONFLICT(uuid) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at",
+             VALUES(?1,?2,'builtin',?9,?3,?4,?5,?6,?7,?8,?8)
+             ON CONFLICT(uuid) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at,
+                name=excluded.name,description=excluded.description,version=excluded.version,manifest=excluded.manifest",
             params![uuid,ID,manifest["description"].as_str(),manifest["version"].as_str(),
-                root.to_str().ok_or(ERROR)?,BUNDLE,enabled,now],
+                root.to_str().ok_or(ERROR)?,manifest.to_string(),enabled,now,manifest["name"].as_str()],
         ).map_err(|_| ERROR)?;
         tx.commit().map_err(|_| ERROR.into())
     }
 
     fn load(&self) -> Result<(String, bool), String> {
-        read(plugin_configs::open(&self.db, false)?.as_ref())
+        read(
+            plugin_configs::open(&self.db, false)?.as_ref(),
+            self.host.is_freefall(),
+        )
     }
 }
 
@@ -1047,14 +1130,14 @@ fn install_dir(db: &Path) -> PathBuf {
         .join("builtin-aiclaw.computer-use")
 }
 
-fn read(db: Option<&Connection>) -> Result<(String, bool), String> {
+fn read(db: Option<&Connection>, freefall: bool) -> Result<(String, bool), String> {
     if let Some(db) = db
         && has_table(db, "plugins").map_err(|_| ERROR)?
         && let Some(saved) = db
             .query_row(
-                "SELECT uuid,enabled FROM plugins WHERE source='builtin' AND plugin_id=?2
+                "SELECT uuid,enabled AND (NOT ?3 OR name='Freefall') FROM plugins WHERE source='builtin' AND plugin_id=?2
              ORDER BY CASE uuid WHEN ?1 THEN 0 ELSE 1 END,id LIMIT 1",
-                params![UUID, ID],
+                params![UUID, ID, freefall],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()

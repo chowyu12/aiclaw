@@ -9256,3 +9256,135 @@ async fn queue_recovery_after_restart_preserves_edits_and_never_replays_complete
     received.recv_timeout(Duration::from_secs(5)).unwrap();
     fixture.join().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
+    use aiclaw_app_server::computer::{Action, ComputerHost, Observation};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture(AtomicUsize);
+    impl ComputerHost for Fixture {
+        fn is_freefall(&self) -> bool {
+            true
+        }
+
+        fn observe(&self, action: Action) -> Observation<'_> {
+            Box::pin(async move {
+                assert!(matches!(action, Action::Freefall(None)));
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let mut bytes = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                    .encode_image(&image::RgbImage::new(16, 16))
+                    .unwrap();
+                Ok(json!({"frame_id":"00000000-0000-4000-8000-000000000001",
+                    "mode":"background","jpeg":STANDARD.encode(bytes)}))
+            })
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fixture(AtomicUsize::new(0)));
+    let runtime = Runtime::new(home.path().join("agent"), Some(home.path().join("app.db")))
+        .with_desktop_mail()
+        .with_computer(host.clone());
+    let list = dispatch(&runtime, "plugin/list", json!({}))
+        .response
+        .unwrap();
+    let plugin = list["result"]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Freefall")
+        .unwrap();
+    let toggle = dispatch(
+        &runtime,
+        "plugin/toggle",
+        json!({"uuid":plugin["uuid"],"enabled":true}),
+    );
+    assert_eq!(toggle.response.unwrap()["result"]["ok"], true);
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", server.local_addr().unwrap());
+    let model = thread::spawn(move || {
+        for index in 0..3 {
+            let (mut stream, _) = server.accept().unwrap();
+            let body = request_body(&stream);
+            let names: Vec<_> = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .filter(|n| n.starts_with("computer_"))
+                .collect();
+            assert_eq!(names, ["computer_observe", "computer_act"]);
+            start_sse(&mut stream);
+            if index == 2 {
+                assert!(body.to_string().contains("用户拒绝操作电脑窗口"));
+                send_answer(&mut stream, Protocol::Chat);
+                break;
+            }
+            let (name, args) = if index == 0 {
+                ("computer_observe", json!({}))
+            } else {
+                assert!(body.to_string().contains("data:image/jpeg;base64,"));
+                assert!(
+                    body.to_string()
+                        .contains("00000000-0000-4000-8000-000000000001")
+                );
+                (
+                    "computer_act",
+                    json!({"frame_id":"00000000-0000-4000-8000-000000000001","line":"click 1 1"}),
+                )
+            };
+            send_event(
+                &mut stream,
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,
+                "id":format!("freefall-{index}"),"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]}),
+            );
+            write!(stream, "data: [DONE]\n\n").unwrap();
+        }
+    });
+    let start = dispatch(&runtime, "session/start", json!({
+        "approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":base_url,"capabilities":{"vision":"supported"}}
+    })).response.unwrap();
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":start["result"]["sessionId"],"text":"操作共享画面"}),
+    )
+    .pending
+    .unwrap();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let pending = tokio::spawn(turn.run(Arc::new(move |event| {
+        let _ = tx.send(event);
+    })));
+    for (approved, detail) in [(true, "整个桌面"), (false, "click 1 1")] {
+        let request = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_event(&mut events, "approval/request"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            request["params"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains(detail)
+        );
+        assert_eq!(host.0.load(Ordering::Relaxed), usize::from(!approved));
+        let response = dispatch(
+            &runtime,
+            "approval/respond",
+            json!({"id":request["id"],"approved":approved}),
+        );
+        assert_eq!(response.response.unwrap()["result"]["accepted"], true);
+    }
+    tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    model.join().unwrap();
+    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+}

@@ -12,6 +12,8 @@ AIClaw 的 Rust Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上
 
 ChatGPT 和 GitHub Copilot 在浏览器中授权。Copilot 需要本机安装兼容的 [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli)。Vertex AI 使用本机的 [Google Cloud 应用默认凭据](https://cloud.google.com/docs/authentication/provide-credentials-adc)。请在渠道中选择账号可用的模型或部署。
 
+桌面控制使用独立安装的 [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1)。启动 Freefall，选择共享范围和运行模式，保持一个客户端连接默认服务。在 **设置 → 桌面控制** 检查连接，再到 **插件** 启用 Freefall。旧版 Computer Use 的授权不会自动迁移。建议只共享目标应用，获准读取的画面会发送给模型并保存在会话中。
+
 ## Agent 执行
 
 开启 **Code Mode** 后，模型可以按需搜索工具、读取参数定义和等待脚本完成。桌面与移动端会显示上下文估算、本轮用量、耗时和已配置的任务预算。Agent 可以归档长工具输出或旧工具图片，原始执行记录仍可查看。桌面命令支持按任务指定等待时间。

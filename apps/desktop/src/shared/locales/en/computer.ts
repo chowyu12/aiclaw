@@ -1,4 +1,10 @@
 export const computer: Record<string, string> = {
+  "下载 Freefall": "Download Freefall",
+  "通过本机 Freefall 客户端观察共享画面并执行经确认的操作。": "Observe the shared screen and perform approved actions through the local Freefall client.",
+  "先安装并启动 Freefall，在其中选择共享范围和操作模式，再到「插件」启用 Freefall。建议只共享目标应用，演练模式不会实际执行。": "Install and start Freefall, choose what to share and how to interact, then enable Freefall in Plugins. Share only the target app when possible. Dry-run does not perform actions.",
+  "需启动本机 Freefall。共享画面可能包含整个桌面，会发送给模型并保存在会话中。请在 Freefall 中选择共享范围和模式，在「桌面控制」中检查连接。": "Start Freefall locally. Shared frames may include your entire desktop and are sent to the model and saved in chat. Choose the scope and mode in Freefall, then check the connection in Desktop control.",
+  "请启动 Freefall 并连接一个桌面客户端（默认端口 8765）。": "Start Freefall and connect one desktop client on the default port 8765.",
+  "Freefall 已连接，屏幕共享和输入权限由 Freefall 管理。": "Connected. Freefall manages screen sharing and input permissions.",
   "AIClaw 已暂停": "AIClaw paused",
   "AIClaw 正在观察": "AIClaw observing",
   "AIClaw 正在控制": "AIClaw controlling",

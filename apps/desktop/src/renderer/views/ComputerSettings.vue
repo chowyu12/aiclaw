@@ -4,10 +4,20 @@ import type { ComputerDiagnostics } from "../../shared/computer-control";
 import { actions, store } from "../store";
 import { describeError } from "../errors";
 import { t } from "../i18n";
+const freefall = import.meta.env.MODE === "tauri";
 const diagnostics = ref<ComputerDiagnostics | null>(null);
 const checking = ref(false);
 const error = ref("");
-const mode = computed(() => store.computer.mode === "paused" ? t("已暂停") : store.computer.mode === "stopped" ? t("已停止") : t("可操作"));
+const connection = computed(() => {
+  if (!diagnostics.value) return t("待检查");
+  if (!diagnostics.value.available) return t("不可用");
+  return freefall ? t("已连接") : t("已就绪");
+});
+const mode = computed(() => {
+  if (store.computer.mode === "paused") return t("已暂停");
+  if (store.computer.mode === "stopped") return t("已停止");
+  return freefall ? connection.value : t("可操作");
+});
 function permission(value: boolean | null | undefined): string {
   return value === true ? t("已允许") : value === false ? t("未允许") : t("待检查");
 }
@@ -16,7 +26,7 @@ async function check(setup = false): Promise<void> {
   checking.value = true; error.value = "";
   try {
     diagnostics.value = await (setup ? window.aiclaw.computer.setupPermissions() : window.aiclaw.computer.diagnose()) as ComputerDiagnostics;
-  } catch (reason) { error.value = describeError(reason); }
+  } catch (reason) { diagnostics.value = null; error.value = describeError(reason); }
   finally { checking.value = false; }
 }
 </script>
@@ -25,28 +35,30 @@ async function check(setup = false): Promise<void> {
   <section class="computer-settings">
     <header class="computer-settings-header">
       <div class="computer-settings-heading">
-        <h2>{{ t("桌面控制") }}</h2>
+        <h2>{{ t("桌面控制") }}<span v-if="freefall"> · Freefall</span></h2>
 
       </div>
-      <span class="computer-mode" :data-mode="store.computer.mode"><span class="computer-mode-dot" aria-hidden="true"></span>{{ mode }}</span>
+      <span class="computer-mode" :data-mode="freefall && store.computer.mode === 'ready' && !diagnostics?.available ? 'unknown' : store.computer.mode"><span class="computer-mode-dot" aria-hidden="true"></span>{{ mode }}</span>
     </header>
     <div class="computer-setting-actions">
       <button v-if="store.computer.mode === 'ready'" @click="actions.controlComputer('pause')">{{ t("暂停桌面操作") }}</button>
       <button v-else @click="actions.controlComputer('resume')">{{ t("恢复桌面操作") }}</button>
       <button v-if="store.computer.mode !== 'stopped'" @click="actions.controlComputer('stop')">{{ t("停止桌面操作") }}</button>
     </div>
-    <dl class="computer-status-list">
-      <div><dt>{{ t("运行状态") }}</dt><dd :data-state="diagnostics ? (diagnostics.available ? 'ok' : 'error') : 'unknown'">{{ diagnostics ? (diagnostics.available ? t("已就绪") : t("不可用")) : t("待检查") }}</dd></div>
+    <dl v-if="!freefall" class="computer-status-list">
+      <div><dt>{{ t("运行状态") }}</dt><dd :data-state="diagnostics ? (diagnostics.available ? 'ok' : 'error') : 'unknown'">{{ connection }}</dd></div>
       <div><dt>{{ t("辅助功能") }}</dt><dd :data-state="diagnostics?.accessibility == null ? 'unknown' : diagnostics.accessibility ? 'ok' : 'error'">{{ permission(diagnostics?.accessibility) }}</dd></div>
       <div><dt>{{ t("屏幕访问") }}</dt><dd :data-state="diagnostics?.screenCapture == null ? 'unknown' : diagnostics.screenCapture ? 'ok' : 'error'">{{ permission(diagnostics?.screenCapture) }}</dd></div>
     </dl>
-    <p v-if="diagnostics?.message" class="computer-diagnostic-message" role="status">{{ t(diagnostics.message) }}</p>
+    <p v-if="diagnostics?.message && !error" class="computer-diagnostic-message" role="status">{{ t(diagnostics.message) }}</p>
     <p v-if="error" class="computer-diagnostic-error" role="alert">{{ error }}</p>
     <div class="computer-setting-actions">
       <button :disabled="checking" @click="check()">{{ checking ? t("正在检查…") : t("检查状态") }}</button>
-      <button v-if="diagnostics?.platform === 'darwin'" :disabled="checking" @click="check(true)">{{ t("打开授权引导") }}</button>
+      <button v-if="freefall" :disabled="checking" @click="check(true)">{{ t("下载 Freefall") }} ↗</button>
+      <button v-else-if="diagnostics?.platform === 'darwin'" :disabled="checking" @click="check(true)">{{ t("打开授权引导") }}</button>
     </div>
-    <p class="computer-settings-note">{{ t("在「插件」中启用桌面操作。系统权限仍需你手动确认。") }}</p>
+    <p v-if="freefall" class="computer-settings-note">{{ t("先安装并启动 Freefall，在其中选择共享范围和操作模式，再到「插件」启用 Freefall。建议只共享目标应用，演练模式不会实际执行。") }}</p>
+    <p v-else class="computer-settings-note">{{ t("在「插件」中启用桌面操作。系统权限仍需你手动确认。") }}</p>
   </section>
 </template>
 

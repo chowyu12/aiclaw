@@ -16,14 +16,6 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 mod browser;
-#[cfg(target_os = "linux")]
-#[path = "computer/linux.rs"]
-mod computer;
-#[cfg(target_os = "macos")]
-mod computer;
-#[cfg(windows)]
-#[path = "computer/windows.rs"]
-mod computer;
 mod browser_install;
 mod command_runner;
 mod computer_overlay;
@@ -93,15 +85,9 @@ async fn desktop_computer_control(
             } else {
                 std::env::consts::OS
             });
-            #[cfg(target_os = "macos")]
             if action == "setup" {
-                let url = if result["accessibility"] != true {
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                } else {
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-                };
-                tauri_plugin_opener::open_url(url, None::<&str>)
-                    .map_err(|_| "无法打开 macOS 权限设置")?;
+                tauri_plugin_opener::open_url("https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1", None::<&str>)
+                    .map_err(|_| "无法打开 Freefall 下载页")?;
             }
             Ok(result)
         }
@@ -1145,10 +1131,6 @@ fn install_tray(app: &tauri::AppHandle, chinese: bool) -> tauri::Result<()> {
 }
 
 fn main() {
-    #[cfg(any(target_os = "linux", windows))]
-    if let Some(code) = computer::worker_command() {
-        std::process::exit(code);
-    }
     if let Some(result) = aiclaw_app_server::code_mode_worker_command() {
         if result.is_err() {
             std::process::exit(1);
@@ -1204,17 +1186,10 @@ fn main() {
                 .with_desktop_mail()
                 .with_desktop_channels()?
                 .with_schedules(legacy_dir.join("schedules.json"))
-                .with_skills(home, app_dir)
+                .with_skills(home.clone(), app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            let runtime = match computer::Desktop::new() {
-                Ok(computer) => runtime.with_computer(Arc::new(computer)),
-                Err(error) => {
-                    eprintln!("电脑操作服务启动失败：{error}");
-                    runtime
-                }
-            };
+            let runtime = runtime.with_computer(Arc::new(aiclaw_app_server::computer::Freefall::new(home)));
             let mut preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
             if let (Ok(config), Ok(legacy)) = (&mut preferences_config, &legacy_config) {

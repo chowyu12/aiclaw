@@ -554,7 +554,8 @@ async function pollWeChat(): Promise<void> {
               </li>
             </ul>
             <p v-if="isComputerUse(plugin) && plugin.permissions.includes('computer.control')" class="note warn">
-              {{ t("使用 Cua Driver 优先在后台操作指定窗口。后台不支持时会自动临时切到前台执行，并在适合时恢复原窗口。独立 AIClaw 光标标记操作位置，可随时暂停或停止。macOS 使用 AIClaw 已有的辅助功能和屏幕录制权限。") }}
+              <template v-if="plugin.name === 'Freefall'">{{ t("需启动本机 Freefall。共享画面可能包含整个桌面，会发送给模型并保存在会话中。请在 Freefall 中选择共享范围和模式，在「桌面控制」中检查连接。") }}</template>
+              <template v-else>{{ t("使用 Cua Driver 优先在后台操作指定窗口。后台不支持时会自动临时切到前台执行，并在适合时恢复原窗口。独立 AIClaw 光标标记操作位置，可随时暂停或停止。macOS 使用 AIClaw 已有的辅助功能和屏幕录制权限。") }}</template>
             </p>
           </div>
 
