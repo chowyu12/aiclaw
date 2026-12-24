@@ -69,6 +69,9 @@ def verify(directory, version):
                 "com.github.chowyu12.aiclaw", "AIClaw", version
             ):
                 raise ValueError(f"{name}: incompatible upgrade bundle")
+            for entry in ("Resources/freefall/libAIClawFreefall.dylib", "Resources/freefall/LICENSE"):
+                if not contents.getinfo(bundle + entry).file_size:
+                    raise ValueError(f"{name}: missing {entry}")
             binary = contents.getinfo(bundle + "MacOS/AIClaw")
             if not binary.file_size or not (binary.external_attr >> 16) & 0o111:
                 raise ValueError(f"{name}: application executable is missing or not executable")
@@ -78,7 +81,7 @@ def verify(directory, version):
         raise ValueError("Legacy and native Windows installers differ")
     with archive(directory, prefix + "win-x64.zip") as contents:
         verify_native_payload(contents.namelist())
-        for entry in ("aiclaw-desktop.exe", "browser-extension/manifest.json"):
+        for entry in ("aiclaw-desktop.exe", "browser-extension/manifest.json", "freefall/aiclaw_freefall.dll", "freefall/LICENSE"):
             if contents.getinfo(entry).file_size == 0:
                 raise ValueError(f"Windows portable ZIP lacks {entry}")
     with archive(directory, prefix + "linux-x64.zip") as contents:

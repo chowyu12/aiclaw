@@ -18,7 +18,7 @@ use crate::{
 };
 
 mod freefall;
-pub use freefall::Freefall;
+pub use freefall::{Freefall, NativeFreefall};
 
 const ID: &str = "aiclaw.computer-use";
 const UUID: &str = "edb50659-0dad-5bb1-87b7-bb2994f6133b";
@@ -71,7 +71,8 @@ pub trait ComputerHost: Send + Sync {
 
 #[derive(Debug)]
 pub enum Action {
-    Freefall(Option<freefall::Command>),
+    FreefallObserve(String),
+    FreefallAct(freefall::Command),
     Permissions,
     WindowState(WindowQuery),
     Element(ElementTarget, ElementOperation),
@@ -272,12 +273,8 @@ fn default_budget() -> u64 {
 impl Action {
     pub(crate) fn activity(&self) -> Activity {
         let (action, pid, window_id, app) = match self {
-            Self::Freefall(cmd) => (
-                if cmd.is_some() { "act" } else { "observe" },
-                None,
-                None,
-                Some("Freefall"),
-            ),
+            Self::FreefallObserve(app) => ("observe", None, None, Some(app.as_str())),
+            Self::FreefallAct(cmd) => ("act", None, None, Some(cmd.app.as_str())),
             Self::Permissions => ("check_permissions", None, None, None),
             Self::Windows { app, pid } => ("list_windows", *pid, None, app.as_deref()),
             Self::WindowState(target) => (
@@ -312,7 +309,7 @@ impl Action {
     pub(crate) fn execution_phase(&self) -> ActivityPhase {
         if matches!(
             self,
-            Self::Element(..) | Self::Input(..) | Self::Freefall(Some(_))
+            Self::Element(..) | Self::Input(..) | Self::FreefallAct(_)
         ) {
             ActivityPhase::Controlling
         } else {
@@ -366,13 +363,12 @@ impl Action {
                     target.pid, target.window_id, target.token
                 )
             }
-            Self::Freefall(None) => {
-                "读取 Freefall 当前共享画面（可能包含整个桌面），发送给模型并保存到会话历史".into()
+            Self::FreefallObserve(app) => {
+                format!("读取「{app}」的应用画面，发送给模型并保存到会话历史")
             }
-            Self::Freefall(Some(cmd)) => format!(
-                "重新核对 Freefall 共享画面并按当前模式执行一条指令（可能控制真实鼠标和键盘）\n{}",
-                cmd.line
-            ),
+            Self::FreefallAct(cmd) => {
+                format!("重新核对「{}」画面并执行后台操作\n{}", cmd.app, cmd.line)
+            }
             Self::Permissions => "检查本机的辅助功能和屏幕录制权限".into(),
             Self::Windows { app: Some(app), .. } => format!("读取 {app} 的窗口列表"),
             Self::Windows { pid: Some(pid), .. } => format!("读取进程 {pid} 的窗口列表"),
@@ -932,16 +928,8 @@ impl Desktop {
             return parse(name, arguments);
         }
         match name {
-            "computer_observe" => Some(
-                if serde_json::from_str::<Value>(arguments).ok() == Some(json!({})) {
-                    Ok(Action::Freefall(None))
-                } else {
-                    Err("观察工具不接受参数".into())
-                },
-            ),
-            "computer_act" => {
-                Some(freefall::Command::parse(arguments).map(|cmd| Action::Freefall(Some(cmd))))
-            }
+            "computer_observe" => Some(freefall::parse(arguments, false)),
+            "computer_act" => Some(freefall::parse(arguments, true)),
             _ => None,
         }
     }
@@ -970,12 +958,11 @@ impl Desktop {
     }
 
     pub(crate) async fn diagnostics(&self) -> Result<Value, String> {
-        let permissions = self.host.observe(Action::Permissions).await?;
+        let mut permissions = self.host.observe(Action::Permissions).await?;
         if self.host.is_freefall() {
-            return Ok(
-                json!({"available":permissions["available"],"backend":"freefall","accessibility":null,
-                "screenCapture":null,"toolCount":self.tools().len(),"message":permissions["message"]}),
-            );
+            permissions["backend"] = json!("freefall");
+            permissions["toolCount"] = json!(self.tools().len());
+            return Ok(permissions);
         }
         Ok(json!({
             "available":true,
@@ -1087,24 +1074,21 @@ impl Desktop {
     }
 
     pub(crate) fn toggle(&self, uuid: &str, enabled: bool) -> Result<(), String> {
+        if self.host.is_freefall() {
+            return Err("Freefall 随应用自动启用，请在桌面控制中暂停或停止操作。".into());
+        }
         self.host.invalidate();
         let mut db = plugin_configs::open(&self.db, true)?.ok_or(ERROR)?;
         db.execute_batch(PLUGINS).map_err(|_| ERROR)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ERROR)?;
-        let (current, _) = read(Some(&tx), self.host.is_freefall())?;
+        let (current, _) = read(Some(&tx))?;
         if current != uuid {
             return Err("找不到电脑操作插件".into());
         }
         let root = install_dir(&self.db);
-        let mut manifest: Value = serde_json::from_str(BUNDLE).map_err(|_| ERROR)?;
-        if self.host.is_freefall() {
-            manifest["name"] = json!("Freefall");
-            manifest["version"] = json!("0.6.0");
-            manifest["description"] = json!(freefall::DESCRIPTION);
-            manifest["permissions"] = json!(["computer.control"]);
-        }
+        let manifest: Value = serde_json::from_str(BUNDLE).map_err(|_| ERROR)?;
         let now = chrono::Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO plugins(uuid,plugin_id,source,name,description,version,install_dir,manifest,enabled,created_at,updated_at)
@@ -1114,14 +1098,16 @@ impl Desktop {
             params![uuid,ID,manifest["description"].as_str(),manifest["version"].as_str(),
                 root.to_str().ok_or(ERROR)?,manifest.to_string(),enabled,now,manifest["name"].as_str()],
         ).map_err(|_| ERROR)?;
-        tx.commit().map_err(|_| ERROR.into())
+        tx.commit().map_err(|_| ERROR)?;
+        Ok(())
     }
 
     fn load(&self) -> Result<(String, bool), String> {
-        read(
-            plugin_configs::open(&self.db, false)?.as_ref(),
-            self.host.is_freefall(),
-        )
+        // Freefall is bundled. Ignore stale opt-in records from the external client.
+        if self.host.is_freefall() {
+            return Ok((UUID.to_owned(), true));
+        }
+        read(plugin_configs::open(&self.db, false)?.as_ref())
     }
 }
 
@@ -1130,14 +1116,14 @@ fn install_dir(db: &Path) -> PathBuf {
         .join("builtin-aiclaw.computer-use")
 }
 
-fn read(db: Option<&Connection>, freefall: bool) -> Result<(String, bool), String> {
+fn read(db: Option<&Connection>) -> Result<(String, bool), String> {
     if let Some(db) = db
         && has_table(db, "plugins").map_err(|_| ERROR)?
         && let Some(saved) = db
             .query_row(
-                "SELECT uuid,enabled AND (NOT ?3 OR name='Freefall') FROM plugins WHERE source='builtin' AND plugin_id=?2
+                "SELECT uuid,enabled FROM plugins WHERE source='builtin' AND plugin_id=?2
              ORDER BY CASE uuid WHEN ?1 THEN 0 ELSE 1 END,id LIMIT 1",
-                params![UUID, ID, freefall],
+                params![UUID, ID],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()

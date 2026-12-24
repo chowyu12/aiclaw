@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ComputerSettings from "./ComputerSettings.vue";
 import SettingsIcon from "./SettingsIcon.vue";
 import SettingsHeading from "./SettingsHeading.vue";
 import { invoke } from "@tauri-apps/api/core";
@@ -125,6 +126,10 @@ function isEmail(plugin: PluginRow): boolean {
 
 function isComputerUse(plugin: PluginRow): boolean {
   return plugin.pluginId === "aiclaw.computer-use";
+}
+
+function isFreefall(plugin: PluginRow): boolean {
+  return plugin.source === "builtin" && isComputerUse(plugin) && plugin.name === "Freefall";
 }
 
 async function openEmailForm(plugin: PluginRow): Promise<void> {
@@ -527,7 +532,8 @@ async function pollWeChat(): Promise<void> {
               <span class="state" :class="{ bad: plugin.missingConfig.length > 0 }">{{ summary(plugin) }}</span>
             </template>
           </button>
-          <label class="toggle">
+          <ComputerSettings v-if="isFreefall(plugin) && expanded !== plugin.uuid" badge />
+          <label v-else-if="!isFreefall(plugin)" class="toggle">
             <input
               type="checkbox" role="switch" class="settings-switch"
               :aria-label="t('启用 {name}', { name: manifestText(plugin, plugin.name) })"
@@ -546,16 +552,16 @@ async function pollWeChat(): Promise<void> {
 
           <!-- 权限清单是启用前该看的东西，排在配置前面。 -->
           <div class="block">
-            <div class="block-head"><span class="block-title">{{ t("启用后获得的权限") }}</span></div>
+            <div class="block-head"><span class="block-title">{{ isFreefall(plugin) ? t("权限") : t("启用后获得的权限") }}</span></div>
             <p v-if="plugin.permissions.length === 0" class="hint">{{ t("不需要任何权限。") }}</p>
             <ul v-else class="perms">
               <li v-for="permission in plugin.permissions" :key="permission">
                 {{ labelOf(permission) }}<code>{{ permission }}</code>
               </li>
             </ul>
-            <p v-if="isComputerUse(plugin) && plugin.permissions.includes('computer.control')" class="note warn">
-              <template v-if="plugin.name === 'Freefall'">{{ t("需启动本机 Freefall。共享画面可能包含整个桌面，会发送给模型并保存在会话中。请在 Freefall 中选择共享范围和模式，在「桌面控制」中检查连接。") }}</template>
-              <template v-else>{{ t("使用 Cua Driver 优先在后台操作指定窗口。后台不支持时会自动临时切到前台执行，并在适合时恢复原窗口。独立 AIClaw 光标标记操作位置，可随时暂停或停止。macOS 使用 AIClaw 已有的辅助功能和屏幕录制权限。") }}</template>
+            <ComputerSettings v-if="isFreefall(plugin)" compact />
+            <p v-else-if="isComputerUse(plugin) && plugin.permissions.includes('computer.control')" class="note warn">
+              {{ t("使用 Cua Driver 优先在后台操作指定窗口。后台不支持时会自动临时切到前台执行，并在适合时恢复原窗口。独立 AIClaw 光标标记操作位置，可随时暂停或停止。macOS 使用 AIClaw 已有的辅助功能和屏幕录制权限。") }}
             </p>
           </div>
 

@@ -20,6 +20,7 @@ mod browser_install;
 mod command_runner;
 mod computer_overlay;
 mod diagnostics;
+mod freefall;
 mod groups;
 mod stop_shortcut;
 mod updater;
@@ -85,9 +86,15 @@ async fn desktop_computer_control(
             } else {
                 std::env::consts::OS
             });
-            if action == "setup" {
-                tauri_plugin_opener::open_url("https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1", None::<&str>)
-                    .map_err(|_| "无法打开 Freefall 下载页")?;
+            #[cfg(target_os = "macos")]
+            if action == "setup" && result["loaded"] == true && result["available"] != true {
+                window.state::<Arc<freefall::Embedded>>().request_permission()?;
+                let url = if result["accessibility"] != true {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                } else {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                };
+                tauri_plugin_opener::open_url(url, None::<&str>).map_err(|_| "无法打开 macOS 权限设置")?;
             }
             Ok(result)
         }
@@ -1186,10 +1193,13 @@ fn main() {
                 .with_desktop_mail()
                 .with_desktop_channels()?
                 .with_schedules(legacy_dir.join("schedules.json"))
-                .with_skills(home.clone(), app_dir)
+                .with_skills(home, app_dir)
                 .with_attachment_root(legacy_dir.join("attachments").join("documents"))
                 .with_mcp_config(legacy_dir.join("mcp-servers.json"));
-            let runtime = runtime.with_computer(Arc::new(aiclaw_app_server::computer::Freefall::new(home)));
+            let native = Arc::new(freefall::Embedded::new(app.path().resource_dir().ok()));
+            #[cfg(target_os = "macos")]
+            app.manage(native.clone());
+            let runtime = runtime.with_computer(Arc::new(aiclaw_app_server::computer::Freefall::new(native)));
             let mut preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
             if let (Ok(config), Ok(legacy)) = (&mut preferences_config, &legacy_config) {

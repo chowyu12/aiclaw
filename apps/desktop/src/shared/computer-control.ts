@@ -19,6 +19,7 @@ export interface ComputerControlState {
 export interface ComputerDiagnostics {
   platform: string;
   available: boolean;
+  loaded?: boolean;
   accessibility: boolean | null;
   screenCapture: boolean | null;
   toolCount: number;

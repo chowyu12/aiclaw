@@ -3,9 +3,9 @@
   "identifier": "com.github.chowyu12.aiclaw",
   "version": "../package.json",
   "build": {
-    "beforeDevCommand": "npm run dev:renderer:tauri",
+    "beforeDevCommand": "node ../../scripts/build-freefall.mjs && npm run dev:renderer:tauri",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build:renderer:tauri",
+    "beforeBuildCommand": "node ../../scripts/build-freefall.mjs && npm run build:renderer:tauri",
     "frontendDist": "../dist/renderer-tauri"
   },
   "app": {
@@ -16,7 +16,7 @@
   },
   "bundle": {
     "active": true,
-    "resources": { "../../browser-extension/": "browser-extension/" },
+    "resources": { "freefall/": "freefall/", "../../browser-extension/": "browser-extension/" },
     "icon": ["../assets/icon.png", "../assets/icon.ico", "../assets/icon.icns"],
     "macOS": { "infoPlist": "Info.plist", "minimumSystemVersion": "13.0" },
     "windows": { "nsis": { "installMode": "currentUser", "installerHooks": "installer-hooks.nsh" } }

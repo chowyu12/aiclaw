@@ -3317,7 +3317,7 @@ impl ToolContext<'_> {
             return Err(ToolError::Canceled);
         }
         activity.executing(action.execution_phase());
-        if matches!(action, computer::Action::Freefall(None)) {
+        if matches!(action, computer::Action::FreefallObserve(_)) {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let fallback = self.image_fallback()?;
             let mut state = tokio::select! {

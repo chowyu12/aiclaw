@@ -43,3 +43,7 @@ docs/swagger.yaml
 /apps/desktop/computer-use-development/
 
 /apps/desktop/cua-driver/
+
+/apps/desktop/src-tauri/freefall/libAIClawFreefall.dylib
+/apps/desktop/src-tauri/freefall/aiclaw_freefall.dll
+/apps/desktop/src-tauri/freefall/libaiclaw_freefall.so

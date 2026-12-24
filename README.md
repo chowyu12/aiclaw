@@ -12,7 +12,7 @@ Open **Settings → Model services → Add connection**. Choose a service, fill 
 
 Use the browser to authorize ChatGPT or GitHub Copilot. Copilot requires a compatible [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli) on the desktop. Vertex AI uses the machine's [Application Default Credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc). Choose a model or deployment available to your account.
 
-Desktop control requires a separately installed [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1). Start Freefall, choose the sharing scope and mode, and connect a single client to its default service. Check the connection in **Settings → Desktop control**, then enable Freefall in **Plugins**. Previous Computer Use grants do not carry over. Share only the target app when possible. Approved frames go to the model and are stored in chat history.
+Desktop control uses [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1) inside AIClaw. It loads automatically at startup. Check the live status under **Plugins**. On macOS 14 or later, grant AIClaw Accessibility and Screen Recording access. Windows and Linux support is experimental. Linux requires X11 and supports clicks on accessible controls. Each observation or background action requires approval. Approved screenshots of the selected app go to the model and are saved in chat history.
 
 ## Agent execution
 

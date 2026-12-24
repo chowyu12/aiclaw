@@ -9271,13 +9271,13 @@ async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
 
         fn observe(&self, action: Action) -> Observation<'_> {
             Box::pin(async move {
-                assert!(matches!(action, Action::Freefall(None)));
+                assert!(matches!(action, Action::FreefallObserve(_)));
                 self.0.fetch_add(1, Ordering::Relaxed);
                 let mut bytes = Vec::new();
                 image::codecs::jpeg::JpegEncoder::new(&mut bytes)
                     .encode_image(&image::RgbImage::new(16, 16))
                     .unwrap();
-                Ok(json!({"frame_id":"00000000-0000-4000-8000-000000000001",
+                Ok(json!({"app":"FixtureApp","frame_id":"00000000-0000-4000-8000-000000000001",
                     "mode":"background","jpeg":STANDARD.encode(bytes)}))
             })
         }
@@ -9297,12 +9297,7 @@ async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
         .iter()
         .find(|p| p["name"] == "Freefall")
         .unwrap();
-    let toggle = dispatch(
-        &runtime,
-        "plugin/toggle",
-        json!({"uuid":plugin["uuid"],"enabled":true}),
-    );
-    assert_eq!(toggle.response.unwrap()["result"]["ok"], true);
+    assert_eq!(plugin["enabled"], true);
 
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", server.local_addr().unwrap());
@@ -9325,7 +9320,7 @@ async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
                 break;
             }
             let (name, args) = if index == 0 {
-                ("computer_observe", json!({}))
+                ("computer_observe", json!({"app":"FixtureApp"}))
             } else {
                 assert!(body.to_string().contains("data:image/jpeg;base64,"));
                 assert!(
@@ -9334,7 +9329,7 @@ async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
                 );
                 (
                     "computer_act",
-                    json!({"frame_id":"00000000-0000-4000-8000-000000000001","line":"click 1 1"}),
+                    json!({"app":"FixtureApp","frame_id":"00000000-0000-4000-8000-000000000001","line":"click 1 1"}),
                 )
             };
             send_event(
@@ -9360,7 +9355,7 @@ async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
     let pending = tokio::spawn(turn.run(Arc::new(move |event| {
         let _ = tx.send(event);
     })));
-    for (approved, detail) in [(true, "整个桌面"), (false, "click 1 1")] {
+    for (approved, detail) in [(true, "FixtureApp"), (false, "click 1 1")] {
         let request = tokio::time::timeout(
             Duration::from_secs(5),
             wait_event(&mut events, "approval/request"),

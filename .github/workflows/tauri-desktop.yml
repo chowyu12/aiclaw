@@ -27,6 +27,8 @@ on:
       - 'apps/desktop/**'
       - 'packages/**'
       - 'tools/claw-agent-rs/**'
+      - 'tools/freefall/**'
+      - 'scripts/build-freefall.mjs'
       - 'assets/bundled-plugins/**'
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
@@ -134,6 +136,7 @@ jobs:
           node scripts/mac-signing.mjs --setup
           node --input-type=module -e '
             import { signMacBundle } from "./scripts/mac-signing.mjs";
+            signMacBundle(process.argv[1] + "/Contents/Resources/freefall/libAIClawFreefall.dylib", "com.github.chowyu12.aiclaw.freefall");
             signMacBundle(process.argv[1], "com.github.chowyu12.aiclaw");
           ' "$BUNDLE_DIR/macos/AIClaw.app"
       - name: Verify and launch the application from the macOS disk image
@@ -286,10 +289,12 @@ jobs:
             $extension = Join-Path $destination 'browser-extension'
             if (!(Test-Path (Join-Path $extension 'manifest.json'))) { throw 'Installed browser extension missing' }
             $zip = "desktop-packages/AIClaw-v$version-win-x64.zip"
-            Compress-Archive -Path @($executable, $extension) -DestinationPath $zip
+            $freefall = Join-Path $destination 'freefall'
+            Compress-Archive -Path @($executable, $extension, $freefall) -DestinationPath $zip
             $portable = Join-Path $env:RUNNER_TEMP 'AIClawPortableSmoke'
             Expand-Archive -Path $zip -DestinationPath $portable
             if (!(Test-Path (Join-Path $portable 'browser-extension/manifest.json'))) { throw 'Portable browser extension missing' }
+            if (!(Test-Path (Join-Path $portable 'freefall/aiclaw_freefall.dll'))) { throw 'Portable Freefall library missing' }
             node scripts/smoke-tauri-code-worker.mjs (Join-Path $portable 'aiclaw-desktop.exe')
             if ($LASTEXITCODE -ne 0) { throw "Portable Code Mode worker failed ($LASTEXITCODE)" }
           }
