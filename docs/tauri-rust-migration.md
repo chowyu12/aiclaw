@@ -7,10 +7,13 @@
 Tauri 在 AIClaw 进程中加载 [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1) 的原生库。随应用启动自动加载，不读取旧版插件的启停记录。无需安装或启动额外应用，无本地控制端口。移动端和 CLI 不加载此组件。
 
 - 插件详情和桌面控制设置在可见时每 3 秒刷新，窗口重新聚焦时立即检查。检查只读取组件和授权状态。macOS 14 及以上由 AIClaw 申请辅助功能和屏幕录制两项权限。Windows 和 Linux 支持处于预览阶段，Linux 需要 X11 和 AT-SPI，后台操作仅支持点击可访问控件。
+- Windows 普通左键单击优先使用 UI Automation 控件操作，向已聚焦的普通文本框输入时通过 ValuePattern 追加内容。没有对应控件、不支持相应模式或需要右键、拖动等手势时使用后台窗口消息。控件失效、焦点变化、密码框输入或 UIA 执行结果不确定时终止操作，不重发。
 - 每次观察指定应用、执行单条后台操作都要审批。画面编号限当前会话、目标应用和进程实例使用一次，有效期 120 秒。操作前重新截图比对，动态画面可能需要重读。核对后到执行前画面仍可能变化。
 - 暂停或停止桌面操作会撤销画面编号，取消尚未下发的操作。已经下发的输入无法撤回。原生库保留至进程退出，避免卸载仍被系统回调引用的代码。
 
 Tauri 构建前自动运行 `node scripts/build-freefall.mjs`，首次构建需要 Git 网络访问。版本固定在脚本中的提交，随包附带上游 MIT 许可。Mac 需要 Swift 6，Windows 和 Linux 使用 Rust。运行 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib --test tool_turn freefall` 检查启停、审批和画面绑定。
+
+运行 `node scripts/build-freefall.mjs --test-windows` 验证 UIA 路由和回退策略。Windows 上还会启动上游 Win32 测试窗口，并通过真实 UIA 触发按钮。
 
 在 Mac 上使用上游空白测试窗口 FixtureApp 时，可运行 `swift tools/freefall/Smoke.swift "$PWD/apps/desktop/src-tauri/freefall/libAIClawFreefall.dylib"`。测试只向该窗口输入测试词并点击搜索，预期显示 `Results for AIClaw-Embedded`。画面变化时测试会按安全规则中止。
 

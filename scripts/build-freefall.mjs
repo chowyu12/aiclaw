@@ -50,7 +50,9 @@ try {
   run("tar", ["xf", "source.tar"], build);
   if (read(join(build, "LICENSE")).replaceAll("\r", "") !== read(join(out, "LICENSE")).replaceAll("\r", ""))
     throw Error("Update Freefall license");
-  if (process.argv.includes("--check-linux")) {
+  if (process.argv.includes("--test-windows")) {
+    rustBridge("windows", true);
+  } else if (process.argv.includes("--check-linux")) {
     rustBridge("linux", true);
   } else if (process.platform === "darwin") {
     const app = join(build, "app");
@@ -96,23 +98,66 @@ function rustBridge(platform, check) {
   const manifest = join(crate, "Cargo.toml");
   const lib = join(crate, "src/lib.rs");
   const linux = platform === "linux";
-  writeFileSync(manifest, read(manifest) + '\n[lib]\ncrate-type=["cdylib"]\n');
+  if (!linux) {
+    copyFileSync(join(root, "tools/freefall/windows.rs"), join(core, "aiclaw_windows.rs"));
+    copyFileSync(join(root, "tools/freefall/windows_tests.rs"), join(crate, "tests/aiclaw_windows_tests.rs"));
+  }
+  if (linux || !check) writeFileSync(manifest, read(manifest) + '\n[lib]\ncrate-type=["cdylib"]\n');
   writeFileSync(privacy, read(privacy).replace("pub(crate) fn private_display(", "pub fn private_display("));
-  writeFileSync(
-    session,
-    read(session).replace(
-      "    fn execute(&mut self, c: &WireCommand)",
-      "    pub fn execute(&mut self, c: &WireCommand)",
-    ) + (linux ? "\n" + read(join(root, "tools/freefall/session.rs")) : ""),
-  );
+  if (linux) {
+    writeFileSync(
+      session,
+      read(session).replace(
+        "    fn execute(&mut self, c: &WireCommand)",
+        "    pub fn execute(&mut self, c: &WireCommand)",
+      ) +
+        "\n" +
+        read(join(root, "tools/freefall/session.rs")),
+    );
+  } else {
+    // Freefall omits focus from the public table. Keep a local fingerprint
+    // from the same UIA read as the frame, without sending field data.
+    const capture = "let tree = self.b.ax.tree(target, region, size)?;";
+    const source = read(session);
+    if (!source.includes(capture)) throw Error("Freefall UIA capture hook changed");
+    writeFileSync(
+      session,
+      source
+        .replace("table_serial: u32,", "table_serial: u32, pub focus_stamp: u64,")
+        .replace("table_serial: 0,", "table_serial: 0, focus_stamp: 0,")
+        .replace(
+          capture,
+          capture + "\n        self.focus_stamp = aiclaw_windows::focus_stamp(&tree, target);",
+        ) + '\n#[path = "aiclaw_windows.rs"] mod aiclaw_windows;\n',
+    );
+  }
   // Keep the native interrupt monitor but do not install a process-wide SIGUSR1 handler.
   writeFileSync(
     lib,
     read(lib).replaceAll("add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);", "") +
-      "\nmod aiclaw;\n",
+      (linux ? "\nmod aiclaw;\n" : "\n#[cfg(windows)] mod aiclaw;\n"),
   );
   copyFileSync(join(root, "tools/freefall/bridge.rs"), join(crate, "src/aiclaw.rs"));
   const cache = join(work, "rust");
+  if (!linux && check) {
+    run(
+      "cargo",
+      [
+        "test",
+        "--locked",
+        "--target",
+        target,
+        "--target-dir",
+        cache,
+        "-p",
+        "freefall-windows",
+        "--test",
+        "aiclaw_windows_tests",
+      ],
+      clients,
+    );
+    return;
+  }
   run(
     "cargo",
     [

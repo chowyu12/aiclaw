@@ -98,6 +98,9 @@ jobs:
             --target "$TARGET" --features custom-protocol computer_overlay::layout::tests
           cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml \
             --target "$TARGET" --features custom-protocol groups::tests
+      - name: Test Freefall UI Automation and background message fallback
+        if: runner.os == 'Windows'
+        run: node scripts/build-freefall.mjs --test-windows
       - name: Verify Windows native window discovery, capture, and input
         if: runner.os == 'Windows'
         shell: pwsh

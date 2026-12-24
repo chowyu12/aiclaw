@@ -3,7 +3,6 @@ use freefall_client_core::{
     Client, ClientConfig, media,
     privacy::CaptureScope,
     protocol::{Mode, WireCommand},
-    safety::Decision,
     transport::{Incoming, Transport},
 };
 use std::{
@@ -88,6 +87,10 @@ fn capture(app: &str, out: &mut [u8]) -> Result<i32, String> {
     }
     out[..8].copy_from_slice(&(target.pid as u64).to_le_bytes());
     out[8..16].copy_from_slice(&target.start_time.to_le_bytes());
+    // Included in AIClaw's frame digest, never in the JPEG sent to the model.
+    #[cfg(windows)]
+    out[16..24].copy_from_slice(&client.focus_stamp.to_le_bytes());
+    #[cfg(not(windows))]
     out[16..24].fill(0);
     out[24..len].copy_from_slice(jpeg);
     LAST.with(|slot| slot.replace(Some((client, seq, epoch))));
@@ -95,7 +98,7 @@ fn capture(app: &str, out: &mut [u8]) -> Result<i32, String> {
 }
 fn apply(line: &str) -> Result<i32, String> {
     let (mut client, seq, epoch) = LAST.with(|slot| slot.take()).ok_or("no frame")?;
-    let mut cmd = WireCommand {
+    let cmd = WireCommand {
         cmd_id: "aiclaw".into(),
         line: line.into(),
         seq: Some(seq),
@@ -105,12 +108,21 @@ fn apply(line: &str) -> Result<i32, String> {
         element: None,
         confirmed: None,
     };
+    #[cfg(windows)]
+    let ok = client
+        .execute_windows(&cmd, || epoch == EPOCH.load(Ordering::Acquire))
+        .is_ok();
     #[cfg(not(windows))]
-    client.bind_click(&mut cmd)?;
-    if client.poll_user()? != Decision::Ignore || epoch != EPOCH.load(Ordering::Acquire) {
-        return Ok(-3);
-    }
-    let ok = client.execute(&cmd).ok;
+    let ok = {
+        let mut cmd = cmd;
+        client.bind_click(&mut cmd)?;
+        if client.poll_user()? != freefall_client_core::safety::Decision::Ignore
+            || epoch != EPOCH.load(Ordering::Acquire)
+        {
+            return Ok(-3);
+        }
+        client.execute(&cmd).ok
+    };
     client.release_input();
     Ok(if ok { 0 } else { -4 })
 }
