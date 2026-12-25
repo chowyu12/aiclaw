@@ -1,4 +1,5 @@
 pub(crate) mod auto;
+mod progress;
 
 use std::path::Path;
 
@@ -326,6 +327,7 @@ pub(crate) fn previous_messages(
         "ID":format!("summary_{}", Uuid::new_v4().simple()), "Role":"user",
         "Content":format!("{SUMMARY_PREFIX}\n\n{summary}"),"Shown":{"Hidden":true},
     }));
+    progress::carry(history, &mut retained);
     retained
 }
 
@@ -378,17 +380,33 @@ pub(crate) fn save_compaction(
 }
 
 pub(crate) fn archive_definition() -> Value {
-    json!({"name":"context_archive","description":"Manage only tool observations in the model's working context. List candidate IDs, archive one verbose result with a short summary, or drop tool image previews. User messages and execution history remain available to the user. Reopen archived text with read_tool_output.",
+    json!({"name":"context_archive","description":"List verbose observations and saved output IDs (reopen with read_tool_output). Archive by candidate id + summary, or drop_previews keeping recent images.",
         "parameters":{"type":"object","properties":{
             "action":{"type":"string","enum":["list","archive","drop_previews"]},
-            "id":{"type":"string","description":"A candidate ID from list"},
-            "summary":{"type":"string","maxLength":1000},
-            "keep_recent":{"type":"integer","minimum":0,"maximum":16,"description":"Keep this many recent tool-image observations when dropping previews (default 1)."}
+            "offset":{"type":"integer","minimum":0},
+            "id":{"type":"string"},"summary":{"type":"string","maxLength":1000},
+            "keep_recent":{"type":"integer","minimum":0,"maximum":16}
         },"required":["action"],"additionalProperties":false}})
+}
+
+pub(crate) fn checkpoint_definition() -> Value {
+    let mut tool = archive_definition();
+    tool["description"] = json!("Checkpoint progress alongside new reads. Archive prior eligible read call IDs or keep until next checkpoint. List saved IDs for read_tool_output. Archive one by candidate id + summary, or drop_previews.");
+    let params = &mut tool["parameters"];
+    params["properties"]["action"]["enum"] = json!(["list","checkpoint","archive","drop_previews"]);
+    params["properties"]["progress"] = json!({"type":"object","properties":{
+        "goal":{"type":"string"},"done":{"type":"string"},"next":{"type":"string"},
+        "constraints":{"type":"string"},"decisions":{"type":"string"}
+    },"required":["done","next"],"additionalProperties":false});
+    for (key, limit) in [("archive_calls", 16), ("keep_calls", 2)] {
+        params["properties"][key] = json!({"type":"array","items":{"type":"string"},"maxItems":limit});
+    }
+    tool
 }
 
 fn archivable(message: &Value) -> bool {
     message["Role"] == "tool"
+        && message["sampling"]["toolName"] != "context_archive"
         && message["contextArchived"] != true
         && message["ID"].is_string()
         && message["ToolCallID"].is_string()
@@ -398,20 +416,22 @@ fn archivable(message: &Value) -> bool {
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ArchiveRequest {
-    List,
+    List { #[serde(default)] offset: usize },
+    Checkpoint {
+        progress: progress::Progress,
+        #[serde(default)] archive_calls: Vec<String>,
+        #[serde(default)] keep_calls: Vec<String>,
+    },
     Archive { id: String, summary: String },
     DropPreviews { keep_recent: Option<usize> },
 }
 
 pub(crate) fn archive(home: &Path, session: &str, input: &str) -> Result<(String, bool), String> {
     let request = serde_json::from_str::<ArchiveRequest>(input).map_err(|_| "无效的上下文整理参数")?;
-    if matches!(request, ArchiveRequest::List) {
+    if let ArchiveRequest::List { offset } = request {
         let db = open_read(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
         let (_, messages, _) = snapshot(&db, session).map_err(|e| e.message)?;
-        let candidates = messages.iter().rev().filter(|item| archivable(item)).take(16)
-            .map(|item| json!({"id":item["ID"],"tool":item["sampling"]["toolName"],
-                "bytes":item["Content"].as_str().unwrap_or_default().len()})).collect::<Vec<_>>();
-        return Ok((json!({"candidates":candidates}).to_string(), false));
+        return Ok((progress::list(&messages, offset).to_string(), false));
     }
     let mut db = open_existing_for_write(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -434,6 +454,7 @@ pub(crate) fn archive(home: &Path, session: &str, input: &str) -> Result<(String
 {summary}");
             message["Content"] = json!(replacement);
             message["contextArchived"] = json!(true);
+            message["contextOutputId"] = json!(output_id);
             json!({"archived":id,"output_id":output_id})
         }
         ArchiveRequest::DropPreviews { keep_recent } => {
@@ -459,7 +480,9 @@ pub(crate) fn archive(home: &Path, session: &str, input: &str) -> Result<(String
             }
             json!({"toolPreviewsArchived":archived})
         }
-        ArchiveRequest::List => unreachable!(),
+        ArchiveRequest::List { .. } => unreachable!(),
+        ArchiveRequest::Checkpoint { progress, archive_calls, keep_calls } =>
+            progress::checkpoint(&tx, session, &mut messages, progress, archive_calls, keep_calls)?,
     };
     tx.execute("UPDATE sessions SET messages=?,config=json_remove(config,'$.contextUsage') WHERE id=?",
         params![json!(messages).to_string(), session]).map_err(|e| e.to_string())?;

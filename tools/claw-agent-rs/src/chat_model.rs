@@ -113,6 +113,9 @@ fn runtime_note(state: &Value) -> String {
     if let Some(ms) = remaining["timeMs"].as_u64() {
         note.push_str(&format!(" timeLeft={ms}ms"));
     }
+    if state["checkpointSuggested"] == true {
+        note.push_str(" High context: use context_archive checkpoint for progress, constraints and next steps; archive finished reads, keep critical evidence. Recover via list + read_tool_output.");
+    }
     note.push(']');
     note
 }
@@ -767,6 +770,33 @@ impl ChatModel {
         self.extend_tools(definitions);
     }
 
+    // Only upgrade an already visible control. A focused MCP request may exclude it.
+    pub(crate) fn enable_checkpoints(&mut self) -> bool {
+        let tools = if self.protocol == Protocol::Gemini {
+            self.body.pointer_mut("/tools/0/functionDeclarations")
+        } else {
+            self.body.get_mut("tools")
+        };
+        let Some(items) = tools.and_then(Value::as_array_mut) else { return false };
+        for item in items {
+            let tool = if item["type"] == "function" && item["function"].is_object() {
+                &mut item["function"]
+            } else { item };
+            if tool["name"] != "context_archive" { continue; }
+            let key = match self.protocol {
+                Protocol::Anthropic => "input_schema",
+                Protocol::Gemini => "parametersJsonSchema",
+                _ => "parameters",
+            };
+            if !tool[key]["properties"]["progress"].is_null() { return false; }
+            let mut full = crate::context::checkpoint_definition();
+            tool["description"] = full["description"].take();
+            tool[key] = full["parameters"].take();
+            return true;
+        }
+        false
+    }
+
     fn extend_tools(&mut self, definitions: Vec<Value>) {
         if !self.tools_enabled || definitions.is_empty() {
             return;
@@ -1237,6 +1267,24 @@ mod request_tests {
         state["usage"]["totalTokens"] = json!(101);
         state["window"] = json!(4096);
         assert_eq!(runtime_note(&state), "[AIClaw context≈420/4096 used=101 tokens elapsed=12ms remaining=0 tokens timeLeft=0ms]");
+    }
+
+    #[test]
+    fn checkpoint_schema_upgrades_visible_controls_only() {
+        for protocol in ["chat-completions", "responses", "anthropic-messages", "gemini"] {
+            let config = json!({"model":"fixture","baseUrl":"http://localhost/v1","apiProtocol":protocol});
+            let mut model = ChatModel::prepare(&config, vec![], None, true, vec![]).unwrap();
+            model.replace_tools(vec![crate::tool_output::definition()]);
+            assert!(!model.enable_checkpoints());
+            model.replace_tools(vec![crate::context::archive_definition()]);
+            assert!(model.enable_checkpoints(), "{protocol}");
+            assert!(!model.enable_checkpoints());
+            let upgraded = model.body["tools"].clone();
+            model.replace_tools(vec![crate::context::checkpoint_definition()]);
+            assert_eq!(model.body["tools"], upgraded);
+        }
+        let note = runtime_note(&json!({"estimatedTokens":750,"window":1000,"checkpointSuggested":true}));
+        assert!(note.contains("context_archive checkpoint"));
     }
 
     #[test]

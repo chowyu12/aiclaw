@@ -194,6 +194,24 @@ struct Checkpoint {
     previous_input: u64,
 }
 
+// Give local cleanup a chance to work before asking the agent to checkpoint.
+// Re-arm below the automatic archival threshold to avoid reminders on every sample.
+#[derive(Default)]
+struct CheckpointReminder(bool);
+
+impl CheckpointReminder {
+    fn due(&mut self, usage: u64, window: u64) -> bool {
+        if usage < window.saturating_mul(6) / 10 {
+            self.0 = false;
+        }
+        if !self.0 && usage >= window.saturating_mul(3) / 4 {
+            self.0 = true;
+            return true;
+        }
+        false
+    }
+}
+
 impl Checkpoint {
     fn due(&self, estimated: u64, added: u64) -> bool {
         self.window > 0
@@ -1791,6 +1809,9 @@ impl Turn {
             .estimate()
             .saturating_sub(model.latest_input_estimate());
         let mut focused_mcp = false;
+        let mut checkpoints_enabled = false;
+        let mut reminder = CheckpointReminder::default();
+        let local_window = context::auto::local_window(checkpoint.window);
         for round_number in 1..=GOAL_CHECKPOINT_SAMPLES {
             if round_number > 1 {
                 let refreshed = tokio::select! {
@@ -1812,6 +1833,12 @@ impl Turn {
             }
             let hub = &configuration_runtime.collaboration;
             let mut estimated = model.estimate();
+            // Avoid carrying the expanded schema on short, single-step requests.
+            checkpoints_enabled |= round_number >= 3 || goal_clock.active()
+                || estimated.max(checkpoint.previous_input) >= 8192.min(local_window.saturating_mul(3) / 4);
+            if !external_text && checkpoints_enabled && model.enable_checkpoints() {
+                estimated = model.estimate();
+            }
             let load = estimated.max(checkpoint.previous_input.saturating_add(
                 estimated.saturating_sub(sampled_estimate)));
             // Best effort. Failure to retain or encode leaves the original request intact.
@@ -1867,13 +1894,21 @@ impl Turn {
             append_pending_mail(&mut model, hub, &session_id, &mut agent_mail);
             sequence += 1;
             let goal_was_active = goal_clock.active();
-            let status = (!external_text).then(|| meter(&model, turn_tokens, checkpoint.window));
+            let mut status = (!external_text).then(|| meter(&model, turn_tokens, checkpoint.window));
             if let Some(status) = &status {
                 emit("turn/runtime", status.clone());
             }
+            if let Some(status) = &mut status
+                && model.tools_enabled() && !focused_mcp
+                && reminder.due(status["estimatedTokens"].as_u64().unwrap_or_default()
+                    .max(checkpoint.previous_input), local_window)
+            {
+                model.enable_checkpoints();
+                status["checkpointSuggested"] = json!(true);
+            }
             let model_status = status.as_ref().filter(|state| {
                 let estimate = state["estimatedTokens"].as_u64().unwrap_or_default();
-                model.tools_enabled() && (goal_was_active || round_number % 5 == 0
+                model.tools_enabled() && (state["checkpointSuggested"] == true || goal_was_active || round_number % 5 == 0
                     || (checkpoint.window > 0 && estimate >= checkpoint.window.saturating_mul(7) / 10))
             });
             let mut retries = 0;
@@ -5020,6 +5055,14 @@ fn finish_accounted(
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_reminder_uses_hysteresis() {
+        let mut reminder = CheckpointReminder::default();
+        for (usage, expected) in [(749,false),(750,true),(890,false),(600,false),(760,false),(599,false),(810,true)] {
+            assert_eq!(reminder.due(usage, 1000), expected);
+        }
+    }
 
     #[test]
     fn pending_mail_and_tool_results_count_before_sampling_and_survive_checkpoint() {

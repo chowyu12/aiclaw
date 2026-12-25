@@ -58,7 +58,7 @@ fn read_only(item: &Value) -> bool {
         )
 }
 
-fn observation(message: &Value) -> Option<(&str, &str)> {
+pub(super) fn observation(message: &Value) -> Option<(&str, &str)> {
     let sampling = &message["sampling"];
     if !archivable(message) || sampling["toolFailed"] != false {
         return None;
@@ -80,6 +80,14 @@ fn observation(message: &Value) -> Option<(&str, &str)> {
         return None;
     }
     Some((name, text))
+}
+
+pub(super) fn replace(message: &mut Value, marker: String) {
+    message["Content"] = json!(marker);
+    message["contextArchived"] = json!(true);
+    if let Some(fields) = message["sampling"].as_object_mut() {
+        fields.remove("toolResult");
+    }
 }
 
 fn reduce(
@@ -110,7 +118,11 @@ fn reduce(
         };
         recent += 1;
         let duplicate = !seen.insert((name, text));
-        if latest_batch || recent <= 2 || !(duplicate || cold && text.len() >= 1024) {
+        if message["contextKeep"] == true
+            || latest_batch
+            || recent <= 2
+            || !(duplicate || cold && text.len() >= 1024)
+        {
             continue;
         }
         let id = match saved.entry(text) {
@@ -128,23 +140,23 @@ fn reduce(
             "[Archived {name}, {} bytes. read_tool_output output_id={id} offset=0] {head}…",
             text.len()
         );
-        edits.push((i, Some(marker)));
+        edits.push((i, Some((marker, id.clone()))));
     }
     let changed = !edits.is_empty();
     for (i, marker) in edits {
         let message = &mut history[i];
-        if let Some(marker) = marker {
-            message["Content"] = json!(marker);
-            message["contextArchived"] = json!(true);
-            message["sampling"]
-                .as_object_mut()
-                .unwrap()
-                .remove("toolResult");
+        if let Some((marker, id)) = marker {
+            replace(message, marker);
+            message["contextOutputId"] = json!(id);
         } else {
             message["contextPreviewsArchived"] = json!(true);
         }
     }
     Ok(changed)
+}
+
+pub(crate) fn local_window(window: u64) -> u64 {
+    if window == 0 { 32_768 } else { window }
 }
 
 // Commit handles and checkpoint together, only after the provider request can be rebuilt.
@@ -155,7 +167,7 @@ pub(crate) fn project(
     window: u64,
     build: impl FnOnce(&Connection, &[Value]) -> Result<Value, String>,
 ) -> Result<Option<Value>, String> {
-    let window = if window == 0 { 32768 } else { window };
+    let window = local_window(window);
     if load < window.saturating_mul(4) / 10 {
         return Ok(None);
     }
@@ -190,11 +202,11 @@ pub(crate) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tool(name: &str, text: &str) -> Value {
+    pub(super) fn tool(name: &str, text: &str) -> Value {
         json!({"Role":"tool","ID":"id","ToolCallID":"call","Content":text,
         "sampling":{"toolName":name,"toolFailed":false,"toolResult":text}})
     }
-    fn setup(history: &[Value]) -> (tempfile::TempDir, Connection) {
+    pub(super) fn setup(history: &[Value]) -> (tempfile::TempDir, Connection) {
         let home = tempfile::tempdir().unwrap();
         let db = Connection::open(home.path().join("sessions.db")).unwrap();
         db.execute_batch(
@@ -297,5 +309,92 @@ mod tests {
         assert_eq!(h[0]["outputContent"], original[0]["outputContent"]);
         assert_eq!(h[1..], original[1..]);
         assert!(!reduce(&db, "s", &mut h, true).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::tests::{setup, tool};
+    use super::*;
+    use crate::context::{archive, previous_messages};
+
+    #[test]
+    fn selective_checkpoint_rolls_back_and_protects_active_evidence() {
+        let mut history: Vec<_> = (0..5)
+            .map(|i| {
+                let mut m = tool(
+                    if i == 4 { "write_file" } else { "read_file" },
+                    &format!("{i}{}", "文".repeat(500)),
+                );
+                m["ToolCallID"] = json!(i.to_string());
+                m
+            })
+            .collect();
+        history.push(json!({"Role":"assistant"}));
+        let (home, db) = setup(&history);
+        let checkpoint = |calls: Value, keep: Value| {
+            archive(
+                home.path(),
+                "s",
+                &json!({"action":"checkpoint",
+           "progress":{"done":"审查","next":"回归"},"archive_calls":calls,"keep_calls":keep})
+                .to_string(),
+            )
+        };
+        for id in ["0", "4", "missing"] {
+            assert!(checkpoint(json!(["0", id]), json!([])).is_err());
+            assert_eq!(snapshot(&db, "s").ok().unwrap().1, history);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM work_state", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        assert!(checkpoint(json!(["0"]), json!(["1"])).unwrap().1);
+        let mut h = snapshot(&db, "s").ok().unwrap().1;
+        assert_eq!(h[0]["contextArchived"], true);
+        assert!(!reduce(&db, "s", &mut h, true).unwrap());
+        assert_eq!(h[1]["Content"], history[1]["Content"]);
+        let keep = h[1]["contextOutputId"].clone();
+        checkpoint(json!(["1"]), json!([])).unwrap();
+        let saved = snapshot(&db, "s").ok().unwrap().1;
+        assert_eq!(saved[1]["contextOutputId"], keep);
+        assert_eq!(saved[1]["contextArchived"], true);
+        assert_eq!(saved[4], history[4]);
+    }
+
+    #[test]
+    fn handoff_keeps_only_latest_successful_notes_and_pages_old_handles() {
+        let mut h: Vec<_> = (0..19)
+            .map(|i| {
+                json!({"Role":"tool","ToolCallID":i.to_string(),
+           "contextOutputId":format!("{i:032x}"),"sampling":{"toolName":"read_file"}})
+            })
+            .collect();
+        for (done, failed) in [("old", false), ("latest", false), ("ignored", true)] {
+            let mut m = tool(
+                "context_archive",
+                &json!({"checkpoint":{"done":done,"next":"verify"}}).to_string(),
+            );
+            m["sampling"]["toolFailed"] = json!(failed);
+            h.push(m);
+        }
+        for _ in 0..3 {
+            h = previous_messages(&h, "user", 32000, "brief");
+            assert_eq!(h.last().unwrap()["contextProgress"]["done"], "latest");
+            assert_eq!(
+                h.iter()
+                    .filter(|m| m["contextProgress"].is_object())
+                    .count(),
+                1
+            );
+            let page = crate::context::progress::list(&h, 0);
+            assert_eq!(page["nextOffset"], 16);
+            assert_eq!(page["saved"][0]["call"], "18");
+            let last = crate::context::progress::list(&h, 16);
+            assert_eq!(last["saved"][2]["call"], "0");
+            assert!(last["nextOffset"].is_null());
+        }
     }
 }

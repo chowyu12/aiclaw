@@ -6,8 +6,10 @@
 //   npm install --prefix /tmp/agent-meter js-tiktoken@1.0.21
 //   NODE_PATH=/tmp/agent-meter/node_modules node scripts/bench-agent-context.mjs --count
 // Add --long to both runs for five four-file batches and two paged lookups.
-// Set AICLAW_TEST_KERNEL and AICLAW_TEST_CLI to old binaries and add --baseline
-// for the comparison. Counts include repeated input, not output or cache discounts.
+// Set AICLAW_TEST_KERNEL and AICLAW_TEST_CLI to the old binaries. For --long,
+// use --baseline before 3A or --3a for the automatic-only version. --handoff
+// forces two context rejections and verifies the latest checkpoint survives.
+// tokens = serialized input, outputTokens = simulated reply deltas. No cache discounts.
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -70,7 +72,8 @@ const cases = [
     [["list_dir", {}], search, read, ["current_time", {}]],
   ],
 ];
-const long = process.argv.includes("--long");
+const handoff = process.argv.includes("--handoff");
+const long = handoff || process.argv.includes("--long");
 const baseline = process.argv.includes("--baseline");
 const files = new Map();
 if (long) {
@@ -96,7 +99,7 @@ if (long) {
 // Compare each reassembled tool result against its original wire representation.
 function recall(messages, step) {
   if (step === 0) return;
-  const outputs = messages.filter((m) => m.role === "tool");
+  const outputs = messages.filter((m) => m.role === "tool" && !m.tool_call_id.startsWith("progress_"));
   if (step <= 5) {
     const batch = outputs.slice(-4);
     assert.equal(outputs.length, step * 4);
@@ -137,6 +140,96 @@ function recall(messages, step) {
   if (run.recalled.length === 2)
     run.reply = run.recalled.map((s) => JSON.parse(s).text.match(/核验🧪记录-\d+/)[0]).join(",");
 }
+if (handoff) {
+  cases.splice(0, 2);
+  cases[0][0] = "handoff";
+}
+// Force two provider rejections. The summaries deliberately forget all facts,
+// so the second recovery must use the persisted checkpoint and archive index.
+function resumeTask(messages, tools, step, res) {
+  const last = messages.at(-1).content;
+  const note = {
+    goal: "核验日志",
+    done: "已查四份",
+    next: "核对首份原文",
+    constraints: "不得写入",
+    decisions: "按事件编号去重",
+  };
+  function calls(...batch) {
+    for (const [name] of batch) assert.ok(tools.some((t) => t.function.name === name));
+    return {
+      tool_calls: batch.map(([name, args], index) => ({
+        index,
+        id: "h_" + step + "_" + index,
+        type: "function",
+        function: { name, arguments: JSON.stringify(args) },
+      })),
+    };
+  }
+  if (step === 0) return calls(...run.calls.slice(0, 4));
+  if (step === 1) {
+    assert.ok(
+      tools.find((t) => t.function.name === "context_archive").function.parameters.properties.progress,
+    );
+    run.original = messages.find((m) => m.tool_call_id === "h_0_0").content;
+    return calls(
+      [
+        "context_archive",
+        {
+          action: "checkpoint",
+          progress: note,
+          archive_calls: ["h_0_0", "h_0_1", "h_0_2"],
+          keep_calls: ["h_0_3"],
+        },
+      ],
+      run.calls[4],
+    );
+  }
+  if (step === 2 || step === 5) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length" } }),
+    );
+    return;
+  }
+  if (step === 3 || step === 6) {
+    assert.ok(!tools && last.includes("Write a concise handoff"));
+    return { content: "Resume." };
+  }
+  const carried = messages.filter((m) => m.role === "assistant" && m.content?.includes("Prior task state"));
+  assert.equal(carried.length, 1);
+  for (const value of Object.values(note)) assert.ok(carried[0].content.includes(value));
+  assert.ok(carried[0].content.includes("context_archive list"));
+  if (step === 4) return calls(run.calls[5]);
+  if (step === 7) return calls(["context_archive", { action: "list" }]);
+  if (step === 8) {
+    const saved = JSON.parse(last).saved;
+    assert.equal(saved.length, 4);
+    run.id = saved.find((s) => s.path === "part-0.log").output_id;
+    return calls(["read_tool_output", { output_id: run.id }]);
+  }
+  const page = JSON.parse(last);
+  assert.ok(page.complete);
+  assert.equal(page.offset, Buffer.byteLength(run.buffers[0]));
+  run.buffers[0] += page.text;
+  if (step === 9) return calls(["read_tool_output", { output_id: run.id, offset: page.nextOffset }]);
+  assert.equal(page.hasMore, false);
+  assert.equal(run.buffers[0], run.original);
+  run.restored++;
+  run.recalled.push(run.buffers[0]);
+  run.checkpoints = 1;
+  return { content: JSON.parse(run.buffers[0]).text.match(/核验🧪记录-\d+/)[0] };
+}
+
+function sendDelta(res, delta) {
+  if (tokenizer) run.outputTokens += tokenizer.encode(JSON.stringify(delta)).length;
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  res.end(
+    "data: " +
+      JSON.stringify({ choices: [{ delta, finish_reason: delta.tool_calls ? "tool_calls" : "stop" }] }) +
+      "\n\ndata: [DONE]\n\n",
+  );
+}
 let run;
 const server = createServer(async (req, res) => {
   let raw = "";
@@ -144,6 +237,16 @@ const server = createServer(async (req, res) => {
   const { messages, tools } = JSON.parse(raw);
   const step = run.requests.length;
   run.requests.push({ messages, tools });
+  if (handoff) {
+    try {
+      const delta = resumeTask(messages, tools, step, res);
+      if (delta) sendDelta(res, delta);
+    } catch (e) {
+      run.failure = e.message.slice(0, 300);
+      sendDelta(res, { content: "failed" });
+    }
+    return;
+  }
   if (run.name === "full" && step > 0 && step < 10) {
     const page = JSON.parse(messages.at(-1).content);
     if (page.nextByteOffset != null)
@@ -183,12 +286,41 @@ const server = createServer(async (req, res) => {
           })),
       }
     : { content: run.reply ?? "ok" };
-  res.writeHead(200, { "Content-Type": "text/event-stream" });
-  res.end(
-    "data: " +
-      JSON.stringify({ choices: [{ delta, finish_reason: next ? "tool_calls" : "stop" }] }) +
-      "\n\ndata: [DONE]\n\n",
-  );
+  // Both runtimes receive the same work. Use checkpoints only if advertised,
+  // alongside the next batch; include every extra call and result in metering.
+  if (
+    long &&
+    step >= 1 &&
+    step <= 5 &&
+    delta.tool_calls &&
+    tools.some(
+      (t) =>
+        t.function.name === "context_archive" &&
+        t.function.parameters.properties.action.enum.includes("checkpoint"),
+    )
+  ) {
+    const ids = messages
+      .filter(
+        (m) => m.role === "tool" && m.tool_call_id.startsWith("call_") && !m.content.includes("output_id="),
+      )
+      .map((m) => m.tool_call_id);
+    const progress = {
+      done: "核对 " + step * 4 + " 份",
+      next: step < 5 ? "继续核对" : "复查最早两份",
+      constraints: "只读",
+    };
+    delta.tool_calls.push({
+      index: delta.tool_calls.length,
+      id: "progress_" + step,
+      type: "function",
+      function: {
+        name: "context_archive",
+        arguments: JSON.stringify({ action: "checkpoint", progress, archive_calls: ids }),
+      },
+    });
+    run.checkpoints++;
+  }
+  sendDelta(res, delta);
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 try {
@@ -219,6 +351,8 @@ try {
           name,
           calls: [...calls],
           requests: [],
+          outputTokens: 0,
+          checkpoints: 0,
           originals: [],
           recalled: [],
           restored: 0,
@@ -272,7 +406,7 @@ try {
           const history = await client.sessionHistory(session.sessionId);
           if (long) {
             const reads = history.filter((item) => item.kind === "toolCall" && item.toolName === "read_file");
-            assert.equal(reads.length, 20);
+            assert.equal(reads.length, handoff ? 6 : 20);
             for (const [i, item] of reads.entries()) {
               assert.equal(JSON.parse(item.toolResult).text, files.get(calls[i][1].path));
             }
@@ -282,13 +416,19 @@ try {
         if (name === "discover") rmSync(join(workdir, "sales.xlsx"));
         try {
           assert.ok(!run.failure, run.failure);
-          assert.equal(run.answer, long ? "核验🧪记录-0,核验🧪记录-1" : "ok");
+          assert.equal(run.answer, handoff ? "核验🧪记录-0" : long ? "核验🧪记录-0,核验🧪记录-1" : "ok");
           if (long) {
-            assert.equal(run.restored, baseline ? 0 : 2);
+            assert.equal(run.restored, handoff ? 1 : baseline ? 0 : 2);
+            const notes = run.requests
+              .at(-1)
+              .messages.filter((m) => m.role === "tool" && m.tool_call_id.startsWith("progress_"));
+            assert.equal(notes.length, handoff || baseline || process.argv.includes("--3a") ? 0 : 5);
+            for (const [i, m] of notes.entries())
+              assert.equal(JSON.parse(m.content).checkpoint.done, "核对 " + (i + 1) * 4 + " 份");
             for (const { messages } of run.requests)
               assert.equal(JSON.stringify(messages).split(prompt).length, 2);
           }
-          assert.equal(run.requests.length, long ? (baseline ? 6 : 8) : run.calls.length + 1);
+          assert.equal(run.requests.length, handoff ? 11 : long ? (baseline ? 6 : 8) : run.calls.length + 1);
           const result = run.requests.at(-1).messages.at(-1).content;
           if (name === "goal") assert.equal(result, "null");
           if (name === "discover") {
@@ -327,7 +467,8 @@ try {
               assert.ok(!names.includes("get_goal") && !names.includes("write_docx"));
             }
             if (name === "full") assert.equal(run.requests.length, 2);
-            for (const { messages } of run.requests) {
+            for (const { messages, tools } of run.requests) {
+              if (!tools) continue;
               assert.equal(JSON.stringify(messages).match(/Current local time/g)?.length, 1);
             }
             if (name === "read")
@@ -363,7 +504,12 @@ try {
                   platform,
                   name,
                   tokens,
-                  ...(long ? { restored: run.restored, recalled: run.recalled.length } : {}),
+                  ...(tokenizer
+                    ? { outputTokens: run.outputTokens, totalTokens: tokens + run.outputTokens }
+                    : {}),
+                  ...(long
+                    ? { restored: run.restored, recalled: run.recalled.length, checkpoints: run.checkpoints }
+                    : {}),
                   requests: run.requests.length,
                   passed: !run.failure,
                 }
