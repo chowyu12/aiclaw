@@ -31,7 +31,7 @@ pub(super) struct SearchArgs {
     pattern: String,
     pub(super) path: Option<String>,
     glob: Option<String>,
-    max_results: Option<usize>,
+    pub(super) max_results: Option<usize>,
 }
 
 impl Workspace {

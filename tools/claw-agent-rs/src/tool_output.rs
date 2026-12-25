@@ -28,7 +28,7 @@ struct Page {
 pub(crate) fn definition() -> Value {
     json!({
         "name": "read_tool_output",
-        "description": "Read retained output by output_id within this session. Follow nextOffset until hasMore=false. Offsets are UTF-8 byte offsets. complete=false indicates that only a prefix was retained. This never reruns the original action.",
+        "description": "Read saved session output without rerunning. Follow nextOffset (UTF-8 bytes) until hasMore=false. complete=false means prefix only.",
         "parameters": {"type":"object","properties":{
             "output_id":{"type":"string","minLength":32,"maxLength":32},
             "offset":{"type":"integer","minimum":0},
@@ -114,6 +114,7 @@ pub(crate) async fn preview(
     text: String,
     bytes: usize,
     complete: bool,
+    include_tail: bool,
 ) -> (String, Option<String>) {
     let boundary = text.floor_char_boundary(text.len().min(bytes));
     if complete && boundary == text.len() {
@@ -121,11 +122,18 @@ pub(crate) async fn preview(
     }
     let data_home = data_home.to_owned();
     let session = session.to_owned();
-    let mut preview = text[..boundary].to_owned();
+    // For commands the final diagnostic often matters most. A partial capture
+    // has no reliable end, and structured/code results keep prefix semantics.
+    let mut preview = if complete && include_tail {
+        let head = text.floor_char_boundary(bytes / 2);
+        let tail = text.ceil_char_boundary(text.len() - bytes / 2);
+        format!("{}\n[输出已截断]\n{}", &text[..head], &text[tail..])
+    } else {
+        format!("{}\n[输出已截断]", &text[..boundary])
+    };
     let retained =
         tokio::task::spawn_blocking(move || retain(&data_home, &session, &text, complete)).await;
     use std::fmt::Write as _;
-    preview.push_str("\n[输出已截断]");
     if let Ok(Ok((id, complete))) = retained {
         let _ = write!(
             preview,
@@ -159,6 +167,23 @@ pub(crate) async fn preserve_code_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn command_preview_keeps_diagnostics_and_recoverable_middle() {
+        let home = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+        db.execute_batch("CREATE TABLE work_state(session_id TEXT, kind TEXT, body TEXT);")
+            .unwrap();
+        let text = "start中文中间中文end";
+        let (sample, id) = preview(home.path(), "s", text.into(), 12, true, true).await;
+        assert!(sample.starts_with("start\n[输出已截断]"));
+        assert!(sample.contains("文end") && !sample.contains("中间"));
+        let page = read(home.path(), "s", &json!({"output_id":id.unwrap()}).to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&page).unwrap()["text"], text);
+        let (partial, _) = preview(home.path(), "s", text.into(), 12, false, true).await;
+        assert!(!partial.contains("文end"));
+        assert!(partial.contains("retained_complete=false"));
+    }
 
     #[test]
     fn reads_legacy_rows_and_does_not_expose_them_to_other_sessions() {

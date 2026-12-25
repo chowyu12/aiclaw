@@ -329,21 +329,10 @@ fn run_turns(saved_provider: bool, protocol: &'static str) {
     if responses {
         assert_eq!(body["store"], false);
     }
+    assert_eq!(body.to_string().matches("Current local time").count(), 1);
     let text = if anthropic {
-        assert!(
-            body["system"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Current local time")
-        );
         body["messages"][0]["content"][0]["text"].as_str()
     } else if gemini {
-        assert!(
-            body["systemInstruction"]["parts"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Current local time")
-        );
         body["contents"][0]["parts"][0]["text"].as_str()
     } else {
         if with_image {

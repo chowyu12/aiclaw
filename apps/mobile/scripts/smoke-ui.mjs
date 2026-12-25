@@ -53,7 +53,7 @@ const fixture = createServer(async (req, res) => {
   }
   const deviceDate = new Date(Date.now() + 345 * 60000).toISOString().slice(0,10)
   const clockText = 'Current local time for this request: '+deviceDate
-  assert.ok(body.messages.some(m=>m.role==='system' && m.content.includes(clockText) && m.content.includes('UTC+05:45')))
+  assert.ok(!body.messages.some(m=>m.role==='system' && m.content.includes('Current local time')))
   const latestUser = body.messages.findLast(m=>m.role==='user')
   const latestText = Array.isArray(latestUser.content) ? latestUser.content.find(part=>part.type==='text').text : latestUser.content
   assert.ok(latestText.includes(clockText) && latestText.includes('UTC+05:45'))

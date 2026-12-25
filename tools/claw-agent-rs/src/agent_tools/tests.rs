@@ -22,6 +22,7 @@ fn call(tools: &Tools, name: &str, args: Value) -> Result<String, String> {
             arguments: args.to_string(),
         },
         &CancellationToken::new(),
+        false,
     )
 }
 
@@ -145,4 +146,49 @@ fn desktop_external_aliases_respect_original_and_resolved_protected_paths() {
             .unwrap()
             .contains("ordinary file")
     );
+}
+
+#[test]
+fn model_pages_resume_on_utf8_boundaries_and_respect_explicit_limits() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("project");
+    fs::create_dir(&work).unwrap();
+    let tools = tools(&work, &temp.path().join("private"));
+    let rows = format!("{}\n", "中文".repeat(90)).repeat(50);
+    fs::write(work.join("log.txt"), format!("skip\n{rows}")).unwrap();
+    let mut args = json!({"path":"log.txt","offset":2});
+    let mut result = String::new();
+    loop {
+        let page: Value = serde_json::from_str(&call(&tools, "read_file", args).unwrap()).unwrap();
+        let text = page["text"].as_str().unwrap();
+        assert!(!text.is_empty());
+        if result.is_empty() {
+            assert_eq!(text.len(), 8190);
+        }
+        result.push_str(text);
+        let Some(next) = page["nextByteOffset"].as_u64() else { break };
+        assert_eq!(next as usize, 5 + result.len());
+        args = json!({"path":"log.txt","byte_offset":next});
+    }
+    assert_eq!(result, rows);
+    let explicit = call(&tools, "read_file", json!({"path":"log.txt","offset":2,"limit":30})).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&explicit).unwrap()["text"], &rows[..30 * 541]);
+    let search = json!({"pattern":"中文"});
+    let hits = call(&tools, "search_files", search.clone()).unwrap();
+    assert_eq!(hits.matches("log.txt:").count(), 20);
+    assert!(hits.contains("上限"));
+    let more = call(&tools, "search_files", json!({"pattern":"中文","max_results":30})).unwrap();
+    assert_eq!(more.matches("log.txt:").count(), 30);
+    for (name, input) in [("read_file", json!({"path":"log.txt"})), ("search_files", search)] {
+        let nested = tools.execute(
+            &ToolCall { id: "nested".into(), name: name.into(), arguments: input.to_string() },
+            &CancellationToken::new(),
+            true,
+        ).unwrap();
+        if name == "read_file" {
+            assert_eq!(serde_json::from_str::<Value>(&nested).unwrap()["text"], format!("skip\n{rows}"));
+        } else {
+            assert_eq!(nested.matches("log.txt:").count(), 50);
+        }
+    }
 }

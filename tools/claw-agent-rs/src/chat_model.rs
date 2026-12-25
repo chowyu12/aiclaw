@@ -94,6 +94,29 @@ enum Protocol {
     Gemini,
 }
 
+// Keep the full structured meter on turn/runtime, and send only known values to the model.
+fn runtime_note(state: &Value) -> String {
+    let mut note = format!("[AIClaw context≈{}", state["estimatedTokens"]);
+    if let Some(window) = state["window"].as_u64().filter(|&n| n > 0) {
+        note.push_str(&format!("/{window}"));
+    }
+    if let Some(used) = state["usage"]["totalTokens"].as_u64().filter(|&n| n > 0) {
+        note.push_str(&format!(" used={used} tokens"));
+    }
+    if let Some(ms) = state["elapsedMs"].as_u64() {
+        note.push_str(&format!(" elapsed={ms}ms"));
+    }
+    let remaining = &state["remainingBudget"];
+    if let Some(tokens) = remaining["tokens"].as_u64() {
+        note.push_str(&format!(" remaining={tokens} tokens"));
+    }
+    if let Some(ms) = remaining["timeMs"].as_u64() {
+        note.push_str(&format!(" timeLeft={ms}ms"));
+    }
+    note.push(']');
+    note
+}
+
 impl ChatModel {
     pub(crate) fn credential(&self) -> Option<&str> {
         self.key.as_deref()
@@ -886,7 +909,7 @@ impl ChatModel {
     ) -> Result<Round, ModelError> {
         let Some(runtime) = runtime else { return self.stream_with_summary(usage, delta).await };
         let mut body = self.body.clone();
-        let note = format!("[AIClaw runtime state. Context is estimated. A zero window or null budget denotes an unknown or unconfigured limit.] {runtime}");
+        let note = runtime_note(runtime);
         let input = body[self.input_field()].as_array_mut().expect("model input");
         if let Some(message) = input.iter_mut().rev().find(|message| message["role"] == "user") {
             // Keep the earlier request prefix and tool-call/result ordering intact.
@@ -1204,6 +1227,17 @@ fn handle_response(
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    #[test]
+    fn meter_distinguishes_exhausted_from_unconfigured() {
+        let mut state = json!({"estimatedTokens":420,"window":0,"usage":{"totalTokens":0},
+            "elapsedMs":12,"remainingBudget":null});
+        assert_eq!(runtime_note(&state), "[AIClaw context≈420 elapsed=12ms]");
+        state["remainingBudget"] = json!({"tokens":0,"timeMs":0});
+        state["usage"]["totalTokens"] = json!(101);
+        state["window"] = json!(4096);
+        assert_eq!(runtime_note(&state), "[AIClaw context≈420/4096 used=101 tokens elapsed=12ms remaining=0 tokens timeLeft=0ms]");
+    }
 
     #[test]
     fn responses_controls_survive_compaction() {

@@ -917,14 +917,12 @@ fn prepare_turn(
         format!("[Current local time for this request: {clock}]\n\n{content}{selected_skills}")
     };
     let mut instructions = if text_only {
-        format!(
-            "You are replying in an external chat. Use only this conversation. Current local time: {clock}."
-        )
+        "You are replying in an external chat. Use only this conversation.".to_owned()
     } else {
         let english = services
             .desktop_chat_preferences
             .map_or(config["locale"] == "en", |preferences| preferences.english);
-        session_instructions(&history, &config, &clock, english)
+        session_instructions(&history, &config, english)
     };
     if !text_only {
         if run.memory_reads != Some(false) {
@@ -1139,7 +1137,7 @@ fn device_zone(zone: Option<&str>, offset: Option<i32>) -> jiff::tz::TimeZone {
         .unwrap_or_else(jiff::tz::TimeZone::system)
 }
 
-fn session_instructions(history: &[Value], config: &Value, clock: &str, english: bool) -> String {
+fn session_instructions(history: &[Value], config: &Value, english: bool) -> String {
     let saved = history
         .first()
         .filter(|entry| entry["Role"] == "system")
@@ -1168,9 +1166,12 @@ fn session_instructions(history: &[Value], config: &Value, clock: &str, english:
     } else {
         CHINESE_REPLY
     };
-    format!(
-        "{instructions}\n{custom}\n{reply_language}\nCurrent local time for this request: {clock}. Use this date for today, relative dates and scheduled events. Earlier dates in the conversation are historical."
-    )
+    // The current user message carries the device clock. Keep the system prefix stable.
+    [instructions.as_ref(), custom, reply_language]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn wire_messages<'a>(
@@ -2697,7 +2698,7 @@ async fn run_tool(
         let cancellation = CancellationToken::new();
         let worker_token = cancellation.clone();
         let _cancel_on_drop = cancellation.drop_guard();
-        let mut job = tokio::task::spawn_blocking(move || tools.execute(&input, &worker_token));
+        let mut job = tokio::task::spawn_blocking(move || tools.execute(&input, &worker_token, nested));
         tokio::select! {
             biased;
             _ = &mut *stop => {
@@ -2732,6 +2733,8 @@ async fn run_tool(
     };
     let preview_limit = if nested {
         code_mode::TOOL_RESULT_BYTES
+    } else if call.name == "run_command" {
+        8 * 1024
     } else {
         tool_output::PREVIEW_BYTES
     };
@@ -2743,17 +2746,14 @@ async fn run_tool(
         && (nested || context.code.is_none())
         && (!complete_output || output.len() > preview_limit)
     {
-        let bytes = if nested {
-            4096
-        } else {
-            tool_output::PREVIEW_BYTES
-        };
+        let bytes = if nested { 4096 } else { preview_limit };
         tool_output::preview(
             context.data_home,
             context.session_id,
             output,
             bytes,
             complete_output,
+            !nested && call.name == "run_command",
         )
         .await
     } else {
@@ -3175,7 +3175,7 @@ async fn run_code(
             return Err("已中断".into());
         }
         preview = tool_output::preview(
-            context.data_home, context.session_id, output, limits.bytes, !truncated,
+            context.data_home, context.session_id, output, limits.bytes, !truncated, false,
         ) => preview,
     };
     for (name, id) in &evidence.retained {
