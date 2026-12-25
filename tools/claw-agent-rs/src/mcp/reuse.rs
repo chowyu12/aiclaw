@@ -16,6 +16,7 @@ pub(super) type Fingerprint = [u8; 32];
 #[derive(Default)]
 pub(super) struct Pool {
     entries: HashMap<(String, String), Entry>,
+    directories: HashMap<Fingerprint, super::lazy::Directory>,
 }
 
 struct Entry {
@@ -27,15 +28,28 @@ struct Entry {
 
 pub(super) struct Slot {
     retired: CancellationToken,
+    pub(super) directory: super::lazy::Directory,
+    opening: tokio::sync::Mutex<()>,
     connection: Mutex<Option<Arc<Connection>>>,
 }
 
 impl Slot {
-    fn new() -> Self {
+    fn new(directory: super::lazy::Directory) -> Self {
         Self {
             retired: CancellationToken::new(),
+            directory,
+            opening: Default::default(),
             connection: Mutex::new(None),
         }
+    }
+
+    pub(super) fn live(&self) -> Option<Arc<Connection>> {
+        self.connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| !c.is_closed())
+            .cloned()
     }
 
     pub(super) fn is_retired(&self) -> bool {
@@ -64,6 +78,7 @@ impl Slot {
         server: &Server,
         oauth: &oauth::Manager,
     ) -> Result<Arc<Connection>, String> {
+        let _guard = self.opening.lock().await;
         {
             let mut connection = self.connection.lock().unwrap();
             if let Some(existing) = connection.as_ref().filter(|client| !client.is_closed()) {
@@ -83,6 +98,8 @@ impl Slot {
 
 impl Pool {
     pub(super) fn retire_mobile(&mut self, id: &str) {
+        self.directories
+            .retain(|_, d| d.mobile.as_deref() != Some(id));
         self.entries.retain(|_, entry| {
             if entry.mobile_connection.as_deref() == Some(id) {
                 entry.slot.retire();
@@ -106,6 +123,9 @@ impl Pool {
         configured: impl Iterator<Item = (&'a str, Fingerprint)>,
     ) {
         let current = configured.collect::<HashMap<_, _>>();
+        self.directories.retain(|key, d| {
+            d.fresh() && (session.is_some() || current.values().any(|v| v == key))
+        });
         self.entries.retain(|(owner, id), entry| {
             if session.is_some_and(|session| session != owner)
                 || current.get(id.as_str()) == Some(&entry.fingerprint)
@@ -135,19 +155,33 @@ impl Pool {
         });
         let slots = servers
             .map(|(server, fingerprint)| {
+                let directory = self
+                    .directories
+                    .entry(fingerprint)
+                    .or_insert_with(|| super::lazy::Directory::new(&server))
+                    .clone();
                 let entry = self
                     .entries
                     .entry((session.to_owned(), server.id.clone()))
                     .or_insert_with(|| Entry {
                         fingerprint,
                         used_at: now,
-                        slot: Arc::new(Slot::new()),
+                        slot: Arc::new(Slot::new(directory)),
                         mobile_connection: server.mobile_connection.clone(),
                     });
                 entry.used_at = now;
                 (server, entry.slot.clone())
             })
             .collect();
+        while self.directories.len() > MAX_CACHED_CONNECTIONS {
+            let key = *self
+                .directories
+                .iter()
+                .min_by_key(|(_, d)| d.created)
+                .unwrap()
+                .0;
+            self.directories.remove(&key);
+        }
         while self.entries.len() > MAX_CACHED_CONNECTIONS {
             let oldest = self
                 .entries
@@ -166,6 +200,9 @@ impl Pool {
     }
 
     pub(super) fn close(&mut self, session: Option<&str>) {
+        if session.is_none() {
+            self.directories.clear();
+        }
         self.entries.retain(|(owner, _), entry| {
             if session.is_none_or(|session| owner == session) {
                 entry.slot.retire();
@@ -215,6 +252,7 @@ impl Connection {
 
 impl Mounted {
     pub(crate) async fn refresh(&mut self) -> bool {
+        let pending_changed = self.refresh_pending();
         let refreshes = self
             .bindings
             .values()
@@ -228,7 +266,7 @@ impl Mounted {
             })
             .collect::<Vec<_>>();
         if refreshes.is_empty() {
-            return false;
+            return pending_changed;
         }
         let mut jobs = tokio::task::JoinSet::new();
         for (id, connection, slot) in refreshes {

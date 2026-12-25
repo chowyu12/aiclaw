@@ -1673,11 +1673,11 @@ impl Turn {
                 }
             }
         }
-        let mounted = if let Some(config) = mcp.filter(|_| model.tools_enabled()) {
+        let mounted = if let Some(config) = mcp.filter(|_| model.tools_enabled() && !external_text) {
             tokio::select! {
                 biased;
                 _ = &mut stop => None,
-                mounted = config.mount(&session_id, &mcp_servers) => Some(mounted),
+                mounted = config.mount_for(&session_id, &mcp_servers, Some(text.unwrap_or_default())) => Some(mounted),
             }
         } else {
             Some(Mounted::default())
@@ -1724,10 +1724,10 @@ impl Turn {
                     definitions, text.unwrap_or_default(), has_goal, previous_office,
                     !references.is_empty(), discovery.as_ref(),
                 );
-                model.replace_tools(next.visible());
+                model.replace_tools(mounted.advertise(next.visible()));
                 *discovery = Some(next);
             } else {
-                model.replace_tools(definitions);
+                model.replace_tools(mounted.advertise(definitions));
             }
             catalog
         };
@@ -1785,6 +1785,7 @@ impl Turn {
         let mut sampled_estimate = model
             .estimate()
             .saturating_sub(model.latest_input_estimate());
+        let mut focused_mcp = false;
         for round_number in 1..=GOAL_CHECKPOINT_SAMPLES {
             if round_number > 1 {
                 let refreshed = tokio::select! {
@@ -1961,6 +1962,11 @@ impl Turn {
                 sequence += 1;
                 attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
             };
+            // The reduced tool list applies only to the sample directly after a
+            // single MCP search. Restore it before handling the next action.
+            if std::mem::take(&mut focused_mcp) && let Some(index) = &tool_context.discovery {
+                model.replace_tools(tool_context.mcp.advertise(index.visible()));
+            }
             error_code = result.as_ref().err().and_then(ModelError::code);
             let result = result.map_err(String::from);
             let model_usage = attempt.usage;
@@ -2072,7 +2078,29 @@ impl Turn {
                 let mut interrupted = false;
                 let mut context_changed = false;
                 let mut activated = Vec::new();
+                tool_context.mcp.begin_sample();
                 for call in &round.calls {
+                    if !interrupted && tool_context.mcp.has_pending() && (call.name != "exec" || tool_context.code.is_some()) {
+                        let fallback = call.name == "tool_search"
+                            && serde_json::from_str::<Value>(&call.arguments).ok().is_some_and(|input| {
+                                let query = input["query"].as_str().unwrap_or("").trim();
+                                !query.is_empty() && query.len() <= 512
+                                    && !tool_context.code.as_ref().is_some_and(|c| c.catalog.has_match(query))
+                                    && !tool_context.discovery.as_ref().is_some_and(|d|
+                                        d.has_match(query) || d.lookup("tool_search", &input).is_ok_and(|hits| !hits.is_empty()))
+                            });
+                        let changed = tokio::select! {
+                            biased;
+                            _ = &mut stop => { interrupted = true; false }
+                            changed = tool_context.mcp.resolve(&call.name, &call.arguments, fallback) => changed,
+                        };
+                        if changed {
+                            let catalog = update_mcp(&tool_context.mcp, &mut model, &tool_context.tools, &mut tool_context.discovery);
+                            if let Some((code, catalog)) = tool_context.code.as_mut().zip(catalog) {
+                                code.catalog = catalog;
+                            }
+                        }
+                    }
                     let tool = run_tool(
                         call,
                         &tool_context,
@@ -2113,9 +2141,15 @@ impl Turn {
                 }
                 if !activated.is_empty()
                     && let Some(index) = &mut tool_context.discovery
-                    && index.activate(activated)
                 {
-                    model.replace_tools(index.visible());
+                    focused_mcp = round.calls.len() == 1 && !goal_was_active
+                        && activated.iter().all(|name| name.starts_with("mcp__"));
+                    let changed = index.activate(activated.clone());
+                    if focused_mcp {
+                        model.replace_tools(index.for_mcp_call(&activated));
+                    } else if changed {
+                        model.replace_tools(tool_context.mcp.advertise(index.visible()));
+                    }
                 }
                 if context_changed {
                     match checkpoint.project_context(&model, &tool_context, &user) {
@@ -2353,6 +2387,8 @@ async fn run_tool(
     let mut context_changed = false;
     let result = if *interrupted {
         Err("已中断".into())
+    } else if context.mcp.stale(&call.name) {
+        Err("MCP 工具声明已更新或不可用，请根据最新目录重新选择工具".into())
     } else if !nested && call.name == "context_archive" {
         context::archive(context.data_home, context.session_id, &call.arguments)
             .map(|(output, changed)| { context_changed = changed; output })

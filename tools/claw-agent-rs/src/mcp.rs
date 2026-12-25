@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
+mod lazy;
 mod mobile;
 mod oauth;
 mod reuse;
@@ -72,6 +73,7 @@ struct Catalog {
     generation: u64,
     fetched_at: Instant,
     retry_after: Option<(u64, Instant)>,
+    prepared: std::sync::OnceLock<Arc<lazy::Snapshot>>,
 }
 
 #[derive(Clone)]
@@ -387,7 +389,17 @@ impl Config {
         })).collect())
     }
 
-    pub(crate) async fn mount(&self, session: &str, session_servers: &Value) -> Mounted {
+    #[cfg(test)]
+    async fn mount(&self, session: &str, session_servers: &Value) -> Mounted {
+        self.mount_for(session, session_servers, None).await
+    }
+
+    pub(crate) async fn mount_for(
+        &self,
+        session: &str,
+        session_servers: &Value,
+        request: Option<&str>,
+    ) -> Mounted {
         let (slots, status) = {
             // Serialize snapshot admission with config writes. No I/O to a server under this lock.
             let _writer = self.writer.lock().unwrap();
@@ -411,35 +423,7 @@ impl Config {
             status,
             ..Mounted::default()
         };
-        let mut tasks = tokio::task::JoinSet::new();
-        let permit = Arc::new(tokio::sync::Semaphore::new(8));
-        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
-        for (server, slot) in slots {
-            let permit = permit.clone();
-            let oauth = self.oauth.clone();
-            tasks.spawn(async move {
-                let result = tokio::time::timeout_at(deadline, async {
-                    let _permit = permit.acquire().await.map_err(|_| "MCP 启动已取消")?;
-                    slot.acquire(&server, &oauth).await
-                })
-                .await
-                .unwrap_or_else(|_| Err("MCP 启动超时".into()));
-                (server, slot, result)
-            });
-        }
-        while let Some(result) = tasks.join_next().await {
-            let Ok((server, slot, result)) = result else {
-                continue;
-            };
-            match result {
-                Ok(connection) if !slot.is_retired() => mounted.add(server, slot, connection),
-                Ok(_) => {}
-                Err(error) => {
-                    mounted.status.insert(server.name().into(), error);
-                }
-            }
-        }
-        mounted.refresh().await;
+        mounted.defer(slots, self.oauth.clone(), request).await;
         mounted
     }
 }
@@ -464,7 +448,7 @@ fn enabled_servers(rows: &[Value]) -> (Vec<(Server, Fingerprint)>, BTreeMap<Stri
                 if !ids.insert(server.id.clone()) {
                     duplicate_ids.insert(server.id.clone());
                 }
-                let fingerprint = Sha256::digest(row.to_string().as_bytes()).into();
+                let fingerprint = lazy::fingerprint(row, &server);
                 configured.push((server, fingerprint));
             }
             Ok(_) => {}
@@ -549,6 +533,7 @@ impl Server {
                 generation,
                 fetched_at: Instant::now(),
                 retry_after: None,
+                prepared: Default::default(),
             },
         ))
     }
@@ -680,6 +665,7 @@ impl Server {
     }
 }
 
+#[derive(Clone)]
 struct Redactor(Option<AhoCorasick>);
 
 impl Redactor {
@@ -775,6 +761,9 @@ pub(crate) struct Mounted {
     tools: BTreeMap<String, MountedTool>,
     bindings: BTreeMap<String, Binding>,
     pub(crate) status: BTreeMap<String, String>,
+    pending: Vec<lazy::Pending>,
+    blocked: HashSet<String>,
+    filters: BTreeMap<String, Redactor>,
 }
 
 struct Connection {
@@ -791,17 +780,19 @@ pub(crate) struct MountedTool {
     label: String,
     generation: u64,
     spec: Tool,
+    definition: Arc<Value>,
 }
 
 impl Mounted {
     pub(crate) fn redact_command_output(&self, mut text: String) -> String {
-        for binding in self.bindings.values() {
-            text = binding.connection.redactor.text(&text);
+        for filter in self.filters.values() {
+            text = filter.text(&text);
         }
         text
     }
 
     fn add(&mut self, server: Server, slot: Arc<Slot>, connection: Arc<Connection>) {
+        self.filters.insert(server.id.clone(), connection.redactor.clone());
         let binding = Binding {
             name: server.name().to_owned(),
             id: server.id,
@@ -815,21 +806,17 @@ impl Mounted {
 
     fn add_tools(&mut self, binding: &Binding) {
         let (generation, tools) = binding.connection.catalog();
-        for spec in tools {
-            let name = function_name(
-                &binding.id,
-                &binding.connection.redactor.text(&binding.name),
-                &binding.connection.redactor.text(&spec.name),
-                &spec.name,
-            );
+        let snapshot = binding.snapshot();
+        for (spec, entry) in tools.into_iter().zip(&snapshot.entries) {
             self.tools.insert(
-                name,
+                entry.name.clone(),
                 MountedTool {
                     connection: binding.connection.clone(),
                     slot: binding.slot.clone(),
                     server_id: binding.id.clone(),
                     label: binding.name.clone(),
                     generation,
+                    definition: entry.definition.clone(),
                     spec,
                 },
             );
@@ -841,6 +828,9 @@ impl Mounted {
             let Some(binding) = self.bindings.remove(&id) else {
                 continue;
             };
+            if result.is_err() {
+                binding.slot.invalidate();
+            }
             if binding.slot.is_retired() || binding.connection.is_closed() || result.is_ok() {
                 self.tools.retain(|_, tool| tool.server_id != id);
             }
@@ -865,12 +855,8 @@ impl Mounted {
     }
 
     pub(crate) fn definitions(&self) -> impl Iterator<Item = Value> + '_ {
-        self.tools.iter().map(|(name, tool)| {
-            let description = tool.redact(tool.spec.description.as_deref().unwrap_or_default());
-            let mut parameters = json!(tool.spec.input_schema.as_ref());
-            tool.connection.redactor.value(&mut parameters);
-            json!({"name":name,"description":description,"parameters":parameters})
-        })
+        self.tools.values().map(|tool| (*tool.definition).clone())
+            .chain(self.cached_definitions())
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&MountedTool> {
@@ -921,6 +907,7 @@ impl Connection {
             generation,
             fetched_at: Instant::now(),
             retry_after: None,
+            prepared: Default::default(),
         };
         Ok(())
     }
@@ -978,6 +965,7 @@ impl MountedTool {
     }
 
     pub(crate) fn interrupt(&self) {
+        self.slot.invalidate();
         self.connection.client.cancellation_token().cancel();
     }
 

@@ -111,6 +111,24 @@ impl Discovery {
         tools
     }
 
+    pub(super) fn for_mcp_call(&self, hits: &[String]) -> Vec<Value> {
+        self.visible()
+            .into_iter()
+            .filter(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                hits.iter().any(|hit| hit == name)
+                    || matches!(
+                        name,
+                        "tool_search" | "tool_describe" | "ask_user" | "read_tool_output"
+                    )
+            })
+            .collect()
+    }
+
+    pub(super) fn has_match(&self, query: &str) -> bool {
+        self.catalog.has_match(query)
+    }
+
     pub(super) fn lookup(&self, name: &str, input: &Value) -> Result<Vec<String>, String> {
         let describe = name == "tool_describe";
         let field = if describe { "name" } else { "query" };
@@ -146,7 +164,17 @@ impl Discovery {
             "幻灯片" | "powerpoint" => "pptx",
             _ => &query,
         };
-        Ok(self.catalog.native_matches(query, limit, &self.loaded))
+        let mut matches = self.catalog.native_matches(query, limit, &self.loaded);
+        if matches.is_empty() {
+            // Small remote catalogs can become visible during this very search.
+            matches = self
+                .catalog
+                .native_matches(query, limit, &HashSet::new())
+                .into_iter()
+                .filter(|name| name.starts_with("mcp__"))
+                .collect();
+        }
+        Ok(matches)
     }
 
     pub(super) fn activate(&mut self, names: Vec<String>) -> bool {
@@ -254,6 +282,34 @@ mod tests {
             &Discovery::new(small, "", false, false, false, None),
             "mcp__a"
         ));
+    }
+
+    #[test]
+    fn remote_sample_keeps_discovery_and_does_not_mutate_normal_tools() {
+        let tools = definitions(&[
+            "read_file",
+            "ask_user",
+            "read_tool_output",
+            "mcp__a",
+            "mcp__b",
+        ]);
+        let d = Discovery::new(tools, "", false, false, false, None);
+        let names: Vec<_> = d
+            .for_mcp_call(&["mcp__a".into()])
+            .into_iter()
+            .map(|t| t["name"].clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "ask_user",
+                "read_tool_output",
+                "mcp__a",
+                "tool_search",
+                "tool_describe"
+            ]
+        );
+        assert!(has(&d, "read_file") && has(&d, "mcp__b"));
     }
 
     #[test]

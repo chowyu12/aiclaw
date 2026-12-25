@@ -2373,7 +2373,7 @@ async fn check_desktop_mcp(from_plugin: bool) {
         let turn = dispatch(
             &runtime,
             "turn/start",
-            json!({"sessionId":session,"text":format!("change {attempt}")}),
+            json!({"sessionId":session,"text":format!("fixture change {attempt}")}),
         );
         assert!(turn.response.unwrap()["error"].is_null());
         let running = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
@@ -3387,7 +3387,7 @@ done
     let turn = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"Observe the tools"}),
+        json!({"sessionId":session,"text":"Observe the fixture tools"}),
     );
     let events = Arc::new(Mutex::new(Vec::new()));
     let recorder = events.clone();
@@ -3547,7 +3547,7 @@ done
     let turn = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"Start a slow operation","requestId":"lost-ack"}),
+        json!({"sessionId":session,"text":"Start a slow fixture operation","requestId":"lost-ack"}),
     );
     let running = tokio::spawn(turn.pending.unwrap().run(notify.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3565,7 +3565,7 @@ done
     let retry = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"Start a slow operation","requestId":"lost-ack"}),
+        json!({"sessionId":session,"text":"Start a slow fixture operation","requestId":"lost-ack"}),
     );
     assert!(retry.pending.is_none());
     assert_eq!(
@@ -3592,7 +3592,7 @@ done
             &restarted,
             "turn/start",
             json!({
-                "sessionId":session,"text":"Start a slow operation","requestId":"lost-ack"
+                "sessionId":session,"text":"Start a slow fixture operation","requestId":"lost-ack"
             }),
         );
         assert!(replay.pending.is_none());
@@ -3657,7 +3657,7 @@ done
     let follow = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"Continue without repeating the call"}),
+        json!({"sessionId":session,"text":"Continue without repeating the fixture call"}),
     );
     tokio::time::timeout(Duration::from_secs(5), follow.pending.unwrap().run(notify))
         .await

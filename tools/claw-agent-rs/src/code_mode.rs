@@ -156,6 +156,10 @@ impl Catalog {
         self.0.iter().map(|entry| &entry.definition)
     }
 
+    pub(crate) fn has_match(&self, query: &str) -> bool {
+        !self.matches(&query.to_lowercase(), false, false).is_empty()
+    }
+
     pub(crate) fn native_matches(
         &self,
         query: &str,
