@@ -152,27 +152,39 @@ impl Catalog {
         })).collect())
     }
 
-    pub(crate) fn discover(&self, name: &str, input: &Value) -> Option<Result<String, String>> {
-        let query = match name {
-            "tool_search" => input["query"].as_str().unwrap_or("").trim().to_lowercase(),
-            "tool_describe" => input["name"].as_str().unwrap_or("").trim().to_owned(),
-            _ => return None,
-        };
-        if query.is_empty() || query.len() > 512 {
-            return Some(Err("请输入工具名称或搜索关键词".into()));
-        }
-        let describe = name == "tool_describe";
-        let limit = input["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &Value> {
+        self.0.iter().map(|entry| &entry.definition)
+    }
+
+    pub(crate) fn native_matches(
+        &self,
+        query: &str,
+        limit: usize,
+        loaded: &HashSet<String>,
+    ) -> Vec<String> {
+        let found = self.matches(query, false, true);
+        let exact = found.first().is_some_and(|hit| hit.0);
+        found.into_iter()
+            .filter_map(|(_, _, entry, _)| entry.definition["name"].as_str())
+            .filter(|name| exact || !loaded.contains(*name))
+            .take(if exact { 1 } else { limit })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn matches(&self, query: &str, describe: bool, native: bool) -> Vec<(bool, usize, &Entry, &str)> {
         let words: Vec<_> = query.split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-')
             .filter(|word| !word.is_empty()).collect();
         let mut found = Vec::new();
         for entry in self.0.iter() {
             let description = entry.definition["description"].as_str().unwrap_or_default();
             let original = entry.definition["name"].as_str().unwrap_or_default();
-            let exact = if describe {
+            let exact = if native {
+                original.eq_ignore_ascii_case(query)
+            } else if describe {
                 entry.ident == query || original == query
             } else {
-                entry.ident.eq_ignore_ascii_case(&query) || original.eq_ignore_ascii_case(&query)
+                entry.ident.eq_ignore_ascii_case(query) || original.eq_ignore_ascii_case(query)
             };
             let label = format!("{} {original}", entry.ident).to_lowercase();
             let detail = description.to_lowercase();
@@ -184,6 +196,21 @@ impl Catalog {
             }
         }
         found.sort_by_key(|(exact, score, _, _)| (std::cmp::Reverse(*exact), std::cmp::Reverse(*score)));
+        found
+    }
+
+    pub(crate) fn discover(&self, name: &str, input: &Value) -> Option<Result<String, String>> {
+        let query = match name {
+            "tool_search" => input["query"].as_str().unwrap_or("").trim().to_lowercase(),
+            "tool_describe" => input["name"].as_str().unwrap_or("").trim().to_owned(),
+            _ => return None,
+        };
+        if query.is_empty() || query.len() > 512 {
+            return Some(Err("请输入工具名称或搜索关键词".into()));
+        }
+        let describe = name == "tool_describe";
+        let limit = input["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+        let found = self.matches(&query, describe, false);
         let tools = found.into_iter().take(if describe { 1 } else { limit }).map(|(_, _, entry, description)| {
             let mut tool = json!({
                 "name":entry.ident,"rawName":entry.definition["name"],

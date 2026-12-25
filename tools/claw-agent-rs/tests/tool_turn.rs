@@ -187,24 +187,19 @@ async fn run_tool_turn(protocol: Protocol) {
     if matches!(protocol, Protocol::Chat) {
         assert_eq!(initial["stream_options"]["include_usage"], true);
     }
-    for (index, name) in [
-        "current_time",
-        "list_dir",
-        "read_file",
-        "search_files",
-        "read_office",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let tool = &initial["tools"][index];
-        let declared = match protocol {
-            Protocol::Chat => &tool["function"]["name"],
-            Protocol::Responses | Protocol::Anthropic => &tool["name"],
-            Protocol::Gemini => &initial["tools"][0]["functionDeclarations"][index]["name"],
-        };
-        assert_eq!(declared, name);
+    // Native tool discovery uses each protocol's own schema envelope.
+    let definitions = match protocol {
+        Protocol::Gemini => &initial["tools"][0]["functionDeclarations"],
+        _ => &initial["tools"],
+    };
+    let names = definitions.as_array().unwrap().iter().map(|tool| match protocol {
+        Protocol::Chat => tool["function"]["name"].as_str().unwrap(),
+        _ => tool["name"].as_str().unwrap(),
+    }).collect::<Vec<_>>();
+    for name in ["current_time", "list_dir", "read_file", "search_files", "tool_search", "tool_describe"] {
+        assert!(names.contains(&name), "missing {name}");
     }
+    assert!(!names.contains(&"read_office"));
     let follow = bodies_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_tool_outputs(protocol.input(&follow), protocol);
     if let Some(signature) = protocol.signature() {

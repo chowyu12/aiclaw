@@ -1,5 +1,6 @@
 // Replay deterministic Chat Completions turns through the desktop/mobile
 // runtime and the CLI. No credentials, real providers or user files required.
+// "passed" checks scripted tool availability, results and final delivery, not LLM reasoning.
 // Build agent-client, aiclaw and aiclaw-app-server first. Default output is JSONL.
 // For token counts without adding a project dependency:
 //   npm install --prefix /tmp/agent-meter js-tiktoken@1.0.21
@@ -36,8 +37,29 @@ const fullText = rows.slice(0, 14000);
 writeFileSync(join(workdir, "full.log"), fullText);
 const search = ["search_files", { pattern: "module=worker", path: "events.log" }];
 const read = ["read_file", { path: "events.log" }];
+const xlsx = createRequire(import.meta.url)("xlsx");
+const book = xlsx.utils.book_new();
+xlsx.utils.book_append_sheet(
+  book,
+  xlsx.utils.aoa_to_sheet([
+    ["地区", "销量"],
+    ["北区", 3721],
+    ["南区", 1800],
+  ]),
+  "Sales",
+);
 const cases = [
   ["chat", "你好", []],
+  ["goal", "查看当前目标。", [["get_goal", {}]]],
+  [
+    "discover",
+    "读取工作区中唯一的工作簿，查出北区销量。",
+    [
+      ["list_dir", {}],
+      ["read_office", { path: "sales.xlsx", sheet: "Sales" }],
+    ],
+  ],
+  ["describe", "列出最近的聊天记录。", [["list_threads", { limit: 2 }]]],
   ["search", "找出 events.log 中最早的三条 worker 记录。", [search]],
   ["read", "读取 events.log 开头，确认第一条任务的状态。", [read]],
   ["full", "读取 full.log 的全部内容。", [["read_file", { path: "full.log" }]]],
@@ -59,7 +81,20 @@ const server = createServer(async (req, res) => {
     if (page.nextByteOffset != null)
       run.calls.push(["read_file", { path: "full.log", byte_offset: page.nextByteOffset }]);
   }
-  const next = run.calls[step];
+  // The fixture may only call tools actually advertised by the current sample.
+  // Include the entire extra round when a schema has to be discovered first.
+  const available = new Set(tools.map((t) => t.function.name));
+  const wanted = run.calls[step]?.[0];
+  if (wanted && !available.has(wanted)) {
+    if (step === 1 && run.name === "discover" && available.has("tool_search")) {
+      run.calls.splice(step, 0, ["tool_search", { query: "read excel", limit: 1 }]);
+    } else if (step === 0 && run.name === "describe" && available.has("tool_describe")) {
+      run.calls.unshift(["tool_describe", { name: wanted }]);
+    } else {
+      run.failure = "Missing tool: " + wanted;
+    }
+  }
+  const next = !run.failure && run.calls[step];
   const delta = next
     ? {
         tool_calls: [
@@ -102,9 +137,10 @@ try {
       });
       if (platform === "cli") await client.stop();
       for (const [name, prompt, calls] of cases) {
+        if (name === "discover") xlsx.writeFile(book, join(workdir, "sales.xlsx"));
         run = { platform, name, calls: [...calls], requests: [] };
         if (platform === "cli") {
-          await promisify(execFile)(
+          const { stdout } = await promisify(execFile)(
             cli,
             [
               "exec",
@@ -125,6 +161,11 @@ try {
             ],
             { env, timeout: 15000 },
           );
+          const events = stdout
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line));
+          run.answer = events.findLast((event) => event.type === "message.completed")?.text;
         } else {
           const session = await client.sessionStart({
             model: { providerId: provider.id, baseUrl: "", model: "fixture" },
@@ -143,42 +184,86 @@ try {
             client.on("notification", onNote);
             client.turnStart(session.sessionId, prompt).catch(reject);
           });
+          const history = await client.sessionHistory(session.sessionId);
+          run.answer = history.findLast((item) => item.kind === "agentMessage")?.text;
         }
-        assert.equal(run.requests.length, run.calls.length + 1);
-        if (name === "full")
-          assert.equal(
-            run.requests
-              .at(-1)
-              .messages.filter((m) => m.role === "tool")
-              .map((m) => JSON.parse(m.content).text)
-              .join(""),
-            fullText,
-          );
-        if (!process.argv.includes("--baseline")) {
-          if (name === "full") assert.equal(run.requests.length, 2);
-          for (const { messages } of run.requests) {
-            assert.equal(JSON.stringify(messages).match(/Current local time/g)?.length, 1);
+        if (name === "discover") rmSync(join(workdir, "sales.xlsx"));
+        try {
+          assert.ok(!run.failure, run.failure);
+          assert.equal(run.answer, "ok");
+          assert.equal(run.requests.length, run.calls.length + 1);
+          const result = run.requests.at(-1).messages.at(-1).content;
+          if (name === "goal") assert.equal(result, "null");
+          if (name === "discover") {
+            assert.match(run.requests[1].messages.at(-1).content, /sales\.xlsx/);
+            assert.match(result, /北区/);
+            assert.match(result, /3721/);
           }
-          if (name === "read")
-            assert.equal(JSON.parse(run.requests.at(-1).messages.at(-1).content).nextByteOffset, 8192);
-          if (name === "search")
+          if (name === "describe") assert.ok(Array.isArray(JSON.parse(result).threads));
+          if (name === "multi") {
+            const outputs = run.requests.at(-1).messages.filter((m) => m.role === "tool");
+            assert.ok(JSON.parse(outputs[0].content).entries.includes("events.log"));
+            assert.match(outputs.at(-1).content, /UTC/);
+          }
+          if (name === "search") assert.match(result, /event=2 module=worker/);
+          if (name === "read") assert.match(result, /task=0 status=completed/);
+          if (name === "full")
             assert.equal(
               run.requests
                 .at(-1)
-                .messages.at(-1)
-                .content.match(/events\.log:/g).length,
-              20,
+                .messages.filter((m) => m.role === "tool")
+                .map((m) => JSON.parse(m.content).text)
+                .join(""),
+              fullText,
             );
-          if (name === "multi") assert.match(JSON.stringify(run.requests.at(-1).messages), /AIClaw context≈/);
-        }
-        for (const [index, [tool]] of calls.entries()) {
-          const content = run.requests[index + 1].messages.filter((m) => m.role === "tool").at(-1)?.content;
-          if (tool === "search_files" || tool === "read_file") assert.match(content, /event=0 module=worker/);
+          if (!process.argv.includes("--baseline")) {
+            if (name === "discover" || name === "describe") {
+              assert.equal(run.requests.length, calls.length + 2);
+              const loaded = run.requests.at(-2);
+              const target = calls.at(-1)[0];
+              assert.deepEqual(JSON.parse(loaded.messages.at(-1).content).loaded, [target]);
+              assert.equal(loaded.tools.filter((t) => t.function.name === target).length, 1);
+            }
+            if (name === "chat") {
+              const names = run.requests[0].tools.map((t) => t.function.name);
+              assert.ok(names.includes("tool_search") && names.includes("tool_describe"));
+              assert.ok(!names.includes("get_goal") && !names.includes("write_docx"));
+            }
+            if (name === "full") assert.equal(run.requests.length, 2);
+            for (const { messages } of run.requests) {
+              assert.equal(JSON.stringify(messages).match(/Current local time/g)?.length, 1);
+            }
+            if (name === "read")
+              assert.equal(JSON.parse(run.requests.at(-1).messages.at(-1).content).nextByteOffset, 8192);
+            if (name === "search")
+              assert.equal(
+                run.requests
+                  .at(-1)
+                  .messages.at(-1)
+                  .content.match(/events\.log:/g).length,
+                20,
+              );
+            if (name === "multi")
+              assert.match(JSON.stringify(run.requests.at(-1).messages), /AIClaw context≈/);
+          }
+          for (const [index, [tool]] of run.calls.entries()) {
+            const content = run.requests[index + 1].messages.filter((m) => m.role === "tool").at(-1)?.content;
+            if (tool === "search_files" || tool === "read_file")
+              assert.match(content, /event=0 module=worker/);
+          }
+        } catch (error) {
+          run.failure = error.message;
+          console.error(platform, name, error.message);
+          process.exitCode = 1;
         }
         const tokens =
           tokenizer &&
           run.requests.reduce((sum, request) => sum + tokenizer.encode(JSON.stringify(request)).length, 0);
-        console.log(JSON.stringify(tokenizer ? { platform, name, tokens } : run));
+        console.log(
+          JSON.stringify(
+            tokenizer ? { platform, name, tokens, requests: run.requests.length, passed: !run.failure } : run,
+          ),
+        );
       }
     } finally {
       await client.stop().catch(() => {});

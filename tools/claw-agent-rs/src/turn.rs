@@ -36,6 +36,9 @@ use crate::{
     shell_sessions, skills, tool_output, usage, vision,
 };
 
+mod discovery;
+use discovery::Discovery;
+
 const WORK_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS work_state (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(session_id,kind));
@@ -164,6 +167,7 @@ pub struct Turn {
     code_mode: bool,
     external_text: bool,
     external_tools: Vec<String>,
+    previous_office: bool,
 }
 
 fn append_pending_mail(
@@ -1022,6 +1026,10 @@ fn prepare_turn(
                 .map_err(TurnError::internal)?;
         }
     }
+    // A follow-up like “edit the brief” often omits the file type.
+    let previous_office = history.iter().rev().take_while(|m| m["Role"] != "user")
+        .filter_map(|m| m["ToolCalls"].as_array()).flatten()
+        .any(|call| call["name"].as_str().is_some_and(discovery::office));
     history.push(user.clone());
     transaction
         .execute(
@@ -1077,6 +1085,7 @@ fn prepare_turn(
                 }),
         external_text: text_only,
         external_tools,
+        previous_office,
     }))
 }
 
@@ -1510,6 +1519,7 @@ impl Turn {
             code_mode: _,
             external_text,
             external_tools,
+            previous_office,
         } = self;
         let emit = |method: &str, extra: Value| {
             let mut params = extra;
@@ -1520,9 +1530,11 @@ impl Turn {
         let turn_started = Instant::now();
         emit("turn/started", json!({}));
         let mut turn_tokens = Tokens::default();
+        let mut has_goal = false;
         if model.tools_enabled()
             && let Ok(Some(goal)) = goal_clock.read(&data_home, &session_id)
         {
+            has_goal = goal.status == "active";
             model.append_current_context(&goal.prompt());
         }
         let text = user["Shown"]["Text"]
@@ -1680,7 +1692,9 @@ impl Turn {
         let has_schedules = schedules.is_some();
         let direct_images = checkpoint.direct_images;
         let code_enabled = code_state.is_some();
-        let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools| {
+        let native_discovery = !external_text && !code_enabled && model.tools_enabled();
+        let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools,
+                          discovery: &mut Option<Discovery>| {
             let definitions =
                 tool_definitions(tools, user_input, has_schedules, desktop_configuration, policy)
                     .into_iter()
@@ -1704,16 +1718,28 @@ impl Turn {
                 "session/toolsUpdated",
                 json!({"tools":names,"mcpStatus":mounted.status,"foldedTools":folded}),
             );
-            model.replace_tools(definitions);
+            // Keep the host inventory complete. Only the provider sees a projection.
+            if native_discovery {
+                let next = Discovery::new(
+                    definitions, text.unwrap_or_default(), has_goal, previous_office,
+                    !references.is_empty(), discovery.as_ref(),
+                );
+                model.replace_tools(next.visible());
+                *discovery = Some(next);
+            } else {
+                model.replace_tools(definitions);
+            }
             catalog
         };
-        let catalog = if mcp.is_some() || code_state.is_some() {
-            update_mcp(&mounted, &mut model, &tools)
+        let mut discovery = None;
+        let catalog = if !external_text && (mcp.is_some() || code_state.is_some() || native_discovery) {
+            update_mcp(&mounted, &mut model, &tools, &mut discovery)
         } else {
             None
         };
         let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
+            discovery,
             command_credential: model.credential().map(str::to_owned),
             command_review_model: tools.supports_commands().then(|| model.command_review_client()),
             command_review_requests,
@@ -1772,7 +1798,7 @@ impl Turn {
                     refreshed = tool_context.mcp.refresh() => refreshed,
                 };
                 if refreshed {
-                    let catalog = update_mcp(&tool_context.mcp, &mut model, &tool_context.tools);
+                    let catalog = update_mcp(&tool_context.mcp, &mut model, &tool_context.tools, &mut tool_context.discovery);
                     if let Some((code, catalog)) = tool_context.code.as_mut().zip(catalog) {
                         code.catalog = catalog;
                     }
@@ -2045,6 +2071,7 @@ impl Turn {
                 let mut previews = Vec::new();
                 let mut interrupted = false;
                 let mut context_changed = false;
+                let mut activated = Vec::new();
                 for call in &round.calls {
                     let tool = run_tool(
                         call,
@@ -2056,6 +2083,7 @@ impl Turn {
                         false,
                     )
                     .await;
+                    activated.extend(tool.activate);
                     context_changed |= tool.context_changed;
                     records.push(tool.record);
                     outputs.push(tool.output);
@@ -2082,6 +2110,12 @@ impl Turn {
                 if interrupted {
                     final_result = Err("已中断".into());
                     break;
+                }
+                if !activated.is_empty()
+                    && let Some(index) = &mut tool_context.discovery
+                    && index.activate(activated)
+                {
+                    model.replace_tools(index.visible());
                 }
                 if context_changed {
                     match checkpoint.project_context(&model, &tool_context, &user) {
@@ -2281,6 +2315,7 @@ async fn wait_to_retry(stop: &mut oneshot::Receiver<()>, delay: Duration) -> boo
 }
 
 struct ToolResult {
+    activate: Vec<String>,
     record: Value,
     output: String,
     retained: Option<String>,
@@ -2313,6 +2348,7 @@ async fn run_tool(
     let attempted = !*interrupted;
     let mut outcome = None;
     let mut evidence = CodeEvidence::default();
+    let mut activate = Vec::new();
     let mut complete_output = true;
     let mut context_changed = false;
     let result = if *interrupted {
@@ -2337,12 +2373,17 @@ async fn run_tool(
             result = &mut job => result.unwrap_or_else(|_| Err("无法读取已保留的输出".into())),
         }
     } else if !nested && matches!(call.name.as_str(), "tool_search" | "tool_describe") {
-        context.code.as_ref()
-            .ok_or_else(|| "当前会话未启用 Code Mode".to_owned())
-            .and_then(|code| {
-                let input: Value = serde_json::from_str(&call.arguments)
-                    .map_err(|_| "无效的工具查询参数")?;
-                code.catalog.discover(&call.name, &input).ok_or("未知的工具查询")?
+        serde_json::from_str::<Value>(&call.arguments)
+            .map_err(|_| "无效的工具查询参数".to_owned())
+            .and_then(|input| {
+                if let Some(code) = &context.code {
+                    code.catalog.discover(&call.name, &input).ok_or("未知的工具查询")?
+                } else if let Some(index) = &context.discovery {
+                    activate = index.lookup(&call.name, &input)?;
+                    Ok(json!({"loaded":activate}).to_string())
+                } else {
+                    Err("当前会话不支持工具查询".into())
+                }
             })
     } else if !nested && context.code.is_some() {
         if let Some(title) = code_title(call) {
@@ -2810,6 +2851,7 @@ async fn run_tool(
         duration_ms: elapsed,
     });
     ToolResult {
+        activate,
         record,
         output,
         retained,
@@ -2822,6 +2864,7 @@ async fn run_tool(
 }
 
 struct ToolContext<'a> {
+    discovery: Option<Discovery>,
     command_credential: Option<String>,
     command_review_model: Option<ChatModel>,
     command_review_requests: Vec<String>,
