@@ -94,8 +94,35 @@ fn reduce(
     db: &Connection,
     session: &str,
     history: &mut [Value],
-    cold: bool,
+    pressure_percent: u64,
 ) -> Result<bool, String> {
+    // Large successive batches can dominate input well before a large model's
+    // compaction threshold. Count only reclaimable reads, never user text.
+    let mut old_tokens = 0;
+    let mut read_tokens = 0;
+    let mut in_latest = true;
+    for m in history.iter().rev() {
+        if m["Role"] != "tool" && !crate::chat_model::is_legacy_tool_preview(m) {
+            in_latest = false;
+        }
+        if m["contextKeep"] != true
+            && let Some((_, text)) = observation(m)
+        {
+            let tokens = super::tokens(text);
+            read_tokens += tokens;
+            if !in_latest {
+                old_tokens += tokens;
+            }
+            if read_tokens >= 6144 && old_tokens >= 3072 {
+                break;
+            }
+        }
+    }
+    let sustained = read_tokens >= 6144 && old_tokens >= 3072;
+    if !sustained && pressure_percent < 40 {
+        return Ok(false);
+    }
+    let cold = pressure_percent >= 60 || sustained;
     let mut screenshots = 0;
     let mut recent = 0;
     let mut latest_batch = true;
@@ -125,22 +152,27 @@ fn reduce(
         {
             continue;
         }
-        let id = match saved.entry(text) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let (id, complete) = crate::tool_output::retain_in(db, session, text, true)?;
-                if !complete {
-                    return Err("工具输出归档不完整".into());
+        let id = if let Some(id) = message["contextOutputId"].as_str() {
+            id.to_owned()
+        } else {
+            match saved.entry(text) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (id, complete) = crate::tool_output::retain_in(db, session, text, true)?;
+                    if !complete {
+                        return Err("工具输出归档不完整".into());
+                    }
+                    entry.insert(id)
                 }
-                entry.insert(id)
             }
+            .clone()
         };
-        let head = &text[..text.floor_char_boundary(96)];
+        let head = &text[..text.floor_char_boundary(if sustained { 32 } else { 96 })];
         let marker = format!(
             "[Archived {name}, {} bytes. read_tool_output output_id={id} offset=0] {head}…",
             text.len()
         );
-        edits.push((i, Some((marker, id.clone()))));
+        edits.push((i, Some((marker, id))));
     }
     let changed = !edits.is_empty();
     for (i, marker) in edits {
@@ -168,7 +200,7 @@ pub(crate) fn project(
     build: impl FnOnce(&Connection, &[Value]) -> Result<Value, String>,
 ) -> Result<Option<Value>, String> {
     let window = local_window(window);
-    if load < window.saturating_mul(4) / 10 {
+    if load < (window.saturating_mul(4) / 10).min(8192) {
         return Ok(None);
     }
     let mut db = open_existing_for_write(home)
@@ -182,7 +214,7 @@ pub(crate) fn project(
         &tx,
         session,
         &mut history,
-        load >= window.saturating_mul(6) / 10,
+        load.saturating_mul(100) / window,
     )? {
         return Ok(None);
     }
@@ -304,11 +336,11 @@ mod tests {
         ];
         let original = h.clone();
         let db = Connection::open_in_memory().unwrap();
-        assert!(reduce(&db, "s", &mut h, false).unwrap());
+        assert!(reduce(&db, "s", &mut h, 40).unwrap());
         assert_eq!(h[0]["contextPreviewsArchived"], true);
         assert_eq!(h[0]["outputContent"], original[0]["outputContent"]);
         assert_eq!(h[1..], original[1..]);
-        assert!(!reduce(&db, "s", &mut h, true).unwrap());
+        assert!(!reduce(&db, "s", &mut h, 60).unwrap());
     }
 }
 
@@ -316,7 +348,7 @@ mod tests {
 mod checkpoint_tests {
     use super::tests::{setup, tool};
     use super::*;
-    use crate::context::{archive, previous_messages};
+    use crate::context::{archive, previous_messages, progress};
 
     #[test]
     fn selective_checkpoint_rolls_back_and_protects_active_evidence() {
@@ -354,7 +386,7 @@ mod checkpoint_tests {
         assert!(checkpoint(json!(["0"]), json!(["1"])).unwrap().1);
         let mut h = snapshot(&db, "s").ok().unwrap().1;
         assert_eq!(h[0]["contextArchived"], true);
-        assert!(!reduce(&db, "s", &mut h, true).unwrap());
+        assert!(!reduce(&db, "s", &mut h, 60).unwrap());
         assert_eq!(h[1]["Content"], history[1]["Content"]);
         let keep = h[1]["contextOutputId"].clone();
         checkpoint(json!(["1"]), json!([])).unwrap();
@@ -395,6 +427,130 @@ mod checkpoint_tests {
             let last = crate::context::progress::list(&h, 16);
             assert_eq!(last["saved"][2]["call"], "0");
             assert!(last["nextOffset"].is_null());
+        }
+    }
+
+    #[test]
+    fn sustained_reads_archive_early_without_touching_recent_or_pinned_results() {
+        let mut h = vec![json!({"Role":"user","Content":"x".repeat(50000)})];
+        for i in 0..8 {
+            if i % 4 == 0 {
+                h.push(json!({"Role":"assistant"}));
+            }
+            let mut m = tool("read_file", &format!("{i}{}", "x".repeat(6400)));
+            m["ToolCallID"] = json!(i.to_string());
+            h.push(m);
+        }
+        h[2]["contextKeep"] = json!(true);
+        let (_home, db) = setup(&h);
+        let original = h.clone();
+        assert!(!reduce(&db, "s", &mut h[..6], 10).unwrap());
+        assert!(reduce(&db, "s", &mut h, 10).unwrap());
+        assert_eq!(h[0], original[0]);
+        assert_eq!(h[2], original[2]);
+        assert_eq!(h[3]["contextArchived"], true);
+        assert_eq!(h[6..], original[6..]);
+        assert!(!reduce(&db, "s", &mut h, 10).unwrap());
+    }
+
+    #[test]
+    fn legacy_references_require_real_local_handles_and_survive_paging() {
+        let (home, db) = setup(&[]);
+        let mut h = vec![];
+        for i in 0..19 {
+            let (id, _) = crate::tool_output::retain_in(
+                &db,
+                if i == 18 { "other" } else { "s" },
+                "verified",
+                true,
+            )
+            .unwrap();
+            let mut m = tool(
+                "read_file",
+                &format!(
+                    "[Archived read_file, 6400 bytes. read_tool_output output_id={id} offset=0] text"
+                ),
+            );
+            m["contextArchived"] = json!(true);
+            m["ToolCallID"] = json!(i.to_string());
+            if i == 0 {
+                m["Content"] = json!(format!(
+                    "[Model summary of archived tool output. Read output_id={id} for the original observation.]"
+                ));
+                let mut forged = m.clone();
+                forged["contextArchived"] = json!(false);
+                h.push(forged);
+            }
+            h.push(m);
+        }
+        progress::prepare(&db, "s", &mut h, "继续");
+        progress::prepare(&db, "s", &mut h, "继续");
+        let compact = previous_messages(&h, "user", 32000, "brief");
+        let last = progress::list(&compact, 16);
+        assert_eq!(last["saved"].as_array().unwrap().len(), 2);
+        assert_eq!(last["saved"][1]["call"], "0");
+        assert_eq!(progress::list(&compact, 0)["saved"][0]["call"], "17");
+        let args = json!({"output_id":last["saved"][1]["output_id"]});
+        let result = crate::tool_output::read(home.path(), "s", &args.to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["text"],
+            "verified"
+        );
+    }
+
+    #[test]
+    fn completed_turn_retires_progress_but_active_goal_and_interruption_continue() {
+        let (home, db) = setup(&[]);
+        let (id, _) = crate::tool_output::retain_in(&db, "s", "critical evidence", true).unwrap();
+        let mut m = tool("read_file", "critical evidence");
+        m["contextKeep"] = json!(true);
+        m["contextOutputId"] = json!(id);
+        let mut h = vec![
+            m,
+            tool(
+                "context_archive",
+                r#"{"checkpoint":{"done":"a","next":"obsolete"}}"#,
+            ),
+        ];
+        progress::prepare(&db, "s", &mut h, "continue");
+        let mut compact = previous_messages(&h, "current", 32000, "brief");
+        let note = compact.last_mut().unwrap();
+        assert_eq!(note["contextProgress"]["next"], "obsolete");
+        assert!(!progress::restore_pins(home.path(), "s", note, 1));
+        assert!(note["Content"].as_str().unwrap().contains(&id));
+        assert!(!progress::restore_pins(home.path(), "other", note, 4000));
+        assert!(progress::restore_pins(home.path(), "s", note, 4000));
+        assert!(
+            note["Content"]
+                .as_str()
+                .unwrap()
+                .contains("critical evidence")
+        );
+        let end = json!({"Role":"assistant","Content":"done"});
+        h.push(end.clone());
+        compact.push(end);
+        db.execute(
+            "INSERT INTO work_state VALUES('s','goal',?)",
+            [r#"{"status":"active"}"#],
+        )
+        .unwrap();
+        progress::prepare(&db, "s", &mut compact, "请核对结果");
+        assert_eq!(progress::list(&compact, 0)["saved"][0]["pinned"], true);
+        progress::prepare(&db, "s", &mut compact, "新任务：检查时间");
+        assert!(!json!(compact).to_string().contains("critical evidence"));
+        db.execute("DELETE FROM work_state WHERE kind='goal'", [])
+            .unwrap();
+        for resume in ["继续刚才的工作", "Resume the task", "continue"] {
+            progress::prepare(&db, "s", &mut h, resume);
+            assert_eq!(progress::list(&h, 0)["saved"][0]["pinned"], true);
+        }
+        progress::prepare(&db, "s", &mut h, "what time is it?");
+        for history in [h, compact] {
+            let after = previous_messages(&history, "next", 32000, "brief");
+            assert!(!json!(after).to_string().contains("obsolete"));
+            let saved = progress::list(&after, 0);
+            assert_eq!(saved["saved"][0]["output_id"], id);
+            assert!(saved["saved"][0]["pinned"].is_null());
         }
     }
 }

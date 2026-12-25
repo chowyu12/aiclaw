@@ -6,6 +6,7 @@
 //   npm install --prefix /tmp/agent-meter js-tiktoken@1.0.21
 //   NODE_PATH=/tmp/agent-meter/node_modules node scripts/bench-agent-context.mjs --count
 // Add --long to both runs for five four-file batches and two paged lookups.
+// With --long use --passive (no checkpoint) or --once (third batch only).
 // Set AICLAW_TEST_KERNEL and AICLAW_TEST_CLI to the old binaries. For --long,
 // use --baseline before 3A or --3a for the automatic-only version. --handoff
 // forces two context rejections and verifies the latest checkpoint survives.
@@ -75,6 +76,8 @@ const cases = [
 const handoff = process.argv.includes("--handoff");
 const long = handoff || process.argv.includes("--long");
 const baseline = process.argv.includes("--baseline");
+const passive = baseline || process.argv.includes("--3a") || process.argv.includes("--passive");
+const once = process.argv.includes("--once");
 const files = new Map();
 if (long) {
   cases.length = 0;
@@ -171,6 +174,7 @@ function resumeTask(messages, tools, step, res) {
     assert.ok(
       tools.find((t) => t.function.name === "context_archive").function.parameters.properties.progress,
     );
+    run.pinned = messages.find((m) => m.tool_call_id === "h_0_3").content;
     run.original = messages.find((m) => m.tool_call_id === "h_0_0").content;
     return calls(
       [
@@ -200,11 +204,19 @@ function resumeTask(messages, tools, step, res) {
   assert.equal(carried.length, 1);
   for (const value of Object.values(note)) assert.ok(carried[0].content.includes(value));
   assert.ok(carried[0].content.includes("context_archive list"));
+  assert.ok(
+    carried[0].content.includes(JSON.stringify(run.pinned)),
+    "Pinned evidence missing after compaction",
+  );
   if (step === 4) return calls(run.calls[5]);
   if (step === 7) return calls(["context_archive", { action: "list" }]);
   if (step === 8) {
     const saved = JSON.parse(last).saved;
     assert.equal(saved.length, 4);
+    assert.deepEqual(
+      saved.filter((s) => s.pinned).map((s) => s.path),
+      ["part-3.log"],
+    );
     run.id = saved.find((s) => s.path === "part-0.log").output_id;
     return calls(["read_tool_output", { output_id: run.id }]);
   }
@@ -290,6 +302,8 @@ const server = createServer(async (req, res) => {
   // alongside the next batch; include every extra call and result in metering.
   if (
     long &&
+    !passive &&
+    (!once || step === 3) &&
     step >= 1 &&
     step <= 5 &&
     delta.tool_calls &&
@@ -422,9 +436,12 @@ try {
             const notes = run.requests
               .at(-1)
               .messages.filter((m) => m.role === "tool" && m.tool_call_id.startsWith("progress_"));
-            assert.equal(notes.length, handoff || baseline || process.argv.includes("--3a") ? 0 : 5);
+            assert.equal(notes.length, handoff || passive ? 0 : once ? 1 : 5);
             for (const [i, m] of notes.entries())
-              assert.equal(JSON.parse(m.content).checkpoint.done, "核对 " + (i + 1) * 4 + " 份");
+              assert.equal(
+                JSON.parse(m.content).checkpoint.done,
+                "核对 " + (once ? 12 : (i + 1) * 4) + " 份",
+              );
             for (const { messages } of run.requests)
               assert.equal(JSON.stringify(messages).split(prompt).length, 2);
           }

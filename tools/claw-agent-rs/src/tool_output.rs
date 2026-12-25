@@ -67,6 +67,27 @@ pub(crate) fn retain_in(
     Ok((id, complete))
 }
 
+fn load(data_home: &Path, session: &str, output_id: &str) -> Result<RetainedOutput<'static>, String> {
+    let unavailable = "此会话中找不到该输出";
+    let db = open_read(data_home)
+        .map_err(|_| unavailable)?
+        .ok_or(unavailable)?;
+    let body: String = db
+        .query_row(
+            "SELECT body FROM work_state WHERE session_id=? AND kind=?",
+            (session, format!("tool-output:{output_id}")),
+            |row| row.get(0),
+        )
+        .map_err(|_| unavailable)?;
+    let saved: RetainedOutput = serde_json::from_str(&body).map_err(|_| "无法读取已保留的输出")?;
+    Ok(saved)
+}
+
+pub(crate) fn complete_text(home: &Path, session: &str, id: &str) -> Option<String> {
+    let saved = load(home, session, id).ok()?;
+    saved.complete.then(||saved.text.into_owned())
+}
+
 pub(crate) fn read(data_home: &Path, session: &str, arguments: &str) -> Result<String, String> {
     let Page {
         output_id,
@@ -80,18 +101,7 @@ pub(crate) fn read(data_home: &Path, session: &str, arguments: &str) -> Result<S
     if !(1..=PAGE_BYTES).contains(&limit) {
         return Err(format!("limit 必须在 1 到 {PAGE_BYTES} 之间"));
     }
-    let unavailable = "此会话中找不到该输出";
-    let db = open_read(data_home)
-        .map_err(|_| unavailable)?
-        .ok_or(unavailable)?;
-    let body: String = db
-        .query_row(
-            "SELECT body FROM work_state WHERE session_id=? AND kind=?",
-            (session, format!("tool-output:{output_id}")),
-            |row| row.get(0),
-        )
-        .map_err(|_| unavailable)?;
-    let saved: RetainedOutput = serde_json::from_str(&body).map_err(|_| "无法读取已保留的输出")?;
+    let saved = load(data_home, session, &output_id)?;
     if !saved.text.is_char_boundary(offset) {
         return Err("offset 必须指向已保留输出中的 UTF-8 字符边界".into());
     }

@@ -1,5 +1,5 @@
 pub(crate) mod auto;
-mod progress;
+pub(crate) mod progress;
 
 use std::path::Path;
 
@@ -430,7 +430,8 @@ pub(crate) fn archive(home: &Path, session: &str, input: &str) -> Result<(String
     let request = serde_json::from_str::<ArchiveRequest>(input).map_err(|_| "无效的上下文整理参数")?;
     if let ArchiveRequest::List { offset } = request {
         let db = open_read(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
-        let (_, messages, _) = snapshot(&db, session).map_err(|e| e.message)?;
+        let (_, mut messages, _) = snapshot(&db, session).map_err(|e| e.message)?;
+        progress::migrate(&db, session, &mut messages);
         return Ok((progress::list(&messages, offset).to_string(), false));
     }
     let mut db = open_existing_for_write(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
@@ -454,6 +455,7 @@ pub(crate) fn archive(home: &Path, session: &str, input: &str) -> Result<(String
 {summary}");
             message["Content"] = json!(replacement);
             message["contextArchived"] = json!(true);
+            message["contextKeep"] = json!(false);
             message["contextOutputId"] = json!(output_id);
             json!({"archived":id,"output_id":output_id})
         }

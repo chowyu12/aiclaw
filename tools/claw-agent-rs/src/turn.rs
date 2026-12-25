@@ -374,18 +374,29 @@ impl Checkpoint {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let wire = wire_messages(
-            &prior,
-            &self.instructions,
-            &current_text,
-            &images,
-            self.direct_images,
-            &self.effective_model,
-            None,
-        )
-        .map_err(|error| error.message)?;
-        let body = model.compacted_body(wire)?;
-        let after = context::estimate_value(&body);
+        let project = |prior: &[Value]| {
+            let wire = wire_messages(
+                prior, &self.instructions, &current_text, &images,
+                self.direct_images, &self.effective_model, None,
+            ).map_err(|error| error.message)?;
+            model.compacted_body(wire)
+        };
+        let mut body = project(&prior)?;
+        let mut after = context::estimate_value(&body);
+        // Keep the reference-only handoff if escaping or framing exceeds the budget.
+        let target = before.min(context::auto::local_window(self.window).saturating_mul(8) / 10);
+        if after < target && let Some(note) = prior.last_mut()
+            && context::progress::restore_pins(home, session, note, (target - after).min(4096))
+        {
+            let expanded = project(&prior)?;
+            let cost = context::estimate_value(&expanded);
+            if cost < target {
+                body = expanded;
+                after = cost;
+            } else if let Some(note) = prior.last_mut() {
+                context::progress::strip_evidence(note);
+            }
+        }
         if after >= before {
             return Ok(None);
         }
@@ -959,6 +970,39 @@ fn prepare_turn(
             &tools.skill_instructions(config["model"]["contextWindow"].as_u64().unwrap_or(0)),
         );
     }
+    // Older databases contain only a checkpoint. Seed the complete transcript
+    // once before appending the first Rust turn so history does not lose it.
+    let has_transcript: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM transcript WHERE session_id = ?)",
+            [&input.session_id],
+            |row| row.get(0),
+        )
+        .map_err(TurnError::internal)?;
+    let command_review_requests = if tools.supports_commands() && !input.agent_assigned {
+        capture_command_review_requests(transaction, &input.session_id, has_transcript, &history, &input.text)
+            .map_err(TurnError::internal)?
+    } else {
+        Vec::new()
+    };
+    if !has_transcript {
+        for (index, message) in history.iter().enumerate() {
+            let fallback = format!("rust-legacy-{index}");
+            let id = message["ID"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&fallback);
+            transaction
+                .execute(
+                    "INSERT INTO transcript (session_id,message_id,body) VALUES (?,?,?)",
+                    params![input.session_id, id, message.to_string()],
+                )
+                .map_err(TurnError::internal)?;
+        }
+    }
+    if !text_only {
+        context::progress::prepare(transaction, &input.session_id, &mut history, &input.text);
+    }
     let channel_history: Vec<_> = if text_only {
         history
             .iter()
@@ -1019,36 +1063,6 @@ fn prepare_turn(
     model
         .apply_run_options(run, &config["reasoningSummary"])
         .map_err(TurnError::invalid)?;
-    // Older databases contain only a checkpoint. Seed the complete transcript
-    // once before appending the first Rust turn so history does not lose it.
-    let has_transcript: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM transcript WHERE session_id = ?)",
-            [&input.session_id],
-            |row| row.get(0),
-        )
-        .map_err(TurnError::internal)?;
-    let command_review_requests = if tools.supports_commands() && !input.agent_assigned {
-        capture_command_review_requests(transaction, &input.session_id, has_transcript, &history, &input.text)
-            .map_err(TurnError::internal)?
-    } else {
-        Vec::new()
-    };
-    if !has_transcript {
-        for (index, message) in history.iter().enumerate() {
-            let fallback = format!("rust-legacy-{index}");
-            let id = message["ID"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .unwrap_or(&fallback);
-            transaction
-                .execute(
-                    "INSERT INTO transcript (session_id,message_id,body) VALUES (?,?,?)",
-                    params![input.session_id, id, message.to_string()],
-                )
-                .map_err(TurnError::internal)?;
-        }
-    }
     // A follow-up like “edit the brief” often omits the file type.
     let previous_office = history.iter().rev().take_while(|m| m["Role"] != "user")
         .filter_map(|m| m["ToolCalls"].as_array()).flatten()
