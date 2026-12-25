@@ -1,3 +1,5 @@
+pub(crate) mod auto;
+
 use std::path::Path;
 
 use chrono::Utc;

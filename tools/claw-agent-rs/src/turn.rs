@@ -206,6 +206,11 @@ impl Checkpoint {
         let session = tools.session_id;
         let db = crate::session_store::open_read(home).map_err(|e| e.to_string())?.ok_or("会话不存在")?;
         let (_, history, _) = context::snapshot(&db, session).map_err(|e| e.message)?;
+        let goal = tools.goal_clock.read(home, session).map_err(|e| e.message)?;
+        self.project_history(model, goal, user, &history)
+    }
+
+    fn project_history(&self, model: &ChatModel, goal: Option<goal::Goal>, user: &Value, history: &[Value]) -> Result<Value, String> {
         let id = user["ID"].as_str().ok_or("当前消息缺少 ID")?;
         let current = history.iter().find(|item| item["ID"] == id).ok_or("当前消息不在工作上下文中")?;
         let mut text = self.current.clone();
@@ -215,13 +220,13 @@ impl Checkpoint {
                 text.push_str(extra);
             }
         }
-        if let Some(goal) = tools.goal_clock.read(home, session).map_err(|e| e.message)? {
+        if let Some(goal) = goal {
             text.push_str("\n\n");
             text.push_str(&goal.prompt());
         }
         let images = current["Images"].as_array().into_iter().flatten()
             .filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-        let messages = wire_messages(&history, &self.instructions, &text, &images,
+        let messages = wire_messages(history, &self.instructions, &text, &images,
             self.direct_images, &self.effective_model, Some(id)).map_err(|e| e.message)?;
         model.compacted_body(messages)
     }
@@ -1779,7 +1784,7 @@ impl Turn {
         let mut last_revision = None;
         let mut stalls = 0;
         let mut compactions = 0;
-        let mut agent_mail = Vec::new();
+        let mut agent_mail = Vec::<String>::new();
         // Provider usage covers the previous sample only. Count newly appended
         // input even when the local tokenizer underestimates the older history.
         let mut sampled_estimate = model
@@ -1806,9 +1811,29 @@ impl Turn {
                 }
             }
             let hub = &configuration_runtime.collaboration;
-            let estimated = model
-                .estimate()
-                .saturating_add(hub.pending_tokens(&session_id));
+            let mut estimated = model.estimate();
+            let load = estimated.max(checkpoint.previous_input.saturating_add(
+                estimated.saturating_sub(sampled_estimate)));
+            // Best effort. Failure to retain or encode leaves the original request intact.
+            if !external_text && model.tools_enabled()
+                && let Ok(Some(body)) = context::auto::project(
+                    &data_home, &session_id, load, checkpoint.window,
+                    |db, history| {
+                        let goal = goal::read_from(db, &session_id).map_err(|e| e.message)?;
+                        checkpoint.project_history(&model, goal, &user, history)
+                    },
+                )
+            {
+                model.install_checkpoint(body);
+                for text in &agent_mail {
+                    model.append_agent_mail(text);
+                }
+                let reduced = model.estimate();
+                checkpoint.previous_input = load.saturating_sub(estimated.saturating_sub(reduced));
+                sampled_estimate = reduced;
+                estimated = reduced;
+            }
+            let estimated = estimated.saturating_add(hub.pending_tokens(&session_id));
             if !external_text
                 && compactions < 2
                 && checkpoint.due(estimated, estimated.saturating_sub(sampled_estimate))
