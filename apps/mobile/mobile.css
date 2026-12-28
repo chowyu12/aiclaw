@@ -398,6 +398,10 @@ input[type='checkbox'] {
 .model-picker > :not(.model-results) {
   flex-shrink: 0;
 }
+.picker-channel { display:flex; gap:8px; align-items:center; }
+.picker-channel select { min-width:0; flex:1; padding:10px; border:1px solid var(--border); border-radius:12px; background:var(--soft); color:inherit; }
+.catalog-refresh { flex-shrink:0; padding:10px 4px; color:var(--accent); }
+.catalog-status { overflow-wrap:anywhere; padding-top:6px; }
 .model-query {
   width: 100%;
   margin: 8px 0;

@@ -15,6 +15,15 @@ export function setPreference(value) {
 }
 
 const english = {
+  "在系统浏览器中登录 ChatGPT，授权后自动同步模型。": "Sign in to ChatGPT in your browser to sync models automatically.",
+  "使用 ChatGPT 继续": "Continue with ChatGPT",
+  "重新连接 ChatGPT": "Reconnect ChatGPT",
+  "退出 ChatGPT": "Sign out of ChatGPT",
+  "渠道": "Provider",
+  "刷新模型清单": "Refresh models",
+  "已获取 {count} 个模型": "Fetched {count} models",
+  "此渠道需手动维护模型清单": "Manage models manually for this provider",
+  "搜索模型": "Search models",
   "无效的附件分页位置": "Invalid attachment page offset",
   "手动连接": "Manual connection",
   "连接 MCP": "Connect MCP",

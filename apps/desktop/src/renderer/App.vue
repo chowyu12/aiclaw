@@ -2,6 +2,8 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { sourceLinkClick } from "./source-links";
+import { subscriptionDue } from "./model-choices";
+import { refreshCatalog } from "./model-refresh";
 import { actions, store } from "./store";
 import ImageViewer from "./views/ImageViewer.vue";
 import ChatView from "./views/ChatView.vue";
@@ -130,6 +132,12 @@ onMounted(async () => {
     // 失败时会退回带重试按钮的提示页，不会卡在一个没有出口的界面上。
     await actions.startRuntime();
     if (store.runtime.state !== "ready") return;
+    for (const provider of store.providers) {
+      if (subscriptionDue(provider)) {
+        // 启动不等待网络，离线时继续使用上次清单。
+        void refreshCatalog(provider.id).catch(() => {});
+      }
+    }
     // 没有能用的模型就落到模型服务页，省得用户在对话页对着一个不能用的输入框。
     if (!(await actions.ensureDefaultModel())) {
       actions.setView(store.providers.length === 0 ? "providers" : "settings");

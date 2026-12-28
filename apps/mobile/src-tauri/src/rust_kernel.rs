@@ -54,6 +54,19 @@ pub(crate) async fn send(frame: String) -> Result<(), String> {
         .map_err(|_| "Rust kernel stopped".into())
 }
 
+pub(crate) async fn chatgpt(app: AppHandle, params: Value) -> Result<Value, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let runtime = &HOST.get().ok_or("Rust kernel has not started")?.runtime;
+    if params["disconnect"] == true {
+        let id = params["providerId"].as_i64().ok_or("无效的模型服务 ID")?;
+        return runtime.disconnect_chatgpt_provider(id).await;
+    }
+    runtime.connect_chatgpt_provider(params, |url| {
+        app.opener().open_url(url, None::<&str>)
+            .map_err(|_| "无法打开浏览器进行 ChatGPT 授权".into())
+    }).await
+}
+
 pub(crate) fn stop() {
     if let Some(host) = HOST.get() {
         host.runtime.interrupt_all();

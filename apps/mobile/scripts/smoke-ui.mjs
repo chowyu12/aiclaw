@@ -12,6 +12,8 @@ import { JSDOM } from 'jsdom'
 const temp = await mkdtemp(join(tmpdir(), 'aiclaw-mobile-ui-'))
 const workspace = join(temp, 'workspace')
 await mkdir(workspace)
+const subscription = { id: 7100, name:'ChatGPT · Fixture', type:'chatgpt-plan', apiKeySet:true, enabled:true, models:['gpt-6.3-astra'] }
+let subscriptionPulls = 0
 let autoMarkCalls=0, failCatalog=false
 const catalogAuth=[]
 let resumeStream, dropTimeline = false, droppedDelta = false, resumeCalls = 0
@@ -27,7 +29,7 @@ const fixture = createServer(async (req, res) => {
     catalogAuth.push(req.headers.authorization)
     const tools = req.headers.authorization === 'Bearer rotated-fixture'
     res.end(JSON.stringify({data:[{id:'fixture-model',context_length:32768,supported_parameters:tools ? ['tools'] : []},
-      {id:'second-model',context_length:65536}]}))
+      {id:'second-model',context_length:65536}, ...(catalogAuth.length === 3 ? [{id:'fresh-model'}] : [])]}))
     return
   }
   if(req.method!=='POST'){res.writeHead(405);res.end();return}
@@ -196,6 +198,10 @@ window.__TAURI_INTERNALS__ = {
       assert.equal(Buffer.from(args.encoded,'base64').toString(),'hello')
       return
     }
+    if (command === 'chatgpt_account') {
+      assert.equal(args.params.model, 'gpt-6.3-astra')
+      return subscription
+    }
     if(command==='kernel_start') return workspace
     if(command==='kernel_send') {
       const frame=JSON.parse(args.frame)
@@ -257,6 +263,16 @@ window.__TAURI_INTERNALS__ = {
         assert.equal(frame.params.requestId, interruptedFixture.requestId)
         interruptedFixture = null
         receive({payload:JSON.stringify({id:frame.id,result:{dismissed:true}})})
+        return
+      }
+      if (frame.method === 'provider/models' && frame.params.id === subscription.id) {
+        subscriptionPulls++
+        if (subscriptionPulls === 2) {
+          receive({payload:JSON.stringify({id:frame.id,error:{code:-32603,message:'offline subscription fixture'}})})
+          return
+        }
+        const models = ['gpt-6.3-astra', 'gpt-6-luna']
+        receive({payload:JSON.stringify({id:frame.id,result:{models,provider:{...subscription,models,subscriptionFetchedAt:Date.now()}}})})
         return
       }
       if(frame.method==='provider/models' && delayCatalog){
@@ -335,7 +351,7 @@ try {
   const service = name => [...doc.querySelectorAll('.provider-options button')].find(b =>
     (b.querySelector('span') || b).textContent.trim() === name)
   await until(()=>service('阿里云百炼') && service('百炼 Token Plan'))
-  for (const name of ['ChatGPT', 'GitHub Copilot', 'Google Vertex AI', 'Vertex AI Claude'])
+  for (const name of ['GitHub Copilot', 'Google Vertex AI', 'Vertex AI Claude'])
     assert.equal(service(name), undefined)
   service('OpenAI').click()
   await until(()=>doc.querySelector('form input[type=password]'))
@@ -428,6 +444,12 @@ try {
   doc.querySelector('button[aria-label="Default model for new chats"]').click()
   await until(()=>doc.querySelector('.model-option'))
   assert.ok(doc.querySelector('.model-option').textContent.includes('Tool calling'))
+  assert.match(doc.querySelector('.picker-channel select').textContent, /Fixture channel/)
+  doc.querySelector('.catalog-refresh').click()
+  await until(()=>doc.querySelector('.model-results').textContent.includes('fresh-model'))
+  assert.equal(catalogAuth[2], 'Bearer rotated-fixture')
+  assert.equal(doc.querySelectorAll('.model-option[aria-pressed="true"]').length, 1)
+  assert.ok(doc.querySelector('.model-results').textContent.includes('legacy-vl'))
   pressBack()
   await until(()=>!doc.querySelector('.model-picker'))
   failCatalog = false
@@ -447,6 +469,7 @@ try {
   assert.equal(doc.querySelector('#picker-title').textContent.trim(),'Image understanding')
   assert.ok(doc.querySelector('.model-option[aria-pressed="true"]').textContent.includes('Unassigned'))
   const optionsForRole = () => [...doc.querySelectorAll('.model-option b')].map(row=>row.textContent.trim())
+  assert.ok(doc.querySelector('.picker-channel select'))
   assert.deepEqual(optionsForRole(), ['Unassigned', 'fixture-model'])
   const fixtureVision = [...doc.querySelectorAll('.model-option')].find(row=>row.textContent.includes('fixture-model'))
   fixtureVision.click()
@@ -569,6 +592,10 @@ try {
   await until(()=>doc.querySelector('[aria-label="移除照片"] img'))
   button('second-model').click()
   await until(()=>doc.querySelector('.model-results button'))
+  assert.ok(!doc.querySelector('.picker-channel'))
+  assert.equal(doc.querySelector('.model-group h3').textContent, 'Fixture channel')
+  input(doc.querySelector('.model-query'),'Fixture channel legacy-vl')
+  await until(()=>doc.querySelectorAll('.model-option').length===1)
   const selectInPicker = name => [...doc.querySelectorAll('.model-results button')].find(b=>b.textContent.includes(name)).click()
   selectInPicker('legacy-vl')
   await until(()=>button('legacy-vl') && !doc.querySelector('[aria-label="发送"]').disabled)
@@ -1036,6 +1063,26 @@ try {
   doc.querySelector('.sidebar-settings').click()
   await until(()=>button('＋ 添加'))
   button('＋ 添加').click()
+  await until(()=>service('ChatGPT'))
+  service('ChatGPT').click()
+  await until(()=>button('使用 ChatGPT 继续'))
+  assert.ok(!doc.querySelector('form input[type=password]'))
+  button('使用 ChatGPT 继续').click()
+  await until(()=>subscriptionPulls === 1 && settingsRow('ChatGPT · Fixture')?.textContent.includes('2 个模型'))
+  doc.querySelector('[aria-label="新对话默认模型"]').click()
+  await until(()=>doc.querySelector('.picker-channel select'))
+  const subscriptionSelect = doc.querySelector('.picker-channel select')
+  subscriptionSelect.value = String(subscription.id)
+  subscriptionSelect.dispatchEvent(new window.Event('change', {bubbles:true}))
+  await until(()=>optionsForRole().includes('gpt-6-luna'))
+  doc.querySelector('.catalog-refresh').click()
+  await until(()=>doc.querySelector('.catalog-status')?.textContent.includes('offline subscription fixture'))
+  assert.deepEqual(optionsForRole(), ['gpt-6.3-astra', 'gpt-6-luna'])
+  doc.querySelector('.catalog-refresh').click()
+  await until(()=>subscriptionPulls === 3)
+  pressBack()
+  await until(()=>button('＋ 添加'))
+  button('＋ 添加').click()
   await until(()=>service('Ollama'))
   service('Ollama').click()
   await until(()=>doc.querySelector('form input[placeholder*="11434"]'))
@@ -1050,6 +1097,17 @@ try {
   await until(()=>doc.querySelector('[aria-label="新对话默认模型"]')?.textContent.includes('local-fixture'))
   assert.ok(window.localStorage.getItem('mobile-model').includes('local-fixture'))
   assert.equal(autoMarkCalls, markCallsBeforeLocal, 'local setup should not fetch an internet catalog')
+  doc.querySelector('[aria-label="新对话默认模型"]').click()
+  await until(()=>doc.querySelector('.picker-channel select'))
+  const channel = doc.querySelector('.picker-channel select')
+  assert.ok(channel.options.length >= 2)
+  assert.deepEqual(optionsForRole(), ['local-fixture:8b'])
+  channel.selectedIndex = [...channel.options].findIndex(o => o.value !== channel.value)
+  channel.dispatchEvent(new window.Event('change', {bubbles:true}))
+  await until(()=>!optionsForRole().includes('local-fixture:8b'))
+  assert.ok(window.localStorage.getItem('mobile-model').includes('local-fixture'))
+  pressBack()
+  await until(()=>!doc.querySelector('.model-picker'))
   pressBack()
   await until(()=>doc.querySelector('[aria-label="会话历史"]'))
   doc.querySelector('[aria-label="会话历史"]').click()

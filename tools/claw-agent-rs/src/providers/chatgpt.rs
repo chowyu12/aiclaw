@@ -28,7 +28,7 @@ const CALLBACK_PATH: &str = "/auth/callback";
 #[derive(Serialize, Deserialize)]
 pub(super) struct Account {
     pub(super) client_id: String,
-    subject: String,
+    pub(super) subject: String,
     pub(super) label: String,
     id_token: String,
     pub(super) access_token: String,

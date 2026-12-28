@@ -121,3 +121,12 @@ test("听写 / 朗读勾反了要当场提醒", () => {
   assert.equal(markConflict("qwen3-asr-flash#stt,tts"), "", "两个都勾的不算反");
   assert.equal(markConflict("qwen3.5-omni-plus#stt,tts"), "", "名字看不出来的不提醒");
 });
+
+test("刷新后根据渠道返回的能力筛选，排除明确不支持及未经验证的看图标记", () => {
+  const provider = { ...providers[0]!, models: ["new", "blocked#vision", "old#vision"], modelRoutes: {
+    new: { capabilities: { vision: "supported", contextWindow: 32768 } },
+    blocked: { capabilities: { vision: "unsupported" } },
+    old: { unverifiedRoles: ["vision"], evidence: { vision: { source: "model-mark" } }, capabilities: { vision: "supported" } },
+  } };
+  assert.deepEqual(roleCandidates([provider], "vision").map(c => [c.model, c.context]), [["new", 32768]]);
+});

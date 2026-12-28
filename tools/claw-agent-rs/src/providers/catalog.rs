@@ -22,11 +22,38 @@ struct CatalogRequest {
 pub(crate) async fn fetch(app_db: Option<PathBuf>, id: i64) -> Result<Value, String> {
     let path = app_db.ok_or("模型服务配置库未启用")?;
     let db = path.clone();
-    let (provider, request) = tokio::task::spawn_blocking(move || prepare(&db, id))
-        .await
-        .map_err(|_| "读取模型服务配置失败")??;
-    let (models, caps) = request.list().await?;
-    tokio::task::spawn_blocking(move || cache(&path, provider, request.credential, models, caps))
+    let prepared = tokio::task::spawn_blocking(move || {
+        let provider = load_provider(&db, id)?;
+        if provider.kind == "chatgpt-plan" {
+            return Ok::<_, String>(None);
+        }
+        let request = catalog_request(&db, &provider)?;
+        let identity = request.credential.clone();
+        Ok(Some((provider, request, identity)))
+    })
+    .await
+    .map_err(|_| "读取模型服务配置失败")??;
+    let (provider, request, identity) = match prepared {
+        Some(prepared) => prepared,
+        None => {
+            // Token refresh can rotate the stored account. Re-read before caching.
+            let token = super::chatgpt::access_for(&path, id).await?;
+            let db = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let current = load_provider(&db, id)?;
+                if current.kind != "chatgpt-plan" {
+                    return Err("ChatGPT 渠道已变化，请重新刷新".to_owned());
+                }
+                let identity = open_credential(&db, &current.stored_key)?;
+                let request = chatgpt_catalog(&identity, token)?;
+                Ok((current, request, identity))
+            })
+            .await
+            .map_err(|_| "读取 ChatGPT 账号失败")??
+        }
+    };
+    let (models, caps) = request.list(provider.kind == "chatgpt-plan").await?;
+    tokio::task::spawn_blocking(move || cache(&path, provider, identity, models, caps))
         .await
         .map_err(|_| "保存模型能力缓存失败")?
 }
@@ -51,7 +78,7 @@ pub(crate) async fn discover(draft: Value) -> Result<Value, String> {
     if !local && credential.is_empty() {
         return Err("模型服务没有配置 Key".into());
     }
-    let (models, capabilities) = request.list().await?;
+    let (models, capabilities) = request.list(false).await?;
     Ok(json!({"models":models,"capabilities":capabilities}))
 }
 
@@ -80,7 +107,7 @@ impl CatalogRequest {
         })
     }
 
-    async fn list(&self) -> Result<(Vec<String>, Map<String, Value>), String> {
+    async fn list(&self, subscription: bool) -> Result<(Vec<String>, Map<String, Value>), String> {
         let mut response = self
             .http(Duration::from_secs(15))?
             .send()
@@ -93,7 +120,14 @@ impl CatalogRequest {
             ));
         }
         let raw = read_catalog(&mut response, MAX_CATALOG_BYTES).await?;
-        decode_catalog(&raw, &self.protocol)
+        decode_catalog(
+            &raw,
+            if subscription {
+                "chatgpt-plan"
+            } else {
+                &self.protocol
+            },
+        )
     }
 
     fn http(&self, timeout: Duration) -> Result<reqwest::RequestBuilder, String> {
@@ -199,7 +233,7 @@ pub(crate) async fn diagnose(app_db: Option<PathBuf>, id: i64, model: &str) -> S
     report
 }
 
-fn prepare(path: &Path, id: i64) -> Result<(Provider, CatalogRequest), String> {
+fn load_provider(path: &Path, id: i64) -> Result<Provider, String> {
     let connection = open(path)?;
     let provider = connection
         .query_row("SELECT * FROM providers WHERE id=?", [id], read_provider)
@@ -209,11 +243,31 @@ fn prepare(path: &Path, id: i64) -> Result<(Provider, CatalogRequest), String> {
     if !provider.enabled {
         return Err("模型服务已停用".into());
     }
+    Ok(provider)
+}
+
+fn prepare(path: &Path, id: i64) -> Result<(Provider, CatalogRequest), String> {
+    let provider = load_provider(path, id)?;
+    let request = catalog_request(path, &provider)?;
+    Ok((provider, request))
+}
+
+// Send only the short-lived access token to the fixed account resource.
+fn chatgpt_catalog(identity: &str, token: String) -> Result<CatalogRequest, String> {
+    let account: super::chatgpt::Account =
+        serde_json::from_str(identity).map_err(|_| "请在模型服务中重新连接 ChatGPT")?;
+    if token.is_empty() || account.access_token != token {
+        return Err("ChatGPT 渠道已变化，请重新刷新".into());
+    }
+    CatalogRequest::new(super::chatgpt::RESOURCE, "responses", token, false)
+}
+
+fn catalog_request(path: &Path, provider: &Provider) -> Result<CatalogRequest, String> {
     if provider.kind == "github-copilot" {
         return Err("请在 GitHub Copilot 渠道中刷新订阅模型".into());
     }
     if provider.kind == "chatgpt-plan" {
-        return Err("请在 ChatGPT 渠道中手动添加订阅可用的模型 ID".into());
+        return Err("请在 ChatGPT 渠道中刷新订阅模型".into());
     }
     if super::vertex::uses_adc(&provider.kind) {
         return Err("请手动添加 Google Cloud 项目中可用的模型 ID".into());
@@ -230,8 +284,7 @@ fn prepare(path: &Path, id: i64) -> Result<(Provider, CatalogRequest), String> {
         provider.base_url.trim()
     };
     mutations::validate_bailian(&provider.kind, base, Some(&credential))?;
-    let request = CatalogRequest::new(base, protocol, credential, provider.is_local())?;
-    Ok((provider, request))
+    CatalogRequest::new(base, protocol, credential, provider.is_local())
 }
 
 fn cache(
@@ -264,10 +317,34 @@ fn cache(
     let mut metadata = current.catalog_metadata(&current_key);
     metadata["models"] = json!(caps);
     metadata["fetchedAt"] = json!(Utc::now().timestamp_millis());
-    tx.execute(
-        "UPDATE providers SET model_metadata=? WHERE id=?",
-        params![metadata.to_string(), current.id],
-    )
+    if current.kind == "chatgpt-plan" {
+        // Commit the list and its timestamp together. Preserve local marks and ordering.
+        let mut known = current
+            .models
+            .iter()
+            .map(|entry| mutations::split_model(entry).0.to_lowercase())
+            .collect::<BTreeSet<_>>();
+        current.models.extend(
+            models
+                .iter()
+                .filter(|name| known.insert(name.to_lowercase()))
+                .cloned(),
+        );
+        metadata["subscriptionFetchedAt"] = metadata["fetchedAt"].clone();
+        tx.execute(
+            "UPDATE providers SET model_metadata=?, models=? WHERE id=?",
+            params![
+                metadata.to_string(),
+                json!(current.models).to_string(),
+                current.id
+            ],
+        )
+    } else {
+        tx.execute(
+            "UPDATE providers SET model_metadata=? WHERE id=?",
+            params![metadata.to_string(), current.id],
+        )
+    }
     .map_err(sql_failure)?;
     tx.commit().map_err(sql_failure)?;
     current.metadata = metadata;
@@ -277,13 +354,32 @@ fn cache(
 fn decode_catalog(raw: &[u8], protocol: &str) -> Result<(Vec<String>, Map<String, Value>), String> {
     let catalog: Value = serde_json::from_slice(raw).map_err(|_| "模型清单格式错误")?;
     let is_gemini = protocol == "gemini";
-    let entries = catalog[if is_gemini { "models" } else { "data" }]
-        .as_array()
-        .ok_or("响应缺少模型清单")?;
+    let subscription = protocol == "chatgpt-plan" && catalog["models"].is_array();
+    let entries = catalog[if is_gemini || subscription {
+        "models"
+    } else {
+        "data"
+    }]
+    .as_array()
+    .ok_or("响应缺少模型清单")?;
     let mut names = BTreeSet::new();
     let mut capabilities = Map::new();
     for entry in entries {
-        let field = if is_gemini { "name" } else { "id" };
+        if subscription
+            && (entry["visibility"] != "list"
+                || entry["supported_in_api"] == false
+                || entry["allow_only_chatgpt_workspace_executor"] == true
+                || entry["allow_only_codex_cloud_agent_orchestrator"] == true)
+        {
+            continue;
+        }
+        let field = if subscription {
+            "slug"
+        } else if is_gemini {
+            "name"
+        } else {
+            "id"
+        };
         let raw_name = entry[field].as_str().unwrap_or("");
         let name = if is_gemini {
             raw_name.strip_prefix("models/").unwrap_or(raw_name)
@@ -291,7 +387,13 @@ fn decode_catalog(raw: &[u8], protocol: &str) -> Result<(Vec<String>, Map<String
             raw_name
         }
         .trim();
-        if name.is_empty() {
+        if name.is_empty()
+            || (protocol == "chatgpt-plan"
+                && (name.len() > 160
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))))
+        {
             continue;
         }
         names.insert(name.to_owned());
@@ -325,17 +427,27 @@ fn decode_catalog(raw: &[u8], protocol: &str) -> Result<(Vec<String>, Map<String
                     hints["reasoningEfforts"] = json!(supported.join(","));
                 }
             }
-            if entry["context_length"]
+            let window = if subscription {
+                &entry["context_window"]
+            } else {
+                &entry["context_length"]
+            };
+            if window
                 .as_u64()
                 .is_some_and(|limit| limit > 0 && limit <= 100_000_000)
             {
-                hints["contextWindow"] = entry["context_length"].clone();
+                hints["contextWindow"] = window.clone();
             }
             hints["apiProtocol"] = entry["api_protocol"].clone();
-            if let Some(levels) = entry["reasoning_efforts"].as_array() {
+            let levels = if subscription {
+                &entry["supported_reasoning_levels"]
+            } else {
+                &entry["reasoning_efforts"]
+            };
+            if let Some(levels) = levels.as_array() {
                 let levels = levels
                     .iter()
-                    .filter_map(Value::as_str)
+                    .filter_map(|level| level.as_str().or_else(|| level["effort"].as_str()))
                     .filter(|level| {
                         matches!(
                             *level,
@@ -370,7 +482,12 @@ fn decode_catalog(raw: &[u8], protocol: &str) -> Result<(Vec<String>, Map<String
                     ),
                 );
             }
-            if let Some(modalities) = entry["architecture"]["input_modalities"].as_array() {
+            let source = if subscription {
+                entry
+            } else {
+                &entry["architecture"]
+            };
+            if let Some(modalities) = source["input_modalities"].as_array() {
                 insert_support(
                     &mut hints,
                     "vision",
@@ -394,6 +511,9 @@ fn decode_catalog(raw: &[u8], protocol: &str) -> Result<(Vec<String>, Map<String
             capabilities.insert(name.into(), Value::Object(mapped));
         }
     }
+    if protocol == "chatgpt-plan" && names.is_empty() {
+        return Err("ChatGPT 未返回可用模型，已保留原清单".into());
+    }
     Ok((names.into_iter().collect(), capabilities))
 }
 
@@ -410,6 +530,131 @@ fn insert_support(hints: &mut Value, field: &str, supported: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_filters_hidden_and_restricted_models_and_extracts_capabilities() {
+        let raw = json!({"models":[
+            {"slug":"gpt-visible","visibility":"list","supported_in_api":true,
+             "context_window":272000,"input_modalities":["text","image","audio"],
+             "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},
+            {"slug":"hidden","visibility":"hide"},
+            {"slug":"workspace","visibility":"list","allow_only_chatgpt_workspace_executor":true},
+            {"slug":"cloud","visibility":"list","allow_only_codex_cloud_agent_orchestrator":true},
+            {"slug":"unsupported","visibility":"list","supported_in_api":false},
+            {"slug":"bad#image","visibility":"list"}
+        ]});
+        let (models, caps) = decode_catalog(raw.to_string().as_bytes(), "chatgpt-plan").unwrap();
+        assert_eq!(models, ["gpt-visible"]);
+        assert_eq!(caps["gpt-visible"]["vision"], "supported");
+        assert_eq!(caps["gpt-visible"]["audioInput"], "supported");
+        assert_eq!(caps["gpt-visible"]["contextWindow"], 272000);
+        assert_eq!(caps["gpt-visible"]["reasoningEfforts"], "low,high");
+        assert!(decode_catalog(br#"{"models":[]}"#, "chatgpt-plan").is_err());
+        assert!(decode_catalog(raw.to_string().as_bytes(), "responses").is_err());
+        assert_eq!(
+            decode_catalog(br#"{"data":[{"id":"api-model"}]}"#, "chatgpt-plan")
+                .unwrap()
+                .0,
+            ["api-model"]
+        );
+    }
+
+    #[test]
+    fn subscription_cache_merges_once_and_survives_token_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("app.db");
+        let mut account = json!({"client_id":"fixture","subject":"account-id","label":"account",
+            "id_token":"id","access_token":"access","refresh_token":"refresh","expires_at":0});
+        let initial = mutations::save_account_provider(
+            &path,
+            json!({
+                "name":"ChatGPT","type":"chatgpt-plan","baseUrl":super::super::chatgpt::RESOURCE,
+                "apiProtocol":"responses","apiKey":account.to_string(),"models":[]
+            }),
+            false,
+        )
+        .unwrap();
+        let id = initial["id"].as_i64().unwrap();
+        assert_eq!(initial["models"][0], "gpt-6.3-astra");
+        assert!(initial["subscriptionFetchedAt"].is_null());
+        mutations::update(
+            Some(&path),
+            json!({"id":id,"models":["custom#vision@8192","manual"]}),
+        )
+        .unwrap();
+        let raw = br#"{"models":[{"slug":"custom","visibility":"list"},{"slug":"new","visibility":"list","context_window":32768}]}"#;
+        for _ in 0..2 {
+            let (names, caps) = decode_catalog(raw, "chatgpt-plan").unwrap();
+            let result = cache(
+                &path,
+                load_provider(&path, id).unwrap(),
+                account.to_string(),
+                names,
+                caps,
+            )
+            .unwrap();
+            assert_eq!(
+                result["provider"]["models"],
+                json!(["custom#vision@8192", "manual", "new"])
+            );
+            assert!(
+                result["provider"]["subscriptionFetchedAt"]
+                    .as_i64()
+                    .unwrap()
+                    > 0
+            );
+        }
+        account["access_token"] = json!("rotated");
+        let updated = mutations::save_account_provider(
+            &path,
+            json!({
+                "id":id,"type":"chatgpt-plan","baseUrl":super::super::chatgpt::RESOURCE,
+                "apiProtocol":"responses","apiKey":account.to_string()
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            updated["modelRoutes"]["new"]["capabilities"]["contextWindow"],
+            32768
+        );
+        assert!(!updated.to_string().contains("rotated"));
+        let resolved =
+            super::super::resolve(Some(&path), &json!({"providerId":id,"model":"new"})).unwrap();
+        assert_eq!(resolved.config["capabilities"]["contextWindow"], 32768);
+        let previous = load_provider(&path, id).unwrap();
+        mutations::update(Some(&path), json!({"id":id, "models":["manual-edit"]})).unwrap();
+        assert!(
+            cache(
+                &path,
+                previous,
+                account.to_string(),
+                vec!["stale".into()],
+                Map::new()
+            )
+            .is_err()
+        );
+        assert_eq!(load_provider(&path, id).unwrap().models, ["manual-edit"]);
+    }
+
+    #[test]
+    fn chatgpt_catalog_binds_only_the_current_access_token_to_the_account_resource() {
+        let identity = json!({
+            "client_id":"fixture","subject":"id","label":"account","expires_at":0,
+            "id_token":"id-secret","access_token":"access","refresh_token":"refresh-secret"
+        })
+        .to_string();
+        assert!(chatgpt_catalog(&identity, "stale".into()).is_err());
+        let request = chatgpt_catalog(&identity, "access".into()).unwrap();
+        let http = request
+            .http(Duration::from_secs(1))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(http.url().as_str(), "https://api.openai.com/v1/models");
+        assert_eq!(http.headers()["authorization"], "Bearer access");
+        assert!(http.body().is_none());
+    }
 
     #[tokio::test]
     async fn network_diagnostics_only_probes_the_configured_catalog() {

@@ -103,14 +103,15 @@ pub(crate) fn resolve(app_db: Option<&Path>, config: &Value) -> Result<ResolvedM
         return Err(format!("模型服务已停用（id={id}）"));
     }
     if provider.kind == "chatgpt-plan" {
-        if !chatgpt::decode_account(path, &provider.stored_key)?.connected() {
+        let identity = open_credential(path, &provider.stored_key)?;
+        if !serde_json::from_str::<chatgpt::Account>(&identity).is_ok_and(|a| a.connected()) {
             return Err("请在模型服务中连接 ChatGPT 账号".into());
         }
         let mut config = config.clone();
         config["baseUrl"] = json!(chatgpt::RESOURCE);
         config["apiProtocol"] = json!("responses");
         config["serviceProfile"] = json!("chatgpt-plan");
-        let route = provider.route(config["model"].as_str().unwrap_or_default(), None);
+        let route = provider.route(config["model"].as_str().unwrap_or_default(), Some(&identity));
         config["capabilities"] = route["capabilities"].clone();
         return Ok(ResolvedModel {
             config,
@@ -478,6 +479,11 @@ impl Provider {
     }
 
     fn catalog_identity(&self, key: &str) -> String {
+        // OAuth token rotation does not change the account's model catalog.
+        let account = (self.kind == "chatgpt-plan")
+            .then(|| serde_json::from_str::<chatgpt::Account>(key).ok())
+            .flatten();
+        let key = account.as_ref().map_or(key, |a| a.subject.as_str());
         Sha256::digest(format!("{}\0{}\0{}", self.kind, self.base_url, key))
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -505,7 +511,16 @@ impl Provider {
     fn public_view(&self, path: &Path) -> Value {
         let credential = open_credential(path, &self.stored_key).ok();
         let mut routes = Map::new();
-        for entry in &self.models {
+        // A missing subscription catalog must not prevent offline startup.
+        // Keep the fallback out of storage so it cannot pollute later syncs.
+        let fallback;
+        let models = if self.kind == "chatgpt-plan" && self.models.is_empty() {
+            fallback = vec!["gpt-6.3-astra".to_owned(), "gpt-6-luna".to_owned()];
+            &fallback
+        } else {
+            &self.models
+        };
+        for entry in models {
             let (model, _, _) = mutations::split_model(entry);
             routes.insert(model.into(), self.route(model, credential.as_deref()));
         }
@@ -519,7 +534,8 @@ impl Provider {
             "id":self.id,"name":self.name,"type":self.kind,"apiProtocol":self.api_protocol,
             "baseUrl":self.base_url,"defaultBaseUrl":self.default_endpoint(default["apiProtocol"].as_str().unwrap_or("")),
             "apiKeySet":key_set,"apiKeyOptional":self.is_local(),"googleCloudAuth":vertex::uses_adc(&self.kind),
-            "enabled":self.enabled,"models":self.models,"serviceProfile":self.profile(),
+            "enabled":self.enabled,"models":models,"serviceProfile":self.profile(),
+            "subscriptionFetchedAt":self.metadata["subscriptionFetchedAt"].as_i64(),
             "routingMode":if self.manual {"manual"} else {"auto"},
             "modelOverrides":self.overrides,"capabilityOverrides":self.capabilities,"modelRoutes":routes
         })

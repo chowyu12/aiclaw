@@ -9,6 +9,7 @@ import RecoveryCard from './RecoveryCard.vue'
 import ToolActivity from './ToolActivity.vue'
 import MessageMarkdown from './MessageMarkdown.vue'
 import { mobileOutput } from './chat-output.js'
+import { channelLabel, mergeModelCatalog, subscriptionDue } from '../desktop/src/renderer/model-choices.ts'
 import { parseModelMark } from '../desktop/src/renderer/model-roles.ts'
 import { describeModel } from './model-labels.js'
 import MediaImage from './MediaImage.vue'
@@ -67,13 +68,13 @@ const files = ref([]),
   selected = ref(''),
   scroller = ref(null)
 const modelId = (p, m) => JSON.stringify([p, m])
+const channels = computed(() => providers.value.filter(p => p.enabled && (p.type !== 'chatgpt-plan' || p.apiKeySet)))
 const choices = computed(() =>
-  providers.value
-    .filter((p) => p.enabled)
+  channels.value
     .flatMap((p) =>
       p.models.map(entry => {
         const model = describeModel(entry, p.modelRoutes)
-        return { ...model, key: modelId(p.id, model.name), provider: p.id, channel: p.name }
+        return { ...model, key: modelId(p.id, model.name), provider: p.id, channel: channelLabel(p, providers.value) }
       }),
     ),
 )
@@ -99,10 +100,40 @@ const modelCandidates = computed(() =>
   modelTarget.value === 'role'
     ? choices.value.filter(model => model.supportedRoles.includes(modelRole.value?.key))
     : choices.value)
+const pickerChannel = ref(null)
+const catalogStatus = ref('')
+const pickerProvider = computed(() => channels.value.find(p => p.id === pickerChannel.value))
+const manualOnly = computed(() => pickerProvider.value?.googleCloudAuth || manualCatalog(pickerProvider.value?.type))
+const visibleModels = computed(() => modelTarget.value === 'chat' ? modelCandidates.value
+  : modelCandidates.value.filter(m => m.provider === pickerChannel.value))
+
+async function refreshCatalog() {
+  const id = pickerChannel.value
+  if (!id || manualOnly.value) return
+  await syncCatalog(id, true)
+}
+async function syncCatalog(id, interactive = false) {
+  if (marking.value.has(id)) return
+  marking.value.add(id)
+  if (interactive) catalogStatus.value = ''
+  try {
+    const { models, provider } = await rpc('provider/models', { id })
+    const merged = mergeModelCatalog(provider.models, models)
+    const updated = merged.length === provider.models.length ? provider
+      : await rpc('provider/update', { id, models: merged })
+    providers.value = providers.value.map(p => p.id === id ? updated : p)
+    if (interactive && pickerChannel.value === id) catalogStatus.value = t('已获取 {count} 个模型', { count: models.length })
+  } catch (error) {
+    if (interactive && pickerChannel.value === id) catalogStatus.value = String(error.message || error)
+  } finally {
+    marking.value.delete(id)
+  }
+}
+
 const matchingModelGroups = computed(() => {
   const words = modelQuery.value.toLowerCase().trim().split(/\s+/)
   const groups = new Map()
-  for (const model of modelCandidates.value) {
+  for (const model of visibleModels.value) {
     const label = (model.name + ' ' + model.channel + ' ' + model.label).toLowerCase()
     if (!words.every(word => label.includes(word))) continue
     if (!groups.has(model.provider)) groups.set(model.provider, { id:model.provider, channel:model.channel, models:[] })
@@ -113,6 +144,9 @@ const matchingModelGroups = computed(() => {
 function openModels(target = 'chat', role = null) {
   modelTarget.value = target
   modelRole.value = role
+  catalogStatus.value = ''
+  pickerChannel.value = choices.value.find(m => m.key === activeModelKey.value)?.provider
+    ?? modelCandidates.value[0]?.provider ?? channels.value[0]?.id
   modelQuery.value = ''
   panel.value = 'models'
 }
@@ -621,6 +655,10 @@ function saved(c, keyChanged, asDefault) {
   if (asDefault && c.models[0]) setDefault(modelId(c.id, parseModelMark(c.models[0]).name))
   if (!current.value) selected.value = defaultChoice.value?.key || ''
   navigate('settings')
+  if (c.type === 'chatgpt-plan') {
+    if (keyChanged && c.apiKeySet && c.enabled) void syncCatalog(c.id)
+    return
+  }
   if (keyChanged || !previous || previous.baseUrl !== c.baseUrl || JSON.stringify(previous.models) !== JSON.stringify(c.models))
     void markProvider(c.id)
 }
@@ -846,6 +884,7 @@ onMounted(() =>
     await rpc('config/locale', { locale: locale.value })
     ready.value = true
     providers.value = (await rpc('provider/list')).providers || []
+    for (const p of providers.value) if (subscriptionDue(p)) void syncCatalog(p.id)
     selected.value = defaultChoice.value?.key || ''
     engines.value = (await rpc('search/list')).engines || []
     await refresh()
@@ -1048,7 +1087,7 @@ async function answer(f, approved) {
             <p v-if="!providers.length">{{ t('添加渠道后即可选择对话模型。') }}</p>
             <div v-for="p in providers" :key="p.id" class="row">
               <button :disabled="marking.has(p.id)" @click="edit(p)">{{ p.name }} <small>{{ t('{count} 个模型', {count:p.models.length}) }} ›</small></button>
-              <button v-if="!p.apiKeyOptional" :disabled="marking.has(p.id)" @click="markProvider(p.id)">{{ marking.has(p.id) ? t('正在识别…') : t('自动识别能力') }}</button>
+              <button v-if="!p.apiKeyOptional && p.type !== 'chatgpt-plan'" :disabled="marking.has(p.id)" @click="markProvider(p.id)">{{ marking.has(p.id) ? t('正在识别…') : t('自动识别能力') }}</button>
             </div>
             <small v-if="markStatus" role="status">{{ markStatus.failed ? t('自动识别失败，可重试') : t('{name}：匹配 {matched} 个，按名称推测 {guessed} 个，未匹配 {unmatched} 个', markStatus) }}{{ markStatus.note ? ' · ' + markStatus.note : '' }}</small>
           </div>
@@ -1239,8 +1278,19 @@ async function answer(f, approved) {
           <button :aria-label="t('关闭')" @click="panel = ''">×</button>
         </div>
         <template v-if="panel === 'models'">
+          <template v-if="modelTarget !== 'chat'">
+            <div class="picker-channel">
+              <select v-model="pickerChannel" :aria-label="t('渠道')" :disabled="!channels.length" @change="modelQuery = ''; catalogStatus = ''">
+                <option v-for="p in channels" :key="p.id" :value="p.id">{{ channelLabel(p, providers) }}</option>
+              </select>
+              <button class="catalog-refresh" :aria-label="t('刷新模型清单')" :disabled="!pickerProvider || marking.has(pickerChannel) || manualOnly" @click="refreshCatalog">
+                {{ marking.has(pickerChannel) ? t('正在识别…') : t('刷新模型清单') }}
+              </button>
+            </div>
+            <small v-if="manualOnly || catalogStatus" class="catalog-status" role="status">{{ manualOnly ? t('此渠道需手动维护模型清单') : catalogStatus }}</small>
+          </template>
           <input v-model="modelQuery" class="model-query" type="search"
-            :aria-label="t('搜索模型或渠道')" :placeholder="t('搜索模型或渠道')" autocomplete="off"
+            :aria-label="t('搜索模型或渠道')" :placeholder="modelTarget === 'chat' ? t('搜索模型或渠道') : t('搜索模型')" autocomplete="off"
             autocapitalize="none" :spellcheck="false" />
           <div class="model-results">
             <button v-if="modelTarget === 'role'" type="button" class="row wide model-option"
@@ -1249,14 +1299,14 @@ async function answer(f, approved) {
               <span v-if="activeModelKey === ''" class="model-check" aria-hidden="true">✓</span>
             </button>
             <section v-for="group in matchingModelGroups" :key="group.id" class="model-group">
-              <h3>{{ group.channel }}</h3>
+              <h3 v-if="modelTarget === 'chat'">{{ group.channel }}</h3>
               <button v-for="m in group.models" :key="m.key" type="button" class="row wide model-option"
                 :aria-pressed="activeModelKey === m.key" @click="pickModel(m)">
                 <span class="model-description"><b>{{ m.name }}</b><small>{{ m.label }}</small></span>
                 <span v-if="activeModelKey === m.key" class="model-check" aria-hidden="true">✓</span>
               </button>
             </section>
-            <p v-if="!matchingModelGroups.length" role="status">{{ modelCandidates.length ? t('没有匹配的模型') : modelTarget === 'role' ? t('暂无具备该能力的模型') : t('暂无已启用的模型') }}</p>
+            <p v-if="!matchingModelGroups.length" role="status">{{ visibleModels.length ? t('没有匹配的模型') : modelTarget === 'role' ? t('暂无具备该能力的模型') : t('暂无已启用的模型') }}</p>
           </div>
           <button @click="navigate('settings')">{{ t('管理模型渠道 ›') }}</button>
         </template>

@@ -6,6 +6,11 @@ import { rpc } from './kernel.js'
 const props = defineProps({ choices: Array, settings: Object })
 const emit = defineEmits(['update', 'back', 'pick-role'])
 const set = (key, value) => emit('update', { ...props.settings, [key]: value })
+function roleLabel(key) {
+  const model = props.choices.find(m => m.key === props.settings.roles[key])
+  return model ? model.name + ' · ' + model.channel : t('未指定')
+}
+
 const roles = {
   vision: '图片理解',
   image: '图片生成',
@@ -90,7 +95,7 @@ function testSummary({imap, smtp}) {
     <div class="group">
       <button v-for="(label, key) in roles" :key="key" type="button" class="settings-model-trigger"
         :aria-label="t(label)" aria-haspopup="dialog" @click="emit('pick-role', {key, label})">
-        <span><b>{{ t(label) }}</b><small>{{ choices.find(model => model.key === settings.roles[key])?.name || t('未指定') }}</small></span>
+        <span><b>{{ t(label) }}</b><small>{{ roleLabel(key) }}</small></span>
         <span aria-hidden="true">›</span>
       </button>
     </div>

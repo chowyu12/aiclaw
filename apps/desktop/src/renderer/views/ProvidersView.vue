@@ -4,6 +4,7 @@ import SettingsHeading from "./SettingsHeading.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import type { CopilotConnectionRequest } from "../../shared/types";
 import { actions, store } from "../store";
+import { refreshCatalog } from "../model-refresh";
 import { describeError } from "../errors";
 import { t } from "../i18n";
 import { API_MODEL_PROVIDERS, OPENAI_DEFAULT_MODEL } from "../../shared/api-model-providers";
@@ -365,6 +366,7 @@ async function connectChatgpt(params: { providerId?: number; model?: string }): 
   if (!connect) throw new Error(t("请在 AIClaw 桌面应用中连接 ChatGPT。"));
   const provider = await connect(params) as ProviderRow;
   await actions.loadProviders();
+  if (provider.enabled) void fetchModels(provider);
   return provider;
 }
 
@@ -480,20 +482,9 @@ async function toggleRole(provider: ProviderRow, entry: string, role: ModelRole,
 async function fetchModels(provider: ProviderRow): Promise<void> {
   fetches[provider.id] = { loading: true };
   try {
-    const remote = await actions.fetchProviderModels(provider.id);
-    // 按模型名比，不按整条字符串：清单里的 `qwen-image-3.0#image` 与拉回来的
-    // `qwen-image-3.0` 是同一个模型，按字符串比会出现两行。
-    const merged = [...provider.models];
-    const known = new Set(merged.map((entry) => parseModelMark(entry).name.toLowerCase()));
-    for (const name of remote) {
-      const key = parseModelMark(name).name.toLowerCase();
-      if (known.has(key)) continue;
-      known.add(key);
-      merged.push(name);
-    }
-    await actions.updateProvider({ id: provider.id, models: merged });
-    if (pendingDefault.value === provider.id && merged[0]) await setDefaultProvider(provider.id, merged[0]);
-    fetches[provider.id] = { loading: false, count: remote.length };
+    const { count, first } = await refreshCatalog(provider.id);
+    if (pendingDefault.value === provider.id && first) await setDefaultProvider(provider.id, first);
+    fetches[provider.id] = { loading: false, count };
   } catch (error) {
     fetches[provider.id] = { loading: false, error: describeError(error) };
   }
@@ -763,7 +754,7 @@ function summary(provider: ProviderRow): string {
           <div class="fetch">
             <button
               class="ghost small"
-              v-if="!provider.googleCloudAuth && !accountPreset(provider.type)"
+              v-if="!provider.googleCloudAuth && provider.type !== 'github-copilot'"
               :disabled="(!provider.apiKeySet && !provider.apiKeyOptional) || fetches[provider.id]?.loading"
               @click="fetchModels(provider)"
             >

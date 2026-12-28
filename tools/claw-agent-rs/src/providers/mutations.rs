@@ -191,7 +191,12 @@ fn save(app_db: Option<&Path>, input: Value, updating: bool, authorize_account: 
     let enabled = input
         .enabled
         .unwrap_or_else(|| old.as_ref().is_none_or(|item| item.enabled));
-    let models = input.models.map(merge_models).unwrap_or_else(|| {
+    let models = input.models.map(|mut models| {
+        if authorize_account && kind == "github-copilot" && let Some(existing) = &old {
+            models.splice(0..0, existing.models.iter().cloned());
+        }
+        merge_models(models)
+    }).unwrap_or_else(|| {
         old.as_ref()
             .map(|item| item.models.clone())
             .unwrap_or_default()

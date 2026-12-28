@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import ModelChannelField from "./ModelChannelField.vue";
 import SettingsHeading from "./SettingsHeading.vue";
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import ComputerSettings from "./ComputerSettings.vue";
 import type { BrowserBridgeView } from "../../shared/types";
-import { actions, filterChoices, modelChoices, store } from "../store";
+import { actions, modelChoices, store } from "../store";
 import { describeError } from "../errors";
 import { locale, t } from "../i18n";
 import { LOCALES } from "../../shared/i18n";
@@ -15,7 +16,6 @@ import {
   type ModelRole,
 } from "../model-roles";
 
-const modelPickerOpen = ref(false);
 const saving = ref(false);
 const purgeConfirm = ref(false);
 
@@ -171,125 +171,11 @@ async function saveField(patch: Record<string, unknown>): Promise<void> {
   }
 }
 
-/**
- * 默认模型从各模型服务的清单里挑，不手打。
- *
- * 手打模型名是这一页最容易出错的一格：名字写错了要等到第一次对话报 404 才知道，
- * 而那时错误来自上游、看起来像服务坏了。清单在「模型服务」页维护。
- */
 const allChoices = computed(() => modelChoices(store.providers));
-/** 搜索关键词。一个服务能列出上百个模型，翻找不现实。 */
-const modelSearch = ref("");
-const choices = computed(() => filterChoices(allChoices.value, modelSearch.value));
-const searchBox = ref<HTMLInputElement | null>(null);
-const currentProvider = computed(() =>
-  store.providers.find((item) => item.id === store.config?.providerId),
-);
-
-/**
- * 菜单往下还是往上弹。
- *
- * 菜单是绝对定位在按钮下面的，而配置页整页在滚动容器里：页面下半部的选择器
- * （多模态那四个）往下弹会被容器底边裁掉，用户看到的是半截列表。按钮离窗口
- * 底部不够放一份菜单、而上面够的时候，改成往上弹。
- */
-const MENU_HEIGHT = 320;
-const menuUp = ref(false);
-function placeMenu(event: MouseEvent): void {
-  const button = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect();
-  if (!button) return;
-  const below = window.innerHeight - button.bottom;
-  menuUp.value = below < MENU_HEIGHT && button.top > below;
-}
-
-function openModelPicker(event: MouseEvent): void {
-  modelPickerOpen.value = !modelPickerOpen.value;
-  if (!modelPickerOpen.value) return;
-  placeMenu(event);
-  if (store.providers.length === 0 && !store.providersLoading) {
-    void actions.loadProviders();
-  }
-  void nextTick(() => searchBox.value?.select());
-}
-
-/**
- * 选默认模型。窗口跟着模型走。
- *
- * 换了模型窗口就不一样了，旧值不能沿用。清单项里有窗口（「模型服务」页按
- * models.dev 标过）就填上——那个数字要去翻文档，没人愿意手抄；没有就清零，
- * 内核退回「等上游报超窗再压缩」。
- */
-async function pickModel(choice: { providerId: number; model: string; context: number }): Promise<void> {
-  modelPickerOpen.value = false;
-  await saveField({
-    providerId: choice.providerId,
-    model: choice.model,
-    contextWindow: choice.context,
-  });
-}
-
-/**
- * 角色模型：对话之外的四件事各自交给一个模型。
- *
- * 候选来自「模型服务」页勾过对应能力的模型——不在这里列出全部模型让用户猜
- * 哪个能看图：那等于把标记这件事推给每一次选择。
- */
-/** 窗口按量级换单位：272000 写成 272K 才读得出大小。 */
-function formatWindow(tokens: number): string {
-  if (!tokens) return "";
-  return tokens >= 1000
-    ? t("{n}K 上下文", { n: Math.round(tokens / 1000) })
-    : t("{n} 上下文", { n: tokens });
-}
-
 const candidates = computed(() =>
   Object.fromEntries(MODEL_ROLES.map((role) => [role, roleCandidates(store.providers, role)])) as
     Record<ModelRole, ReturnType<typeof roleCandidates>>,
 );
-
-/** 哪个角色的选择器开着；空串都收着。搜索词共用一个：同一时间只开一个。 */
-const rolePickerOpen = ref<ModelRole | "">("");
-const roleSearch = ref("");
-const roleSearchBox = ref<HTMLInputElement[]>([]);
-
-function openRolePicker(role: ModelRole, event: MouseEvent): void {
-  rolePickerOpen.value = rolePickerOpen.value === role ? "" : role;
-  roleSearch.value = "";
-  if (!rolePickerOpen.value) return;
-  placeMenu(event);
-  void nextTick(() => roleSearchBox.value[0]?.focus());
-}
-
-/** 某个角色过滤后的候选。RoleCandidate 与 ModelChoice 同形，直接复用同一个过滤器。 */
-function roleChoices(role: ModelRole) {
-  return filterChoices(candidates.value[role], roleSearch.value);
-}
-
-/** 当前选中项的显示文字。 */
-function rolePicked(role: ModelRole): { model: string; providerName: string } | null {
-  const current = store.config?.roles?.[role];
-  if (!current?.providerId || !current.model) return null;
-  const provider = store.providers.find((item) => item.id === current.providerId);
-  return { model: current.model, providerName: provider?.name ?? t("服务 {id}", { id: current.providerId }) };
-}
-
-/** `providerId/model`，给选择器当值用。空串表示没配。 */
-function roleValue(role: ModelRole): string {
-  const current = store.config?.roles?.[role];
-  return current?.providerId && current.model ? `${current.providerId}/${current.model}` : "";
-}
-
-async function pickRole(role: ModelRole, value: string): Promise<void> {
-  rolePickerOpen.value = "";
-  const [providerId, ...rest] = value.split("/");
-  const next = {
-    ...(store.config?.roles ?? {}),
-    [role]: value
-      ? { providerId: Number(providerId), model: rest.join("/") }
-      : { providerId: 0, model: "" },
-  };
-  await saveField({ roles: next });
-}
 
 async function purge(): Promise<void> {
   await window.aiclaw.data.purgeAll();
@@ -341,53 +227,10 @@ async function purge(): Promise<void> {
         <button class="link" @click="actions.setView('providers')">{{ t("去添加") }}</button>
       </p>
 
-      <!-- 不用 <label> 包这个选择器。label 会把落在它里面非交互元素上的点击转发给
-           第一个可标注的后代——也就是那个 field-button：点遮罩想关掉，转发一次
-           又把它打开了，看起来就是「选了关不掉、整页点不动」。 -->
-      <div class="field">
+      <div class="field default-field">
         <span class="field-label">{{ t("默认模型") }}</span>
-        <div class="picker">
-          <button class="field-button" @click="openModelPicker($event)">
-            <span v-if="store.config.model" class="picked-name">
-              {{ store.config.model }}
-              <em v-if="currentProvider"> · {{ currentProvider.name }}</em>
-            </span>
-            <span v-else class="placeholder">{{ t("从已配置的模型服务里选一个") }}</span>
-            <span class="chev">⌄</span>
-          </button>
-
-          <div v-if="modelPickerOpen" class="backdrop" @click="modelPickerOpen = false" />
-          <div v-if="modelPickerOpen" class="menu" :class="{ up: menuUp }">
-            <div class="menu-head">
-              <span>{{ t("模型") }}<em v-if="modelSearch"> {{ choices.length }} / {{ allChoices.length }}</em></span>
-              <button class="link" @click="actions.loadProviders()">{{ t("刷新") }}</button>
-            </div>
-            <input
-              ref="searchBox"
-              v-model="modelSearch"
-              class="menu-search"
-              :placeholder="t(`搜索模型或服务名`)"
-              @keydown.enter="choices[0] && pickModel(choices[0])"
-              @keydown.esc="modelPickerOpen = false"
-            />
-            <p v-if="store.providersLoading" class="menu-note">{{ t("正在读取…") }}</p>
-            <p v-else-if="store.providersError" class="menu-note warn">{{ store.providersError }}</p>
-            <p v-else-if="allChoices.length === 0" class="menu-note">{{ t("没有能用的模型。") }}</p>
-            <p v-else-if="choices.length === 0" class="menu-note">{{ t("没有匹配「{keyword}」的模型。", { keyword: modelSearch }) }}</p>
-            <button
-              v-for="choice in choices"
-              :key="`${choice.providerId}/${choice.model}`"
-              class="menu-item"
-              :class="{ picked: choice.providerId === store.config.providerId && choice.model === store.config.model }"
-              @click="pickModel(choice)"
-            >
-              <span class="menu-name">{{ choice.model }}</span>
-              <span class="menu-note">
-                {{ choice.providerName }}<template v-if="choice.context"> · {{ formatWindow(choice.context) }}</template>
-              </span>
-            </button>
-          </div>
-        </div>
+        <ModelChannelField :label="t('默认模型')" :value="store.config" :choices="allChoices" :disabled="saving"
+          @pick="choice => choice && saveField({ providerId: choice.providerId, model: choice.model, contextWindow: choice.context })" />
       </div>
 
       <label class="field">
@@ -442,59 +285,10 @@ async function purge(): Promise<void> {
         </p>
       </header>
 
-      <!-- 与默认模型同一套可搜索的选择器：一个服务标了几十个能看图的模型，
-           原生 select 翻不动，也没法搜。 -->
       <div v-for="role in MODEL_ROLES" :key="role" class="field">
         <span class="field-label">{{ ROLE_LABELS[role] }}</span>
-        <div class="picker">
-          <button
-            class="field-button"
-            :disabled="candidates[role].length === 0"
-            @click="openRolePicker(role, $event)"
-          >
-            <span v-if="rolePicked(role)" class="picked-name">
-              {{ rolePicked(role)!.model }}<em> · {{ rolePicked(role)!.providerName }}</em>
-            </span>
-            <span v-else class="placeholder">
-              {{ candidates[role].length === 0 ? t("没有标记为「{role}」的模型", { role: ROLE_LABELS[role] }) : t("不使用") }}
-            </span>
-            <span class="chev">⌄</span>
-          </button>
-
-          <div v-if="rolePickerOpen === role" class="backdrop" @click="rolePickerOpen = ''" />
-          <div v-if="rolePickerOpen === role" class="menu" :class="{ up: menuUp }">
-            <div class="menu-head">
-              <span>
-                {{ ROLE_LABELS[role] }}
-                <em v-if="roleSearch"> {{ roleChoices(role).length }} / {{ candidates[role].length }}</em>
-              </span>
-            </div>
-            <input
-              ref="roleSearchBox"
-              v-model="roleSearch"
-              class="menu-search"
-              :placeholder="t(`搜索模型或服务名`)"
-              @keydown.enter="roleChoices(role)[0] && pickRole(role, `${roleChoices(role)[0]!.providerId}/${roleChoices(role)[0]!.model}`)"
-              @keydown.esc="rolePickerOpen = ''"
-            />
-            <button class="menu-item" :class="{ picked: !roleValue(role) }" @click="pickRole(role, '')">
-              <span class="menu-name">{{ t("不使用") }}</span>
-            </button>
-            <p v-if="roleChoices(role).length === 0" class="menu-note">{{ t("没有匹配「{keyword}」的模型。", { keyword: roleSearch }) }}</p>
-            <button
-              v-for="item in roleChoices(role)"
-              :key="`${item.providerId}/${item.model}`"
-              class="menu-item"
-              :class="{ picked: roleValue(role) === `${item.providerId}/${item.model}` }"
-              @click="pickRole(role, `${item.providerId}/${item.model}`)"
-            >
-              <span class="menu-name">{{ item.model }}</span>
-              <span class="menu-note">
-                {{ item.providerName }}<template v-if="item.context"> · {{ formatWindow(item.context) }}</template>
-              </span>
-            </button>
-          </div>
-        </div>
+        <ModelChannelField optional :label="ROLE_LABELS[role]" :value="store.config?.roles?.[role]" :choices="candidates[role]" :disabled="saving"
+          @pick="choice => saveField({ roles: { ...store.config?.roles, [role]: { providerId: choice?.providerId ?? 0, model: choice?.model ?? '' } } })" />
         <span class="hint">{{ ROLE_HINTS[role] }}</span>
       </div>
 
@@ -857,9 +651,7 @@ section {
 .model-settings, .role-settings { display:grid; grid-template-columns:minmax(0, 1fr); align-items:start; gap:16px 20px; }
 .model-settings > header, .role-settings > header, .model-settings > .note, .role-settings > .note { grid-column:1 / -1; }
 .role-settings > .note { border-top:1px solid var(--rule); padding-top:10px; }
-@container settings-form (min-width: 600px) {
-  .role-settings { grid-template-columns:repeat(2, minmax(0, 1fr)); }
-}
+.default-field { grid-column:1/-1; }
 @container settings-form (min-width: 740px) {
   .model-settings { grid-template-columns:minmax(0, 1.1fr) minmax(0, 1fr); }
 }
@@ -897,7 +689,7 @@ label {
   font-size: 13px;
 }
 
-/* 与 label 同一套外观，但不是 label——见模板里的说明。 */
+/* 独立容纳渠道、模型和刷新按钮，避免 label 转发点击。 */
 .field {
   display: flex;
   flex-direction: column;
@@ -1191,160 +983,4 @@ kbd {
   color: var(--muted);
 }
 
-/* ---------- 高级 ---------- */
-
-/* ---------- 模型选择器 ---------- */
-
-.picker {
-  position: relative;
-}
-
-.field-button {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 10px;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-sm);
-  background: var(--surface);
-  color: inherit;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.field-button:hover {
-  border-color: var(--muted);
-}
-
-.picked-name, .field-button .placeholder { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.picked-name {
-  font-family: var(--mono);
-  font-size: 12.5px;
-}
-
-.picked-name em {
-  color: var(--muted);
-  font-style: normal;
-  font-family: inherit;
-}
-
-.placeholder {
-  color: var(--muted);
-}
-
-.chev {
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 10;
-}
-
-.menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  right: 0;
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
-  max-height: 300px;
-  overflow-y: auto;
-  padding: 4px;
-  border: 1px solid var(--rule);
-  border-radius: var(--r-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-3);
-}
-.menu.up {
-  top: auto;
-  bottom: calc(100% + 4px);
-}
-
-.menu-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 9px 4px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.menu-head em {
-  font-style: normal;
-}
-
-/* 搜索框不跟着列表滚：菜单里一滚就找不到输入框在哪儿了。 */
-.menu-search {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  width: calc(100% - 8px);
-  margin: 0 4px 4px;
-  padding: 5px 8px;
-  border: 1px solid var(--rule);
-  border-radius: var(--r-sm);
-  background: var(--surface);
-  color: inherit;
-  font-size: 12.5px;
-}
-
-.link {
-  border: none;
-  background: none;
-  color: var(--accent);
-  font-size: 11px;
-  cursor: pointer;
-  padding: 0;
-}
-
-.menu-item {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 7px 9px;
-  border: none;
-  border-radius: var(--r-sm);
-  background: none;
-  text-align: left;
-  color: inherit;
-  cursor: pointer;
-}
-
-.menu-item:hover {
-  background: var(--hover);
-}
-
-.menu-item.picked {
-  background: var(--active);
-}
-
-.menu-name {
-  overflow-wrap: anywhere;
-  font-family: var(--mono);
-  font-size: 12.5px;
-}
-
-.menu-note {
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.5;
-  margin: 0;
-  padding: 0 9px;
-}
-
-.menu-item .menu-note {
-  padding: 0;
-}
-
-.menu-note.warn {
-  color: var(--danger);
-}
 </style>

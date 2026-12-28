@@ -6,11 +6,12 @@ import { parseModelMark } from '../desktop/src/renderer/model-roles.ts'
 import { API_MODEL_PROVIDERS, OPENAI_DEFAULT_MODEL } from '../desktop/src/shared/api-model-providers.ts'
 import { LOCAL_MODEL_PROVIDERS } from '../desktop/src/shared/local-model-providers.ts'
 import { enterprise, manualCatalog } from './provider-presets.js'
+import { invoke } from '@tauri-apps/api/core'
 import { rpc } from './kernel.js'
 const props = defineProps({ channel: Object, hasModels: Boolean })
 const emit = defineEmits(['saved', 'back'])
 const c = props.channel
-const cloudPresets = [...API_MODEL_PROVIDERS, ...enterprise]
+const cloudPresets = [{ id: 'chatgpt-plan', label: 'ChatGPT' }, ...API_MODEL_PROVIDERS, ...enterprise]
 const customPreset = { id: 'openai-compatible', label: 'OpenAI 兼容服务', baseUrl: '' }
 const localPresets = LOCAL_MODEL_PROVIDERS.map(preset => ({
   ...preset, label: preset.name || '自定义本地服务', local: true,
@@ -164,6 +165,12 @@ function addManual() {
   if (!selected.value.includes(entry)) selected.value.push(entry)
   manual.value = ''
 }
+async function account(disconnect = false) {
+  const params = c ? { providerId: c.id, disconnect } : { model: OPENAI_DEFAULT_MODEL }
+  const result = await invoke('chatgpt_account', { params })
+  const provider = disconnect ? { ...c, apiKeySet: false } : result
+  emit('saved', provider, !disconnect, asDefault.value)
+}
 async function save() {
   const fields = {
     name: name.value.trim(),
@@ -226,6 +233,18 @@ defineExpose({ back })
       </div>
     </section>
   </div>
+  <form v-else-if="providerType === 'chatgpt-plan'" class="page provider-page" @submit.prevent="run(() => account())">
+    <h2 ref="heading" tabindex="-1">{{ channel?.name || 'ChatGPT' }}</h2>
+    <fieldset :disabled="busy">
+      <small>{{ t('在系统浏览器中登录 ChatGPT，授权后自动同步模型。') }}</small>
+      <label v-if="!channel && hasModels" class="row provider-default">
+        {{ t('将首个启用模型用于新对话') }}<input type="checkbox" v-model="asDefault" />
+      </label>
+      <button class="solid wide">{{ busy ? t('处理中…') : channel?.apiKeySet ? t('重新连接 ChatGPT') : t('使用 ChatGPT 继续') }}</button>
+      <button v-if="channel?.apiKeySet" type="button" @click="run(() => account(true))">{{ t('退出 ChatGPT') }}</button>
+      <p v-if="msg" role="status">{{ msg }}</p>
+    </fieldset>
+  </form>
   <form v-else class="page provider-page" @submit.prevent="run(save)">
     <h2 ref="heading" tabindex="-1">{{ channel ? t('编辑模型渠道') : presetLabel(currentPreset) }}</h2>
     <fieldset :disabled="busy">

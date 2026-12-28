@@ -8,6 +8,7 @@ import PromptPresets from "./PromptPresets.vue";
 import { applyPreset, presetCandidates } from "../../shared/presets";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { actions, filterChoices, modelChoices, store } from "../store";
+import { groupChoices } from "../model-choices";
 import { describeError } from "../errors";
 import { isChannelSession } from "../live-sessions";
 import { checkpointDraft, draftFor, resetDraftHistory, stepDraft } from "../drafts";
@@ -666,6 +667,8 @@ const allChoices = computed(() => modelChoices(store.providers));
 /** 搜索关键词。一个服务能列出上百个模型，翻找不现实。 */
 const modelSearch = ref("");
 const choices = computed(() => filterChoices(allChoices.value, modelSearch.value));
+const currentChannel = computed(() => allChoices.value.find(c => c.providerId === store.providerId)?.providerName);
+const modelGroups = computed(() => groupChoices(choices.value));
 const modelListOpen = ref(false);
 const searchBox = ref<HTMLInputElement | null>(null);
 const modelButton = ref<HTMLButtonElement | null>(null);
@@ -674,6 +677,7 @@ const modelListButton = ref<HTMLButtonElement | null>(null);
 function openModelMenu(): void {
   modelOpen.value = !modelOpen.value;
   if (!modelOpen.value) return;
+  modelSearch.value = "";
   modelListOpen.value = !store.model;
   if (store.providers.length === 0 && !store.providersLoading) {
     void actions.loadProviders();
@@ -1275,7 +1279,7 @@ const forking = ref(false);
               <div class="bar-right">
                 <ContextIndicator v-if="store.sessionId" />
                 <div class="model">
-                  <button ref="modelButton" class="model-button" :aria-expanded="modelOpen" :aria-controls="modelOpen ? 'composer-model-picker' : undefined" @click="openModelMenu()">
+                  <button ref="modelButton" class="model-button" :title="currentChannel" :aria-expanded="modelOpen" :aria-controls="modelOpen ? 'composer-model-picker' : undefined" @click="openModelMenu()">
                     {{ store.model || t("选择模型") }}
                   </button>
                   <div v-if="modelOpen" id="composer-model-picker" class="menu model-menu" @click.stop @keydown.esc.stop.prevent="closeModelMenu">
@@ -1286,7 +1290,7 @@ const forking = ref(false);
                       :title="t('选择模型')"
                       @click="toggleModelList"
                     >
-                      <span>{{ store.model || t('选择模型') }}</span>
+                      <span>{{ store.model || t('选择模型') }}<small v-if="currentChannel"> · {{ currentChannel }}</small></span>
                       <span class="model-disclosure" aria-hidden="true">›</span>
                     </button>
                     <div v-if="!modelListOpen && store.sessionId && reasoningOptions.length" class="reasoning-picker">
@@ -1316,7 +1320,7 @@ const forking = ref(false);
                           class="menu-search"
                           :placeholder="t('搜索模型或服务名')"
                           :aria-label="t('搜索模型或服务名')"
-                          @keydown.enter="choices[0] && !store.modelChanging && pickModel(choices[0])"
+                          @keydown.enter="!$event.isComposing && choices[0] && !store.modelChanging && pickModel(choices[0])"
                         />
                         <button class="model-refresh" :disabled="store.providersLoading" @click="actions.loadProviders()">{{ t("刷新") }}</button>
                       </div>
@@ -1325,23 +1329,24 @@ const forking = ref(false);
                         <p v-else-if="store.providersError" class="menu-note model-status warn" role="status">{{ store.providersError }}</p>
                         <p v-else-if="allChoices.length === 0" class="menu-note model-status">{{ t("还没有能用的模型。到「模型服务」页添加端点、填 Key、写上模型名。") }}</p>
                         <p v-else-if="choices.length === 0" class="menu-note model-status" role="status">{{ t("没有匹配「{query}」的模型。", { query: modelSearch }) }}</p>
-                        <button
-                          v-for="choice in choices"
-                          :key="`${choice.providerId}/${choice.model}`"
-                          class="menu-item"
-                          :class="{ picked: choice.providerId === store.providerId && choice.model === store.model }"
-                          :aria-pressed="choice.providerId === store.providerId && choice.model === store.model"
-                          :disabled="store.modelChanging"
-                          @click="pickModel(choice)"
-                        >
-                          <span class="model-caption">
-                            <span class="menu-name" :title="choice.model">{{ choice.model }}</span>
-                            <span class="menu-note">
-                              {{ choice.providerName }}<template v-if="choice.context"> · {{ formatWindow(choice.context) }}</template>
+                        <section v-for="group in modelGroups" :key="group.providerId">
+                          <h4 class="model-channel">{{ group.providerName }}</h4>
+                          <button
+                            v-for="choice in group.models"
+                            :key="`${choice.providerId}/${choice.model}`"
+                            class="menu-item"
+                            :class="{ picked: choice.providerId === store.providerId && choice.model === store.model }"
+                            :aria-pressed="choice.providerId === store.providerId && choice.model === store.model"
+                            :disabled="store.modelChanging"
+                            @click="pickModel(choice)"
+                          >
+                            <span class="model-caption">
+                              <span class="menu-name" :title="choice.model">{{ choice.model }}</span>
+                              <span v-if="choice.context" class="menu-note">{{ formatWindow(choice.context) }}</span>
                             </span>
-                          </span>
-                          <span v-if="choice.providerId === store.providerId && choice.model === store.model" class="model-check" aria-hidden="true">✓</span>
-                        </button>
+                            <span v-if="choice.providerId === store.providerId && choice.model === store.model" class="model-check" aria-hidden="true">✓</span>
+                          </button>
+                        </section>
                       </div>
                     </div>
                   </div>
@@ -2489,6 +2494,16 @@ const forking = ref(false);
   padding: 4px 2px 2px;
 }
 
+.model-channel {
+  position: sticky;
+  top: 0;
+  margin: 0;
+  padding: 7px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
 .model-results .menu-item {
   display: flex;
   flex-direction: row;

@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 
-import { defaultModelChoice, filterChoices, modelChoices, usable } from "../apps/desktop/src/renderer/model-choices.ts";
+import { subscriptionDue, availableProvider, groupChoices, mergeModelCatalog, defaultModelChoice, filterChoices, modelChoices, usable } from "../apps/desktop/src/renderer/model-choices.ts";
 
 /**
  * 模型清单的筛选。
@@ -74,4 +74,32 @@ test("已删除的默认模型不能继续使用，带标记的模型只发送�
   });
   assert.equal(defaultModelChoice(p, 1, "custom#vision@8192")?.model, "custom");
   assert.equal(defaultModelChoice([], 1, "removed"), undefined);
+});
+
+test("同名渠道按 ID 分组，支持渠道和模型组合搜索", () => {
+  const channels = [1, 2].map(id => ({ ...providers[0]!, id, models: ["foo", "bar"] }));
+  const choices = modelChoices(channels);
+  assert.deepEqual(groupChoices(choices).map(group => [group.providerId, group.models.length]), [[1, 2], [2, 2]]);
+  assert.deepEqual(filterChoices(choices, "FOO  #2").map(c => c.providerId), [2]);
+});
+
+test("空清单允许刷新，合并时保留本地能力、窗口和自定义模型", () => {
+  assert.equal(availableProvider({ ...providers[0]!, models: [] }), true);
+  const saved = ["Foo#vision@32768", "custom"];
+  const merged = mergeModelCatalog(saved, ["foo", "new", "NEW", ""]);
+  assert.deepEqual(merged, [...saved, "new"]);
+  assert.deepEqual(mergeModelCatalog(merged, ["new"]), merged);
+});
+
+test("ChatGPT 启动同步只处理已连接且缓存过期的订阅，时钟回拨可恢复", () => {
+  const hour = 3600000;
+  const now = 100 * hour;
+  const account = { type: "chatgpt-plan", apiKeySet: true, enabled: true };
+  assert.ok(subscriptionDue(account, now));
+  assert.ok(subscriptionDue({ ...account, subscriptionFetchedAt: now - 24 * hour }, now));
+  assert.ok(!subscriptionDue({ ...account, subscriptionFetchedAt: now - 24 * hour + 1 }, now));
+  assert.ok(subscriptionDue({ ...account, subscriptionFetchedAt: now + hour }, now));
+  assert.ok(!subscriptionDue({ ...account, apiKeySet: false }, now));
+  assert.ok(!subscriptionDue({ ...account, enabled: false }, now));
+  assert.ok(!subscriptionDue({ ...account, type: "openai" }, now));
 });

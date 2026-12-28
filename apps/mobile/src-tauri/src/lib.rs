@@ -4,6 +4,11 @@ mod workspace_file;
 use tauri::{AppHandle, Manager};
 
 #[tauri::command]
+async fn chatgpt_account(app: AppHandle, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    rust_kernel::chatgpt(app, params).await
+}
+
+#[tauri::command]
 async fn kernel_start(app: AppHandle) -> Result<String, String> {
     rust_kernel::start(app).await
 }
@@ -183,7 +188,7 @@ async fn open_release_page(app: AppHandle, tag: String, backup: bool) -> Result<
         .map_err(|e| e.to_string())
 }
 
-#[tauri::mobile_entry_point]
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(
@@ -199,6 +204,7 @@ pub fn run() {
             latest_release_tag,
             import_skill,
             generated_media,
+            chatgpt_account,
             kernel_start,
             kernel_send,
             transcribe_voice,

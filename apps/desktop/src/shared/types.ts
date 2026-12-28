@@ -120,6 +120,7 @@ export interface ModelRouteView {
 }
 
 export interface ProviderView {
+  subscriptionFetchedAt?: number | null;
  capabilityOverrides?:Record<string,ModelRouteView["capabilities"]>;
  defaultBaseUrl?:string;
  routingMode?: "auto" | "manual";

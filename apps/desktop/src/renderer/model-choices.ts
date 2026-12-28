@@ -28,6 +28,7 @@ type ProviderLike = {
   readonly apiKeyOptional?: boolean;
   readonly googleCloudAuth?: boolean;
   readonly models: readonly string[];
+  readonly modelRoutes?: Readonly<Record<string, { capabilities?: { contextWindow?: number } }>>;
 };
 
 /**
@@ -47,9 +48,13 @@ function parseEntry(entry: string): { name: string; context: number } {
   return { name: (hash < 0 ? rest : rest.slice(0, hash)).trim(), context };
 }
 
-/** 能用的模型服务：启用了，符合认证要求，清单里至少有一个模型。 */
+/** 能用的模型服务：启用了，符合认证要求。 */
+export function availableProvider(provider: ProviderLike): boolean {
+  return provider.enabled && (provider.apiKeySet || provider.apiKeyOptional === true || provider.googleCloudAuth === true);
+}
+
 export function usable(provider: ProviderLike): boolean {
-  return provider.enabled && (provider.apiKeySet || provider.apiKeyOptional === true || provider.googleCloudAuth === true) && provider.models.some((entry) => parseEntry(entry).name !== "");
+  return availableProvider(provider) && provider.models.some((entry) => parseEntry(entry).name !== "");
 }
 
 /** 把全部能用的模型服务铺成一张可选清单，给对话页顶部与配置页的选择器用。 */
@@ -57,12 +62,16 @@ export function modelChoices(providers: readonly ProviderLike[]): ModelChoice[] 
   const choices: ModelChoice[] = [];
   for (const provider of providers) {
     if (!usable(provider)) continue;
+    const providerName = channelLabel(provider, providers);
+    const seen = new Set<string>();
     for (const entry of provider.models) {
       // 清单项可能带能力与窗口标记（`名字#vision@131072`）。发给服务的是名字
       // 那一段——把整条送过去，上游只会回一句「没有这个模型」。
       const { name, context } = parseEntry(entry);
-      if (!name || choices.some((choice) => choice.providerId === provider.id && choice.model === name)) continue;
-      choices.push({ providerId: provider.id, providerName: provider.name, model: name, context });
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      choices.push({ providerId: provider.id, providerName, model: name,
+        context: context || provider.modelRoutes?.[name]?.capabilities?.contextWindow || 0 });
     }
   }
   return choices;
@@ -77,11 +86,41 @@ export function modelChoices(providers: readonly ProviderLike[]): ModelChoice[] 
 export function filterChoices(choices: ModelChoice[], keyword: string): ModelChoice[] {
   const needle = keyword.trim().toLowerCase();
   if (!needle) return choices;
-  return choices.filter(
-    (choice) =>
-      choice.model.toLowerCase().includes(needle) ||
-      choice.providerName.toLowerCase().includes(needle),
-  );
+  const terms = needle.split(/\s+/);
+  return choices.filter(choice => {
+    const label = (choice.providerName + " " + choice.model).toLowerCase();
+    return terms.every(term => label.includes(term));
+  });
+}
+
+type Channel = Pick<ProviderLike, "id" | "name">;
+
+export function channelLabel(channel: Channel, channels: readonly Channel[]): string {
+  return channels.some(other => other.id !== channel.id && other.name === channel.name)
+    ? channel.name + " · #" + channel.id : channel.name;
+}
+
+export function groupChoices(choices: ModelChoice[]) {
+  const groups = new Map<number, {providerId: number; providerName: string; models: ModelChoice[]}>();
+  for (const choice of choices) {
+    const { providerId, providerName } = choice;
+    if (!groups.has(providerId)) groups.set(providerId, {providerId, providerName, models: []});
+    groups.get(providerId)!.models.push(choice);
+  }
+  return [...groups.values()];
+}
+
+// 同名模型保留本地的能力标记与上下文窗口。
+export function mergeModelCatalog(existing: readonly string[], remote: readonly string[]): string[] {
+  const merged = [...existing];
+  const known = new Set(existing.map(entry => parseEntry(entry).name.toLowerCase()));
+  for (const entry of remote) {
+    const key = parseEntry(entry).name.toLowerCase();
+    if (!key || known.has(key)) continue;
+    merged.push(entry.trim());
+    known.add(key);
+  }
+  return merged;
 }
 
 /** Resolve defaults exclusively against the configured catalogs, including marked names. */
@@ -91,4 +130,13 @@ export function defaultModelChoice(
   const choices = modelChoices(providers);
   const name = parseEntry(model ?? "").name;
   return choices.find((choice) => choice.providerId === providerId && choice.model === name) ?? choices[0];
+}
+
+/** 只在启动时检查缓存，登录和手动刷新始终访问服务。 */
+export function subscriptionDue(provider: {
+  type: string; enabled: boolean; apiKeySet: boolean; subscriptionFetchedAt?: number | null;
+}, now = Date.now()): boolean {
+  if (provider.type !== "chatgpt-plan" || !provider.enabled || !provider.apiKeySet) return false;
+  const last = provider.subscriptionFetchedAt;
+  return !last || last > now || now - last >= 24 * 60 * 60 * 1000;
 }

@@ -1,5 +1,14 @@
 /** 英文词典：settings 这一组界面（中文原文 → 英文）。 */
 export const settings: Record<string, string> = {
+  "选择模型后保存渠道和模型": "Choose a model to save this provider and model.",
+  "渠道": "Provider",
+  "刷新模型清单": "Refresh models",
+  "已获取 {count} 个模型": "Fetched {count} models",
+  "此渠道需手动维护模型清单": "Manage models manually for this provider",
+  "选择渠道": "Select provider",
+  "渠道已变化，请重试": "Provider changed. Try again.",
+  "请稍后重试": "Try again later",
+  "重载渠道": "Reload providers",
   "技能目录与加载规则": "Skill directories and loading rules",
   "MCP 服务名称冲突：{names}。请在设置中重命名或停用同名服务。": "Conflicting MCP server names: {names}. Rename or disable a conflicting server in Settings.",
  "雾蓝浅紫": "Misty blue & lavender",

@@ -8,7 +8,7 @@
  */
 
 import { tr } from "../shared/i18n.js";
-import { usable } from "./model-choices.js";
+import { channelLabel, usable } from "./model-choices.js";
 
 export type ModelRole = "vision" | "stt" | "tts" | "image";
 
@@ -112,7 +112,25 @@ export interface RoleCandidate {
   context: number;
 }
 
+type ModelRoute = {
+  readonly unverifiedRoles?: readonly string[];
+  readonly evidence?: { vision?: { source?: string } };
+  readonly capabilities?: { vision?: string; contextWindow?: number };
+};
+
+// 两端共用同一份判定，名称推测仅用于提示，不作为可选能力。
+export function modelSupport(roles: readonly ModelRole[], route?: ModelRoute) {
+  const marks = roles.filter(role => !route?.unverifiedRoles?.includes(role));
+  const vision = route?.unverifiedRoles?.includes("vision") && route.evidence?.vision?.source === "model-mark"
+    ? undefined : route?.capabilities?.vision;
+  const seesImages = vision === "supported" || (vision !== "unsupported" && marks.includes("vision"));
+  const supportedRoles: ModelRole[] = marks.filter(role => role !== "vision");
+  if (seesImages) supportedRoles.push("vision");
+  return { marks, vision, seesImages, supportedRoles };
+}
+
 type ProviderLike = {
+  readonly modelRoutes?: Readonly<Record<string, ModelRoute>>;
   readonly id: number;
   readonly name: string;
   readonly enabled: boolean;
@@ -130,14 +148,16 @@ export function roleCandidates(providers: readonly ProviderLike[], role: ModelRo
   const found: RoleCandidate[] = [];
   for (const provider of providers) {
     if (!usable(provider)) continue;
+    const providerName = channelLabel(provider, providers);
     for (const entry of provider.models) {
       const parsed = parseModelMark(entry);
-      if (!parsed.roles.includes(role)) continue;
+      const route = provider.modelRoutes?.[parsed.name];
+      if (!modelSupport(parsed.roles, route).supportedRoles.includes(role)) continue;
       found.push({
         providerId: provider.id,
-        providerName: provider.name,
+        providerName,
         model: parsed.name,
-        context: parsed.context,
+        context: parsed.context || route?.capabilities?.contextWindow || 0,
       });
     }
   }
