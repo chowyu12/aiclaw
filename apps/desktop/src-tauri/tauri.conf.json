@@ -3,7 +3,7 @@
   "identifier": "com.github.chowyu12.aiclaw",
   "version": "../package.json",
   "build": {
-    "beforeDevCommand": "node ../../scripts/build-freefall.mjs && npm run dev:renderer:tauri",
+    "beforeDevCommand": "node ../../scripts/build-freefall.mjs --dev && npm run dev:renderer:tauri",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "node ../../scripts/build-freefall.mjs && npm run build:renderer:tauri",
     "frontendDist": "../dist/renderer-tauri"

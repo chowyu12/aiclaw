@@ -6,6 +6,7 @@
   "type": "module",
   "main": "dist/main/index.js",
   "scripts": {
+    "predev": "node ../../scripts/build-freefall.mjs --dev --prewarm",
     "dev": "tauri dev",
     "dev:renderer:tauri": "vite --mode tauri --host 127.0.0.1 --port 1420 --strictPort",
     "build:renderer": "vite build",

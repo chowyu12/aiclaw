@@ -1,18 +1,24 @@
 // Build from a pinned commit, never from the user's PATH or an installed Freefall app.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
   mkdtempSync,
+  openSync,
   renameSync,
   rmSync,
 } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
+// Warm the macOS bridge before Tauri starts polling Vite. Direct "tauri dev"
+// still runs the same build hook, which checks the fingerprint below.
+if (process.argv.includes("--prewarm") && process.platform !== "darwin") process.exit(0);
 const revision = "88520b21c6afdb85ad616d3486ca6cf988a40eeb";
 const out = join(root, "apps/desktop/src-tauri/freefall");
 const work = join(root, "apps/desktop/dist/freefall-build");
@@ -25,6 +31,26 @@ const target =
   execFileSync("rustc", ["-vV"], { encoding: "utf8" })
     .match(/^host: (.+)$/m)[1]
     .trim();
+const bridge = join(root, "tools/freefall/Bridge.swift");
+const dylib = join(out, "libAIClawFreefall.dylib");
+const stamp = join(work, "mac-dev.sha256");
+const devMac = process.platform === "darwin" && process.argv.includes("--dev")
+  && !process.argv.includes("--test-windows") && !process.argv.includes("--check-linux");
+// SwiftPM sees a fresh source path on every extraction. Only reuse an exact
+// signed output in development; distribution builds always rebuild from Git.
+const fingerprint = devMac && createHash("sha256")
+  .update(readFileSync(fileURLToPath(import.meta.url)))
+  .update(readFileSync(bridge))
+  .update(readFileSync(join(out, "LICENSE")))
+  .update(target)
+  .update(execFileSync("swiftc", ["--version"], { stdio: "pipe" }))
+  .update(execFileSync("xcrun", ["--sdk", "macosx", "--show-sdk-path"]))
+  .digest("hex");
+const signature = () => fingerprint + ":" + createHash("sha256").update(readFileSync(dylib)).digest("hex");
+if (devMac && existsSync(dylib) && existsSync(stamp) && read(stamp) === signature()) {
+  console.log("Freefall: using cached macOS bridge");
+  process.exit(0);
+}
 mkdirSync(repo, { recursive: true });
 if (!existsSync(join(repo, ".git"))) run("git", ["init", "-q"]);
 try {
@@ -71,9 +97,31 @@ try {
         ),
     );
     mkdirSync(join(app, "Sources/AIClawFreefall"));
-    copyFileSync(join(root, "tools/freefall/Bridge.swift"), join(app, "Sources/AIClawFreefall/Bridge.swift"));
+    copyFileSync(bridge, join(app, "Sources/AIClawFreefall/Bridge.swift"));
+    // Only erase-by-ID accepts zero coordinates. The other shapes always require four.
+    const draw = join(app, "Sources/FreefallCore/Draw.swift");
+    const pattern = "case .box, .highlight, .ellipse, .erase where n == 4:";
+    const source = read(draw);
+    if (!source.includes(pattern)) throw Error("Freefall draw validation changed");
+    writeFileSync(draw, source.replace(pattern,
+      "case .box, .highlight, .ellipse, .erase:\n            guard n == 4 else { break }"));
     const flags = ["-c", "release", "--arch", arch, "--scratch-path", join(work, arch)];
-    run("swift", ["build", ...flags, "--product", "AIClawFreefall"], app);
+    const args = ["build", ...flags, "--product", "AIClawFreefall"];
+    if (devMac) {
+      const log = join(work, `swift-${arch}.log`);
+      console.log(`Freefall: building ${arch} bridge (Swift diagnostics: ${log})`);
+      const fd = openSync(log, "w");
+      try {
+        execFileSync("swift", args, { cwd: app, stdio: ["ignore", fd, fd] });
+      } catch (error) {
+        process.stderr.write(read(log));
+        throw error;
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      run("swift", args, app);
+    }
     const bin = execFileSync("swift", ["build", ...flags, "--show-bin-path"], {
       cwd: app,
       encoding: "utf8",
@@ -81,7 +129,8 @@ try {
     const dest = join(build, "libAIClawFreefall.dylib");
     copyFileSync(join(bin, "libAIClawFreefall.dylib"), dest);
     run("codesign", ["--force", "--sign", "-", "--identifier", "com.github.chowyu12.aiclaw.freefall", dest]);
-    renameSync(dest, join(out, "libAIClawFreefall.dylib"));
+    renameSync(dest, dylib);
+    if (devMac) writeFileSync(stamp, signature());
   } else {
     rustBridge(process.platform === "win32" ? "windows" : "linux", false);
   }
