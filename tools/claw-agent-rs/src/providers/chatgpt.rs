@@ -382,12 +382,7 @@ async fn read_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
         .send()
         .await
         .map_err(|_| "无法连接 ChatGPT 授权服务")?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "ChatGPT 授权服务返回 HTTP {}",
-            response.status().as_u16()
-        ));
-    }
+    let status = response.status();
     let mut payload = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -399,7 +394,19 @@ async fn read_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
         }
         payload.extend_from_slice(&chunk);
     }
+    if !status.is_success() {
+        return Err(authorization_error(status, &payload));
+    }
     serde_json::from_slice(&payload).map_err(|_| "ChatGPT 授权结果格式无效".into())
+}
+
+fn authorization_error(status: reqwest::StatusCode, payload: &[u8]) -> String {
+    if matches!(status.as_u16(), 400 | 401)
+        && serde_json::from_slice::<Value>(payload).is_ok_and(|v| v["error"] == "invalid_grant")
+    {
+        return "ChatGPT 授权已失效，请在「模型服务」中重新连接 ChatGPT。".into();
+    }
+    format!("ChatGPT 授权服务返回 HTTP {}", status.as_u16())
 }
 
 fn field(value: &Value, name: &str) -> Result<String, String> {
@@ -476,19 +483,7 @@ pub(crate) async fn access_for(path: &Path, id: i64) -> Result<String, String> {
         return Err("请在模型服务中连接 ChatGPT 账号".into());
     }
     if account.refresh_if_needed().await? {
-        let new = serde_json::to_string(&account).map_err(|_| "无法保存 ChatGPT 凭据")?;
-        let encrypted = credentials::seal_credential(path, &new, false)?;
-        let db = super::open(path)?;
-        let updated = db
-            .execute(
-                "UPDATE providers SET api_key=?1, revision=COALESCE(revision,1)+1
-             WHERE id=?2 AND type='chatgpt-plan' AND enabled=1 AND api_key=?3",
-                rusqlite::params![encrypted, id, stored],
-            )
-            .map_err(|_| "无法更新 ChatGPT 登录状态")?;
-        if updated != 1 {
-            return Err("ChatGPT 渠道已变化，请重新发送".into());
-        }
+        persist_account(path, id, &stored, &account)?;
     }
     Ok(account.access_token)
 }
@@ -520,19 +515,31 @@ pub(crate) async fn disconnect_provider(path: &Path, id: i64) -> Result<Value, S
     account.access_token.clear();
     account.refresh_token.clear();
     account.expires_at = 0;
-    let record = serde_json::to_string(&account).map_err(|_| "无法保存 ChatGPT 账号记录")?;
+    persist_account(path, id, &current, &account)?;
+    Ok(serde_json::json!({"revoked":revoked}))
+}
+
+// A refresh may only replace the credential it used. Sign-out must also work
+// for a disabled channel, without overwriting a concurrent re-login.
+fn persist_account(path: &Path, id: i64, previous: &str, account: &Account) -> Result<(), String> {
+    let record = serde_json::to_string(account).map_err(|_| "无法保存 ChatGPT 账号记录")?;
     let encrypted = credentials::seal_credential(path, &record, false)?;
-    let changed = super::open(path)?
+    let mut db = super::mutations::open_write(path, false)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "无法写入 ChatGPT 登录状态")?;
+    super::mutations::ensure_columns(&tx)?;
+    let changed = tx
         .execute(
             "UPDATE providers SET api_key=?1, revision=COALESCE(revision,1)+1
-         WHERE id=?2 AND type='chatgpt-plan' AND api_key=?3",
-            rusqlite::params![encrypted, id, current],
+             WHERE id=?2 AND type='chatgpt-plan' AND api_key=?3 AND (?4=0 OR enabled=1)",
+            rusqlite::params![encrypted, id, previous, account.connected()],
         )
-        .map_err(|_| "无法清除 ChatGPT 登录状态")?;
+        .map_err(|_| "无法更新 ChatGPT 登录状态")?;
     if changed != 1 {
         return Err("ChatGPT 渠道已变化，请重试".into());
     }
-    Ok(serde_json::json!({"revoked":revoked}))
+    tx.commit().map_err(|_| "无法保存 ChatGPT 登录状态".into())
 }
 
 fn stored_account(path: &Path, id: i64, enabled: bool) -> Result<String, String> {
@@ -546,6 +553,67 @@ fn stored_account(path: &Path, id: i64, enabled: bool) -> Result<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_grant_suggests_reconnection_without_echoing_response() {
+        let body = br#"{"error":"invalid_grant","error_description":"private"}"#;
+        let error = authorization_error(reqwest::StatusCode::BAD_REQUEST, body);
+        assert!(error.contains("重新连接") && !error.contains("private"));
+        assert_eq!(
+            authorization_error(reqwest::StatusCode::BAD_GATEWAY, b"private"),
+            "ChatGPT 授权服务返回 HTTP 502"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotated_credentials_survive_reopen_and_stale_writes_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("app.db");
+        let initial = serde_json::json!({
+            "client_id":"fixture","subject":"account","label":"fixture","id_token":"id",
+            "access_token":"old","refresh_token":"previous-token","expires_at":0
+        });
+        let provider = super::super::mutations::save_account_provider(
+            &path,
+            serde_json::json!({
+                "name":"ChatGPT","type":"chatgpt-plan","baseUrl":RESOURCE,
+                "apiProtocol":"responses","apiKey":initial.to_string(),"models":["fixture"]
+            }),
+            false,
+        )
+        .unwrap();
+        let id = provider["id"].as_i64().unwrap();
+        let old = stored_account(&path, id, true).unwrap();
+        let mut account = decode_account(&path, &old).unwrap();
+        account
+            .replace_tokens(
+                &serde_json::json!({
+                    "access_token":"new-access","refresh_token":"new-refresh","expires_in":3600
+                }),
+                false,
+            )
+            .unwrap();
+        persist_account(&path, id, &old, &account).unwrap();
+        let rotated = stored_account(&path, id, true).unwrap();
+        assert!(!rotated.contains("new-refresh"));
+        assert_eq!(
+            decode_account(&path, &rotated).unwrap().refresh_token,
+            "new-refresh"
+        );
+        assert_eq!(access_for(&path, id).await.unwrap(), "new-access");
+        assert!(persist_account(&path, id, &old, &account).is_err());
+
+        super::super::mutations::update(Some(&path), serde_json::json!({"id":id,"enabled":false}))
+            .unwrap();
+        assert!(persist_account(&path, id, &rotated, &account).is_err());
+        // Simulate an already revoked token so this test never calls the network.
+        account.refresh_token.clear();
+        persist_account(&path, id, &rotated, &account).unwrap();
+        disconnect_provider(&path, id).await.unwrap();
+        let cleared = decode_account(&path, &stored_account(&path, id, false).unwrap()).unwrap();
+        assert!(cleared.id_token.is_empty() && cleared.access_token.is_empty());
+        assert!(cleared.refresh_token.is_empty() && cleared.expires_at == 0);
+    }
 
     #[test]
     fn validates_signed_identity_and_binds_it_to_the_attempt() {
