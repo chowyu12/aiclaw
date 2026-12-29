@@ -130,3 +130,13 @@ test("刷新后根据渠道返回的能力筛选，排除明确不支持及未�
   } };
   assert.deepEqual(roleCandidates([provider], "vision").map(c => [c.model, c.context]), [["new", 32768]]);
 });
+
+test("订阅模型可以在对话中看图，但不能充当独立多模态工具", () => {
+  for (const type of ["chatgpt-plan", "github-copilot"]) {
+    const channel = { ...providers[0]!, type, models: ["x#vision,image,stt,tts"],
+      modelRoutes: { x: { capabilities: { vision: "supported" } } } };
+    for (const role of ["vision", "image", "stt", "tts"] as const) {
+      assert.deepEqual(roleCandidates([channel], role), []);
+    }
+  }
+});

@@ -7,7 +7,7 @@ const props = defineProps({ choices: Array, settings: Object })
 const emit = defineEmits(['update', 'back', 'pick-role'])
 const set = (key, value) => emit('update', { ...props.settings, [key]: value })
 function roleLabel(key) {
-  const model = props.choices.find(m => m.key === props.settings.roles[key])
+  const model = props.choices.find(m => m.roleTools && m.key === props.settings.roles[key])
   return model ? model.name + ' · ' + model.channel : t('未指定')
 }
 

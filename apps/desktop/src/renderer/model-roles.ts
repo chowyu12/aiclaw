@@ -129,7 +129,14 @@ export function modelSupport(roles: readonly ModelRole[], route?: ModelRoute) {
   return { marks, vision, seesImages, supportedRoles };
 }
 
+// RoleModel::resolve uses a separate API credential. Chat subscriptions can
+// accept images directly, but cannot back an independent media tool.
+export function supportsRoleTools(type?: string): boolean {
+  return type !== "chatgpt-plan" && type !== "github-copilot";
+}
+
 type ProviderLike = {
+  readonly type?: string;
   readonly modelRoutes?: Readonly<Record<string, ModelRoute>>;
   readonly id: number;
   readonly name: string;
@@ -147,7 +154,7 @@ type ProviderLike = {
 export function roleCandidates(providers: readonly ProviderLike[], role: ModelRole): RoleCandidate[] {
   const found: RoleCandidate[] = [];
   for (const provider of providers) {
-    if (!usable(provider)) continue;
+    if (!usable(provider) || !supportsRoleTools(provider.type)) continue;
     const providerName = channelLabel(provider, providers);
     for (const entry of provider.models) {
       const parsed = parseModelMark(entry);

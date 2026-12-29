@@ -33,26 +33,38 @@ pub(crate) async fn fetch(app_db: Option<PathBuf>, id: i64) -> Result<Value, Str
     })
     .await
     .map_err(|_| "读取模型服务配置失败")??;
-    let (provider, request, identity) = match prepared {
-        Some(prepared) => prepared,
+    let (provider, identity, (models, caps)) = match prepared {
+        Some((provider, request, identity)) => (provider, identity, request.list().await?),
         None => {
-            // Token refresh can rotate the stored account. Re-read before caching.
-            let token = super::chatgpt::access_for(&path, id).await?;
-            let db = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let current = load_provider(&db, id)?;
-                if current.kind != "chatgpt-plan" {
-                    return Err("ChatGPT 渠道已变化，请重新刷新".to_owned());
+            let mut rejected = None;
+            loop {
+                let token = super::chatgpt::access_for(&path, id, rejected.as_deref()).await?;
+                let db = path.clone();
+                // Refresh can rotate the stored account. Bind cache writes to that snapshot.
+                let (current, request, identity) = tokio::task::spawn_blocking(move || {
+                    let current = load_provider(&db, id)?;
+                    if current.kind != "chatgpt-plan" {
+                        return Err("ChatGPT 渠道已变化，请重新刷新".to_owned());
+                    }
+                    let identity = open_credential(&db, &current.stored_key)?;
+                    let request = chatgpt_catalog(&identity, token)?;
+                    Ok((current, request, identity))
+                })
+                .await
+                .map_err(|_| "读取 ChatGPT 账号失败")??;
+                let response = request.send().await?;
+                if super::chatgpt::retry_auth(response.status(), rejected.is_some())? {
+                    rejected = Some(request.credential);
+                    continue;
                 }
-                let identity = open_credential(&db, &current.stored_key)?;
-                let request = chatgpt_catalog(&identity, token)?;
-                Ok((current, request, identity))
-            })
-            .await
-            .map_err(|_| "读取 ChatGPT 账号失败")??
+                break (
+                    current,
+                    identity,
+                    CatalogRequest::decode(response, "chatgpt-plan").await?,
+                );
+            }
         }
     };
-    let (models, caps) = request.list(provider.kind == "chatgpt-plan").await?;
     tokio::task::spawn_blocking(move || cache(&path, provider, identity, models, caps))
         .await
         .map_err(|_| "保存模型能力缓存失败")?
@@ -78,7 +90,7 @@ pub(crate) async fn discover(draft: Value) -> Result<Value, String> {
     if !local && credential.is_empty() {
         return Err("模型服务没有配置 Key".into());
     }
-    let (models, capabilities) = request.list(false).await?;
+    let (models, capabilities) = request.list().await?;
     Ok(json!({"models":models,"capabilities":capabilities}))
 }
 
@@ -107,12 +119,21 @@ impl CatalogRequest {
         })
     }
 
-    async fn list(&self, subscription: bool) -> Result<(Vec<String>, Map<String, Value>), String> {
-        let mut response = self
-            .http(Duration::from_secs(15))?
+    async fn list(&self) -> Result<(Vec<String>, Map<String, Value>), String> {
+        Self::decode(self.send().await?, &self.protocol).await
+    }
+
+    async fn send(&self) -> Result<reqwest::Response, String> {
+        self.http(Duration::from_secs(15))?
             .send()
             .await
-            .map_err(|_| "拉取模型清单失败")?;
+            .map_err(|_| "拉取模型清单失败".into())
+    }
+
+    async fn decode(
+        mut response: reqwest::Response,
+        protocol: &str,
+    ) -> Result<(Vec<String>, Map<String, Value>), String> {
         if response.status() != reqwest::StatusCode::OK {
             return Err(format!(
                 "拉取模型清单失败（HTTP {}）",
@@ -120,14 +141,7 @@ impl CatalogRequest {
             ));
         }
         let raw = read_catalog(&mut response, MAX_CATALOG_BYTES).await?;
-        decode_catalog(
-            &raw,
-            if subscription {
-                "chatgpt-plan"
-            } else {
-                &self.protocol
-            },
-        )
+        decode_catalog(&raw, protocol)
     }
 
     fn http(&self, timeout: Duration) -> Result<reqwest::RequestBuilder, String> {

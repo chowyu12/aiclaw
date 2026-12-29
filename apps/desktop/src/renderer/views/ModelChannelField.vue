@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { actions, store } from "../store";
 import { availableProvider, channelLabel, filterChoices, type ModelChoice } from "../model-choices";
+import { supportsRoleTools } from "../model-roles";
 import { refreshCatalog, refreshing } from "../model-refresh";
 import { describeError } from "../errors";
 import { t } from "../i18n";
@@ -14,7 +15,7 @@ const props = defineProps<{
   disabled: boolean;
 }>();
 const emit = defineEmits<{ pick: [choice: ModelChoice | null] }>();
-const channels = computed(() => store.providers.filter(availableProvider));
+const channels = computed(() => store.providers.filter(p => availableProvider(p) && (!props.optional || supportsRoleTools(p.type))));
 // 切换渠道仅浏览该渠道的清单，选定模型后才一起保存。
 const draft = ref<number>();
 const channel = computed(() => {

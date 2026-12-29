@@ -11,6 +11,7 @@ import { API_MODEL_PROVIDERS, OPENAI_DEFAULT_MODEL } from "../../shared/api-mode
 import { LOCAL_MODEL_PROVIDERS } from "../../shared/local-model-providers";
 import {
   MODEL_ROLES,
+  supportsRoleTools,
   ROLE_LABELS,
   formatModelMark,
   parseModelMark,
@@ -719,7 +720,7 @@ function summary(provider: ProviderRow): string {
                 <option value="">{{ t("自动（推荐）") }}</option>
                 <option v-for="item in PROTOCOLS" :key="item.id" :value="item.id">{{ item.label }}</option>
               </select>
-              <label v-for="role in MODEL_ROLES" :key="role" class="cap" :title="ROLE_LABELS[role]">
+              <label v-for="role in supportsRoleTools(provider.type) ? MODEL_ROLES : []" :key="role" class="cap" :title="ROLE_LABELS[role]">
                 <input
                   type="checkbox" role="switch" class="settings-switch"
                   :checked="parseModelMark(entry).roles.includes(role)"
@@ -746,7 +747,7 @@ function summary(provider: ProviderRow): string {
             <p v-if="hiddenCount(provider) > 0" class="hint">
               {{ t("还有 {n} 个没列出来，搜索名字找它们。", { n: hiddenCount(provider) }) }}
             </p>
-            <p class="hint">
+            <p v-if="supportsRoleTools(provider.type)" class="hint">
               {{ t("勾了能力的模型会出现在「配置 → 多模态」对应角色的候选里。不勾不影响它当对话模型用。") }}
             </p>
           </div>

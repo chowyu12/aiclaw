@@ -261,8 +261,13 @@ impl Account {
         Ok(())
     }
 
-    pub(super) async fn refresh_if_needed(&mut self) -> Result<bool, String> {
-        if self.expires_at > chrono::Utc::now().timestamp() + 60 {
+    fn needs_refresh(&self, rejected: Option<&str>) -> bool {
+        self.expires_at <= chrono::Utc::now().timestamp() + 60
+            || rejected == Some(self.access_token.as_str())
+    }
+
+    async fn refresh_if_needed(&mut self, rejected: Option<&str>) -> Result<bool, String> {
+        if !self.needs_refresh(rejected) {
             return Ok(false);
         }
         let response = token_request(
@@ -441,13 +446,18 @@ pub(crate) async fn connect_provider(
     {
         return Err("请填写有效的 ChatGPT 模型 ID".into());
     }
-    let previous = id
-        .map(|id| {
-            let stored = stored_account(path, id, false)?;
-            decode_account(path, &stored)
-        })
+    let original = id.map(|id| stored_account(path, id, false)).transpose()?;
+    let previous = original
+        .as_deref()
+        .map(|stored| decode_account(path, stored))
         .transpose()?;
     let account = connect(path, previous.as_ref(), open_browser).await?;
+    // Do not hold the lock while the user is in the browser. A late callback
+    // must not undo a sign-out or a more recent sign-in.
+    let _guard = lock_accounts(path).await?;
+    if let (Some(id), Some(original)) = (id, original) {
+        check_reconnect(path, id, &original)?;
+    }
     let credential = serde_json::to_string(&account).map_err(|_| "无法保存 ChatGPT 凭据")?;
     let changes = if let Some(id) = id {
         serde_json::json!({"id":id,"type":"chatgpt-plan","baseUrl":RESOURCE,"apiProtocol":"responses","apiKey":credential})
@@ -456,6 +466,23 @@ pub(crate) async fn connect_provider(
             "baseUrl":RESOURCE,"apiProtocol":"responses","apiKey":credential,"models":[model]})
     };
     super::mutations::save_account_provider(path, changes, id.is_some())
+}
+
+fn check_reconnect(path: &Path, id: i64, original: &str) -> Result<(), String> {
+    if stored_account(path, id, false)? != original {
+        return Err("ChatGPT 登录状态已变化，请重新连接".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn retry_auth(status: reqwest::StatusCode, retried: bool) -> Result<bool, String> {
+    if status != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(false);
+    }
+    if retried {
+        return Err("ChatGPT 授权已失效，请在「模型服务」中重新连接 ChatGPT。".into());
+    }
+    Ok(true)
 }
 
 async fn lock_accounts(path: &Path) -> Result<File, String> {
@@ -475,14 +502,20 @@ async fn lock_accounts(path: &Path) -> Result<File, String> {
     .map_err(|_| "无法锁定 ChatGPT 凭据")?
 }
 
-pub(crate) async fn access_for(path: &Path, id: i64) -> Result<String, String> {
+// Under the account lock, only renew the rejected token if another request
+// hasn't already rotated it. Never replay a failed stream or a transport error.
+pub(crate) async fn access_for(
+    path: &Path,
+    id: i64,
+    rejected: Option<&str>,
+) -> Result<String, String> {
     let _refresh = lock_accounts(path).await?;
     let stored = stored_account(path, id, true)?;
     let mut account = decode_account(path, &stored)?;
     if !account.connected() {
         return Err("请在模型服务中连接 ChatGPT 账号".into());
     }
-    if account.refresh_if_needed().await? {
+    if account.refresh_if_needed(rejected).await? {
         persist_account(path, id, &stored, &account)?;
     }
     Ok(account.access_token)
@@ -555,6 +588,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_retry_the_first_subscription_401() {
+        use reqwest::StatusCode;
+        assert!(retry_auth(StatusCode::UNAUTHORIZED, false).unwrap());
+        assert!(
+            retry_auth(StatusCode::UNAUTHORIZED, true)
+                .unwrap_err()
+                .contains("重新连接")
+        );
+        for status in [
+            StatusCode::OK,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(!retry_auth(status, false).unwrap());
+        }
+    }
+
+    #[test]
     fn invalid_grant_suggests_reconnection_without_echoing_response() {
         let body = br#"{"error":"invalid_grant","error_description":"private"}"#;
         let error = authorization_error(reqwest::StatusCode::BAD_REQUEST, body);
@@ -600,7 +652,14 @@ mod tests {
             decode_account(&path, &rotated).unwrap().refresh_token,
             "new-refresh"
         );
-        assert_eq!(access_for(&path, id).await.unwrap(), "new-access");
+        assert_eq!(access_for(&path, id, None).await.unwrap(), "new-access");
+        assert!(account.needs_refresh(Some("new-access")));
+        assert!(!account.needs_refresh(Some("old")));
+        assert_eq!(
+            access_for(&path, id, Some("old")).await.unwrap(),
+            "new-access"
+        );
+        assert_eq!(stored_account(&path, id, true).unwrap(), rotated);
         assert!(persist_account(&path, id, &old, &account).is_err());
 
         super::super::mutations::update(Some(&path), serde_json::json!({"id":id,"enabled":false}))
@@ -609,7 +668,10 @@ mod tests {
         // Simulate an already revoked token so this test never calls the network.
         account.refresh_token.clear();
         persist_account(&path, id, &rotated, &account).unwrap();
+        let pending_login = stored_account(&path, id, false).unwrap();
+        check_reconnect(&path, id, &pending_login).unwrap();
         disconnect_provider(&path, id).await.unwrap();
+        assert!(check_reconnect(&path, id, &pending_login).is_err());
         let cleared = decode_account(&path, &stored_account(&path, id, false).unwrap()).unwrap();
         assert!(cleared.id_token.is_empty() && cleared.access_token.is_empty());
         assert!(cleared.refresh_token.is_empty() && cleared.expires_at == 0);

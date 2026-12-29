@@ -856,8 +856,8 @@ impl ChatModel {
     }
 
     async fn open_stream(&self, request: &Value) -> Result<reqwest::Response, ModelError> {
-        let token = if let Some(account) = &self.chatgpt_account {
-            Some(crate::providers::chatgpt::access_for(&account.database, account.provider_id)
+        let mut token = if let Some(account) = &self.chatgpt_account {
+            Some(crate::providers::chatgpt::access_for(&account.database, account.provider_id, None)
                 .await.map_err(ModelError::from)?)
         } else if self.google_cloud_auth {
             Some(
@@ -875,6 +875,7 @@ impl ChatModel {
                 .remove("stream_options");
             body
         };
+        let mut retried_auth = false;
         let mut include_usage = self.request_chat_usage.load(Ordering::Relaxed);
         loop {
             let mut response = if self.protocol == Protocol::ChatCompletions && !include_usage {
@@ -888,6 +889,16 @@ impl ChatModel {
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
+            }
+            if let Some(account) = &self.chatgpt_account
+                && crate::providers::chatgpt::retry_auth(status, retried_auth).map_err(ModelError::from)?
+            {
+                drop(response);
+                retried_auth = true;
+                token = Some(crate::providers::chatgpt::access_for(
+                    &account.database, account.provider_id, token.as_deref(),
+                ).await.map_err(ModelError::from)?);
+                continue;
             }
             let retry_after = response
                 .headers()
