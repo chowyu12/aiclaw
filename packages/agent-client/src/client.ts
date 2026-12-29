@@ -546,10 +546,11 @@ export class ClawAgentClient extends EventEmitter {
     requestId?: string,
     idleOnly?: boolean,
     mode?: "queue" | "steer",
+    limits: { budget?: Record<string, number>; scheduled?: boolean } = {},
   ): Promise<TurnStartResult> {
     this.assertReady();
     return this.transport.request<{ turnId: string }>("turn/start", {
-      sessionId, text, images, audioPaths, references, requestId, idleOnly, mode,
+      sessionId, text, images, audioPaths, references, requestId, idleOnly, mode, ...limits,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       utcOffsetMinutes: -new Date().getTimezoneOffset(),
     });

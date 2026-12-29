@@ -61,6 +61,7 @@ const number=(value:number)=>value.toLocaleString();
     <p>{{ t('用时 {seconds} 秒', {seconds:number(Math.floor((runtime.elapsedMs+runtimeOffset)/1000))}) }} · {{ t('本轮 {tokens} Token', {tokens:number(runtime.usage.totalTokens)}) }}</p>
     <p v-if="runtime.remainingBudget?.tokens != null">{{ t('预算剩余 {tokens} Token', {tokens:number(runtime.remainingBudget.tokens)}) }}</p>
     <p v-if="runtime.remainingBudget?.timeMs != null">{{ t('预算剩余 {seconds} 秒', {seconds:number(Math.floor(Math.max(0,runtime.remainingBudget.timeMs-runtimeOffset)/1000))}) }}</p>
+    <p v-if="runtime.remainingBudget?.estimatedUsd != null">{{ t('预估剩余 {usd} 美元', {usd:Number(runtime.remainingBudget.estimatedUsd.toPrecision(4))}) }}</p>
    </template>
    <template v-if="status">
     <p v-if="status.apiProtocol" :title="status.protocolSource">{{ t('实际调用协议') }}：{{ status.apiProtocol }} · {{ status.serviceProfile }}</p>

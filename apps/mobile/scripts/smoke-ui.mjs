@@ -250,6 +250,9 @@ window.__TAURI_INTERNALS__ = {
         return
       }
       if(frame.method==='session/snapshot') sessionId = frame.params.sessionId
+      if (frame.method === 'turn/start' && frame.params.text === 'Use the local model') {
+        assert.deepEqual(frame.params.budget, {tokens:8000, seconds:90, costUsd:0.25, usdPerMillion:2})
+      }
       if(frame.method==='turn/start' && frame.params.text === 'Lost receipt fixture') {
         await kernelRPC(frame.method, frame.params)
         throw Error('lost start acknowledgement')
@@ -1084,6 +1087,14 @@ try {
   await until(()=>button('＋ 添加'))
   settingsRow('多模态').click()
   await until(()=>doc.querySelector('button[aria-label="图片理解"]'))
+  const budgetFields = doc.querySelectorAll('.turn-budget input')
+  assert.equal(budgetFields.length, 4)
+  input(budgetFields[0], '8000')
+  input(budgetFields[1], '90')
+  input(budgetFields[2], '0.25')
+  await until(()=>doc.querySelector('.turn-budget [role=alert]'))
+  input(budgetFields[3], '2')
+  await until(()=>!doc.querySelector('.turn-budget [role=alert]'))
   doc.querySelector('button[aria-label="图片理解"]').click()
   await until(()=>doc.querySelector('.picker-channel select'))
   assert.ok(!doc.querySelector('.picker-channel select').textContent.includes('ChatGPT · Fixture'))

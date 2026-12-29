@@ -429,6 +429,10 @@ fn cli_run_overrides_reach_model_without_leaking_into_resume() {
             &endpoint,
             &[
                 "exec",
+                "--max-tokens=9000",
+                "--max-seconds=60",
+                "--max-cost-usd=0.05",
+                "--usd-per-million=5",
                 "--effort",
                 "high",
                 "--verbosity=low",
@@ -469,6 +473,10 @@ fn cli_run_overrides_reach_model_without_leaking_into_resume() {
             .to_string()
             .contains("workspace-memory-marker")
     );
+    for hint in ["remaining=9000 tokens", "timeLeft=", "estimatedUsdLeft=0.050000"] {
+        assert!(requests[0]["messages"].to_string().contains(hint));
+        assert!(!requests[1]["messages"].to_string().contains(hint));
+    }
     for (key, expected) in [
         ("reasoning_effort", "high"),
         ("verbosity", "low"),
@@ -478,6 +486,10 @@ fn cli_run_overrides_reach_model_without_leaking_into_resume() {
         assert!(requests[1].get(key).is_none());
     }
     for flag in [
+        "--max-tokens",
+        "--max-seconds",
+        "--max-cost-usd",
+        "--usd-per-million",
         "--effort",
         "--approval",
         "--web-search",

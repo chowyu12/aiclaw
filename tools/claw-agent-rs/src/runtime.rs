@@ -351,7 +351,7 @@ impl Runtime {
             let mut dispatch = scheduled_runtime.dispatch_local_request(
                 "turn/start",
                 json!({
-                    "sessionId":session,"text":run.prompt(),"requestId":run.id,"idleOnly":true
+                    "sessionId":session,"text":run.prompt(),"requestId":run.id,"idleOnly":true,"scheduled":true
                 }),
             );
             let receipt = local_result(&dispatch)?;
@@ -2320,6 +2320,7 @@ impl PendingTurn {
                 }
                 timeline.publish(event, &*relay, Some(&retired));
             });
+            let mut turn_expired = false;
             let (mut completed, timed_out) = {
                 let _ = goal_clock.begin(&self.runtime.data_home, &self.session_id);
                 let mut timed_out = false;
@@ -2342,6 +2343,9 @@ impl PendingTurn {
                     }
                     state
                 });
+                let mut time_limit = turn.time_limit();
+                let deadline = tokio::time::sleep(time_limit.unwrap_or_default());
+                tokio::pin!(deadline);
                 let execution = turn.run(
                     stop,
                     live_events.clone(),
@@ -2366,7 +2370,17 @@ impl PendingTurn {
                     tokio::select! {
                         biased;
                         completed = &mut execution => break (completed, timed_out),
-                        _ = goal_clock.wait_for_deadline(), if !timed_out => {
+                        _ = &mut deadline, if time_limit.is_some() && !turn_expired && !timed_out => {
+                            let mut active = self.runtime.active.lock().unwrap();
+                            if let Some(turn) = active.get_mut(&self.session_id)
+                                && turn.turn_id == turn_id && turn.cancel.is_some() {
+                                turn_expired = turn.stop();
+                            } else {
+                                // Cancellation already requested. Do not poll the elapsed timer again.
+                                time_limit = None;
+                            }
+                        }
+                        _ = goal_clock.wait_for_deadline(), if !timed_out && !turn_expired => {
                             timed_out = self.runtime.expire_goal(&self.session_id, &turn_id, &goal_clock, &*live_events);
                         }
                     }
@@ -2385,7 +2399,9 @@ impl PendingTurn {
                     .remove(&session)
                     .expect("finishing active turn");
                 let interrupted = completed["params"]["error"] == "已中断";
-                if interrupted && timed_out {
+                if interrupted && turn_expired {
+                    completed["params"]["error"] = json!("本次时间预算已用尽");
+                } else if interrupted && timed_out {
                     completed["params"]["error"] = json!("目标预算已用尽");
                 }
                 let error = completed["params"]["error"].as_str();

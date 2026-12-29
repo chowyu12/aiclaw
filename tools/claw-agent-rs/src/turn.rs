@@ -37,6 +37,7 @@ use crate::{
 };
 
 mod discovery;
+mod limits;
 use discovery::Discovery;
 
 const WORK_SCHEMA: &str = "
@@ -51,8 +52,8 @@ CREATE TABLE IF NOT EXISTS transcript (session_id TEXT NOT NULL REFERENCES sessi
 ";
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REASONING_SUMMARY_BYTES: usize = 16 * 1024;
-// Reserve a final text-only sample after the ordinary tool budget.
-const MAX_TOOL_ROUNDS: u64 = 32;
+// Reserve a final text-only sample after the scheduled tool budget.
+const SCHEDULED_TOOL_ROUNDS: u64 = 32;
 const EXTERNAL_MAX_SAMPLES: u64 = 8;
 const MAX_MODEL_RETRIES: u32 = 4;
 const UNCOLLECTED_CODE_CELLS: &str =
@@ -78,6 +79,10 @@ struct Input {
     mode: Option<String>,
     #[serde(default)]
     idle_only: bool,
+    #[serde(default)]
+    scheduled: bool,
+    #[serde(default)]
+    budget: limits::Budget,
     #[serde(skip)]
     agent_assigned: bool,
 }
@@ -93,6 +98,7 @@ impl Input {
         {
             return Err(TurnError::invalid("需要会话 ID 和消息正文、图片或音频"));
         }
+        input.budget.validate().map_err(TurnError::invalid)?;
         thread::normalize(&input.session_id, &mut input.references);
         if input.audio().len() > 2 {
             return Err(TurnError::invalid("每条消息最多支持 2 个音频附件"));
@@ -147,6 +153,8 @@ pub enum Admission {
 }
 
 pub struct Turn {
+    budget: limits::Budget,
+    scheduled: bool,
     pub session_id: String,
     pub turn_id: String,
     data_home: PathBuf,
@@ -259,6 +267,7 @@ impl Checkpoint {
         tools: &ToolContext<'_>,
         stop: &mut oneshot::Receiver<()>,
         turn_tokens: &mut Tokens,
+        turn_budget: limits::Budget,
     ) -> Result<Option<Value>, String> {
         let home = tools.data_home;
         let session = tools.session_id;
@@ -326,6 +335,9 @@ impl Checkpoint {
                 if let Some(reason) = goal.as_ref().and_then(goal::Goal::limit_message) {
                     return Err(reason.into());
                 }
+            }
+            if let Some(reason) = turn_budget.check(*turn_tokens, summary.is_ok().then_some(tokens)) {
+                return Err(reason.into());
             }
             match summary {
                 Err(error) if error.is_context() && excerpt.is_none() => {
@@ -1097,6 +1109,8 @@ fn prepare_turn(
         )
         .map_err(TurnError::internal)?;
     Ok(Box::new(Turn {
+        budget: input.budget,
+        scheduled: input.scheduled || input.agent_assigned,
         data_home: data_home.to_owned(),
         session_id: input.session_id,
         turn_id,
@@ -1507,6 +1521,10 @@ fn tool_definitions(
 }
 
 impl Turn {
+    pub(crate) fn time_limit(&self) -> Option<Duration> {
+        self.budget.seconds.map(Duration::from_secs)
+    }
+
     pub(crate) fn code_mode_enabled(&self) -> bool {
         self.code_mode && self.model.tools_enabled()
     }
@@ -1536,6 +1554,8 @@ impl Turn {
         code_state: Option<code_mode::State>,
     ) -> Value {
         let Self {
+            budget,
+            scheduled,
             session_id,
             turn_id,
             data_home,
@@ -1678,6 +1698,9 @@ impl Turn {
                         }
                     }
                 }
+                if let Some(reason) = budget.check(turn_tokens, Some(tokens)) {
+                    return Err(reason.into());
+                }
                 remember_media_context(
                     &data_home,
                     &session_id,
@@ -1806,10 +1829,11 @@ impl Turn {
             }),
         };
         let meter = |model: &ChatModel, tokens: Tokens, window: u64| {
-            let budget = goal_clock.read(&data_home, &session_id).ok().flatten()
+            let goal_budget = goal_clock.read(&data_home, &session_id).ok().flatten()
                 .filter(|goal| goal.status == "active" || goal.status == "budget_exhausted").map(|goal| goal.remaining_budget());
+            let elapsed = turn_started.elapsed().as_millis() as u64;
             json!({"estimatedTokens":model.estimate(),"window":window,"usage":tokens,
-                "elapsedMs":turn_started.elapsed().as_millis() as u64,"remainingBudget":budget})
+                "elapsedMs":elapsed,"remainingBudget":budget.remaining(tokens, elapsed, goal_budget)})
         };
         let mut sequence = 0;
         let mut reply_bytes = 0;
@@ -1828,7 +1852,16 @@ impl Turn {
         let mut checkpoints_enabled = false;
         let mut reminder = CheckpointReminder::default();
         let local_window = context::auto::local_window(checkpoint.window);
-        for round_number in 1..=GOAL_CHECKPOINT_SAMPLES {
+        let mut progress = limits::Progress::default();
+        let mut round_number = 0_u64;
+        let fixed_limit = limits::sample_limit(external_text, scheduled);
+        loop {
+            round_number += 1;
+            if let Some(reason) = budget.check(turn_tokens, None) {
+                final_result = finish(&data_home, &session_id, &turn_id, &[], Some("completed"))
+                    .map_err(|e| e.to_string()).and(Err(reason.into()));
+                break;
+            }
             if round_number > 1 {
                 let refreshed = tokio::select! {
                     biased;
@@ -1889,6 +1922,7 @@ impl Turn {
                         &tool_context,
                         &mut stop,
                         &mut turn_tokens,
+                        budget,
                     )
                     .await
                 {
@@ -1923,19 +1957,24 @@ impl Turn {
                 status["checkpointSuggested"] = json!(true);
             }
             if let Some(status) = &mut status
-                && !goal_was_active && round_number >= MAX_TOOL_ROUNDS
+                && scheduled && round_number >= SCHEDULED_TOOL_ROUNDS
             {
-                status["toolRoundsLeft"] = json!((MAX_TOOL_ROUNDS + 1).saturating_sub(round_number));
+                status["toolRoundsLeft"] = json!((SCHEDULED_TOOL_ROUNDS + 1).saturating_sub(round_number));
             }
             let model_status = status.as_ref().filter(|state| {
                 let estimate = state["estimatedTokens"].as_u64().unwrap_or_default();
-                model.tools_enabled() && (state["toolRoundsLeft"].is_number() || state["checkpointSuggested"] == true || goal_was_active || round_number % 5 == 0
+                model.tools_enabled() && (budget.enabled() || state["toolRoundsLeft"].is_number() || state["checkpointSuggested"] == true || goal_was_active || round_number % 5 == 0
                     || (checkpoint.window > 0 && estimate >= checkpoint.window.saturating_mul(7) / 10))
             });
+            let mut stopped_by_policy = false;
             let mut retries = 0;
             let mut recovered_context = false;
             let mut attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
             let result = loop {
+                if let Some(reason) = budget.check(turn_tokens, None) {
+                    stopped_by_policy = true;
+                    break Err(reason.into());
+                }
                 sampled_estimate = model.estimate();
                 let result = tokio::select! {
                     biased;
@@ -1983,6 +2022,12 @@ impl Turn {
                 if !compact && delay.is_none() {
                     break Err(error);
                 }
+                let mut spent = turn_tokens;
+                spent.add(attempt.usage.tokens());
+                if let Some(reason) = budget.check(spent, None) {
+                    stopped_by_policy = true;
+                    break Err(reason.into());
+                }
                 if goal_was_active && let Some(tokens) = attempt.usage.budget_tokens() {
                     attempt.charged = true;
                     match goal_clock.account(&data_home, &session_id, Some(tokens), false, true) {
@@ -2005,6 +2050,7 @@ impl Turn {
                             &tool_context,
                             &mut stop,
                             &mut turn_tokens,
+                            budget,
                         )
                         .await
                     {
@@ -2116,15 +2162,18 @@ impl Turn {
                     .ok()
                     .and_then(|goal| goal.as_ref())
                     .is_some_and(|goal| goal.status == "active" && model.tools_enabled());
-                let limit = if active_goal {
-                    GOAL_CHECKPOINT_SAMPLES
-                } else if external_text {
-                    EXTERNAL_MAX_SAMPLES
-                } else {
-                    MAX_TOOL_ROUNDS + 1
-                };
-                if !round.calls.is_empty() && round_number >= limit {
-                    return Err(format!("本次已达到 {} 轮工具调用上限，最后一批请求未执行。可发送“继续”接着处理。", limit - 1));
+                let limit = fixed_limit.or(active_goal.then_some(GOAL_CHECKPOINT_SAMPLES));
+                if !round.calls.is_empty() {
+                    let mut spent = turn_tokens;
+                    spent.add(model_usage.tokens());
+                    if let Some(reason) = budget.check(spent, Some(model_usage)) {
+                        stopped_by_policy = true;
+                        return Err(reason.into());
+                    }
+                    if let Some(limit) = limit.filter(|&limit| round_number >= limit) {
+                        stopped_by_policy = true;
+                        return Err(format!("本次已达到 {} 轮工具调用上限，最后一批请求未执行。", limit - 1));
+                    }
                 }
                 Ok(round)
             });
@@ -2161,9 +2210,12 @@ impl Turn {
                 let mut interrupted = false;
                 let mut context_changed = false;
                 let mut activated = Vec::new();
+                let mut all_failed = true;
                 tool_context.mcp.begin_sample();
                 for call in &round.calls {
-                    if !interrupted && tool_context.mcp.has_pending() && (call.name != "exec" || tool_context.code.is_some()) {
+                    // Preserve a matching tool result for skipped calls in a multi-call batch.
+                    let mut skipped = budget.check(turn_tokens, None).is_some();
+                    if !skipped && !interrupted && tool_context.mcp.has_pending() && (call.name != "exec" || tool_context.code.is_some()) {
                         let fallback = call.name == "tool_search"
                             && serde_json::from_str::<Value>(&call.arguments).ok().is_some_and(|input| {
                                 let query = input["query"].as_str().unwrap_or("").trim();
@@ -2188,7 +2240,7 @@ impl Turn {
                         call,
                         &tool_context,
                         &mut stop,
-                        &mut interrupted,
+                        if skipped { &mut skipped } else { &mut interrupted },
                         &mut sequence,
                         &emit,
                         false,
@@ -2196,6 +2248,7 @@ impl Turn {
                     .await;
                     activated.extend(tool.activate);
                     context_changed |= tool.context_changed;
+                    all_failed &= tool.record["sampling"]["toolFailed"] == true;
                     records.push(tool.record);
                     outputs.push(tool.output);
                     accounting.extend(tool.usage);
@@ -2205,7 +2258,18 @@ impl Turn {
                         previews.extend(tool.previews.into_iter().take(2 - previews.len()));
                     }
                 }
-                let state = interrupted.then_some("uncertain");
+                let pause = if interrupted {
+                    Some("已中断")
+                } else if let Some(reason) = budget.check(turn_tokens, None) {
+                    Some(reason)
+                } else if !context_changed && activated.is_empty() {
+                    progress.observe(&round.calls, &outputs, all_failed)
+                } else {
+                    progress = limits::Progress::default();
+                    None
+                };
+                // A deliberate pause after all results were stored is safe to resume.
+                let state = pause.map(|_| if interrupted { "uncertain" } else { "completed" });
                 final_result = finish_accounted(
                     &data_home,
                     &session_id,
@@ -2218,8 +2282,8 @@ impl Turn {
                 if final_result.is_err() {
                     break;
                 }
-                if interrupted {
-                    final_result = Err("已中断".into());
+                if let Some(reason) = pause {
+                    final_result = Err(reason.into());
                     break;
                 }
                 if !activated.is_empty()
@@ -2269,7 +2333,7 @@ impl Turn {
                     0
                 };
                 last_revision = Some(goal.revision);
-                if stalls >= 2 || round_number == GOAL_CHECKPOINT_SAMPLES {
+                if stalls >= 2 || round_number >= fixed_limit.unwrap_or(GOAL_CHECKPOINT_SAMPLES) {
                     match goal_clock.block(&data_home, &session_id, goal.revision) {
                         Ok(goal) => emit("session/workUpdated", json!({"goal":goal})),
                         Err(error) => final_result = Err(error.message),
@@ -2298,7 +2362,7 @@ impl Turn {
             {
                 final_result = Err(UNCOLLECTED_CODE_CELLS.into());
             }
-            let state = if (result.is_ok() || limit_reached) && final_result.is_ok() {
+            let state = if (result.is_ok() || limit_reached || stopped_by_policy) && final_result.is_ok() {
                 "completed"
             } else {
                 "uncertain"

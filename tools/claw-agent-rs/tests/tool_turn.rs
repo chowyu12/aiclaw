@@ -6075,41 +6075,83 @@ async fn deleting_an_active_session_cancels_its_pending_host_request() {
 }
 
 #[tokio::test]
-async fn ordinary_tool_rounds_allow_long_tasks_and_resume_after_limit() {
+async fn ordinary_tool_rounds_continue_beyond_64_and_schedules_remain_bounded() {
     let temp = tempfile::tempdir().unwrap();
-    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("note.txt"), "data\n".repeat(80)).unwrap();
+    let runtime = Runtime::new(temp.path().join("agent"), None);
+    runtime.set_desktop_policy("bypass").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let fixture = thread::spawn(move || {
-        for sample in 0..66 {
-            let round = sample % 33 + 1;
+        for (scheduled, count) in [(true, 33), (false, 66)] {
+            for round in 1..=count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = request_body(&stream);
+                let messages = body["messages"].as_array().unwrap();
+                if round > 1 {
+                    let last = messages.last().unwrap();
+                    assert_eq!(last["role"], "tool");
+                    assert!(last["content"].as_str().unwrap().contains("data"), "{last}");
+                }
+                let input = body["messages"].to_string();
+                assert_eq!(input.contains("One tool round left"), scheduled && round == 32);
+                assert_eq!(input.contains("No tool rounds left"), scheduled && round == 33);
+                start_sse(&mut stream);
+                if round == 66 {
+                    send_goal_text(&mut stream, "完成", Some(8));
+                } else {
+                    send_goal_call(&mut stream, "read_file",
+                        json!({"path":"note.txt","offset":round,"limit":1}));
+                }
+            }
+        }
+    });
+    let started = dispatch(&runtime, "session/start", json!({
+        "model":{"model":"fixture","baseUrl":base_url,"apiProtocol":"chat-completions"},
+        "workdir":workspace
+    })).response.unwrap();
+    let session = started["result"]["sessionId"].as_str().unwrap();
+    let stopped = run_custom_turn(&runtime, json!({"sessionId":session,"text":"多轮核对","scheduled":true})).await;
+    assert!(stopped["params"]["error"].as_str().unwrap().contains("32 轮"), "{stopped}");
+    let resumed = run_custom_turn(&runtime, json!({"sessionId":session,"text":"继续","idleOnly":true})).await;
+    assert!(resumed["params"]["error"].is_null(), "{resumed}");
+    fixture.join().unwrap();
+}
+
+#[tokio::test]
+async fn turn_budgets_and_stagnation_stop_before_more_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    runtime.set_desktop_policy("bypass").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for n in 0..9 {
             let (mut stream, _) = listener.accept().unwrap();
-            let body = request_body(&stream);
-            let messages = body["messages"].as_array().unwrap();
-            if (2..=33).contains(&round) {
-                assert_eq!(messages.last().unwrap()["role"], "tool");
-            }
-            let input = body["messages"].to_string();
-            assert_eq!(input.contains("One tool round left"), round == 32);
-            assert_eq!(input.contains("No tool rounds left"), round == 33);
+            let _ = request_body(&stream);
             start_sse(&mut stream);
-            if sample == 33 {
-                let user = messages.last().unwrap();
-                assert_eq!(user["role"], "user");
-                assert!(user["content"].as_str().unwrap().ends_with("继续"));
-            }
-            if sample == 65 {
-                send_goal_text(&mut stream, "完成", Some(8));
-            } else {
-                send_goal_call(&mut stream, "current_time", json!({}));
+            match n {
+                0..=2 => send_goal_call(&mut stream, "current_time", json!({})),
+                3..=6 => send_goal_call(&mut stream, "read_file", json!({"path":"absent.txt"})),
+                7 => send_goal_text(&mut stream, "完成", Some(8)),
+                _ => thread::sleep(Duration::from_millis(1400)),
             }
         }
     });
     let session = start_goal_session(&runtime, &base_url);
-    let stopped = run_context_turn(&runtime, &session, "多轮核对").await;
-    assert!(stopped["params"]["error"].as_str().unwrap().contains("32 轮"));
-    let resumed = run_context_turn(&runtime, &session, "继续").await;
-    assert!(resumed["params"]["error"].is_null(), "{resumed}");
+    for (budget, reason) in [
+        (json!({"tokens":16}), "Token 预算"),
+        (json!({"costUsd":0.000008,"usdPerMillion":1}), "费用预算"),
+        (json!({}), "连续 4 轮"),
+        (json!({}), ""),
+        (json!({"seconds":1}), "时间预算"),
+    ] {
+        let result = run_custom_turn(&runtime, json!({"sessionId":session,"text":"继续","budget":budget})).await;
+        assert_eq!(result["params"]["error"].is_null(), reason.is_empty(), "{result}");
+        assert!(result["params"]["error"].as_str().unwrap_or("").contains(reason), "{result}");
+    }
     fixture.join().unwrap();
 }
 
@@ -6709,12 +6751,12 @@ fn context_reply(stream: &mut TcpStream, text: &str, input_tokens: i64) {
 }
 
 async fn run_context_turn(runtime: &Runtime, session: &str, text: &str) -> Value {
+    run_custom_turn(runtime, json!({"sessionId":session,"text":text})).await
+}
+
+async fn run_custom_turn(runtime: &Runtime, params: Value) -> Value {
     let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-    let pending = dispatch(
-        runtime,
-        "turn/start",
-        json!({"sessionId":session,"text":text}),
-    );
+    let pending = dispatch(runtime, "turn/start", params);
     assert!(
         pending.response.as_ref().unwrap()["error"].is_null(),
         "{:?}",

@@ -330,6 +330,7 @@ const english = {
   "用时 {seconds} 秒": "{seconds} sec elapsed",
   "本轮 {tokens} Token": "{tokens} tokens this turn",
   "预算剩余 {tokens} Token": "{tokens} tokens left in budget",
+  "预估剩余 {usd} 美元": "Estimated USD remaining {usd}",
   "预算剩余 {seconds} 秒": "{seconds} sec left in budget",
   "{count} 上下文": "{count} context tokens",
   "照片超过 32 MiB，请选择较小的照片": "Choose a photo smaller than 32 MiB",

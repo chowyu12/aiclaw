@@ -31,6 +31,7 @@ Usage:
 
 Options: --model ID · --provider ID · --data-home DIR · --app-db FILE · --config FILE
 Chat, exec and resume overrides:
+  --max-tokens N · --max-seconds N · --max-cost-usd USD --usd-per-million RATE (per message, blended estimate)
   --effort none|minimal|low|medium|high|xhigh|max|ultra · --verbosity low|medium|high
   --reasoning-summary none|auto|concise|detailed (Responses) · --service-tier auto|default|flex|priority|scale
   --web-search on|off (requires configured search) · --memory-reads on|off
@@ -221,7 +222,7 @@ async fn run(options: &mut Options, out: &Console, input: &Input) -> Result<(), 
             )
             .await?;
         }
-        return run_turn(&runtime, session, &prompt, options.json, out, None).await;
+        return run_turn(&runtime, session, &prompt, &options.budget, options.json, out, None).await;
     }
     out.write(
         true,
@@ -237,7 +238,7 @@ async fn run(options: &mut Options, out: &Console, input: &Input) -> Result<(), 
     }
     loop {
         if !prompt.trim().is_empty() {
-            if let Err(error) = run_turn(&runtime, session, &prompt, false, out, Some(input)).await
+            if let Err(error) = run_turn(&runtime, session, &prompt, &options.budget, false, out, Some(input)).await
             {
                 out.write(true, format!("{}\n", safe(&error.message)))
                     .await?;
@@ -306,6 +307,7 @@ async fn run_turn(
     runtime: &Runtime,
     session: &str,
     prompt: &str,
+    budget: &serde_json::Map<String, Value>,
     json: bool,
     out: &Console,
     input: Option<&Input>,
@@ -323,7 +325,7 @@ async fn run_turn(
     let mut request = dispatch(
         runtime,
         "turn/start",
-        json!({"sessionId":session,"text":prompt,
+        json!({"sessionId":session,"text":prompt,"budget":budget,
         "requestId":Uuid::new_v4().to_string(),"timeZone":now.time_zone().iana_name(),
         "utcOffsetMinutes":now.offset().seconds()/60,"idleOnly":true}),
     );

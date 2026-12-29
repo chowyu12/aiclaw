@@ -113,6 +113,9 @@ fn runtime_note(state: &Value) -> String {
     if let Some(ms) = remaining["timeMs"].as_u64() {
         note.push_str(&format!(" timeLeft={ms}ms"));
     }
+    if let Some(usd) = remaining["estimatedUsd"].as_f64() {
+        note.push_str(&format!(" estimatedUsdLeft={usd:.6}"));
+    }
     if state["toolRoundsLeft"] == 0 {
         note.push_str(" No tool rounds left. Reply without tools. Summarize verified progress and any unfinished work.");
     } else if state["toolRoundsLeft"] == 1 {

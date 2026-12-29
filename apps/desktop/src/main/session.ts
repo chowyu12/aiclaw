@@ -482,7 +482,7 @@ export class SessionManager extends EventEmitter {
       sessionId = (await client.sessionStart(params)).sessionId;
     }
     bind(sessionId);
-    const receipt = await client.turnStart(sessionId, text, undefined, undefined, undefined, task.lastRunId, true);
+    const receipt = await client.turnStart(sessionId, text, undefined, undefined, undefined, task.lastRunId, true, undefined, { scheduled: true });
     return {sessionId, turnId: receipt.turnId};
   }
 
@@ -494,7 +494,7 @@ export class SessionManager extends EventEmitter {
     params.title = input.title;
     if (params.workdir) mkdirSync(params.workdir, { recursive: true });
     const result = await client.sessionStart(params);
-    await client.turnStart(result.sessionId, input.text);
+    await client.turnStart(result.sessionId, input.text, undefined, undefined, undefined, undefined, undefined, undefined, { scheduled: true });
     return result.sessionId;
   }
 
@@ -597,6 +597,7 @@ export class SessionManager extends EventEmitter {
   }
 
   async sendTurn(input: {
+    budget?: Record<string, number>;
     requestId?: string;
     sessionId: string;
     text: string;
@@ -609,7 +610,7 @@ export class SessionManager extends EventEmitter {
   }): Promise<string> {
     if (input.attachmentClaims?.length) await this.attachments.bind(input.sessionId, input.attachmentClaims);
     const result = await this.requireClient().turnStart(
-      input.sessionId, input.text, input.images, input.audioPaths, input.references, input.requestId, undefined, input.mode ?? "queue",
+      input.sessionId, input.text, input.images, input.audioPaths, input.references, input.requestId, undefined, input.mode ?? "queue", { budget: input.budget },
     );
     return result.turnId;
   }

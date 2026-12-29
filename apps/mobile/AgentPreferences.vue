@@ -1,5 +1,6 @@
 <script setup>
-import { t } from './locale.js'
+import TurnBudget from '../shared/TurnBudget.vue'
+import { t, locale } from './locale.js'
 import { ref, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { rpc } from './kernel.js'
@@ -91,6 +92,7 @@ function testSummary({imap, smtp}) {
       </label>
       <small>{{ t('适用于支持推理摘要的 Responses 模型，改动在新会话生效。') }}</small>
     </div>
+    <div class="group"><TurnBudget :english="locale === 'en'" /></div>
     <small>{{ t('多模态模型') }}</small>
     <div class="group">
       <button v-for="(label, key) in roles" :key="key" type="button" class="settings-model-trigger"

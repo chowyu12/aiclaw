@@ -687,7 +687,7 @@ export interface TurnRuntimeStatus {
   window: number;
   usage: Usage;
   elapsedMs: number;
-  remainingBudget: { tokens: number | null; timeMs: number | null } | null;
+  remainingBudget: { tokens?: number | null; timeMs?: number | null; estimatedUsd?: number } | null;
 }
 
 export type ApprovalKind = "exec" | "write" | "tool";

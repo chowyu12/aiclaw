@@ -14,6 +14,7 @@ import { parseModelMark, supportsRoleTools } from '../desktop/src/renderer/model
 import { describeModel } from './model-labels.js'
 import MediaImage from './MediaImage.vue'
 import GeneratedMedia from './GeneratedMedia.vue'
+import { readTurnBudget } from '../shared/turn-budget'
 import AgentPreferences from './AgentPreferences.vue'
 import { readAttachment, bindDocuments } from './documents.js'
 import { stopReading, readAloud } from './speech.js'
@@ -975,6 +976,7 @@ async function startTurn(text, images, documents=[], requestId=newId(), signal) 
   const id = current.value
   try {
     await rpc('turn/start', {
+      budget: readTurnBudget(),
       sessionId: id,
       text,
       images,
@@ -1209,6 +1211,7 @@ async function answer(f, approved) {
           <span v-if="runtimeStatus.usage.totalTokens > 0">{{ t('本轮 {tokens} Token', {tokens:runtimeTokens(runtimeStatus.usage.totalTokens)}) }}</span>
           <span v-if="runtimeStatus.remainingBudget?.tokens != null">{{ t('预算剩余 {tokens} Token', {tokens:runtimeTokens(runtimeStatus.remainingBudget.tokens)}) }}</span>
           <span v-if="runtimeStatus.remainingBudget?.timeMs != null">{{ t('预算剩余 {seconds} 秒', {seconds:runtimeSeconds(Math.max(0, runtimeStatus.remainingBudget.timeMs - runtimeOffset))}) }}</span>
+          <span v-if="runtimeStatus.remainingBudget?.estimatedUsd != null">{{ t('预估剩余 {usd} 美元', {usd:Number(runtimeStatus.remainingBudget.estimatedUsd.toPrecision(4))}) }}</span>
         </div>
         <div class="composer">
           <button v-for="(photo,index) in photos" :key="index" class="composer-attachment" :disabled="busy" :aria-label="t('移除照片')" @click="photos.splice(index,1)"><img class="photo-thumb" :src="'data:image/png;base64,'+photo" alt=""> {{ t('照片 ×') }}</button>

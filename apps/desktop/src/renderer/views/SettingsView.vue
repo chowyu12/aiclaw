@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TurnBudget from "../../../../shared/TurnBudget.vue";
 import ModelChannelField from "./ModelChannelField.vue";
 import SettingsHeading from "./SettingsHeading.vue";
 import { computed, onMounted, onUnmounted, ref } from "vue";
@@ -276,6 +277,8 @@ async function purge(): Promise<void> {
         {{ t("选择模型时会自动填入已知的窗口大小，用于提前压缩历史。") }}
       </p>
     </section>
+
+    <section><TurnBudget :english="locale === 'en'" /></section>
 
     <section class="role-settings">
       <header>

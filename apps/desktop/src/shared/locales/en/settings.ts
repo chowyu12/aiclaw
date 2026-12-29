@@ -519,5 +519,6 @@ export const settings: Record<string, string> = {
   "用时 {seconds} 秒": "{seconds} sec elapsed",
   "本轮 {tokens} Token": "{tokens} tokens this turn",
   "预算剩余 {tokens} Token": "{tokens} tokens left in budget",
+  "预估剩余 {usd} 美元": "Estimated USD remaining {usd}",
   "预算剩余 {seconds} 秒": "{seconds} sec left in budget",
 };

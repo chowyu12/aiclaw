@@ -17,6 +17,7 @@ pub enum Mode {
 
 #[derive(Default)]
 pub struct Options {
+    pub budget: serde_json::Map<String, serde_json::Value>,
     pub run: aiclaw_app_server::runtime::RunOptions,
     pub mode: Mode,
     pub resume: bool,
@@ -105,6 +106,21 @@ impl Options {
                 Ok(selected.into())
             };
             match key {
+                "max-tokens" | "max-seconds" => {
+                    let n = value()?.parse::<u64>().ok().filter(|n| *n > 0)
+                        .ok_or_else(|| format!("--{key} needs a positive integer"))?;
+                    if key == "max-seconds" && n > 31_536_000 {
+                        return Err("--max-seconds cannot exceed one year".into());
+                    }
+                    let field = if key == "max-tokens" { "tokens" } else { "seconds" };
+                    options.budget.insert(field.to_owned(), n.into());
+                }
+                "max-cost-usd" | "usd-per-million" => {
+                    let n = value()?.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0)
+                        .ok_or_else(|| format!("--{key} needs a positive number"))?;
+                    let field = if key == "max-cost-usd" { "costUsd" } else { "usdPerMillion" };
+                    options.budget.insert(field.to_owned(), n.into());
+                }
                 "effort" => {
                     options.run.effort = Some(choice(&[
                         "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
@@ -179,6 +195,9 @@ impl Options {
             if options.provider != 0 || !options.model.is_empty() {
                 return Err("resume uses the session's saved model".into());
             }
+        }
+        if options.budget.contains_key("costUsd") != options.budget.contains_key("usdPerMillion") {
+            return Err("use --max-cost-usd and --usd-per-million together".into());
         }
         Ok(options)
     }
