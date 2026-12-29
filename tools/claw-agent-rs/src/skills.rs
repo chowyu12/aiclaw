@@ -546,6 +546,15 @@ impl Catalog {
         text
     }
 
+    pub(crate) fn name_schema(&self) -> Value {
+        let names: Vec<_> = self.0.iter().map(|s| s.name.as_str()).collect();
+        if names.len() <= 64 && names.iter().map(|s| s.len()).sum::<usize>() <= 2048 {
+            serde_json::json!({"type":"string","enum":names})
+        } else {
+            serde_json::json!({"type":"string","description":"Exact enabled skill name from Available skills. Never guess."})
+        }
+    }
+
     pub(crate) fn load(&self, name: &str) -> Result<String, String> {
         let skill = self.find(name)?;
         let raw = match text_file(&skill.location, Path::new("SKILL.md")) {
@@ -581,7 +590,10 @@ impl Catalog {
         self.0
             .iter()
             .find(|skill| skill.name == name)
-            .ok_or_else(|| "未找到启用的同名技能".into())
+            .ok_or_else(|| {
+                let names = self.0.iter().take(12).map(|s| s.name.as_str()).collect::<Vec<_>>();
+                format!("未找到启用的同名技能。请按目录中的准确名称调用，可用技能包括：{}", names.join("、"))
+            })
     }
 
     pub(crate) fn selected(&self, text: &str) -> String {

@@ -5,6 +5,7 @@ import FileReferences from "./FileReferences.vue";
 import { filename, fileType } from "../file-card";
 import { highlightCode } from "../code-highlight";
 import { renderPreviewMarkdown } from "../markdown";
+import { svgPreview } from "../svg-preview";
 import { htmlPreviewDocument } from "../html-preview";
 import { textMatches } from "../file-find";
 import { numberedDiff, splitDiff } from "../file-diff";
@@ -14,7 +15,8 @@ import { fileMediaType } from "../../shared/file-preview";
 const props = defineProps<{ preview: FilePreviewState }>();
 const mediaFile = computed(() => !!fileMediaType(props.preview.path));
 const htmlFile = computed(() => /\.html?$/i.test(props.preview.path));
-const canRender = computed(() => htmlFile.value || props.preview.language === "markdown");
+const svgFile = computed(() => /\.svg$/i.test(props.preview.path));
+const canRender = computed(() => svgFile.value || htmlFile.value || props.preview.language === "markdown");
 const mode = ref("source"), layout = ref("split"), copied = ref(false);
 const mediaError = ref(false);
 const closeButton = ref<HTMLButtonElement>();
@@ -57,7 +59,7 @@ function moveFind(direction:number): void {
   body.value.scrollTop+=rect.top-pane.top-body.value.clientHeight/3;
   if(rect.left<pane.left||rect.right>pane.right)body.value.scrollLeft+=rect.left-pane.left;
 }
-async function openFind(): Promise<void> { if (htmlFile.value && mode.value === "rendered") mode.value="source";findOpen.value=true;await nextTick();findInput.value?.focus();findInput.value?.select(); }
+async function openFind(): Promise<void> { if ((svgFile.value || htmlFile.value) && mode.value === "rendered") mode.value="source";findOpen.value=true;await nextTick();findInput.value?.focus();findInput.value?.select(); }
 function closeFind(): void {findOpen.value=false;lineError.value="";CSS.highlights.delete("aiclaw-file-find");CSS.highlights.delete("aiclaw-file-active");}
 async function jumpLine(): Promise<void> {
   const value=Number(lineNumber.value),max=Math.min(3000,visibleLines.value.length);
@@ -110,6 +112,7 @@ const displayText = computed(() => visibleLines.value.slice(0, 3000).join("\n"))
 const truncated = computed(() => content.value.length > 512 * 1024 || visibleLines.value.length > 3000);
 const code = computed(() => highlightCode(displayText.value, props.preview.language));
 const markup = computed(() => renderPreviewMarkdown(displayText.value));
+const vector = computed(() => svgFile.value ? svgPreview(content.value) : null);
 const htmlDocument = computed(() => htmlFile.value ? htmlPreviewDocument(displayText.value) : "");
 const diff = computed(() => props.preview.change ? numberedDiff(props.preview.change.before, props.preview.change.after) : []);
 const lines = computed(() => diff.value.slice(0, 3000));
@@ -208,6 +211,10 @@ onUnmounted(() => { window.clearInterval(previewCheck);window.removeEventListene
           </div>
         </div>
         <p v-if="diff.length > 3000" class="preview-note">{{ t('差异超过显示范围，仅预览前 3000 行。') }}</p>
+      </div>
+      <div v-else-if="mode === 'rendered' && svgFile" ref="body" class="preview-body media-preview">
+        <img v-if="vector && !mediaError" :src="vector" :alt="filename(preview.path)" @error="mediaError = true" />
+        <p v-else class="preview-error">{{ t('无法预览此媒体文件。') }}</p>
       </div>
       <div v-else-if="mode === 'rendered' && htmlFile" ref="body" class="preview-body html-preview"><iframe :title="t('文件预览')" sandbox="" referrerpolicy="no-referrer" :srcdoc="htmlDocument" /></div>
       <div v-else-if="mode === 'rendered'" ref="body" class="preview-body markdown-preview prose" @scroll="saveReading(true)"><FileReferences :html="markup" :base-path="preview.path" :session-id="preview.sessionId" /></div>

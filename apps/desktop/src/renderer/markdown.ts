@@ -150,7 +150,7 @@ md.renderer.rules.image = (tokens, index, _options, env) => {
     let path = src;
     try { path = decodeURIComponent(src); } catch { /* Keep literal percent signs. */ }
     const fallback = fileCard(path);
-    if (env?.localImages === false || !/\.(png|jpe?g|webp|gif)$/i.test(path)) return fallback;
+    if (env?.localImages === false || !/\.(png|jpe?g|webp|gif|svg)$/i.test(path)) return fallback;
     return `<span class="local-image" data-local-image="${md.utils.escapeHtml(path)}" data-image-alt="${md.utils.escapeHtml(alt)}">${fallback}</span>`;
   }
   if (!isSafeImage(src)) return md.utils.escapeHtml(alt || "图片");

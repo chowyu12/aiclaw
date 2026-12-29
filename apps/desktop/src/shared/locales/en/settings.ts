@@ -194,6 +194,8 @@ export const settings: Record<string, string> = {
     "Choose a model for each task. Options come from the capabilities marked in Model providers.",
   "没有标记为「{role}」的模型": "No models tagged “{role}”",
   "不使用": "None",
+  "原画图模型不可用。请选择已启用且支持生图的 API 渠道和模型。ChatGPT 订阅不能用于此工具。":
+    "The saved image model is unavailable. Select an enabled API provider and image generation model. This tool cannot use a ChatGPT subscription.",
   "听写、朗读和生图在选定模型后可用。":
     "Transcription, text to speech, and image generation become available when a model is selected.",
 

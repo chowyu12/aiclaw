@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { svgPreview } from "../svg-preview";
 import { actions } from "../store";
 import { describeError } from "../errors";
 import { t } from "../i18n";
@@ -11,6 +12,15 @@ const root = ref<HTMLElement | null>(null);
 const visible = ref(false);
 const media = reactive<Record<string, { dataUrl?: string; error?: string }>>({});
 let observer: IntersectionObserver | undefined;
+
+async function readImage(path: string, sessionId?: string) {
+  if (!/\.svg$/i.test(path)) return actions.readMedia(path, sessionId);
+  if (!sessionId) throw new Error(t("图片无法显示"));
+  const file = await window.aiclaw.files.preview(path, sessionId) as { content: string } | null;
+  const dataUrl = file && svgPreview(file.content);
+  if (!dataUrl) throw new Error(t("图片无法显示"));
+  return { kind: "image", dataUrl };
+}
 
 // Load only turns that enter the viewport, including restored history.
 onMounted(() => {
@@ -31,7 +41,7 @@ watch(() => [visible.value, props.paths, props.sessionId] as const, () => {
     if (media[path]) continue;
     media[path] = {};
     const request = revision;
-    void actions.readMedia(path, props.sessionId).then(file => {
+    void readImage(path, props.sessionId).then(file => {
       if (request !== revision) return;
       media[path] = file.kind === "image" ? { dataUrl: file.dataUrl } : { error: t("图片无法显示") };
     }).catch(error => { if (request === revision) media[path] = { error: describeError(error) }; });

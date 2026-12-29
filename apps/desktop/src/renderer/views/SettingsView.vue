@@ -173,6 +173,13 @@ async function saveField(patch: Record<string, unknown>): Promise<void> {
 }
 
 const allChoices = computed(() => modelChoices(store.providers));
+const invalidImageRole = computed(() => {
+  const role = store.config?.roles?.image;
+  return !!role?.providerId && !!role.model && !candidates.value.image.some(
+    choice => choice.providerId === role.providerId && choice.model === role.model,
+  );
+});
+
 const candidates = computed(() =>
   Object.fromEntries(MODEL_ROLES.map((role) => [role, roleCandidates(store.providers, role)])) as
     Record<ModelRole, ReturnType<typeof roleCandidates>>,
@@ -292,6 +299,9 @@ async function purge(): Promise<void> {
         <span class="field-label">{{ ROLE_LABELS[role] }}</span>
         <ModelChannelField optional :label="ROLE_LABELS[role]" :value="store.config?.roles?.[role]" :choices="candidates[role]" :disabled="saving"
           @pick="choice => saveField({ roles: { ...store.config?.roles, [role]: { providerId: choice?.providerId ?? 0, model: choice?.model ?? '' } } })" />
+        <span v-if="role === 'image' && invalidImageRole" class="note warn" role="status">
+          {{ t("原画图模型不可用。请选择已启用且支持生图的 API 渠道和模型。ChatGPT 订阅不能用于此工具。") }}
+        </span>
         <span class="hint">{{ ROLE_HINTS[role] }}</span>
       </div>
 

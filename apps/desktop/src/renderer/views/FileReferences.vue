@@ -16,7 +16,7 @@ watch(() => [props.html, props.basePath, props.sessionId, props.runScope], async
   await nextTick();
   imageTargets.value = [...content.value?.querySelectorAll<HTMLElement>(".local-image[data-local-image]") ?? []].flatMap(node => {
     const raw = node.getAttribute("data-local-image") ?? "";
-    if (!/\.(png|jpe?g|webp|gif)$/i.test(raw)) return [];
+    if (!/\.(png|jpe?g|webp|gif|svg)$/i.test(raw)) return [];
     return [{node, path: props.basePath ? previewReference(props.basePath, raw) : raw, alt: node.getAttribute("data-image-alt") ?? ""}];
   });
   codeTargets.value = [...content.value?.querySelectorAll<HTMLElement>(".code-card") ?? []].map((node, index) => {

@@ -52,6 +52,14 @@ impl RoleModel {
         })
     }
 
+    // Check availability without loading credentials for every tool catalog.
+    pub(crate) fn enabled(&self, database: &Path) -> bool {
+        open(database).ok().and_then(|db| db.query_row(
+            "SELECT enabled FROM providers WHERE id=? AND type NOT IN ('chatgpt-plan','github-copilot')",
+            [self.provider_id], |row| row.get::<_, bool>(0),
+        ).ok()).unwrap_or(false)
+    }
+
     pub(crate) fn resolve(&self, database: &Path) -> Result<ResolvedModel, String> {
         let resolved = resolve(
             Some(database),

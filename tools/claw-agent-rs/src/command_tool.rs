@@ -29,6 +29,7 @@ pub(crate) struct Output {
     pub text: String,
     pub complete: bool,
     pub timed_out: bool,
+    pub exit_code: Option<i32>,
 }
 
 pub(crate) struct Redactor {
@@ -269,7 +270,7 @@ impl Input {
             text.push_str("[stderr]\n");
             text.push_str(&err);
         }
-        let (drained, timed_out) = match result {
+        let (drained, timed_out, exit_code) = match result {
             Ok((status, drained)) => {
                 let status = status.map_err(|error| Some(format!("等待命令结束失败：{error}")))?;
                 if !status.success() {
@@ -278,7 +279,7 @@ impl Input {
                 if !drained {
                     text.push_str("\n（命令已退出，后台进程的输出未收集完毕）");
                 }
-                (drained, false)
+                (drained, false, Some(status.code().unwrap_or(-1)))
             }
             Err(timed_out) => {
                 let _ = tokio::task::spawn_blocking(move || kill_tree(pid)).await;
@@ -288,10 +289,11 @@ impl Input {
                     return Err(None);
                 }
                 text.push_str(&format!("\n命令超过 {} 秒，已终止", timeout.as_secs()));
-                (false, true)
+                (false, true, None)
             }
         };
         Ok(Output {
+            exit_code,
             text,
             complete: drained && complete,
             timed_out,

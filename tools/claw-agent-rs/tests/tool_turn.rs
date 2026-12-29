@@ -1304,6 +1304,18 @@ async fn desktop_model_command_requires_approval_and_returns_shell_output() {
             .await
             .unwrap()
             .unwrap();
+        let mut saw_result = false;
+        while let Ok(event) = events.try_recv() {
+            let item = &event["params"]["item"];
+            if event["method"] == "item/completed" && item["toolName"] == "run_command" {
+                assert_eq!(item["toolFailed"], true);
+                if approved {
+                    assert_eq!(item["exitCode"], 7);
+                }
+                saw_result = true;
+            }
+        }
+        assert!(saw_result);
         assert_eq!(proof.exists(), approved);
     }
     assert_eq!(std::fs::read_to_string(proof).unwrap(), "done");
@@ -4231,6 +4243,11 @@ async fn desktop_skills_preserve_legacy_state_and_load_only_enabled_skills() {
                     );
                     assert!(messages[0]["content"].as_str().unwrap().contains("project"));
                     assert!(messages[0].to_string().contains("Fixture plugin skill"));
+                    let skill = input["tools"].as_array().unwrap().iter()
+                        .find(|tool| tool["function"]["name"] == "load_skill").unwrap();
+                    let names = skill["function"]["parameters"]["properties"]["name"]["enum"].as_array().unwrap();
+                    assert!(names.iter().any(|name| name == "project"));
+                    assert!(!names.iter().any(|name| name == "outside-report"));
                     assert!(
                         messages
                             .last()

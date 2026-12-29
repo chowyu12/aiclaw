@@ -192,3 +192,24 @@ fn model_pages_resume_on_utf8_boundaries_and_respect_explicit_limits() {
         }
     }
 }
+
+#[test]
+fn image_tool_catalog_excludes_stale_subscription_and_disabled_roles() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("app")).unwrap();
+    let db = temp.path().join("app/providers.db");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection.execute_batch("CREATE TABLE providers (id INTEGER, type TEXT, enabled INTEGER);
+        INSERT INTO providers VALUES (1,'openai-compatible',0),(2,'chatgpt-plan',1),
+          (3,'github-copilot',1),(4,'openai-compatible',1);").unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    for id in 1..=5 {
+        let tools = Tools::new(
+            jiff::tz::TimeZone::UTC, root.to_str().unwrap(), &temp.path().join("home"),
+            Some(&db), None, skills::Catalog::configured(&Value::Null),
+            &json!({"image":{"providerId":id,"model":"fixture"}}),
+        );
+        assert_eq!(tools.definitions(false).iter().any(|d| d["name"]=="generate_image"),id==4);
+    }
+}

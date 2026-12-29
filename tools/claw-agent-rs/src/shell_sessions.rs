@@ -255,6 +255,7 @@ impl Lease {
                     text: format!("命令超过 {} 秒，已终止整个常驻 Shell", timeout.as_secs()),
                     complete: true,
                     timed_out: true,
+                    exit_code: None,
                 });
             }
         };
@@ -270,6 +271,7 @@ impl Lease {
             text,
             complete,
             timed_out: false,
+            exit_code: Some(status),
         })
     }
 }
@@ -377,6 +379,7 @@ mod tests {
         );
         let input = Input::parse(&json!({"command":command,"session":"new"}).to_string()).unwrap();
         let output = lease.run(&input, &mut stop, &redact).await.unwrap();
+        assert_eq!(output.exit_code, Some(7));
         assert!(output.text.contains("[退出码 7]"));
         assert!(pool.get("other chat", &id).is_err());
         let lease = pool.get("first", &id).unwrap();

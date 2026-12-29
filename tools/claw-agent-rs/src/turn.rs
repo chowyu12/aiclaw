@@ -977,6 +977,11 @@ fn prepare_turn(
         session_instructions(&history, &config, english)
     };
     if !text_only {
+        if tools.image_model().is_ok() {
+            instructions.push_str("\nFor image or illustration requests prefer generate_image (discover it first), unless the user requests code or a vector drawing.");
+        } else if crate::providers::RoleModel::configured(&roles["image"]).is_some() {
+            instructions.push_str("\nThe selected image tool is unavailable. For image requests explain this and suggest Settings > Multimodal > Image. Do not silently substitute a scripted drawing.");
+        }
         if run.memory_reads != Some(false) {
             instructions.push_str(&tools.memory.instructions());
         }
@@ -2855,6 +2860,9 @@ async fn run_tool(
         match context.run_command(&call.arguments, &mut evidence, stop, emit).await {
             Ok(output) => {
                 complete_output = output.complete;
+                if let Some(code) = output.exit_code {
+                    item["exitCode"] = json!(code);
+                }
                 if output.timed_out {
                     Err(output.text)
                 } else {
@@ -2936,12 +2944,17 @@ async fn run_tool(
     if !*interrupted && !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         *interrupted = true;
     }
-    let failed = result.is_err();
+    // Preserve stdout/stderr for commands such as grep while reporting their real
+    // status to the timeline and the no-progress guard, including Code Mode.
+    let code_tool = !nested && context.code.is_some() && matches!(call.name.as_str(), "exec" | "wait");
+    let failed = result.is_err()
+        || item["exitCode"].as_i64().is_some_and(|code| code != 0)
+        || (code_tool && !evidence.children.is_empty()
+            && evidence.children.iter().all(|child| child["toolFailed"] == true));
     if *interrupted && failed && outcome.is_none() && !nested && context.code.is_some() {
         outcome = Some("canceled");
     }
     let output = result.unwrap_or_else(|error| format!("错误：{error}"));
-    let code_tool = !nested && context.code.is_some() && matches!(call.name.as_str(), "exec" | "wait");
     let sources = if code_tool {
         let mut seen = std::collections::HashSet::new();
         evidence.children.iter()
@@ -3120,7 +3133,8 @@ impl CodeEvidence {
         if let Some(content) = tool.record.get("outputContent") {
             child["content"] = content.clone();
         }
-        let failed = child["toolFailed"] == true;
+        // Nonzero command statuses are data for the script, not JS exceptions.
+        let failed = child["toolFailed"] == true && child["exitCode"].is_null();
         self.children.push(child);
         self.accounting.extend(tool.usage);
         self.accounting.extend(tool.child_usage);

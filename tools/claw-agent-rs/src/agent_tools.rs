@@ -79,7 +79,7 @@ impl Tools {
             skills,
             memory: memory::Access::new(home, app_db, workdir),
             app_db: app_db.map(Path::to_owned),
-            image: app_db.and_then(|_| RoleModel::configured(&roles["image"])),
+            image: app_db.and_then(|db| RoleModel::configured(&roles["image"]).filter(|role| role.enabled(db))),
             vision: vision::Fallback::configured(app_db, &roles["vision"]),
             stt: app_db.and_then(|_| RoleModel::configured(&roles["stt"])),
             tts: app_db.and_then(|_| RoleModel::configured(&roles["tts"])),
@@ -154,13 +154,13 @@ impl Tools {
         if !self.skills.is_empty() {
             tools.push(definition(
                 "load_skill",
-                "Read a configured skill by exact name from the catalog.",
-                json!({"name":{"type":"string"}}),
+                "Read an enabled skill by exact name from the catalog. Do not guess skill names.",
+                json!({"name":self.skills.name_schema()}),
                 &["name"],
             ));
             tools.push(definition(
                 "read_skill_file", "Read a UTF-8 template or reference within a configured skill directory. Use a relative path given by the skill.",
-                json!({"name":{"type":"string"},"path":{"type":"string"}}), &["name","path"],
+                json!({"name":self.skills.name_schema(),"path":{"type":"string"}}), &["name","path"],
             ));
         }
         if self.attachments.is_some() || self.host_attachments {

@@ -13,6 +13,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
+import { svgPreview } from "../apps/desktop/src/renderer/svg-preview.ts";
 
 // DOMPurify 要一个 DOM 才能工作（它是按白名单重建节点，不是正则替换）。
 // 渲染层里本来就有 window；测试在 node 里跑，所以先把 jsdom 的 window
@@ -748,7 +749,7 @@ test("HTML preview removes active content and navigation while forbidding remote
 
 
 test("only explicit supported local image syntax schedules inline previews", () => {
-  for (const source of ["[下载](photo.jpg)", "`photo.jpg`", "![vector](photo.svg)", "![document](report.pdf)", "![remote](https://example.com/photo.jpg)"]) {
+  for (const source of ["[下载](photo.jpg)", "`photo.jpg`", "![vector](photo.svgz)", "![document](report.pdf)", "![remote](https://example.com/photo.jpg)"]) {
     assert.equal(new JSDOM(renderMarkdown(source)).window.document.querySelector(".local-image"), null);
   }
   const source = "![Photo](</work/watch & strap.JPG>)";
@@ -787,4 +788,21 @@ test("desktop source clicks open once from details, drawer and answer, leaving o
     "http://example.org/article", "https://example.org/report",
   ]);
   assert.equal(failures, 1);
+});
+
+test("local SVGs use static image previews with internal references only", () => {
+  const src = '![小猫](/work/marmalade-kitten.svg)';
+  assert.match(renderMarkdown(src), /data-local-image="\/work\/marmalade-kitten.svg"/);
+  assert.doesNotMatch(renderPreviewMarkdown(src), /data-local-image/);
+  const svg = (body: string) => '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">' + body + '</svg>';
+  const image = svgPreview(svg('<defs><circle id="paw" r="4"/></defs><use xlink:href="#paw" onclick="bad()"/>'));
+  assert.ok(image?.startsWith("data:image/svg+xml;"));
+  assert.match(decodeURIComponent(image!), /xlink:href="#paw"/);
+  assert.doesNotMatch(decodeURIComponent(image!), /onclick|bad\(/);
+  for (const unsafe of ['<script/>','<foreignObject/>','<use href="https://example.org/a.svg"/>',
+    '<image href="file:///private"/>','<path fill="url(https://example.org/a)"/>','<animate/>']) {
+    assert.equal(svgPreview(svg(unsafe)), null);
+  }
+  assert.equal(svgPreview('<!DOCTYPE svg>'+svg('')), null);
+  assert.equal(svgPreview('<svg>'), null);
 });
