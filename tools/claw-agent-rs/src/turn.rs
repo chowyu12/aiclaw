@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS transcript (session_id TEXT NOT NULL REFERENCES sessi
 ";
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REASONING_SUMMARY_BYTES: usize = 16 * 1024;
-const MAX_SAMPLES: u64 = 8;
+// Reserve a final text-only sample after the ordinary tool budget.
+const MAX_TOOL_ROUNDS: u64 = 32;
+const EXTERNAL_MAX_SAMPLES: u64 = 8;
 const MAX_MODEL_RETRIES: u32 = 4;
 const UNCOLLECTED_CODE_CELLS: &str =
     "轮次结束时仍有 Code Mode 脚本在运行。脚本已停止，请核对已执行的操作后再继续。";
@@ -1920,9 +1922,14 @@ impl Turn {
                 model.enable_checkpoints();
                 status["checkpointSuggested"] = json!(true);
             }
+            if let Some(status) = &mut status
+                && !goal_was_active && round_number >= MAX_TOOL_ROUNDS
+            {
+                status["toolRoundsLeft"] = json!((MAX_TOOL_ROUNDS + 1).saturating_sub(round_number));
+            }
             let model_status = status.as_ref().filter(|state| {
                 let estimate = state["estimatedTokens"].as_u64().unwrap_or_default();
-                model.tools_enabled() && (state["checkpointSuggested"] == true || goal_was_active || round_number % 5 == 0
+                model.tools_enabled() && (state["toolRoundsLeft"].is_number() || state["checkpointSuggested"] == true || goal_was_active || round_number % 5 == 0
                     || (checkpoint.window > 0 && estimate >= checkpoint.window.saturating_mul(7) / 10))
             });
             let mut retries = 0;
@@ -2111,11 +2118,13 @@ impl Turn {
                     .is_some_and(|goal| goal.status == "active" && model.tools_enabled());
                 let limit = if active_goal {
                     GOAL_CHECKPOINT_SAMPLES
+                } else if external_text {
+                    EXTERNAL_MAX_SAMPLES
                 } else {
-                    MAX_SAMPLES
+                    MAX_TOOL_ROUNDS + 1
                 };
                 if !round.calls.is_empty() && round_number >= limit {
-                    return Err("工具轮次超过限制".into());
+                    return Err(format!("本次已达到 {} 轮工具调用上限，最后一批请求未执行。可发送“继续”接着处理。", limit - 1));
                 }
                 Ok(round)
             });

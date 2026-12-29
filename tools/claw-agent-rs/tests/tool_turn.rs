@@ -6075,6 +6075,45 @@ async fn deleting_an_active_session_cancels_its_pending_host_request() {
 }
 
 #[tokio::test]
+async fn ordinary_tool_rounds_allow_long_tasks_and_resume_after_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(temp.path().to_owned(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        for sample in 0..66 {
+            let round = sample % 33 + 1;
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = request_body(&stream);
+            let messages = body["messages"].as_array().unwrap();
+            if (2..=33).contains(&round) {
+                assert_eq!(messages.last().unwrap()["role"], "tool");
+            }
+            let input = body["messages"].to_string();
+            assert_eq!(input.contains("One tool round left"), round == 32);
+            assert_eq!(input.contains("No tool rounds left"), round == 33);
+            start_sse(&mut stream);
+            if sample == 33 {
+                let user = messages.last().unwrap();
+                assert_eq!(user["role"], "user");
+                assert!(user["content"].as_str().unwrap().ends_with("继续"));
+            }
+            if sample == 65 {
+                send_goal_text(&mut stream, "完成", Some(8));
+            } else {
+                send_goal_call(&mut stream, "current_time", json!({}));
+            }
+        }
+    });
+    let session = start_goal_session(&runtime, &base_url);
+    let stopped = run_context_turn(&runtime, &session, "多轮核对").await;
+    assert!(stopped["params"]["error"].as_str().unwrap().contains("32 轮"));
+    let resumed = run_context_turn(&runtime, &session, "继续").await;
+    assert!(resumed["params"]["error"].is_null(), "{resumed}");
+    fixture.join().unwrap();
+}
+
+#[tokio::test]
 async fn desktop_goal_continues_and_completes_with_persisted_evidence() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(temp.path().to_owned(), None);

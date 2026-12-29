@@ -113,7 +113,11 @@ fn runtime_note(state: &Value) -> String {
     if let Some(ms) = remaining["timeMs"].as_u64() {
         note.push_str(&format!(" timeLeft={ms}ms"));
     }
-    if state["checkpointSuggested"] == true {
+    if state["toolRoundsLeft"] == 0 {
+        note.push_str(" No tool rounds left. Reply without tools. Summarize verified progress and any unfinished work.");
+    } else if state["toolRoundsLeft"] == 1 {
+        note.push_str(" One tool round left. Prioritize essential checks and prepare your answer.");
+    } else if state["checkpointSuggested"] == true {
         note.push_str(" High context: use context_archive checkpoint for progress, constraints and next steps; archive finished reads, keep critical evidence. Recover via list + read_tool_output.");
     }
     note.push(']');
