@@ -7,6 +7,7 @@ import {
   markConflict,
   modelHasRole,
   parseModelMark,
+  channelOptions,
   roleCandidates,
 } from "../apps/desktop/src/renderer/model-roles.ts";
 
@@ -139,4 +140,25 @@ test("订阅模型可以在对话中看图，但不能充当独立多模态工�
       assert.deepEqual(roleCandidates([channel], role), []);
     }
   }
+});
+
+test("多模态渠道保留已启用项，订阅、缺凭据和缺能力分别说明原因", () => {
+  const base = { enabled: true, apiKeySet: true, models: ["photo#vision"] };
+  const providers = [
+    { ...base, id: 1, name: "API" },
+    { ...base, id: 2, name: "ChatGPT", type: "chatgpt-plan" },
+    { ...base, id: 3, name: "未启用", enabled: false },
+    { ...base, id: 4, name: "缺密钥", apiKeySet: false },
+    { ...base, id: 5, name: "文本", models: ["text"] },
+    { ...base, id: 6, name: "空", models: [] },
+    { ...base, id: 7, name: "本地", apiKeySet: false, apiKeyOptional: true },
+  ];
+  const ids = roleCandidates(providers, "vision").map(c => c.providerId);
+  assert.deepEqual(channelOptions(providers, "vision", ids).map(c => [c.provider.id, c.reason]), [
+    [1, ""], [2, "订阅仅支持对话内看图"], [4, "未配置凭据"], [5, "无此能力的模型"], [6, "模型清单为空"], [7, ""],
+  ]);
+  assert.equal(channelOptions(providers, "image", [])[1]?.reason, "订阅不支持独立工具");
+  const chat = channelOptions(providers, undefined, []);
+  assert.equal(chat[1]?.reason, "");
+  assert.equal(chat.find(c => c.provider.id === 6)?.reason, "");
 });

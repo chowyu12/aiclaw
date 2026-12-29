@@ -1,5 +1,4 @@
 import test from 'node:test';
-import { readTurnBudget, saveTurnBudget } from '../apps/shared/turn-budget.ts';
 import {toRaw} from 'vue';
 import {applyAgentEvent,type LiveSession} from '../apps/desktop/src/renderer/live-sessions.ts';
 import assert from 'node:assert/strict';
@@ -10,7 +9,7 @@ test('side restore, send and stop target only the selected session and ignore st
  let release!:(value:unknown)=>void;
  const info=(id:string)=>({sessionId:id,model:'fixture',providerId:1,workspace:'/fixture',tools:[],mcpStatus:{},history:[{id:'m-'+id,kind:'agentMessage',text:id}]});
  const old=(globalThis as any).window;
- (globalThis as any).window={aiclaw:{session:{
+ (globalThis as any).window={localStorage:{getItem:(key:string) => key === 'aiclaw.turn-budget.v1' ? '{"tokens":1}' : null},aiclaw:{session:{
   resume:async(id:string)=>id==='slow'?new Promise(resolve=>{release=resolve}):info(id),
   history:async()=>[],work:async()=>({pending:[],queuedRequestIds:[]}),
   send:async(input:unknown)=>{sent.push(input)},interrupt:async(id:string)=>{stopped.push(id)},
@@ -23,7 +22,7 @@ test('side restore, send and stop target only the selected session and ignore st
   assert.equal(store.live.side?.timeline[0]?.kind,'agent');
   draftFor('main').text='main draft';draftFor('side').text='side draft';
   assert.equal(await actions.send('side message',[],[],[],'side'),true);
-  assert.deepEqual(sent[0].budget,{});
+  assert.ok(!('budget' in sent[0]));
   assert.equal(sent[0].sessionId,'side');assert.equal(store.live.side?.busy,true);assert.equal(store.live.main?.busy,false);
   (toRaw(store.live) as Record<string,LiveSession>).side!.turnId='side-turn';
   await actions.interrupt('side');assert.deepEqual(stopped,['side']);
@@ -113,28 +112,4 @@ test('queued message edits stay bound to their original session during navigatio
   assert.deepEqual(edits,[['editing-session','queued','edited','original']]);
   assert.equal(store.sessionId,'another-session');assert.equal(store.queuedInputs['editing-session']?.[0]?.payload.text,'edited');
  } finally {(globalThis as any).window=old;}
-});
-
-test('message budgets persist as a pair, clear cleanly and tolerate unavailable storage', () => {
-  const old = (globalThis as any).window;
-  let value = '';
-  (globalThis as any).window = { localStorage: {
-    getItem: () => value,
-    setItem: (_key: string, next: string) => { value = next; },
-  }};
-  try {
-    const budget = { tokens: 12000, seconds: 120, costUsd: 0.2, usdPerMillion: 2 };
-    saveTurnBudget(budget);
-    assert.deepEqual(readTurnBudget(), budget);
-    for (const invalid of [{seconds: 0}, {tokens: 0.1}, {costUsd: 2}, {usdPerMillion: 1}]) {
-      assert.throws(() => saveTurnBudget(invalid));
-    }
-    assert.deepEqual(readTurnBudget(), budget);
-    saveTurnBudget({});
-    assert.deepEqual(readTurnBudget(), {});
-    value = 'invalid';
-    assert.deepEqual(readTurnBudget(), {});
-    Object.defineProperty(window, 'localStorage', {get() { throw Error('disabled'); }});
-    assert.deepEqual(readTurnBudget(), {});
-  } finally { (globalThis as any).window = old; }
 });

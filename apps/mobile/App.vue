@@ -9,12 +9,11 @@ import RecoveryCard from './RecoveryCard.vue'
 import ToolActivity from './ToolActivity.vue'
 import MessageMarkdown from './MessageMarkdown.vue'
 import { mobileOutput } from './chat-output.js'
-import { channelLabel, mergeModelCatalog, subscriptionDue } from '../desktop/src/renderer/model-choices.ts'
-import { parseModelMark, supportsRoleTools } from '../desktop/src/renderer/model-roles.ts'
+import { availableProvider, channelLabel, mergeModelCatalog, subscriptionDue } from '../desktop/src/renderer/model-choices.ts'
+import { channelOptions, parseModelMark, supportsRoleTools } from '../desktop/src/renderer/model-roles.ts'
 import { describeModel } from './model-labels.js'
 import MediaImage from './MediaImage.vue'
 import GeneratedMedia from './GeneratedMedia.vue'
-import { readTurnBudget } from '../shared/turn-budget'
 import AgentPreferences from './AgentPreferences.vue'
 import { readAttachment, bindDocuments } from './documents.js'
 import { stopReading, readAloud } from './speech.js'
@@ -75,7 +74,7 @@ const choices = computed(() =>
     .flatMap((p) =>
       p.models.map(entry => {
         const model = describeModel(entry, p.modelRoutes)
-        return { ...model, roleTools: supportsRoleTools(p.type), key: modelId(p.id, model.name), provider: p.id, channel: channelLabel(p, providers.value) }
+        return { ...model, roleTools: availableProvider(p) && supportsRoleTools(p.type), key: modelId(p.id, model.name), provider: p.id, channel: channelLabel(p, providers.value) }
       }),
     ),
 )
@@ -97,21 +96,22 @@ const activeModelKey = computed(() => {
   if (modelTarget.value === 'role') return prefs.value.roles[modelRole.value.key] || ''
   return chosen.value?.key
 })
-const pickerChannels = computed(() => modelTarget.value === 'role'
-  ? channels.value.filter(p => supportsRoleTools(p.type)) : channels.value)
+const pickerChannels = computed(() => channelOptions(providers.value, modelRole.value?.key,
+  modelCandidates.value.map(m => m.provider)))
+const visionPicker = computed(() => modelRole.value?.key === 'vision')
 const modelCandidates = computed(() =>
   modelTarget.value === 'role'
     ? choices.value.filter(model => model.roleTools && model.supportedRoles.includes(modelRole.value?.key))
     : choices.value)
 const pickerChannel = ref(null)
 const catalogStatus = ref('')
-const pickerProvider = computed(() => pickerChannels.value.find(p => p.id === pickerChannel.value))
+const pickerProvider = computed(() => pickerChannels.value.find(c => !c.reason && c.provider.id === pickerChannel.value)?.provider)
 const manualOnly = computed(() => pickerProvider.value?.googleCloudAuth || manualCatalog(pickerProvider.value?.type))
 const visibleModels = computed(() => modelTarget.value === 'chat' ? modelCandidates.value
-  : modelCandidates.value.filter(m => m.provider === pickerChannel.value))
+  : modelCandidates.value.filter(m => m.provider === pickerProvider.value?.id))
 
 async function refreshCatalog() {
-  const id = pickerChannel.value
+  const id = pickerProvider.value?.id
   if (!id || manualOnly.value) return
   await syncCatalog(id, true)
 }
@@ -148,8 +148,9 @@ function openModels(target = 'chat', role = null) {
   modelTarget.value = target
   modelRole.value = role
   catalogStatus.value = ''
-  pickerChannel.value = modelCandidates.value.find(m => m.key === activeModelKey.value)?.provider
-    ?? modelCandidates.value[0]?.provider ?? pickerChannels.value[0]?.id
+  const active = modelCandidates.value.find(m => m.key === activeModelKey.value)?.provider
+  const available = pickerChannels.value.filter(c => !c.reason)
+  pickerChannel.value = available.find(c => c.provider.id === active)?.provider.id ?? available[0]?.provider.id ?? null
   modelQuery.value = ''
   panel.value = 'models'
 }
@@ -207,7 +208,7 @@ function toolConfig() {
     enabledBuiltins,
     roles: Object.fromEntries(Object.entries(prefs.value.roles).flatMap(([role,key])=>{
       const m=choices.value.find(entry=>entry.key===key)
-      return m?.roleTools ? [[role,{providerId:m.provider,model:m.name}]] : []
+      return m?.roleTools && m.supportedRoles.includes(role) ? [[role,{providerId:m.provider,model:m.name}]] : []
     })),
     modelSeesImages: !!chosen.value?.seesImages,
     skillDirs:prefs.value.skills.filter(s=>s.enabled).map(s=>s.dir),
@@ -411,7 +412,7 @@ function appendDraft(text) {
 async function dictate() {
   const destination = draftKey
   const role = prefs.value.roles.stt
-  const model = role && choices.value.find(entry => entry.key === role && entry.roleTools)
+  const model = role && choices.value.find(entry => entry.key === role && entry.roleTools && entry.supportedRoles.includes('stt'))
   if (role && !model) throw Error(t('听写模型不可用，请在本机 Agent 设置中重新选择'))
   await silence()
   let text
@@ -976,7 +977,6 @@ async function startTurn(text, images, documents=[], requestId=newId(), signal) 
   const id = current.value
   try {
     await rpc('turn/start', {
-      budget: readTurnBudget(),
       sessionId: id,
       text,
       images,
@@ -1285,22 +1285,29 @@ async function answer(f, approved) {
         <template v-if="panel === 'models'">
           <template v-if="modelTarget !== 'chat'">
             <div class="picker-channel">
-              <select v-model="pickerChannel" :aria-label="t('渠道')" :disabled="!pickerChannels.length" @change="modelQuery = ''; catalogStatus = ''">
-                <option v-for="p in pickerChannels" :key="p.id" :value="p.id">{{ channelLabel(p, providers) }}</option>
-              </select>
+              <div class="channel-control">
+                <select v-model="pickerChannel" :aria-label="t('渠道')" :disabled="!pickerChannels.length" @change="modelQuery = ''; catalogStatus = ''">
+                  <option v-if="!pickerProvider" disabled :value="null">{{ t('选择渠道') }}</option>
+                  <option v-for="{provider, label, reason} in pickerChannels" :key="provider.id" :value="provider.id" :disabled="!!reason">
+                    {{ reason ? label + ' · ' + t(reason) : label }}
+                  </option>
+                </select>
+                <span aria-hidden="true">⌄</span>
+              </div>
               <button class="catalog-refresh" :aria-label="t('刷新模型清单')" :disabled="!pickerProvider || marking.has(pickerChannel) || manualOnly" @click="refreshCatalog">
                 {{ marking.has(pickerChannel) ? t('正在识别…') : t('刷新模型清单') }}
               </button>
             </div>
             <small v-if="manualOnly || catalogStatus" class="catalog-status" role="status">{{ manualOnly ? t('此渠道需手动维护模型清单') : catalogStatus }}</small>
           </template>
+          <small v-if="visionPicker" class="catalog-status">{{ t('优先使用当前对话模型看图。若它不支持看图，可选择独立模型将图片转成文字。') }}</small>
           <input v-model="modelQuery" class="model-query" type="search"
             :aria-label="t('搜索模型或渠道')" :placeholder="modelTarget === 'chat' ? t('搜索模型或渠道') : t('搜索模型')" autocomplete="off"
             autocapitalize="none" :spellcheck="false" />
           <div class="model-results">
             <button v-if="modelTarget === 'role'" type="button" class="row wide model-option"
               :aria-pressed="activeModelKey === ''" @click="pickModel(null)">
-              <b>{{ t('未指定') }}</b>
+              <b>{{ visionPicker ? t('跟随当前对话模型') : t('未指定') }}</b>
               <span v-if="activeModelKey === ''" class="model-check" aria-hidden="true">✓</span>
             </button>
             <section v-for="group in matchingModelGroups" :key="group.id" class="model-group">

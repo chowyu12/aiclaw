@@ -399,7 +399,10 @@ input[type='checkbox'] {
   flex-shrink: 0;
 }
 .picker-channel { display:flex; gap:8px; align-items:center; }
-.picker-channel select { min-width:0; flex:1; padding:10px; border:1px solid var(--border); border-radius:12px; background:var(--soft); color:inherit; }
+.picker-channel .channel-control { position:relative; min-width:0; flex:1; }
+.picker-channel .channel-control span { position:absolute; right:12px; top:50%; transform:translateY(-50%); pointer-events:none; }
+.picker-channel option:disabled { color:var(--muted); }
+.picker-channel select { appearance:none; width:100%; text-overflow:ellipsis; padding:10px 30px 10px 10px; border:1px solid var(--border); border-radius:12px; background:var(--soft); color:inherit; }
 .catalog-refresh { flex-shrink:0; padding:10px 4px; color:var(--accent); }
 .catalog-status { overflow-wrap:anywhere; padding-top:6px; }
 .model-query {

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import { actions, store } from "../store";
-import { availableProvider, channelLabel, filterChoices, type ModelChoice } from "../model-choices";
-import { supportsRoleTools } from "../model-roles";
+import { filterChoices, type ModelChoice } from "../model-choices";
+import { channelOptions, type ModelRole } from "../model-roles";
 import { refreshCatalog, refreshing } from "../model-refresh";
 import { describeError } from "../errors";
 import { t } from "../i18n";
@@ -11,21 +11,26 @@ const props = defineProps<{
   label: string;
   value?: { providerId?: number; model?: string } | null;
   choices: ModelChoice[];
-  optional?: boolean;
+  modelRole?: ModelRole;
   disabled: boolean;
 }>();
 const emit = defineEmits<{ pick: [choice: ModelChoice | null] }>();
-const channels = computed(() => store.providers.filter(p => availableProvider(p) && (!props.optional || supportsRoleTools(p.type))));
+const optional = computed(() => !!props.modelRole);
+const vision = computed(() => props.modelRole === "vision");
+const channels = computed(() => channelOptions(store.providers, props.modelRole, props.choices.map(c => c.providerId)));
 // 切换渠道仅浏览该渠道的清单，选定模型后才一起保存。
 const draft = ref<number>();
 const channel = computed(() => {
-  const find = (id?: number) => channels.value.find(p => p.id === id);
-  return find(draft.value) ?? find(props.value?.providerId) ?? find(props.choices[0]?.providerId) ?? channels.value[0];
+  const id = draft.value ?? (props.value?.providerId || (!optional.value && props.choices[0]?.providerId));
+  return channels.value.find(c => !c.reason && (id ? c.provider.id === id : !optional.value))?.provider;
 });
 const manual = computed(() => channel.value?.googleCloudAuth ||
   ["azure-foundry-claude", "bedrock", "bedrock-openai"].includes(channel.value?.type ?? ""));
 const busy = computed(() => !!channel.value && refreshing.has(channel.value.id));
-const selected = computed(() => channel.value && channel.value.id === props.value?.providerId ? props.value.model : "");
+const selected = computed(() => props.choices.find(c =>
+  c.providerId === channel.value?.id && c.providerId === props.value?.providerId && c.model === props.value?.model,
+)?.model);
+const unavailable = computed(() => optional.value && props.value?.model && !selected.value && !draft.value);
 const query = ref("");
 const choices = computed(() => filterChoices(props.choices.filter(c => c.providerId === channel.value?.id), query.value));
 const open = ref(false);
@@ -35,6 +40,12 @@ const status = ref("");
 const failed = ref(false);
 watch(() => props.value?.providerId, () => { draft.value = undefined; });
 watch(() => channel.value?.id, () => { status.value = ""; query.value = ""; open.value = false; });
+
+function changeChannel(event: Event) {
+  const id = Number((event.target as HTMLSelectElement).value);
+  if (!id && optional.value) pick(null);
+  else if (channels.value.some(c => c.provider.id === id && !c.reason)) draft.value = id;
+}
 
 function show(event: MouseEvent) {
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
@@ -70,15 +81,21 @@ async function refresh() {
 
 <template>
   <div class="channel-row" role="group" :aria-label="label">
-    <select class="channel-select" :title="channel?.name" :aria-label="t('渠道')" :value="channel?.id" :disabled="disabled || !channel"
-      @change="draft = Number(($event.target as HTMLSelectElement).value)">
-      <option v-if="!channel">{{ t("选择渠道") }}</option>
-      <option v-for="p in channels" :key="p.id" :value="p.id">{{ channelLabel(p, store.providers) }}</option>
-    </select>
-    <div class="picker">
-      <button class="field-button" :disabled="disabled || (!channel && !optional)" :aria-expanded="open" @click="show">
+    <div class="channel-control" :class="{ single: !channel }">
+      <select class="channel-select" :title="channel?.name" :aria-label="t('渠道')" :value="channel?.id ?? (value?.model || !optional ? '' : 0)"
+        :disabled="disabled || (!optional && !channels.length)" @change="changeChannel">
+        <option v-if="!channel && (value?.model || !optional)" disabled value="">{{ unavailable ? t("原模型不可用，请重新选择") : t("选择渠道") }}</option>
+        <option v-if="optional" value="0">{{ vision ? t("跟随当前对话模型") : t("不使用") }}</option>
+        <option v-for="{ provider, label: name, reason } in channels" :key="provider.id" :value="provider.id" :disabled="!!reason">
+          {{ reason ? name + ' · ' + t(reason) : name }}
+        </option>
+      </select>
+      <span class="chev" aria-hidden="true">⌄</span>
+    </div>
+    <div v-if="channel" class="picker">
+      <button class="field-button" :disabled="disabled" :aria-expanded="open" @click="show">
         <span v-if="selected" class="picked-name" :title="selected">{{ selected }}</span>
-        <span v-else class="placeholder">{{ optional && !value?.model && !draft ? t("不使用") : t("选择模型") }}</span>
+        <span v-else class="placeholder">{{ unavailable ? t("原模型不可用，请重新选择") : t("选择模型") }}</span>
         <span class="chev">⌄</span>
       </button>
       <div v-if="open" class="backdrop" @click="open = false" />
@@ -89,7 +106,6 @@ async function refresh() {
         </div>
         <input ref="search" v-model="query" class="menu-search" :placeholder="t('搜索模型')"
           @keydown.enter="!$event.isComposing && choices[0] && pick(choices[0])" />
-        <button v-if="optional" class="menu-item" :class="{ picked: !value?.model }" @click="pick(null)">{{ t("不使用") }}</button>
         <p v-if="store.providersError" class="menu-note warn">{{ store.providersError }}</p>
         <p v-else-if="!choices.length" class="menu-note">{{ query ? t("没有匹配「{keyword}」的模型。", { keyword: query })
           : optional ? t("没有标记为「{role}」的模型", { role: label }) : t("没有能用的模型。") }}</p>
@@ -100,7 +116,7 @@ async function refresh() {
         </button>
       </div>
     </div>
-    <button class="refresh" :disabled="disabled || !channel || busy || manual" :aria-label="t('刷新模型清单')"
+    <button v-if="channel" class="refresh" :disabled="disabled || !channel || busy || manual" :aria-label="t('刷新模型清单')"
       :title="manual ? t('此渠道需手动维护模型清单') : t('刷新模型清单')" @click="refresh">{{ busy ? "…" : "↻" }}</button>
     <small v-if="draft && draft !== value?.providerId && !status && !manual">{{ t("选择模型后保存渠道和模型") }}</small>
     <small v-if="status || manual" role="status" :class="{ warn: failed }">{{ status || t("此渠道需手动维护模型清单") }}</small>
@@ -116,7 +132,7 @@ button:disabled { opacity:.55; cursor:default; }
 select, .picker > button { height:38px; min-width:0; }
 @container settings-form (max-width: 490px) {
   .channel-row { grid-template-columns:minmax(0, 1fr) 38px; }
-  select { grid-column:1/-1; }
+  .channel-control { grid-column:1/-1; }
 }
 .picker {
   position: relative;
@@ -138,6 +154,11 @@ select, .picker > button { height:38px; min-width:0; }
   cursor: pointer;
 }
 
+.channel-control { position:relative; min-width:0; }
+.channel-control.single { grid-column:1/-1; }
+.channel-control .channel-select { appearance:none; padding-right:30px; text-overflow:ellipsis; }
+.channel-control .chev { position:absolute; top:50%; right:10px; transform:translateY(-50%); pointer-events:none; }
+.channel-select option:disabled { color:var(--muted); }
 .field-button:hover {
   border-color: var(--muted);
 }

@@ -1,4 +1,3 @@
-import { readTurnBudget } from "../../../shared/turn-budget";
 import { imageDataURL } from "./attachments";
 import { forgetDraft } from "./drafts";
 import type { ComputerControlState, ComputerControlAction } from "../shared/computer-control";
@@ -1566,7 +1565,7 @@ export const actions = {
         if (!wasBusy) record.busy = false;
         return false;
       }
-      const sentTurnId = await window.aiclaw.session.send({ budget: readTurnBudget(), sessionId, requestId: optimisticId, text, images, audioPaths, references: plain(references), attachmentClaims: plain(attachmentClaims), mode: "queue" });
+      const sentTurnId = await window.aiclaw.session.send({ sessionId, requestId: optimisticId, text, images, audioPaths, references: plain(references), attachmentClaims: plain(attachmentClaims), mode: "queue" });
       if (initialSend.stop && typeof sentTurnId === "string" && sentTurnId) {
         void window.aiclaw.session.interrupt(sessionId, sentTurnId).catch(error => {
           state.error = describeError(error);

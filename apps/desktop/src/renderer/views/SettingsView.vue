@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import TurnBudget from "../../../../shared/TurnBudget.vue";
 import ModelChannelField from "./ModelChannelField.vue";
 import SettingsHeading from "./SettingsHeading.vue";
 import { computed, onMounted, onUnmounted, ref } from "vue";
@@ -285,8 +284,6 @@ async function purge(): Promise<void> {
       </p>
     </section>
 
-    <section><TurnBudget :english="locale === 'en'" /></section>
-
     <section class="role-settings">
       <header>
         <h2>{{ t("多模态") }}</h2>
@@ -297,7 +294,7 @@ async function purge(): Promise<void> {
 
       <div v-for="role in MODEL_ROLES" :key="role" class="field">
         <span class="field-label">{{ ROLE_LABELS[role] }}</span>
-        <ModelChannelField optional :label="ROLE_LABELS[role]" :value="store.config?.roles?.[role]" :choices="candidates[role]" :disabled="saving"
+        <ModelChannelField :model-role="role" :label="ROLE_LABELS[role]" :value="store.config?.roles?.[role]" :choices="candidates[role]" :disabled="saving"
           @pick="choice => saveField({ roles: { ...store.config?.roles, [role]: { providerId: choice?.providerId ?? 0, model: choice?.model ?? '' } } })" />
         <span v-if="role === 'image' && invalidImageRole" class="note warn" role="status">
           {{ t("原画图模型不可用。请选择已启用且支持生图的 API 渠道和模型。ChatGPT 订阅不能用于此工具。") }}

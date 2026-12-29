@@ -1,6 +1,5 @@
 <script setup>
-import TurnBudget from '../shared/TurnBudget.vue'
-import { t, locale } from './locale.js'
+import { t } from './locale.js'
 import { ref, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { rpc } from './kernel.js'
@@ -8,8 +7,9 @@ const props = defineProps({ choices: Array, settings: Object })
 const emit = defineEmits(['update', 'back', 'pick-role'])
 const set = (key, value) => emit('update', { ...props.settings, [key]: value })
 function roleLabel(key) {
-  const model = props.choices.find(m => m.roleTools && m.key === props.settings.roles[key])
-  return model ? model.name + ' · ' + model.channel : t('未指定')
+  if (!props.settings.roles[key]) return key === 'vision' ? t('跟随当前对话模型') : t('未指定')
+  const model = props.choices.find(m => m.roleTools && m.supportedRoles.includes(key) && m.key === props.settings.roles[key])
+  return model ? model.name + ' · ' + model.channel : t('原模型不可用，请重新选择')
 }
 
 const roles = {
@@ -92,7 +92,6 @@ function testSummary({imap, smtp}) {
       </label>
       <small>{{ t('适用于支持推理摘要的 Responses 模型，改动在新会话生效。') }}</small>
     </div>
-    <div class="group"><TurnBudget :english="locale === 'en'" /></div>
     <small>{{ t('多模态模型') }}</small>
     <div class="group">
       <button v-for="(label, key) in roles" :key="key" type="button" class="settings-model-trigger"

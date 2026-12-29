@@ -8,7 +8,7 @@
  */
 
 import { tr } from "../shared/i18n.js";
-import { channelLabel, usable } from "./model-choices.js";
+import { availableProvider, channelLabel, usable } from "./model-choices.js";
 
 export type ModelRole = "vision" | "stt" | "tts" | "image";
 
@@ -34,7 +34,7 @@ export const ROLE_LABELS: Record<ModelRole, string> = {
 /** 配置页上每个角色格的说明。 */
 export const ROLE_HINTS: Record<ModelRole, string> = {
   get vision() {
-    return tr("对话模型不认图时，用它把图转成文字再交给对话模型");
+    return tr("优先使用当前对话模型看图。若它不支持看图，可选择独立模型将图片转成文字。");
   },
   get stt() {
     return tr("把音频转成文字（transcribe_audio 工具）");
@@ -143,8 +143,25 @@ type ProviderLike = {
   readonly enabled: boolean;
   readonly apiKeySet: boolean;
   readonly apiKeyOptional?: boolean;
+  readonly googleCloudAuth?: boolean;
   readonly models: readonly string[];
 };
+
+// 渠道保留全部已启用项，能力判断复用选择器实际提供的模型，避免两份筛选规则漂移。
+export function channelOptions<T extends ProviderLike>(
+  providers: readonly T[], role: ModelRole | undefined, candidateIds: readonly number[],
+) {
+  const eligible = new Set(candidateIds);
+  return providers.filter(p => p.enabled).map(provider => {
+    let reason = "";
+    if (!availableProvider(provider)) reason = "未配置凭据";
+    else if (role && !supportsRoleTools(provider.type))
+      reason = role === "vision" ? "订阅仅支持对话内看图" : "订阅不支持独立工具";
+    else if (role && !eligible.has(provider.id))
+      reason = provider.models.length ? "无此能力的模型" : "模型清单为空";
+    return { provider, label: channelLabel(provider, providers), reason };
+  });
+}
 
 /**
  * 列出能担任某个角色的模型。
