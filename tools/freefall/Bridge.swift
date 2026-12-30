@@ -36,7 +36,7 @@ private func snapshot(_ pid: pid_t) -> CapturedFrame? {
 
 // Only a delegated, approved capture includes a bounded view of the target's AX tree.
 // Never serialize raw nodes, editable values, URLs or document metadata.
-private func controls(_ app: NSRunningApplication, _ mapping: Mapping) -> Data? {
+private func controls(_ app: NSRunningApplication, _ mapping: Mapping, _ focused: AXNode?) -> Data? {
     let table = ElementReader.table(of: app, mapping: mapping, limit: 80) { snap, info in
         snap.pid == app.processIdentifier && info.w > 0 && info.h > 0 &&
         info.x >= 0 && info.y >= 0 && info.x + info.w <= mapping.shotW &&
@@ -49,6 +49,9 @@ private func controls(_ app: NSRunningApplication, _ mapping: Mapping) -> Data? 
                                   "w": e.w, "h": e.h, "enabled": entry.snapshot.enabled,
                                   "clickable": entry.actionable && entry.snapshot.enabled]
         if e.role != "AXSecureTextField" && entry.ref.subrole != "AXSecureTextField" {
+            if entry.ref.isText {
+                row["focused"] = focused.map { CFEqual($0.element, entry.ref.element) } ?? false
+            }
             if let name = [e.title, e.label, e.placeholder].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
                 row["title"] = String(name.prefix(96))
             }
@@ -66,6 +69,7 @@ private struct Bound {
     let app: String
     let process: ProcessIdentity
     let mapping: Mapping
+    let focus: AXNode?
 }
 
 // Only one approved command can consume the last private capture.
@@ -102,13 +106,14 @@ public func request(_ op: Int32, _ argument: UnsafePointer<CChar>, _ output: Uns
               let process = ProcessIdentity.of(app.processIdentifier),
               let frame = snapshot(process.pid), frame.jpeg.count < Int(capacity) - 32,
               ProcessIdentity.of(process.pid) == process else { return -2 }
-        let ax = op == 5 ? controls(app, frame.mapping) : nil
+        let focused = AXNode.application(pid: process.pid).focused
+        let ax = op == 5 ? controls(app, frame.mapping, focused) : nil
         if op == 5 && ax == nil { return -2 }
         guard frame.jpeg.count + (ax?.count ?? 0) + 28 <= Int(capacity),
               ProcessIdentity.of(process.pid) == process else { return -2 }
         lock.lock(); defer { lock.unlock() }
         guard generation == epoch else { return -3 }
-        last = Bound(app: text, process: process, mapping: frame.mapping)
+        last = Bound(app: text, process: process, mapping: frame.mapping, focus: focused)
         // Include the process incarnation in the frame identity checked by the host.
         let identity = [Int64(process.pid), Int64(process.startSec), Int64(process.startUsec)]
         identity.withUnsafeBytes { output.update(from: $0.bindMemory(to: UInt8.self).baseAddress!, count: 24) }
@@ -128,6 +133,11 @@ public func request(_ op: Int32, _ argument: UnsafePointer<CChar>, _ output: Uns
     var parser = LineParser(width: bound.mapping.shotW, height: bound.mapping.shotH)
     let parsed = parser.feed(text + "\n")
     guard parsed.count == 1, let command = parsed[0].command else { return -4 }
+    if case .type = command {
+        guard let expected = bound.focus, let current = AXNode.application(pid: bound.process.pid).focused,
+              current.pid == bound.process.pid, current.isText, !current.isSecure,
+              current.enabled, CFEqual(expected.element, current.element) else { return -4 }
+    }
     let executor = Executor(mode: .background, targetApp: bound.app)
     executor.boundTarget = { bound.process }
     defer { _ = executor.releaseAll() }

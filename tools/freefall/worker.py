@@ -69,7 +69,10 @@ class Host:
 
     async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
-        prompt = "\n".join(f"{m.role}: {m.content}" for m in messages)
+        # AIClaw supplies the system policy and single-action grammar. The
+        # upstream system prompt advertises unsupported batching and tools.
+        # Preserve the official task, AX anchor, deltas, history and feedback.
+        prompt = "\n".join(f"{m.role}: {m.content}" for m in messages if m.role != "system")
         # Rust submits the approved original JPEG and waits for a complete
         # single line. A truncated stream must never dispatch a partial action.
         answer = request("plan", prompt=prompt)
@@ -109,7 +112,11 @@ async def run(task):
                                      max_turns=12, max_seconds=600, coordinate_space="pixels"),
                   printer=lambda _: None)
     result = await brain.run(task["goal"])
-    request("finish", status=result.status, summary=result.summary[:1024])
+    # LocalDecider cannot inspect pixels. Distinguish a missing verifier from
+    # negative evidence. Unknown upstream messages keep the visual check.
+    unseen = result.status == "unverified" and (result.error or "").startswith(
+        "model said done, and the offline 'local' checker cannot see the screen to confirm it")
+    request("finish", status=result.status, summary=result.summary[:1024], noVisualChecker=unseen)
 
 
 while True:

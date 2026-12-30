@@ -1076,6 +1076,7 @@ fn prepare_turn(
                 desktop_configuration,
                 policy,
                 direct_images,
+                &input.text,
             )
         },
     )
@@ -1424,6 +1425,7 @@ pub(crate) fn context_tools(
             && configuration_available(services, config, policy),
         policy,
         vision::use_direct_images(config, &config["modelSeesImages"]),
+        "",
     )
 }
 
@@ -1490,6 +1492,7 @@ fn tool_definitions(
     desktop_configuration: bool,
     policy: Policy,
     direct_images: bool,
+    request: &str,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
     if let Some(host) = tools.browser.as_ref().filter(|host| host.enabled()) {
@@ -1502,9 +1505,7 @@ fn tool_definitions(
     if policy != Policy::Never
         && let Some(host) = tools.computer.as_ref().filter(|host| host.enabled())
     {
-        definitions.extend(host.tools().into_iter().filter(|tool| {
-            direct_images || tool["name"] != "computer_run_task"
-        }));
+        definitions.extend(desktop_task::route(host.tools(), request, direct_images));
     }
     definitions.push(tool_output::definition());
     definitions.push(context::archive_definition());
@@ -1769,7 +1770,7 @@ impl Turn {
         let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools,
                           discovery: &mut Option<Discovery>| {
             let definitions =
-                tool_definitions(tools, user_input, has_schedules, desktop_configuration, policy, direct_images)
+                tool_definitions(tools, user_input, has_schedules, desktop_configuration, policy, direct_images, text.unwrap_or_default())
                     .into_iter()
                     .chain(mounted.definitions())
                     .collect::<Vec<_>>();

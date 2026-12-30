@@ -73,6 +73,9 @@ impl Embedded {
     }
 }
 impl NativeFreefall for Embedded {
+    fn stabilize_capture(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
     fn status(&self) -> Value {
         match self.call(0, "", &mut []) {
             Ok(bits) => {

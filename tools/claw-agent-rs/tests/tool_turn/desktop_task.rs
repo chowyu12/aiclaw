@@ -12,15 +12,26 @@ enum Case {
     ProcessChanged,
     CancelModel,
     Ax,
+    Local,
+    NoChecker,
+    Contradiction,
     Stale,
     Unchanged,
     Disabled,
 }
 
+fn goal(case: Case) -> &'static str {
+    if matches!(case, Case::Local | Case::NoChecker | Case::Contradiction) {
+        "search. Expected result: Saved"
+    } else {
+        "search"
+    }
+}
+
 struct TestBrain(Case);
 impl Brain for TestBrain {
     fn start(&self, task: Value) -> Result<BrainSession, String> {
-        assert_eq!(task, json!({"app":"FixtureApp","goal":"search"}));
+        assert_eq!(task, json!({"app":"FixtureApp","goal":goal(self.0)}));
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let case = self.0;
         tokio::spawn(async move {
@@ -46,7 +57,11 @@ impl Brain for TestBrain {
                     ask(json!({"op":"act","line":line})).await?;
                 }
             }
-            ask(json!({"op":"finish","status":"unverified","summary":"done"})).await
+            ask(json!({
+                "op":"finish","status":if case == Case::Local { "done" } else { "unverified" },
+                "noVisualChecker":case == Case::NoChecker, "summary":"done"
+            }))
+            .await
         });
         Ok(rx)
     }
@@ -78,8 +93,24 @@ impl NativeFreefall for Native {
         let count = self.captures.load(Ordering::SeqCst);
         let rows = if matches!(
             self.case,
-            Case::Ax | Case::Stale | Case::Unchanged | Case::Disabled
+            Case::Local
+                | Case::NoChecker
+                | Case::Contradiction
+                | Case::Ax
+                | Case::Stale
+                | Case::Unchanged
+                | Case::Disabled
         ) {
+            if matches!(
+                self.case,
+                Case::Local | Case::NoChecker | Case::Contradiction
+            ) && count > 2
+            {
+                return Ok((
+                    pixels,
+                    vec![json!({"n":8,"role":"AXStaticText","value":"Saved"})],
+                ));
+            }
             let title = match self.case {
                 Case::Stale if count > 1 => "Send",
                 Case::Ax if count > 2 => "ResultFound",
@@ -128,13 +159,17 @@ async fn check(case: Case) {
                     let expected = match case {
                         Case::Success => "modelRequests",
                         Case::Ax => "axClicks",
+                        Case::Local | Case::NoChecker => {
+                            assert_eq!(plans, 2);
+                            "verification"
+                        }
                         Case::Stale => "画面已变化",
                         Case::Disabled => "控件编号已失效",
                         Case::Unchanged => "均无变化",
                         Case::Decline => "用户拒绝",
                         Case::Altered => "与规划不一致",
                         Case::ProcessChanged => "进程已变化",
-                        Case::Unverified => "未经确认",
+                        Case::Unverified | Case::Contradiction => "未经确认",
                         _ => panic!("unexpected model continuation"),
                     };
                     assert!(body.to_string().contains(expected), "missing {expected}");
@@ -145,7 +180,7 @@ async fn check(case: Case) {
                 send_event(
                     &mut stream,
                     json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"task","type":"function","function":{
-                    "name":"computer_run_task","arguments":json!({"app":"FixtureApp","goal":"search"}).to_string()}}]},"finish_reason":"tool_calls"}]}),
+                    "name":"computer_run_task","arguments":json!({"app":"FixtureApp","goal":goal(case)}).to_string()}}]},"finish_reason":"tool_calls"}]}),
                 );
             } else {
                 assert_eq!(body["model"], "fixture");
@@ -162,16 +197,26 @@ async fn check(case: Case) {
                     assert!(!body.to_string().contains("SearchControl"));
                 }
                 let answer = match plans {
+                    0 if case == Case::Local => "click #7\nclick #8",
+                    2 if matches!(case, Case::Local | Case::NoChecker) => {
+                        panic!("unexpected verifier")
+                    }
                     0 if matches!(
                         case,
-                        Case::Ax | Case::Stale | Case::Unchanged | Case::Disabled
+                        Case::Local
+                            | Case::NoChecker
+                            | Case::Contradiction
+                            | Case::Ax
+                            | Case::Stale
+                            | Case::Unchanged
+                            | Case::Disabled
                     ) =>
                     {
                         "click #7"
                     }
                     0 => "click 1 1",
                     1 => "done \"ok\"",
-                    2 if case == Case::Unverified => "UNVERIFIED",
+                    2 if matches!(case, Case::Unverified | Case::Contradiction) => "UNVERIFIED",
                     2 => "VERIFIED",
                     _ => panic!("extra request"),
                 };
@@ -259,7 +304,14 @@ async fn check(case: Case) {
         native.inputs.load(Ordering::SeqCst),
         usize::from(matches!(
             case,
-            Case::Success | Case::Unverified | Case::ProcessChanged | Case::Ax | Case::Unchanged
+            Case::Success
+                | Case::Unverified
+                | Case::ProcessChanged
+                | Case::Local
+                | Case::NoChecker
+                | Case::Contradiction
+                | Case::Ax
+                | Case::Unchanged
         ))
     );
 }
@@ -291,4 +343,11 @@ async fn freefall_ax_rejects_disabled_or_replaced_control_and_stops_without_prog
     for case in [Case::Disabled, Case::Stale, Case::Unchanged] {
         check(case).await;
     }
+}
+
+#[tokio::test]
+async fn freefall_local_ax_verification_drops_queued_actions_and_skips_verifier() {
+    check(Case::Local).await;
+    check(Case::NoChecker).await;
+    check(Case::Contradiction).await;
 }

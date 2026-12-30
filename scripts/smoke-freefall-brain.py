@@ -1,7 +1,9 @@
-"""Build a temporary offline macOS host for the Freefall Brain integration probe."""
+"""macOS Freefall probe. Live trials use the selected model only with --live."""
 import argparse
+import json
 from pathlib import Path
 import plistlib
+from statistics import mean, median
 import shutil
 import subprocess as sp
 import sys
@@ -64,23 +66,94 @@ def fixture_app(folder):
     binary.parent.mkdir(parents=True)
     shutil.copy2(folder / "app/Resources/FixtureApp-Info.plist", contents / "Info.plist")
     source = folder / "app/Sources/FixtureApp/main.swift"
-    # Report the actual search handler's value independently of the planner.
+    # Collect the real handlers independently of planner and model claims.
     needle = "        results = query.isEmpty"
     code = source.read_text()
     if code.count(needle) != 1:
         raise RuntimeError("fixture search handler changed")
-    source.write_text(code.replace(needle, '        FileHandle.standardOutput.write(Data((result + "\\n").utf8))\n' + needle))
+    code = code.replace(needle, '        FileHandle.standardOutput.write(Data((result + "\\n").utf8))\n' + needle)
+    archive = 'model.opened = "Archived from the window"'
+    if code.count(archive) != 1:
+        raise RuntimeError("fixture archive handler changed")
+    source.write_text(code.replace(archive, archive + '; FileHandle.standardOutput.write(Data("Archived\\n".utf8))'))
     run("swiftc", source, "-o", binary)
     run("codesign", "-s", "-", "--force", contents.parent)
     return binary
 
 
+EXPECTED = {"empty": b"Type something first\n", "archive": b"Archived\n", "type": b"Results for Maple\n"}
+
+
+def benchmark(args, binary, folder, env, live, results, auto):
+    # Swap order on the second pass to reduce warm-cache and network timing bias.
+    for iteration in range(2):
+        for index, task in enumerate(EXPECTED):
+            order = ["direct", "auto" if auto else "brain"]
+            if (iteration + index) % 2:
+                order.reverse()
+            for variant in order:
+                print("Trial", iteration + 1, task, variant, flush=True)
+                with sp.Popen(args, stdout=sp.PIPE, env=env) as target:
+                    try:
+                        time.sleep(2)
+                        if target.poll() is not None:
+                            raise RuntimeError("fixture launch failed")
+                        cmd = [binary, str(target.pid), Path.home() / ".aiclaw/aiclaw.db", *live, variant, task]
+                        proc = sp.run(cmd, cwd=folder, env=env, timeout=180, stdout=sp.PIPE, text=True)
+                    finally:
+                        target.terminate()
+                        output, _ = target.communicate(timeout=5)
+                print(proc.stdout[-1300:], flush=True)
+                raw = next((s[6:] for s in proc.stdout.splitlines() if s.startswith("BENCH ")), None)
+                if not raw or proc.returncode:
+                    raise RuntimeError("missing measurement")
+                data = json.loads(raw)
+                data.update(task=task, variant=variant, round=iteration + 1, model=live[1],
+                            callback=output == EXPECTED[task])
+                data["success"] = data["callback"] and data["verified"] and not data["failed"]
+                print(json.dumps(data), file=results, flush=True)
+
+
+def summarize(rows):
+    """Compare matched trials, including failed attempts in time and token totals."""
+    variants = ("direct", "auto" if any(r["variant"] == "auto" for r in rows) else "brain")
+    keys = {(r["task"], r["round"], r["variant"]) for r in rows}
+    expected = {(task, i, variant) for task in EXPECTED for i in (1, 2)
+                for variant in variants}
+    if keys != expected or len(rows) != len(keys) or len({r["model"] for r in rows}) != 1:
+        raise ValueError("Incomplete, duplicate or mismatched trials")
+    print("task route completed input output total mean_tokens mean_s median_s")
+    for task in [*EXPECTED, "all"]:
+        for variant in variants:
+            group = [r for r in rows if (task == "all" or r["task"] == task)
+                     and r["variant"] == variant]
+            times = [r["ms"] / 1000 for r in group]
+            usage = [r["usage"] for r in group]
+            if any(not u or not u.get("totalTokens") for u in usage):
+                raise ValueError("Missing token counts; do not treat as zero")
+            total = sum(u["totalTokens"] for u in usage)
+            print(task, variant, f"{sum(r['success'] for r in group)}/{len(group)}",
+                  sum(u["inputTokens"] for u in usage), sum(u["outputTokens"] for u in usage),
+                  total, f"{total / len(group):.1f}", f"{mean(times):.2f}", f"{median(times):.2f}")
+
+
 def main():
-    if sys.platform != "darwin":
-        raise SystemExit("macOS only")
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", nargs=2, metavar=("PROVIDER_ID", "MODEL"))
-    live = parser.parse_args().live
+    parser.add_argument("--benchmark", type=Path, help="write paired live trials as JSONL; requires --live")
+    parser.add_argument("--summary", type=Path, help="summarize a completed JSONL file without model calls")
+    parser.add_argument("--auto", action="store_true", help="compare direct tools with automatic routing")
+    options = parser.parse_args()
+    if options.auto and not options.benchmark:
+        parser.error("--auto requires --benchmark")
+    if options.summary:
+        summarize([json.loads(line) for line in options.summary.read_text().splitlines()])
+        return
+    if sys.platform != "darwin":
+        raise SystemExit("macOS only")
+    live = options.live
+    if options.benchmark and not live:
+        parser.error("--benchmark requires --live")
     run("node", ROOT / "scripts/build-freefall.mjs", "--dev")
     run("cargo", "build", "--locked", "--example", "freefall_live" if live else "freefall_brain", cwd=DESKTOP)
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
@@ -94,6 +167,11 @@ def main():
         # otherwise identical JPEG between observation and dispatch.
         args = [fixture, "-NSTextInsertionPointBlinkPeriodOn", "60000",
                 "-NSTextInsertionPointBlinkPeriodOff", "1"]
+        if options.benchmark:
+            with options.benchmark.open("x") as results:
+                benchmark(args, binary, folder, env, live, results, options.auto)
+            summarize([json.loads(line) for line in options.benchmark.read_text().splitlines()])
+            return
         with sp.Popen(args, stdout=sp.PIPE, env=env) as target:
             try:
                 time.sleep(2)

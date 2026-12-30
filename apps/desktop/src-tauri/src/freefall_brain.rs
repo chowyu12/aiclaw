@@ -250,6 +250,7 @@ mod tests {
                 "plan" => {
                     let prompt = req.message["prompt"].as_str().unwrap();
                     assert!(prompt.contains("Search") && prompt.contains("#1"));
+                    assert!(!prompt.starts_with("system:"), "host supplies a single command grammar");
                     if acted {
                         assert!(
                             prompt.contains("diff vs turn 1 anchor")
