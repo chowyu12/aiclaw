@@ -31,6 +31,7 @@ on:
       - 'scripts/build-freefall.mjs'
       - 'scripts/package-freefall-brain.py'
       - 'scripts/check-freefall-package.mjs'
+      - 'scripts/check-freefall-native.py'
       - 'assets/bundled-plugins/**'
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
@@ -111,33 +112,6 @@ jobs:
       - name: Test Freefall UI Automation and background message fallback
         if: runner.os == 'Windows'
         run: node scripts/build-freefall.mjs --test-windows
-      - name: Verify Windows native window discovery, capture, and input
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $targetDirectory = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'apps/desktop/src-tauri/target' }
-          $env:AICLAW_WINDOWS_COMPUTER_PROGRAM = (Resolve-Path "$targetDirectory/$env:TARGET/release/aiclaw-desktop.exe").Path
-          cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$env:TARGET" --features custom-protocol enumerates_fixture_on_current_windows_desktop
-      - name: Verify Linux X11 window discovery, capture, and input
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          export AICLAW_LINUX_COMPUTER_PROGRAM="$PWD/${BUNDLE_DIR%/bundle}/aiclaw-desktop"
-          test -x "$AICLAW_LINUX_COMPUTER_PROGRAM"
-          XDG_SESSION_TYPE=x11 xvfb-run --auto-servernum cargo test --locked --release \
-            --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$TARGET" \
-            --features custom-protocol verifies_x11_window_discovery_and_capture -- --ignored
-          XDG_SESSION_TYPE=x11 xvfb-run --auto-servernum cargo test --locked --release \
-            --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$TARGET" \
-            --features custom-protocol verifies_x11_foreground_input -- --ignored
-      - name: Verify Linux native accessibility scope and element actions
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          export AICLAW_LINUX_COMPUTER_PROGRAM="$PWD/${BUNDLE_DIR%/bundle}/aiclaw-desktop"
-          XDG_SESSION_TYPE=x11 dbus-run-session -- xvfb-run --auto-servernum cargo test --locked --release \
-            --manifest-path apps/desktop/src-tauri/Cargo.toml --target "$TARGET" \
-            --features custom-protocol reads_only_the_selected_x11_accessibility_tree -- --ignored
       - name: Sign the macOS candidate with the pinned release identity
         if: runner.os == 'macOS' && inputs.signed_candidate
         shell: bash
@@ -284,6 +258,9 @@ jobs:
           if (!(Test-Path $executable)) { throw 'Installed executable missing' }
           python scripts/verify-tauri-candidate.py --native-tree $destination
           if ($LASTEXITCODE -ne 0) { throw 'Installed application contains a legacy kernel' }
+          $fixture = "apps/desktop/dist/freefall-build/rust/$env:TARGET/debug/freefall-fixture.exe"
+          python scripts/check-freefall-native.py (Join-Path $destination 'freefall/aiclaw_freefall.dll') $fixture
+          if ($LASTEXITCODE -ne 0) { throw "Installed Win32 Freefall fixture failed" }
           node scripts/check-freefall-package.mjs $executable
           if ($LASTEXITCODE -ne 0) { throw "Installed Freefall check failed" }
           node scripts/smoke-tauri-code-worker.mjs $executable
@@ -339,6 +316,9 @@ jobs:
           appimage_path=$(realpath "${appimage[0]}")
           (cd "$payload" && "$appimage_path" --appimage-extract >/dev/null)
           python3 scripts/verify-tauri-candidate.py --native-tree "$payload/squashfs-root"
+          XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 GTK_A11Y=atspi NO_AT_BRIDGE=0 \
+            timeout 60 dbus-run-session -- xvfb-run -a /usr/bin/python3 scripts/check-freefall-native.py \
+            "$payload/deb"/usr/lib/*/freefall/libaiclaw_freefall.so
           xvfb-run -a node scripts/check-freefall-package.mjs "$payload/deb/usr/bin/aiclaw-desktop"
           APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a node scripts/check-freefall-package.mjs "${appimage[0]}"
           APPIMAGE_EXTRACT_AND_RUN=1 node scripts/smoke-tauri-code-worker.mjs "${appimage[0]}"
