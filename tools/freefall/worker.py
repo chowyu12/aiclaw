@@ -93,6 +93,13 @@ class Host:
 
 
 async def run(task):
+    if task.get("probe"):
+        import io
+        import os
+        from PIL import Image
+        data = io.BytesIO()
+        Image.new("RGB", (436, 388)).save(data, "JPEG")
+        request("probe", pid=os.getpid(), jpeg=base64.b64encode(data.getvalue()).decode("ascii"))
     host = Host()
     host.observe()
     decider = LocalDecider()

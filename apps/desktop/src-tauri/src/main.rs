@@ -22,6 +22,7 @@ mod computer_overlay;
 mod diagnostics;
 mod freefall;
 mod freefall_brain;
+mod freefall_check;
 mod groups;
 mod stop_shortcut;
 mod updater;
@@ -1145,6 +1146,17 @@ fn main() {
         }
         return;
     }
+    let context = tauri::generate_context!();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-freefall")) {
+        let result = tauri::utils::platform::resource_dir(context.package_info(), &tauri::Env::default())
+            .map_err(|e| e.to_string())
+            .and_then(freefall_check::run);
+        if let Err(message) = result {
+            eprintln!("Freefall check failed: {message}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         .manage(window_layout::PreviewLayout::default())
         .manage(computer_overlay::Controls::default())
@@ -1322,7 +1334,7 @@ fn main() {
             desktop_memory_import,
             desktop_save_attachment
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to start AIClaw desktop host")
         .run(|app, event| {
             #[cfg(target_os = "macos")]

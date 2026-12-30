@@ -4,7 +4,6 @@ use aiclaw_app_server::computer::{Brain, BrainRequest, BrainSession};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    ffi::{CString, c_char},
     path::PathBuf,
     sync::{Arc, OnceLock, mpsc},
 };
@@ -114,7 +113,10 @@ unsafe extern "C" fn exchange(input: *const u8, n: usize, out: *mut u8, capacity
 }
 
 fn launch(root: PathBuf) -> Result<(), String> {
-    type Entry = unsafe extern "C" fn(i32, *mut *mut c_char) -> i32;
+    #[cfg(unix)]
+    type Entry = unsafe extern "C" fn(i32, *mut *mut std::ffi::c_char) -> i32;
+    #[cfg(windows)]
+    type Entry = unsafe extern "C" fn(i32, *mut *mut u16) -> i32;
     let executable = if cfg!(windows) {
         "python/python.exe"
     } else {
@@ -128,9 +130,15 @@ fn launch(root: PathBuf) -> Result<(), String> {
         root.join("worker.py").display().to_string(),
         (exchange as *const () as usize).to_string(),
     ];
+    #[cfg(windows)]
+    let args: Vec<Vec<u16>> = args
+        .iter()
+        .map(|s| s.encode_utf16().chain([0]).collect())
+        .collect();
+    #[cfg(unix)]
     let args: Vec<_> = args
         .into_iter()
-        .map(|arg| CString::new(arg).unwrap())
+        .map(|arg| std::ffi::CString::new(arg).unwrap())
         .collect();
     let mut argv: Vec<_> = args.iter().map(|s| s.as_ptr().cast_mut()).collect();
     argv.push(std::ptr::null_mut());
@@ -145,6 +153,24 @@ fn launch(root: PathBuf) -> Result<(), String> {
         .map_err(|_| FAILED)?;
         #[cfg(windows)]
         let lib = libloading::Library::new(root.join(LIB)).map_err(|_| FAILED)?;
+        // The host executable is outside the runtime. Use wide paths even
+        // for installations under a non-ASCII Windows account name.
+        #[cfg(windows)]
+        let entry = {
+            use std::os::windows::ffi::OsStrExt;
+            let home: Vec<_> = root
+                .join("python")
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let set_home = lib
+                .get::<unsafe extern "C" fn(*const u16)>(b"Py_SetPythonHome\0")
+                .map_err(|_| FAILED)?;
+            set_home(home.as_ptr());
+            *lib.get::<Entry>(b"Py_Main\0").map_err(|_| FAILED)?
+        };
+        #[cfg(unix)]
         let entry = *lib.get::<Entry>(b"Py_BytesMain\0").map_err(|_| FAILED)?;
         std::mem::forget(lib);
         entry(args.len() as i32, argv.as_mut_ptr());
