@@ -19,7 +19,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 // Warm the macOS bridge before Tauri starts polling Vite. Direct "tauri dev"
 // still runs the same build hook, which checks the fingerprint below.
 if (process.argv.includes("--prewarm") && process.platform !== "darwin") process.exit(0);
-const revision = "88520b21c6afdb85ad616d3486ca6cf988a40eeb";
+const revision = "548a00995765f6f5c8c3d8b6a3b9ddf98026ba88";
 const out = join(root, "apps/desktop/src-tauri/freefall");
 const work = join(root, "apps/desktop/dist/freefall-build");
 const repo = join(work, "upstream");

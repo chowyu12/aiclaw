@@ -4,7 +4,7 @@
 
 ## Freefall 桌面控制
 
-Tauri 在 AIClaw 进程中加载 [Freefall v0.3.1](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1) 的原生库。随应用启动自动加载，不读取旧版插件的启停记录。无需安装或启动额外应用，无本地控制端口。移动端和 CLI 不加载此组件。
+Tauri 在 AIClaw 进程中加载 [Freefall v0.5.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.5.0) 的原生库。随应用启动自动加载，不读取旧版插件的启停记录。无需安装或启动额外应用，无本地控制端口。移动端和 CLI 不加载此组件。
 
 - 插件详情和桌面控制设置在可见时每 3 秒刷新，窗口重新聚焦时立即检查。检查只读取组件和授权状态。macOS 14 及以上由 AIClaw 申请辅助功能和屏幕录制两项权限。Windows 和 Linux 支持处于预览阶段，Linux 需要 X11 和 AT-SPI，后台操作仅支持点击可访问控件。
 - Windows 普通左键单击优先使用 UI Automation 控件操作，向已聚焦的普通文本框输入时通过 ValuePattern 追加内容。没有对应控件、不支持相应模式或需要右键、拖动等手势时使用后台窗口消息。控件失效、焦点变化、密码框输入或 UIA 执行结果不确定时终止操作，不重发。

@@ -125,6 +125,7 @@ fn command(line: &str) -> WireCommand {
         target: None,
         element: None,
         confirmed: None,
+        activate: None,
     }
 }
 

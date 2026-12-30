@@ -119,7 +119,7 @@ impl<T: Transport> Client<T> {
                 return Err("UIA focus changed".into());
             }
             let (live, _) = privacy::element_table(&tree, target, m.frame);
-            let (saved, _) = self.last_table.as_ref().ok_or("missing UIA table")?;
+            let (_, saved) = self.tables.back().ok_or("missing UIA table")?;
             let element = if let Some((x, y)) = point {
                 let el = hit(&live, x, y)?;
                 if el != hit(saved, x, y)? {
@@ -156,7 +156,7 @@ impl<T: Transport> Client<T> {
                     self.check_dispatch(target, &current)?;
                     match self.b.ax.act(target, el, &action) {
                         Ok(_) => return Ok(()),
-                        // These two exact errors come from v0.3.1 plan_act,
+                        // These two exact errors come from v0.5.0 plan_act,
                         // before any COM action. Never retry a failed Invoke or SetValue.
                         Err(e)
                             if matches!(

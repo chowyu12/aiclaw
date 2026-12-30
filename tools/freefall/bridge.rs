@@ -107,6 +107,7 @@ fn apply(line: &str) -> Result<i32, String> {
         target: None,
         element: None,
         confirmed: None,
+        activate: None,
     };
     #[cfg(windows)]
     let ok = client
