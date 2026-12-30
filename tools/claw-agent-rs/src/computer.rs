@@ -85,6 +85,7 @@ pub trait ComputerHost: Send + Sync {
 pub enum Action {
     FreefallTask { app: String, goal: String },
     FreefallObserve(String),
+    FreefallTaskObserve(String),
     FreefallAct(freefall::Command),
     Permissions,
     WindowState(WindowQuery),
@@ -287,7 +288,7 @@ impl Action {
     pub(crate) fn activity(&self) -> Activity {
         let (action, pid, window_id, app) = match self {
             Self::FreefallTask {app, ..} => ("run_task", None, None, Some(app.as_str())),
-            Self::FreefallObserve(app) => ("observe", None, None, Some(app.as_str())),
+            Self::FreefallObserve(app) | Self::FreefallTaskObserve(app) => ("observe", None, None, Some(app.as_str())),
             Self::FreefallAct(cmd) => ("act", None, None, Some(cmd.app.as_str())),
             Self::Permissions => ("check_permissions", None, None, None),
             Self::Windows { app, pid } => ("list_windows", *pid, None, app.as_deref()),
@@ -378,6 +379,7 @@ impl Action {
                 )
             }
             Self::FreefallTask {app, goal} => format!("委托 Freefall 在「{app}」中执行任务。每次截图和操作仍会单独确认。\n{goal}"),
+            Self::FreefallTaskObserve(app) => format!("读取「{app}」的应用画面与可见控件"),
             Self::FreefallObserve(app) => {
                 format!("读取「{app}」的应用画面，发送给模型并保存到会话历史")
             }

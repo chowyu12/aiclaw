@@ -22,6 +22,9 @@ const STOPPED: &str = "桌面操作已停止";
 pub trait NativeFreefall: Send + Sync + 'static {
     fn status(&self) -> Value;
     fn capture(&self, app: &str) -> Result<Vec<u8>, String>;
+    fn task_capture(&self, app: &str) -> Result<(Vec<u8>, Vec<Value>), String> {
+        self.capture(app).map(|bytes| (bytes, vec![]))
+    }
     fn apply(&self, line: &str) -> Result<(), String>;
     fn cancel(&self);
 }
@@ -116,6 +119,7 @@ struct Frame {
     id: String,
     created: Instant,
     digest: [u8; 32],
+    delegated: bool,
 }
 
 pub struct Freefall {
@@ -164,8 +168,9 @@ impl Freefall {
             .try_lock_owned()
             .map_err(|_| "Freefall 正在操作，请稍后重试")?;
         let previous = self.frame.lock().map_err(|_| STALE)?.take();
-        let (app, command) = match action {
-            Action::FreefallObserve(app) => (app, None),
+        let (app, command, delegated) = match action {
+            Action::FreefallObserve(app) => (app, None, false),
+            Action::FreefallTaskObserve(app) => (app, None, true),
             Action::FreefallAct(cmd) => {
                 let frame = previous
                     .filter(|f| {
@@ -175,7 +180,7 @@ impl Freefall {
                             && f.created.elapsed() < Duration::from_secs(120)
                     })
                     .ok_or(STALE)?;
-                (cmd.app, Some((cmd.line, frame.digest)))
+                (cmd.app, Some((cmd.line, frame.digest)), frame.delegated)
             }
             _ => return Err("请使用 Freefall 桌面工具".into()),
         };
@@ -198,12 +203,20 @@ impl Freefall {
                 }
             }
             let _finish = Finish(native.as_ref());
-            let data = native.capture(&app)?;
+            let (data, rows) = if delegated {
+                native.task_capture(&app)?
+            } else {
+                (native.capture(&app)?, vec![])
+            };
             check()?;
             if data.len() <= 24 || data.len() > 16 << 20 {
                 return Err("应用画面无效".into());
             }
-            let digest: [u8; 32] = Sha256::digest(&data).into();
+            let pixels = Sha256::digest(&data);
+            let mut hash = Sha256::new();
+            hash.update(pixels);
+            hash.update(serde_json::to_vec(&rows).map_err(|_| STALE)?);
+            let digest: [u8; 32] = hash.finalize().into();
             let mut snapshot = None;
             let reply = if let Some((line, expected)) = command {
                 if digest != expected {
@@ -224,7 +237,11 @@ impl Freefall {
                 // macOS includes startUsec. Other bridges reserve the last word for focus.
                 let process_bytes = if cfg!(target_os = "macos") { 24 } else { 16 };
                 let target = STANDARD.encode(Sha256::digest(&data[..process_bytes]));
-                let reply = json!({"app":app,"_target":target,"frame_id":id,"mode":"background","width":width,"height":height,"jpeg":STANDARD.encode(jpeg)});
+                let mut reply = json!({"app":app,"_target":target,"frame_id":id,"mode":"background","width":width,"height":height,"jpeg":STANDARD.encode(jpeg)});
+                if delegated {
+                    reply["elements"] = Value::Array(rows);
+                    reply["_state"] = json!(STANDARD.encode(digest));
+                }
                 snapshot = Some((app, id, digest));
                 reply
             };
@@ -242,6 +259,7 @@ impl Freefall {
             app,
             id,
             digest,
+            delegated,
             session: session.into(),
             created: Instant::now(),
         });

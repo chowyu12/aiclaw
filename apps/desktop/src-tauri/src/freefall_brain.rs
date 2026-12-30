@@ -157,10 +157,12 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     #[ignore = "requires the built Freefall Brain resources"]
     async fn packaged_brain_recovers_after_revoked_turns() {
+        let _guard = SERIAL.lock().await;
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let brain =
             EmbeddedBrain::from_resources(Some(root)).expect("build the embedded runtime first");
@@ -194,6 +196,53 @@ mod tests {
                 };
                 req.reply.send(reply).unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the built Freefall Brain resources"]
+    async fn packaged_brain_uses_ax_anchor_and_diffs() {
+        let _guard = SERIAL.lock().await;
+        let brain =
+            EmbeddedBrain::from_resources(Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))).unwrap();
+        let mut rx = brain
+            .start(json!({"app":"FixtureApp","goal":"Click Search once"}))
+            .unwrap();
+        let mut acted = false;
+        loop {
+            let req = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let reply = match req.message["op"].as_str().unwrap() {
+                "observe" => {
+                    json!({"frame_id":if acted {"second"}else{"first"},"jpeg":"/9j/2Q==","width":436,"height":388,
+                     "elements":[{"n":1,"role":"AXButton","title":"Search","x":345,"y":93,"w":60,"h":24},
+                                 {"n":2,"role":"AXButton","title":"Another control","x":30,"y":42,"w":30,"h":20},
+                                 {"n":3,"role":"AXStaticText","title":if acted {"Found"}else{"Ready"},"x":30,"y":140,"w":80,"h":20}]})
+                }
+                "plan" => {
+                    let prompt = req.message["prompt"].as_str().unwrap();
+                    assert!(prompt.contains("Search") && prompt.contains("#1"));
+                    if acted {
+                        assert!(
+                            prompt.contains("diff vs turn 1 anchor")
+                                && prompt.contains("~#3")
+                                && prompt.contains("Found")
+                        );
+                        break;
+                    }
+                    json!({"line":"click #1"})
+                }
+                "act" => {
+                    assert!(!acted);
+                    assert_eq!(req.message["line"], "press #1");
+                    acted = true;
+                    json!({"ok":true})
+                }
+                _ => panic!("unexpected event {:?}", req.message),
+            };
+            req.reply.send(reply).unwrap();
         }
     }
 }

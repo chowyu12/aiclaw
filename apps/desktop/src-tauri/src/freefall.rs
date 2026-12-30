@@ -60,7 +60,7 @@ impl Embedded {
         let request = self.library.clone()?;
         let arg = CString::new(arg).map_err(|_| "操作参数无效")?;
         // SAFETY: arguments remain valid for the synchronous call. Only
-        // capture (1) writes the output buffer. Status (0) returns flags.
+        // capture (1, 5) writes the output buffer. Status (0) returns flags.
         let result = unsafe { request(op, arg.as_ptr(), data.as_mut_ptr(), data.len() as i32) };
         match result {
             -5 => Err("支持 Linux X11，暂不支持 Wayland。".into()),
@@ -89,6 +89,25 @@ impl NativeFreefall for Embedded {
         let len = self.call(1, app, &mut bytes)?;
         bytes.truncate(len);
         Ok(bytes)
+    }
+    #[cfg(target_os = "macos")]
+    fn task_capture(&self, app: &str) -> Result<(Vec<u8>, Vec<Value>), String> {
+        let mut bytes = vec![0; 16 << 20];
+        let len = self.call(5, app, &mut bytes)?;
+        bytes.truncate(len);
+        let invalid = "无效的 Freefall 控件数据";
+        let size =
+            u32::from_le_bytes(bytes.get(24..28).ok_or(invalid)?.try_into().unwrap()) as usize;
+        if size > 512 * 1024 {
+            return Err(invalid.into());
+        }
+        let rows: Vec<Value> = serde_json::from_slice(bytes.get(28..28 + size).ok_or(invalid)?)
+            .map_err(|_| invalid)?;
+        if rows.len() > 80 {
+            return Err(invalid.into());
+        }
+        bytes.drain(24..28 + size);
+        Ok((bytes, rows))
     }
     fn apply(&self, line: &str) -> Result<(), String> {
         self.call(2, line, &mut []).map(|_| ())

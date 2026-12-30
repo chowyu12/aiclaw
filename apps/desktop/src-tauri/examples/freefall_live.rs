@@ -58,6 +58,27 @@ mod probe {
             }
             Ok(bytes)
         }
+        fn task_capture(&self, app: &str) -> Result<(Vec<u8>, Vec<Value>), String> {
+            if app != "FixtureApp" {
+                return Err("not fixture".into());
+            }
+            let (bytes, rows) = self.native.task_capture(app)?;
+            if bytes.get(..8) != Some(&self.pid.to_le_bytes()[..]) {
+                return Err("wrong pid".into());
+            }
+            let search = rows
+                .iter()
+                .find(|r| r["title"] == "Search" && r["clickable"] == true)
+                .ok_or("missing AX search")?;
+            println!(
+                "AX controls: {}, Search #{}; readback {}",
+                rows.len(),
+                search["n"],
+                rows.iter().any(|r| r["value"] == "Type something first"
+                    || r["title"] == "Type something first")
+            );
+            Ok((bytes, rows))
+        }
         fn apply(&self, line: &str) -> Result<(), String> {
             let mut parts = line.split_ascii_whitespace();
             if parts.next() != Some("click")
@@ -115,7 +136,7 @@ mod probe {
         let session = start["result"]["sessionId"]
             .as_str()
             .ok_or_else(|| start["error"]["message"].to_string())?;
-        let goal = "Click the Search button once with the input empty. The visible result should be Type something first. Do not type anything.";
+        let goal = "Use click #N on the numbered Search button once with the input empty. The visible result should be Type something first. Do not type anything.";
         let instruction = format!(
             "Desktop integration test. Call computer_run_task exactly once with app FixtureApp and goal: {goal} Do not use other tools. Do not retry. Report the result."
         );
@@ -159,9 +180,10 @@ mod probe {
                         item.to_string().chars().take(800).collect::<String>()
                     );
                     let result: serde_json::Value =
-                        serde_json::from_str(item["toolResult"].as_str().unwrap_or_default())?;
+                        serde_json::from_str(item["toolResult"].as_str().unwrap_or_default()).unwrap_or_default();
                     completed = result["status"] == "completed"
                         && result["steps"] == 1
+                        && result["axClicks"] == 1
                         && result["app"] == "FixtureApp";
                 }
                 Some("turn/completed") => {

@@ -34,6 +34,34 @@ private func snapshot(_ pid: pid_t) -> CapturedFrame? {
     return shot.take()
 }
 
+// Only a delegated, approved capture includes a bounded view of the target's AX tree.
+// Never serialize raw nodes, editable values, URLs or document metadata.
+private func controls(_ app: NSRunningApplication, _ mapping: Mapping) -> Data? {
+    let table = ElementReader.table(of: app, mapping: mapping, limit: 80) { snap, info in
+        snap.pid == app.processIdentifier && info.w > 0 && info.h > 0 &&
+        info.x >= 0 && info.y >= 0 && info.x + info.w <= mapping.shotW &&
+        info.y + info.h <= mapping.shotH
+    }
+    let rows: [[String: Any]] = table.entries.compactMap { entry in
+        let e = entry.info
+        guard let n = e.n else { return nil }
+        var row: [String: Any] = ["n": n, "role": e.role, "x": e.x, "y": e.y,
+                                  "w": e.w, "h": e.h, "enabled": entry.snapshot.enabled,
+                                  "clickable": entry.actionable && entry.snapshot.enabled]
+        if e.role != "AXSecureTextField" && entry.ref.subrole != "AXSecureTextField" {
+            if let name = [e.title, e.label, e.placeholder].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                row["title"] = String(name.prefix(96))
+            }
+            if e.role == "AXStaticText" || e.role == "AXCheckBox" || e.role == "AXRadioButton",
+               let value = e.value { row["value"] = String(value.prefix(96)) }
+        } else {
+            row["clickable"] = false
+        }
+        return row
+    }
+    return try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
+}
+
 private struct Bound {
     let app: String
     let process: ProcessIdentity
@@ -69,10 +97,14 @@ public func request(_ op: Int32, _ argument: UnsafePointer<CChar>, _ output: Uns
     if op == 3 { return 0 }
     let text = String(cString: argument)
     guard !Thread.isMainThread, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return -1 }
-    if op == 1 {
+    if op == 1 || op == 5 {
         guard let app = Apps.find(text), app.processIdentifier != getpid(),
               let process = ProcessIdentity.of(app.processIdentifier),
               let frame = snapshot(process.pid), frame.jpeg.count < Int(capacity) - 32,
+              ProcessIdentity.of(process.pid) == process else { return -2 }
+        let ax = op == 5 ? controls(app, frame.mapping) : nil
+        if op == 5 && ax == nil { return -2 }
+        guard frame.jpeg.count + (ax?.count ?? 0) + 28 <= Int(capacity),
               ProcessIdentity.of(process.pid) == process else { return -2 }
         lock.lock(); defer { lock.unlock() }
         guard generation == epoch else { return -3 }
@@ -80,8 +112,16 @@ public func request(_ op: Int32, _ argument: UnsafePointer<CChar>, _ output: Uns
         // Include the process incarnation in the frame identity checked by the host.
         let identity = [Int64(process.pid), Int64(process.startSec), Int64(process.startUsec)]
         identity.withUnsafeBytes { output.update(from: $0.bindMemory(to: UInt8.self).baseAddress!, count: 24) }
-        frame.jpeg.copyBytes(to: output + 24, count: frame.jpeg.count)
-        return Int32(frame.jpeg.count + 24)
+        var offset = 24
+        if let ax {
+            withUnsafeBytes(of: UInt32(ax.count).littleEndian) {
+                output.advanced(by: 24).update(from: $0.bindMemory(to: UInt8.self).baseAddress!, count: 4)
+            }
+            ax.copyBytes(to: output + 28, count: ax.count)
+            offset = 28 + ax.count
+        }
+        frame.jpeg.copyBytes(to: output + offset, count: frame.jpeg.count)
+        return Int32(frame.jpeg.count + offset)
     }
     guard op == 2, let bound = previous, ProcessIdentity.of(bound.process.pid) == bound.process,
           Apps.find(bound.app)?.processIdentifier == bound.process.pid else { return -3 }

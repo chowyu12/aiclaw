@@ -85,3 +85,10 @@ Tauri 构建前自动运行 `node scripts/build-freefall.mjs`，首次构建需�
 - 委托随当前回合执行。拒绝、暂停或停止会阻断后续动作，不能撤销已下发的输入。遇到不确定结果应先检查实际窗口。
 - 内核回归运行 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib --test tool_turn freefall`。构建资源后在 macOS 运行 `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --example freefall_live packaged_brain -- --ignored` 验证取消后恢复。
 - 可选的 macOS 真机测试使用 `python3 scripts/smoke-freefall-brain.py --live <渠道ID> <模型名>`，会向选定模型发送测试窗口画面并消耗额度。测试宿主只批准 FixtureApp，限制为指定 PID、搜索按钮范围内的一次点击，并检查窗口实际收到的事件。
+
+### Freefall Brain 控件感知（阶段 3，macOS）
+
+- 仅委托任务在获批后调用官方 `ElementReader.table`。按进程和截图边界筛选，最多取 80 个控件。保留角色、位置、启用状态、简短名称和部分只读状态，不导出可编辑字段值、文档元数据和密码字段内容。单步截图工具仍沿用原接口。
+- 官方 `ElementStore` 关联帧与控件表，Brain 在窗口和尺寸稳定时按编号计算相对基准帧的变化，变化过大时重建基准。模型仍接收当前截图。无 AX 数据的平台沿用截图流程。
+- 编号操作限于 `click #N` 和同义的 `press #N`。Rust 将当前控件中心换算为截图坐标，展示控件名称与动作供审批。执行前再次校验进程、像素和控件表，任何不一致均中止。
+- 有控件数据时，操作后画面与控件都没变会停止，避免重复下发。最终核验使用最新截图和有限的控件差异，控件变化本身不能证明完成。运行上节的内核、内嵌 Brain 与真机测试分别覆盖安全边界、增量提示和单次搜索回读。

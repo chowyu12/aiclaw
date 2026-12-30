@@ -16,6 +16,7 @@ from freefall.act.executor import ExecResult
 from freefall.brain import Brain, BrainConfig
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
+from freefall.elements import ElementStore
 from freefall.decide.local import LocalDecider
 from freefall.providers.base import StreamTiming
 from freefall.safety.gate import SafetyGate
@@ -50,13 +51,21 @@ class Host:
         self.killswitch = KillSwitch()
         self.clock = SessionClock()
         self.ring = FrameRing(size=2)
+        self.elements = ElementStore()
         self.timing = StreamTiming()
 
     def observe(self):
         data = request("observe")
         w, h = data["width"], data["height"]
-        self.ring.push(Frame(base64.b64decode(data["jpeg"], validate=True), w, h,
+        frame = self.ring.push(Frame(base64.b64decode(data["jpeg"], validate=True), w, h,
                              self.clock.now(), display=DisplayGeometry(1, 0, 0, w, h, 1)))
+
+        if data.get("elements"):
+            self.elements.receive(dict(table=data["frame_id"], frame_seq=frame.seq,
+                                       frame=[w, h], elements=data["elements"],
+                                       truncated=len(data["elements"]) >= 80))
+        else:
+            self.elements.clear()
 
     async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
@@ -87,7 +96,7 @@ async def run(task):
     host = Host()
     host.observe()
     decider = LocalDecider()
-    brain = Brain(provider=host, decider=decider, ring=host.ring, executor=host,
+    brain = Brain(provider=host, elements=host.elements if host.elements.latest else None, decider=decider, ring=host.ring, executor=host,
                   gate=SafetyGate(decider), clock=host.clock, killswitch=host.killswitch,
                   config=BrainConfig(dry_run=False, background=True, early_done_threshold=None,
                                      max_turns=12, max_seconds=600, coordinate_space="pixels"),

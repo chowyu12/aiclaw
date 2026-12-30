@@ -11,6 +11,10 @@ enum Case {
     Altered,
     ProcessChanged,
     CancelModel,
+    Ax,
+    Stale,
+    Unchanged,
+    Disabled,
 }
 
 struct TestBrain(Case);
@@ -31,7 +35,9 @@ impl Brain for TestBrain {
             for _ in 0..2 {
                 ask(json!({"op":"observe"})).await?;
                 let plan = ask(json!({"op":"plan","prompt":"test planner"})).await?;
-                if plan["line"] == "click 1 1" {
+                if plan["line"] == "press #7" {
+                    ask(json!({"op":"act","line":"press #7"})).await?;
+                } else if plan["line"] == "click 1 1" {
                     let line = if case == Case::Altered {
                         "click 2 2"
                     } else {
@@ -67,6 +73,26 @@ impl NativeFreefall for Native {
             .unwrap();
         Ok(bytes)
     }
+    fn task_capture(&self, app: &str) -> Result<(Vec<u8>, Vec<Value>), String> {
+        let pixels = self.capture(app)?;
+        let count = self.captures.load(Ordering::SeqCst);
+        let rows = if matches!(
+            self.case,
+            Case::Ax | Case::Stale | Case::Unchanged | Case::Disabled
+        ) {
+            let title = match self.case {
+                Case::Stale if count > 1 => "Send",
+                Case::Ax if count > 2 => "ResultFound",
+                _ => "SearchControl",
+            };
+            vec![
+                json!({"n":7,"role":"AXButton","title":title,"x":0,"y":0,"w":2,"h":2,"enabled":self.case!=Case::Disabled,"clickable":true}),
+            ]
+        } else {
+            vec![]
+        };
+        Ok((pixels, rows))
+    }
     fn apply(&self, line: &str) -> Result<(), String> {
         assert_eq!(line, "click 1 1");
         self.inputs.fetch_add(1, Ordering::SeqCst);
@@ -101,6 +127,10 @@ async fn check(case: Case) {
                 if plans > 0 {
                     let expected = match case {
                         Case::Success => "modelRequests",
+                        Case::Ax => "axClicks",
+                        Case::Stale => "画面已变化",
+                        Case::Disabled => "控件编号已失效",
+                        Case::Unchanged => "均无变化",
                         Case::Decline => "用户拒绝",
                         Case::Altered => "与规划不一致",
                         Case::ProcessChanged => "进程已变化",
@@ -127,7 +157,18 @@ async fn check(case: Case) {
                     return;
                 }
                 start_sse(&mut stream);
+                if case == Case::Ax && plans == 2 {
+                    assert!(body.to_string().contains("ResultFound"));
+                    assert!(!body.to_string().contains("SearchControl"));
+                }
                 let answer = match plans {
+                    0 if matches!(
+                        case,
+                        Case::Ax | Case::Stale | Case::Unchanged | Case::Disabled
+                    ) =>
+                    {
+                        "click #7"
+                    }
                     0 => "click 1 1",
                     1 => "done \"ok\"",
                     2 if case == Case::Unverified => "UNVERIFIED",
@@ -168,7 +209,9 @@ async fn check(case: Case) {
     .iter()
     .enumerate()
     {
-        if index == 2 && case == Case::Altered {
+        if (index == 2 && matches!(case, Case::Altered | Case::Disabled))
+            || (index == 3 && case == Case::Stale)
+        {
             break;
         }
         if index == 2 && case == Case::CancelModel {
@@ -216,7 +259,7 @@ async fn check(case: Case) {
         native.inputs.load(Ordering::SeqCst),
         usize::from(matches!(
             case,
-            Case::Success | Case::Unverified | Case::ProcessChanged
+            Case::Success | Case::Unverified | Case::ProcessChanged | Case::Ax | Case::Unchanged
         ))
     );
 }
@@ -236,4 +279,16 @@ async fn freefall_task_decline_pause_and_inflight_stop_prevent_input() {
 async fn freefall_task_rejects_modified_action_and_replaced_target() {
     check(Case::Altered).await;
     check(Case::ProcessChanged).await;
+}
+
+#[tokio::test]
+async fn freefall_ax_click_and_verify_changed_control_with_identical_pixels() {
+    check(Case::Ax).await;
+}
+
+#[tokio::test]
+async fn freefall_ax_rejects_disabled_or_replaced_control_and_stops_without_progress() {
+    for case in [Case::Disabled, Case::Stale, Case::Unchanged] {
+        check(case).await;
+    }
 }
