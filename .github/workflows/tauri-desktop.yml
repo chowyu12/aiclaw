@@ -30,6 +30,7 @@ on:
       - 'tools/freefall/**'
       - 'scripts/build-freefall.mjs'
       - 'scripts/package-freefall-brain.py'
+      - 'scripts/check-freefall-package.mjs'
       - 'assets/bundled-plugins/**'
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
@@ -91,6 +92,11 @@ jobs:
         env:
           BUNDLES: ${{ matrix.bundles }}
         run: npm run build:tauri -w @aiclaw/desktop -- --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked
+      - name: Test embedded Freefall Brain recovery and control diffs
+        shell: bash
+        run: |
+          cargo test --release --locked --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --target "$TARGET" --features custom-protocol packaged_brain -- --ignored
       - name: Test updater, window layouts, and session groups
         shell: bash
         run: |
@@ -142,11 +148,12 @@ jobs:
           set -euo pipefail
           node scripts/mac-signing.mjs --setup
           node --input-type=module -e '
-            import { signMacBundle } from "./scripts/mac-signing.mjs";
+            import { loadMacSigning, signMacBundle } from "./scripts/mac-signing.mjs";
             import { readdirSync } from "node:fs";
+            const signing = loadMacSigning();
             const brain = process.argv[1] + "/Contents/Resources/freefall/brain";
             const libraries = readdirSync(brain, {recursive:true}).filter(file => /\.(so|dylib)$/.test(file)).sort();
-            libraries.forEach((file, index) => signMacBundle(brain + "/" + file, "com.github.chowyu12.aiclaw.brain." + index));
+            libraries.forEach((file, index) => signMacBundle(brain + "/" + file, "com.github.chowyu12.aiclaw.brain." + index, signing));
             signMacBundle(process.argv[1] + "/Contents/Resources/freefall/libAIClawFreefall.dylib", "com.github.chowyu12.aiclaw.freefall");
             signMacBundle(process.argv[1], "com.github.chowyu12.aiclaw");
           ' "$BUNDLE_DIR/macos/AIClaw.app"
@@ -206,6 +213,7 @@ jobs:
           if [[ "$SIGNED_CANDIDATE" == true ]]; then
             codesign --verify --deep --strict "$smoke_dir/installed/AIClaw.app"
           fi
+          node scripts/check-freefall-package.mjs "$installed"
           node scripts/smoke-tauri-code-worker.mjs "$installed"
           agent_home="$smoke_dir/home/Library/Application Support/aiclaw/agent-home"
           mkdir -p "$agent_home"
@@ -276,6 +284,8 @@ jobs:
           if (!(Test-Path $executable)) { throw 'Installed executable missing' }
           python scripts/verify-tauri-candidate.py --native-tree $destination
           if ($LASTEXITCODE -ne 0) { throw 'Installed application contains a legacy kernel' }
+          node scripts/check-freefall-package.mjs $executable
+          if ($LASTEXITCODE -ne 0) { throw "Installed Freefall check failed" }
           node scripts/smoke-tauri-code-worker.mjs $executable
           if ($LASTEXITCODE -ne 0) { throw "Installed Code Mode worker failed ($LASTEXITCODE)" }
           $stdout = Join-Path $env:RUNNER_TEMP 'aiclaw-desktop.stdout.log'
@@ -306,6 +316,8 @@ jobs:
             Expand-Archive -Path $zip -DestinationPath $portable
             if (!(Test-Path (Join-Path $portable 'browser-extension/manifest.json'))) { throw 'Portable browser extension missing' }
             if (!(Test-Path (Join-Path $portable 'freefall/aiclaw_freefall.dll'))) { throw 'Portable Freefall library missing' }
+            node scripts/check-freefall-package.mjs (Join-Path $portable 'aiclaw-desktop.exe')
+            if ($LASTEXITCODE -ne 0) { throw "Portable Freefall check failed" }
             node scripts/smoke-tauri-code-worker.mjs (Join-Path $portable 'aiclaw-desktop.exe')
             if ($LASTEXITCODE -ne 0) { throw "Portable Code Mode worker failed ($LASTEXITCODE)" }
           }
@@ -327,6 +339,8 @@ jobs:
           appimage_path=$(realpath "${appimage[0]}")
           (cd "$payload" && "$appimage_path" --appimage-extract >/dev/null)
           python3 scripts/verify-tauri-candidate.py --native-tree "$payload/squashfs-root"
+          xvfb-run -a node scripts/check-freefall-package.mjs "$payload/deb/usr/bin/aiclaw-desktop"
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a node scripts/check-freefall-package.mjs "${appimage[0]}"
           APPIMAGE_EXTRACT_AND_RUN=1 node scripts/smoke-tauri-code-worker.mjs "${appimage[0]}"
           APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run --auto-servernum bash -euc '
             "$1" >"$RUNNER_TEMP/aiclaw-desktop.log" 2>&1 &
