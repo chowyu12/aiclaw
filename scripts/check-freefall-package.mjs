@@ -1,11 +1,12 @@
 // Run the actual packaged executable, without a user session, input or network.
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
 import { loadMacSigning, verifyMacBundle } from "./mac-signing.mjs";
 
-const executable = process.argv[2];
+// Tauri rejects symlink components in macOS executable paths (including /var).
+const executable = realpathSync(process.argv[2]);
 if (process.platform === "darwin") {
   const contents = dirname(dirname(executable));
   const resources = join(contents, "Resources/freefall");
