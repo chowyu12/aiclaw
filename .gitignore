@@ -44,6 +44,7 @@ docs/swagger.yaml
 
 /apps/desktop/cua-driver/
 
+/apps/desktop/src-tauri/freefall/brain/
 /apps/desktop/src-tauri/freefall/libAIClawFreefall.dylib
 /apps/desktop/src-tauri/freefall/aiclaw_freefall.dll
 /apps/desktop/src-tauri/freefall/libaiclaw_freefall.so

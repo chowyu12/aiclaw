@@ -9476,3 +9476,6 @@ async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
     model.join().unwrap();
     assert_eq!(host.0.load(Ordering::Relaxed), 1);
 }
+
+#[path = "tool_turn/desktop_task.rs"]
+mod desktop_task;

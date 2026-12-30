@@ -29,6 +29,7 @@ on:
       - 'tools/claw-agent-rs/**'
       - 'tools/freefall/**'
       - 'scripts/build-freefall.mjs'
+      - 'scripts/package-freefall-brain.py'
       - 'assets/bundled-plugins/**'
       - 'package-lock.json'
       - 'scripts/smoke-tauri-code-worker.mjs'
@@ -82,6 +83,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth xdotool x11-utils at-spi2-core dbus-x11 python3-gi gir1.2-gtk-3.0
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.14"
       - name: Build the Tauri app and installers
         shell: bash
         env:
@@ -139,6 +143,10 @@ jobs:
           node scripts/mac-signing.mjs --setup
           node --input-type=module -e '
             import { signMacBundle } from "./scripts/mac-signing.mjs";
+            import { readdirSync } from "node:fs";
+            const brain = process.argv[1] + "/Contents/Resources/freefall/brain";
+            const libraries = readdirSync(brain, {recursive:true}).filter(file => /\.(so|dylib)$/.test(file)).sort();
+            libraries.forEach((file, index) => signMacBundle(brain + "/" + file, "com.github.chowyu12.aiclaw.brain." + index));
             signMacBundle(process.argv[1] + "/Contents/Resources/freefall/libAIClawFreefall.dylib", "com.github.chowyu12.aiclaw.freefall");
             signMacBundle(process.argv[1], "com.github.chowyu12.aiclaw");
           ' "$BUNDLE_DIR/macos/AIClaw.app"

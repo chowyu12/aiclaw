@@ -37,7 +37,19 @@ pub struct WindowFrame {
     pub height: f64,
 }
 
+// The Brain has no handle to a model, native input, or an approval policy.
+// Each request waits for the owning turn. Dropping the channel aborts the job.
+pub struct BrainRequest {
+    pub message: Value,
+    pub reply: tokio::sync::oneshot::Sender<Value>,
+}
+pub type BrainSession = tokio::sync::mpsc::Receiver<BrainRequest>;
+pub trait Brain: Send + Sync {
+    fn start(&self, task: Value) -> Result<BrainSession, String>;
+}
+
 pub trait ComputerHost: Send + Sync {
+    fn brain(&self) -> Option<&dyn Brain> { None }
     fn is_freefall(&self) -> bool {
         false
     }
@@ -71,6 +83,7 @@ pub trait ComputerHost: Send + Sync {
 
 #[derive(Debug)]
 pub enum Action {
+    FreefallTask { app: String, goal: String },
     FreefallObserve(String),
     FreefallAct(freefall::Command),
     Permissions,
@@ -273,6 +286,7 @@ fn default_budget() -> u64 {
 impl Action {
     pub(crate) fn activity(&self) -> Activity {
         let (action, pid, window_id, app) = match self {
+            Self::FreefallTask {app, ..} => ("run_task", None, None, Some(app.as_str())),
             Self::FreefallObserve(app) => ("observe", None, None, Some(app.as_str())),
             Self::FreefallAct(cmd) => ("act", None, None, Some(cmd.app.as_str())),
             Self::Permissions => ("check_permissions", None, None, None),
@@ -309,7 +323,7 @@ impl Action {
     pub(crate) fn execution_phase(&self) -> ActivityPhase {
         if matches!(
             self,
-            Self::Element(..) | Self::Input(..) | Self::FreefallAct(_)
+            Self::Element(..) | Self::Input(..) | Self::FreefallAct(_) | Self::FreefallTask { .. }
         ) {
             ActivityPhase::Controlling
         } else {
@@ -363,6 +377,7 @@ impl Action {
                     target.pid, target.window_id, target.token
                 )
             }
+            Self::FreefallTask {app, goal} => format!("委托 Freefall 在「{app}」中执行任务。每次截图和操作仍会单独确认。\n{goal}"),
             Self::FreefallObserve(app) => {
                 format!("读取「{app}」的应用画面，发送给模型并保存到会话历史")
             }
@@ -909,9 +924,16 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn brain(&self) -> Option<&dyn Brain> { self.host.brain() }
+
     pub(crate) fn tools(&self) -> Vec<Value> {
         if self.host.is_freefall() {
-            freefall::definitions()
+            let mut tools = freefall::definitions();
+            if self.brain().is_some() {
+                tools.push(json!({"name":"computer_run_task","description":"Delegate a multi-step desktop task in ONE running application by exact name. Uses the current vision model. Waits for user approval for every screenshot and action. Do not resubmit a stopped, unverified or uncertain task.",
+                    "parameters":{"type":"object","properties":{"app":{"type":"string","minLength":1,"maxLength":160},"goal":{"type":"string","minLength":1,"maxLength":2000}},"required":["app","goal"],"additionalProperties":false}}));
+            }
+            tools
         } else {
             definitions(
                 self.supports_capture(),
@@ -928,6 +950,7 @@ impl Desktop {
             return parse(name, arguments);
         }
         match name {
+            "computer_run_task" if self.brain().is_some() => Some(freefall::task(arguments)),
             "computer_observe" => Some(freefall::parse(arguments, false)),
             "computer_act" => Some(freefall::parse(arguments, true)),
             _ => None,

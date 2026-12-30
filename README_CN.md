@@ -12,7 +12,7 @@ AIClaw 的 Rust Agent 可以在 Windows、macOS、Linux、Android 和 iPhone 上
 
 ChatGPT 和 GitHub Copilot 在浏览器中授权。Copilot 需要本机安装兼容的 [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli)。Vertex AI 使用本机的 [Google Cloud 应用默认凭据](https://cloud.google.com/docs/authentication/provide-credentials-adc)。请在渠道中选择账号可用的模型或部署。
 
-桌面端内置 [Freefall v0.5.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.5.0)。随 AIClaw 启动自动加载，在 **插件** 中可查看实时状态。macOS 14 及以上只需给 AIClaw 开启辅助功能和屏幕录制权限。Windows 和 Linux 为实验性支持，Linux 需要 X11，操作限于点击可访问控件。每次读取指定应用或执行后台操作都需确认。获准读取的画面会发送给模型并保存在会话中。
+桌面端内置 [Freefall v0.5.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.5.0)。随 AIClaw 启动自动加载，在 **插件** 中可查看实时状态。macOS 14 及以上只需给 AIClaw 开启辅助功能和屏幕录制权限。Windows 和 Linux 为实验性支持，Linux 需要 X11，操作限于点击可访问控件。每次读取指定应用或执行后台操作都需确认。单次读取的画面会发送给模型并保存在会话中。使用支持看图的对话模型时，还可以委托 Freefall 在一个应用内完成多步任务。委托中的画面发送给当前模型，不写入会话历史。
 
 ## Agent 执行
 

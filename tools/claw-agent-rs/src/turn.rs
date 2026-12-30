@@ -36,6 +36,7 @@ use crate::{
     shell_sessions, skills, tool_output, usage, vision,
 };
 
+mod desktop_task;
 mod discovery;
 mod limits;
 use discovery::Discovery;
@@ -1074,6 +1075,7 @@ fn prepare_turn(
                 services.schedules.is_some(),
                 desktop_configuration,
                 policy,
+                direct_images,
             )
         },
     )
@@ -1421,6 +1423,7 @@ pub(crate) fn context_tools(
             && !session.starts_with("c_")
             && configuration_available(services, config, policy),
         policy,
+        vision::use_direct_images(config, &config["modelSeesImages"]),
     )
 }
 
@@ -1486,6 +1489,7 @@ fn tool_definitions(
     schedules: bool,
     desktop_configuration: bool,
     policy: Policy,
+    direct_images: bool,
 ) -> Vec<Value> {
     let mut definitions = tools.definitions(user_input);
     if let Some(host) = tools.browser.as_ref().filter(|host| host.enabled()) {
@@ -1498,7 +1502,9 @@ fn tool_definitions(
     if policy != Policy::Never
         && let Some(host) = tools.computer.as_ref().filter(|host| host.enabled())
     {
-        definitions.extend(host.tools());
+        definitions.extend(host.tools().into_iter().filter(|tool| {
+            direct_images || tool["name"] != "computer_run_task"
+        }));
     }
     definitions.push(tool_output::definition());
     definitions.push(context::archive_definition());
@@ -1763,7 +1769,7 @@ impl Turn {
         let update_mcp = |mounted: &Mounted, model: &mut ChatModel, tools: &Tools,
                           discovery: &mut Option<Discovery>| {
             let definitions =
-                tool_definitions(tools, user_input, has_schedules, desktop_configuration, policy)
+                tool_definitions(tools, user_input, has_schedules, desktop_configuration, policy, direct_images)
                     .into_iter()
                     .chain(mounted.definitions())
                     .collect::<Vec<_>>();
@@ -1808,6 +1814,7 @@ impl Turn {
         let mut tool_context = ToolContext {
             discovery,
             command_credential: model.credential().map(str::to_owned),
+            desktop_model: tools.computer.as_ref().and_then(|host|host.brain()).map(|_|model.command_review_client()),
             command_review_model: tools.supports_commands().then(|| model.command_review_client()),
             command_review_requests,
             command_runtime: configuration_runtime,
@@ -3062,6 +3069,7 @@ async fn run_tool(
 struct ToolContext<'a> {
     discovery: Option<Discovery>,
     command_credential: Option<String>,
+    desktop_model: Option<ChatModel>,
     command_review_model: Option<ChatModel>,
     command_review_requests: Vec<String>,
     command_runtime: &'a Runtime,
@@ -3557,6 +3565,9 @@ impl ToolContext<'_> {
             return Err(ToolError::Canceled);
         }
         activity.executing(action.execution_phase());
+        if let computer::Action::FreefallTask {app,goal} = action {
+            return self.run_desktop_task(host,&app,&goal,evidence,stop).await;
+        }
         if matches!(action, computer::Action::FreefallObserve(_)) {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let fallback = self.image_fallback()?;
@@ -3565,6 +3576,7 @@ impl ToolContext<'_> {
                 _ = &mut *stop => return Err(ToolError::Canceled),
                 result = host.observe(self.session_id, action) => result.map_err(ToolError::Failed)?,
             };
+            if let Some(object) = state.as_object_mut() { object.remove("_target"); }
             let encoded = state["jpeg"].take();
             let bytes = STANDARD.decode(encoded.as_str().unwrap_or_default())
                 .map_err(|_| ToolError::Failed("Freefall 画面无效".into()))?;
@@ -3772,15 +3784,22 @@ impl ToolContext<'_> {
             _ = &mut *stop => Err(ToolError::Canceled),
             result = fallback.describe(&images, &mut usage) => result.map_err(ToolError::Failed),
         };
+        self.account_image_request(evidence, usage, fallback.model(), "vision", at, started, result.is_err())?;
+        result.map(|description| format!("{note}\n{description}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn account_image_request(&self, evidence: &mut CodeEvidence, usage: TokenUsage, model: &str, detail: &str,
+                             at: i64, started: Instant, failed: bool) -> Result<(), ToolError> {
         evidence.extra_tokens.add(usage.tokens());
         evidence.accounting.push(usage::Event {
             at,
             operation: usage::Operation::Model {
-                name: fallback.model().into(),
+                name: model.into(),
                 tokens: usage.tokens(),
             },
-            detail: "vision".into(),
-            failed: result.is_err(),
+            detail: detail.into(),
+            failed,
             duration_ms: started.elapsed().as_millis() as i64,
         });
         if self.goal_clock.active() {
@@ -3798,14 +3817,14 @@ impl ToolContext<'_> {
                 (self.notify)(json!({
                     "jsonrpc":"2.0","method":"session/workUpdated","params":{"sessionId":self.session_id,"goal":goal}
                 }));
-                if result.is_ok()
+                if !failed
                     && let Some(reason) = goal.limit_message()
                 {
                     return Err(ToolError::Failed(reason.into()));
                 }
             }
         }
-        result.map(|description| format!("{note}\n{description}"))
+        Ok(())
     }
 
     async fn save_code_media(

@@ -463,6 +463,27 @@ impl ChatModel {
         self.model_config["model"].as_str().unwrap_or_default()
     }
 
+    // A separate, tool-free request using the session transport, including
+    // subscription refresh. Do not copy chat history or allow nested tools.
+    pub(crate) async fn desktop_completion(
+        &self, instructions: &str, prompt: &str, jpeg: &str, usage: &mut TokenUsage,
+    ) -> Result<String, ModelError> {
+        let body = Self::encode(self.protocol, &json!({"model":self.model_name()}), vec![
+            Message::Text {role:"system", text:instructions.into(), images:vec![]},
+            Message::Text {role:"user", text:prompt.into(), images:read_images(std::iter::once(jpeg))?},
+        ], None, &self.provider_scope)?;
+        let mut output = String::new();
+        let round = self.stream_body(&body,usage,|event| {
+            if let StreamDelta::Text(text) = event && output.len() <= 4096 {
+                output.push_str(text);
+            }
+        }).await?;
+        if !round.normal_stop || !round.calls.is_empty() || output.trim().is_empty() || output.len()>4096 {
+            return Err("桌面模型未返回有效的单步指令".into());
+        }
+        Ok(output.trim().to_owned())
+    }
+
     pub(crate) async fn review_completion(
         &self,
         instructions: &str,

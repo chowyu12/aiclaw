@@ -75,7 +75,7 @@ onUnmounted(() => {
       <button v-if="!freefall" :disabled="checking" @click="check()">{{ checking ? t("正在检查…") : t("检查状态") }}</button>
       <button v-if="diagnostics?.platform === 'darwin'" :disabled="checking" @click="check(true)">{{ t("打开授权引导") }}</button>
     </div>
-    <p v-if="freefall" class="computer-settings-note">{{ t("授权对象是 AIClaw。批准读取的应用画面会发送给模型并保存在会话中。") }}</p>
+    <p v-if="freefall" class="computer-settings-note">{{ t("请给 AIClaw 授权。单次读取的画面会发送给模型并保存在会话中。委托任务会逐次请求读取和操作批准，画面发送给当前模型，不写入会话历史。") }}</p>
     <p v-else class="computer-settings-note">{{ t("在「插件」中启用桌面操作。系统权限仍需你手动确认。") }}</p>
   </section>
 </template>

@@ -17,6 +17,15 @@ Tauri 构建前自动运行 `node scripts/build-freefall.mjs`，首次构建需�
 
 在 Mac 上使用上游空白测试窗口 FixtureApp 时，可运行 `swift tools/freefall/Smoke.swift "$PWD/apps/desktop/src-tauri/freefall/libAIClawFreefall.dylib"`。测试只向该窗口输入测试词并点击搜索，预期显示 `Results for AIClaw-Embedded`。画面变化时测试会按安全规则中止。
 
+### Freefall Brain 同进程验证（macOS，开发测试专用）
+
+在仓库根目录运行 `python3 scripts/smoke-freefall-brain.py`。构建机需要桌面开发工具链、uv 和 uv 管理的 Python 3.13。脚本从内置库固定的同一提交读取官方 Brain 与 FixtureApp，按上游锁定的哈希安装 Pillow 到临时包。运行阶段使用包内的 CPython 动态库和标准库。开发测试包需要宿主已有的辅助功能及屏幕录制权限，不主动申请权限。测试结束自动清理临时包。
+
+- 测试宿主与 Brain 共用 PID。进程内通过匿名 socket pair 传递截图和单条命令，无监听端口，无 Freefall.app 或独立 Python 进程。另起的 FixtureApp 仅作为受控测试目标。
+- 官方 `Brain.run`、`SafetyGate`、`LocalDecider` 对接 AIClaw 的 `Freefall::observe_in` 和原生库。脚本化模型仅提出已知的点击、输入和搜索动作。宿主校验目标 PID、动作顺序与一次性画面编号。测试故意替换首帧，只有明确在下发前被拒绝的过期画面可触发有限次数的重新观察。已下发或结果不确定的操作不重试。
+- 本地决策器无法核验截图，预期 Brain 报告 `unverified`。测试独立检查 FixtureApp 搜索回调恰好一次，内容为 `Results for AIClaw-Embedded`。
+- 该示例使用临时签名和固定动作白名单，仅验证执行链路。正式接入仍需验证发布签名下的授权与运行时打包，并接入真实模型、逐次审批和停止信号。现有产品不会加载测试用 Brain。
+
 ## 功能对照
 
 | 范围 | 迁移状态 | 发布前验证 |
@@ -66,3 +75,13 @@ Tauri 构建前自动运行 `node scripts/build-freefall.mjs`，首次构建需�
 - Rust 使用共同资源目录中的内置插件清单，保留旧版标识与字段。桌面打包流水线检查已安装的 macOS 与 Windows 应用和解包后的 Linux 安装包，拒绝夹带旧 Go 内核。
 - 桌面审批策略可选择「工作区外确认」。写入工作区外的文本或 Office 文件时，可单次批准，也可为当前会话批准目标目录。授权在重启或归档后失效。已写入的文件可从会话打开或撤销，撤销前检查路径和内容是否发生变化。桌面可使用绝对路径、主目录路径或相对路径读取工作区外的文件。外部搜索返回可供后续工具读取的绝对路径，受保护的凭据路径及其符号链接别名不会进入列表或搜索结果。
 - 仓库已删除 Go 内核源码、模块依赖和旧版打包入口。使用已发布的 v3.15.18 安装包和旧格式测试库验证升级，兼容性用例继续覆盖会话、插件配置及凭据。
+
+### Freefall Brain 任务委托（2A / 2B）
+
+桌面构建需要 uv。运行 `node scripts/build-freefall.mjs` 会将固定版本的 CPython、Pillow 和官方 Freefall Brain 放入应用资源。用户无需安装 Python 或 Freefall。首次委托在 AIClaw 进程内启动解释器，后续任务复用同一个工作线程。生产路径通过内存通道与 Rust 交换请求，不使用上面的探针协议。
+
+- 支持直接看图的会话可调用 `computer_run_task`，传入正在运行的单个应用名和目标。Rust 复用当前模型渠道、订阅刷新与用量统计。规划请求不附带对话历史、密钥或可调用工具，Python 不接收模型凭据。
+- 任务、每次截图和每步操作分别审批。Rust 核对进程身份、单步指令和一次性画面，画面过期即停止。仅在模型通过最后一张已批准截图核验目标后才报告完成。最多规划 12 次，另有一次结果核验。
+- 委托随当前回合执行。拒绝、暂停或停止会阻断后续动作，不能撤销已下发的输入。遇到不确定结果应先检查实际窗口。
+- 内核回归运行 `cargo test --locked --manifest-path tools/claw-agent-rs/Cargo.toml --lib --test tool_turn freefall`。构建资源后在 macOS 运行 `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --example freefall_live packaged_brain -- --ignored` 验证取消后恢复。
+- 可选的 macOS 真机测试使用 `python3 scripts/smoke-freefall-brain.py --live <渠道ID> <模型名>`，会向选定模型发送测试窗口画面并消耗额度。测试宿主只批准 FixtureApp，限制为指定 PID、搜索按钮范围内的一次点击，并检查窗口实际收到的事件。

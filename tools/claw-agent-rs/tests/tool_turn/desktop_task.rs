@@ -1,0 +1,239 @@
+use super::*;
+use aiclaw_app_server::computer::{Brain, BrainRequest, BrainSession, Freefall, NativeFreefall};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Case {
+    Success,
+    Decline,
+    Stop,
+    Unverified,
+    Altered,
+    ProcessChanged,
+    CancelModel,
+}
+
+struct TestBrain(Case);
+impl Brain for TestBrain {
+    fn start(&self, task: Value) -> Result<BrainSession, String> {
+        assert_eq!(task, json!({"app":"FixtureApp","goal":"search"}));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let case = self.0;
+        tokio::spawn(async move {
+            let ask = |message| {
+                let tx = tx.clone();
+                async move {
+                    let (reply, rx) = tokio::sync::oneshot::channel();
+                    tx.send(BrainRequest { message, reply }).await.ok()?;
+                    rx.await.ok()
+                }
+            };
+            for _ in 0..2 {
+                ask(json!({"op":"observe"})).await?;
+                let plan = ask(json!({"op":"plan","prompt":"test planner"})).await?;
+                if plan["line"] == "click 1 1" {
+                    let line = if case == Case::Altered {
+                        "click 2 2"
+                    } else {
+                        "click 1 1"
+                    };
+                    ask(json!({"op":"act","line":line})).await?;
+                }
+            }
+            ask(json!({"op":"finish","status":"unverified","summary":"done"})).await
+        });
+        Ok(rx)
+    }
+}
+
+struct Native {
+    captures: AtomicUsize,
+    inputs: AtomicUsize,
+    case: Case,
+}
+impl NativeFreefall for Native {
+    fn status(&self) -> Value {
+        json!({"available":true})
+    }
+    fn capture(&self, app: &str) -> Result<Vec<u8>, String> {
+        assert_eq!(app, "FixtureApp");
+        let count = self.captures.fetch_add(1, Ordering::SeqCst);
+        let mut bytes = vec![0; 24];
+        if self.case == Case::ProcessChanged && count >= 2 {
+            bytes[0] = 1
+        }
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&image::RgbImage::new(16, 16))
+            .unwrap();
+        Ok(bytes)
+    }
+    fn apply(&self, line: &str) -> Result<(), String> {
+        assert_eq!(line, "click 1 1");
+        self.inputs.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn cancel(&self) {}
+}
+
+async fn check(case: Case) {
+    let home = tempfile::tempdir().unwrap();
+    let native = Arc::new(Native {
+        case,
+        inputs: AtomicUsize::new(0),
+        captures: AtomicUsize::new(0),
+    });
+    let runtime = Runtime::new(home.path().join("agent"), Some(home.path().join("app.db")))
+        .with_computer(Arc::new(
+            Freefall::new(native.clone()).with_brain(Arc::new(TestBrain(case))),
+        ));
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", server.local_addr().unwrap());
+    let (ready, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+    let (release, blocked) = mpsc::channel();
+    let model = thread::spawn(move || {
+        let mut plans = 0;
+        loop {
+            let (mut stream, _) = server.accept().unwrap();
+            let body = request_body(&stream);
+            if body["tools"].is_array() {
+                assert!(!body.to_string().contains("data:image/jpeg"));
+                start_sse(&mut stream);
+                if plans > 0 {
+                    let expected = match case {
+                        Case::Success => "modelRequests",
+                        Case::Decline => "用户拒绝",
+                        Case::Altered => "与规划不一致",
+                        Case::ProcessChanged => "进程已变化",
+                        Case::Unverified => "未经确认",
+                        _ => panic!("unexpected model continuation"),
+                    };
+                    assert!(body.to_string().contains(expected), "missing {expected}");
+                    send_answer(&mut stream, Protocol::Chat);
+                    return;
+                }
+                assert!(body.to_string().contains("computer_run_task"));
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"task","type":"function","function":{
+                    "name":"computer_run_task","arguments":json!({"app":"FixtureApp","goal":"search"}).to_string()}}]},"finish_reason":"tool_calls"}]}),
+                );
+            } else {
+                assert_eq!(body["model"], "fixture");
+                assert!(body.to_string().contains("data:image/jpeg"));
+                assert!(!body.to_string().contains("MAIN_SECRET"));
+                if case == Case::CancelModel {
+                    ready.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return;
+                }
+                start_sse(&mut stream);
+                let answer = match plans {
+                    0 => "click 1 1",
+                    1 => "done \"ok\"",
+                    2 if case == Case::Unverified => "UNVERIFIED",
+                    2 => "VERIFIED",
+                    _ => panic!("extra request"),
+                };
+                plans += 1;
+                send_event(
+                    &mut stream,
+                    json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]}),
+                );
+                if case == Case::Stop {
+                    return;
+                }
+            }
+            write!(stream, "data: [DONE]\n\n").unwrap();
+        }
+    });
+    let start=dispatch(&runtime,"session/start",json!({"approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":base_url,"capabilities":{"vision":"supported"}}})).response.unwrap();
+    let session = &start["result"]["sessionId"];
+    let turn = dispatch(
+        &runtime,
+        "turn/start",
+        json!({"sessionId":session,"text":"desktop MAIN_SECRET"}),
+    )
+    .pending
+    .unwrap();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let pending = tokio::spawn(turn.run(Arc::new(move |e| {
+        let _ = tx.send(e);
+    })));
+    for (index, detail) in [
+        "委托 Freefall",
+        "读取「FixtureApp」",
+        "click 1 1",
+        "读取「FixtureApp」",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if index == 2 && case == Case::Altered {
+            break;
+        }
+        if index == 2 && case == Case::CancelModel {
+            tokio::time::timeout(Duration::from_secs(5), waiting.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(runtime.control_computer("stop").unwrap().len(), 1);
+            break;
+        }
+        let request = wait_event(&mut events, "approval/request").await;
+        assert!(
+            request["params"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains(detail)
+        );
+        assert_eq!(
+            native.inputs.load(Ordering::SeqCst),
+            usize::from(index == 3)
+        );
+        if index == 2 && case == Case::Stop {
+            assert_eq!(runtime.control_computer("pause").unwrap().len(), 1);
+            break;
+        }
+        let approved = !(case == Case::Decline && index == 2);
+        dispatch(
+            &runtime,
+            "approval/respond",
+            json!({"id":request["id"],"approved":approved}),
+        );
+        if !approved {
+            break;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    if case == Case::CancelModel {
+        release.send(()).unwrap()
+    }
+    model.join().unwrap();
+    assert_eq!(
+        native.inputs.load(Ordering::SeqCst),
+        usize::from(matches!(
+            case,
+            Case::Success | Case::Unverified | Case::ProcessChanged
+        ))
+    );
+}
+
+#[tokio::test]
+async fn freefall_task_checks_every_step_and_verifies_result() {
+    check(Case::Success).await;
+    check(Case::Unverified).await;
+}
+#[tokio::test]
+async fn freefall_task_decline_pause_and_inflight_stop_prevent_input() {
+    for case in [Case::Decline, Case::Stop, Case::CancelModel] {
+        check(case).await
+    }
+}
+#[tokio::test]
+async fn freefall_task_rejects_modified_action_and_replaced_target() {
+    check(Case::Altered).await;
+    check(Case::ProcessChanged).await;
+}

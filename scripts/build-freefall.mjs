@@ -31,6 +31,9 @@ const target =
   execFileSync("rustc", ["-vV"], { encoding: "utf8" })
     .match(/^host: (.+)$/m)[1]
     .trim();
+const brain = join(out, "brain");
+const packageBrain = join(root, "scripts/package-freefall-brain.py");
+const pythonVersion = "3.13.18";
 const bridge = join(root, "tools/freefall/Bridge.swift");
 const dylib = join(out, "libAIClawFreefall.dylib");
 const stamp = join(work, "mac-dev.sha256");
@@ -41,13 +44,15 @@ const devMac = process.platform === "darwin" && process.argv.includes("--dev")
 const fingerprint = devMac && createHash("sha256")
   .update(readFileSync(fileURLToPath(import.meta.url)))
   .update(readFileSync(bridge))
+  .update(readFileSync(packageBrain))
+  .update(readFileSync(join(root, "tools/freefall/worker.py")))
   .update(readFileSync(join(out, "LICENSE")))
   .update(target)
   .update(execFileSync("swiftc", ["--version"], { stdio: "pipe" }))
   .update(execFileSync("xcrun", ["--sdk", "macosx", "--show-sdk-path"]))
   .digest("hex");
 const signature = () => fingerprint + ":" + createHash("sha256").update(readFileSync(dylib)).digest("hex");
-if (devMac && existsSync(dylib) && existsSync(stamp) && read(stamp) === signature()) {
+if (devMac && existsSync(join(brain, "worker.py")) && existsSync(dylib) && existsSync(stamp) && read(stamp) === signature()) {
   console.log("Freefall: using cached macOS bridge");
   process.exit(0);
 }
@@ -72,10 +77,20 @@ try {
     "app/Tests",
     "clients",
     "LICENSE",
+    "src/freefall",
+    "scripts/brain-lock.txt",
+    "scripts/brain-lock-windows.txt",
   ]);
   run("tar", ["xf", "source.tar"], build);
   if (read(join(build, "LICENSE")).replaceAll("\r", "") !== read(join(out, "LICENSE")).replaceAll("\r", ""))
     throw Error("Update Freefall license");
+  if (!process.argv.includes("--test-windows") && !process.argv.includes("--check-linux")) {
+    const staged = join(build, "brain");
+    run("uv", ["run", "--no-project", "--managed-python", "--python", pythonVersion,
+      packageBrain, build, staged], build);
+    rmSync(brain, { recursive: true, force: true });
+    renameSync(staged, brain);
+  }
   if (process.argv.includes("--test-windows")) {
     rustBridge("windows", true);
   } else if (process.argv.includes("--check-linux")) {

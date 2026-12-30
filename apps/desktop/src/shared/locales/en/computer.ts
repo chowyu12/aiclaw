@@ -2,7 +2,7 @@ export const computer: Record<string, string> = {
   "使用 AIClaw 内置的 Freefall 读取指定应用画面并执行经确认的后台操作。": "Use built-in Freefall to observe an app and perform approved background actions.",
   "内置 Freefall 已就绪。仅在批准后读取指定应用。": "Freefall is ready. AIClaw only reads the selected app after approval.",
   "请为 AIClaw 开启辅助功能和屏幕录制权限。": "Allow Accessibility and Screen Recording for AIClaw.",
-  "授权对象是 AIClaw。批准读取的应用画面会发送给模型并保存在会话中。": "Grant permissions to AIClaw. Approved app screenshots are sent to the model and saved in chat history.",
+  "请给 AIClaw 授权。单次读取的画面会发送给模型并保存在会话中。委托任务会逐次请求读取和操作批准，画面发送给当前模型，不写入会话历史。": "Grant permissions to AIClaw. Individual screenshots are sent to the model and saved in chat history. Delegated tasks require approval for each capture and action. Their screenshots go to the current model and are omitted from chat history.",
   "Freefall 需要 macOS 14 或更高版本。": "Freefall requires macOS 14 or later.",
   "权限": "Permissions",
   "待授权": "Permission required",

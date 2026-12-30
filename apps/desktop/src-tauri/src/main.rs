@@ -21,6 +21,7 @@ mod command_runner;
 mod computer_overlay;
 mod diagnostics;
 mod freefall;
+mod freefall_brain;
 mod groups;
 mod stop_shortcut;
 mod updater;
@@ -1199,7 +1200,11 @@ fn main() {
             let native = Arc::new(freefall::Embedded::new(app.path().resource_dir().ok()));
             #[cfg(target_os = "macos")]
             app.manage(native.clone());
-            let runtime = runtime.with_computer(Arc::new(aiclaw_app_server::computer::Freefall::new(native)));
+            let mut host = aiclaw_app_server::computer::Freefall::new(native);
+            if let Some(brain) = freefall_brain::EmbeddedBrain::from_resources(app.path().resource_dir().ok()) {
+                host = host.with_brain(brain);
+            }
+            let runtime = runtime.with_computer(Arc::new(host));
             let mut preferences_config = read_object(&preferences);
             let legacy_config = read_object(&legacy_dir.join("config.json"));
             if let (Ok(config), Ok(legacy)) = (&mut preferences_config, &legacy_config) {

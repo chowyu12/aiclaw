@@ -1,4 +1,4 @@
-//! In-process Freefall client. No external control socket or independent planner.
+//! In-process Freefall client with optional task delegation.
 use super::{Action, ComputerHost, Observation};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -55,6 +55,19 @@ fn valid(text: &str) -> bool {
             .any(|c| c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
 
+pub(super) fn task(args: &str) -> Result<Action, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Task { app: String, goal: String }
+    let invalid = "请指定一个正在运行的应用和有效的桌面任务";
+    let Task {app,goal} = serde_json::from_str(args).map_err(|_|invalid)?;
+    if goal.trim().is_empty() || goal.chars().count()>2000 || !valid(&goal.replace('\n'," ")) {
+        return Err(invalid.into());
+    }
+    parse(&json!({"app":app}).to_string(),false)?;
+    Ok(Action::FreefallTask {app,goal})
+}
+
 pub(super) fn parse(args: &str, act: bool) -> Result<Action, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -107,6 +120,7 @@ struct Frame {
 
 pub struct Freefall {
     native: Arc<dyn NativeFreefall>,
+    brain: Option<Arc<dyn super::Brain>>,
     frame: Mutex<Option<Frame>>,
     busy: Arc<tokio::sync::Mutex<()>>,
     epoch: Arc<AtomicU64>,
@@ -127,11 +141,17 @@ impl Freefall {
     pub fn new(native: Arc<dyn NativeFreefall>) -> Self {
         Self {
             native,
+            brain: None,
             frame: Mutex::new(None),
             busy: Arc::default(),
             epoch: Arc::default(),
         }
     }
+    pub fn with_brain(mut self, brain: Arc<dyn super::Brain>) -> Self {
+        self.brain = Some(brain);
+        self
+    }
+
     async fn execute(&self, session: &str, action: Action) -> Result<Value, String> {
         if matches!(action, Action::Permissions) {
             return Ok(self.native.status());
@@ -201,7 +221,10 @@ impl Freefall {
                 .into_dimensions()
                 .map_err(|_| "应用截图无效")?;
                 let id = uuid::Uuid::new_v4().to_string();
-                let reply = json!({"app":app,"frame_id":id,"mode":"background","width":width,"height":height,"jpeg":STANDARD.encode(jpeg)});
+                // macOS includes startUsec. Other bridges reserve the last word for focus.
+                let process_bytes = if cfg!(target_os = "macos") { 24 } else { 16 };
+                let target = STANDARD.encode(Sha256::digest(&data[..process_bytes]));
+                let reply = json!({"app":app,"_target":target,"frame_id":id,"mode":"background","width":width,"height":height,"jpeg":STANDARD.encode(jpeg)});
                 snapshot = Some((app, id, digest));
                 reply
             };
@@ -227,6 +250,7 @@ impl Freefall {
     }
 }
 impl ComputerHost for Freefall {
+    fn brain(&self) -> Option<&dyn super::Brain> { self.brain.as_deref() }
     fn is_freefall(&self) -> bool {
         true
     }
