@@ -456,7 +456,7 @@ impl ChatModel {
         &self.body[self.input_field()]
     }
 
-    pub(crate) fn command_review_client(&self) -> Self {
+    pub(crate) fn tool_free_client(&self) -> Self {
         Self {
             client: self.client.clone(),
             endpoint: self.endpoint.clone(),

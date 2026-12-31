@@ -932,7 +932,7 @@ impl Desktop {
         if self.host.is_freefall() {
             let mut tools = freefall::definitions();
             if self.brain().is_some() {
-                tools.push(json!({"name":"computer_run_task","description":"Delegate a multi-step desktop task in ONE running application by exact name. Uses the current vision model. Waits for user approval for every screenshot and action. Do not resubmit a stopped, unverified or uncertain task. For a single explicit outcome you may end goal with Expected AX: followed by JSON with kind, exact title and these fields: checked (checked boolean), tab, choice or input (value string), search (query and exact result strings), window (open boolean). Never include secrets.",
+                tools.push(json!({"name":"computer_run_task","description":"Multi-step task in ONE running app (exact name). Prefer computer_observe and computer_act for single actions. Current vision model, approval per capture/action. Never retry stopped, uncertain or unverified tasks. No secrets. Optional goal suffix Expected AX: JSON with kind, exact title and fields: checked (checked boolean), tab/choice/input (value string), search (query and exact result strings), window (open boolean).",
                     "parameters":{"type":"object","properties":{"app":{"type":"string","minLength":1,"maxLength":160},"goal":{"type":"string","minLength":1,"maxLength":2000}},"required":["app","goal"],"additionalProperties":false}}));
             }
             tools

@@ -162,6 +162,7 @@ async fn check(case: Case) {
     let base_url = format!("http://{}/v1", server.local_addr().unwrap());
     let (ready, mut waiting) = tokio::sync::mpsc::unbounded_channel();
     let (release, blocked) = mpsc::channel();
+    let (paths, offered) = mpsc::channel();
     let model = thread::spawn(move || {
         let mut plans = 0;
         loop {
@@ -192,7 +193,16 @@ async fn check(case: Case) {
                     send_answer(&mut stream, Protocol::Chat);
                     return;
                 }
-                assert!(body.to_string().contains("computer_run_task"));
+                let names: Vec<_> = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .filter(|name| name.starts_with("computer_"))
+                    .map(str::to_owned)
+                    .collect();
+                assert!(names.iter().any(|name| name == "computer_run_task"));
+                paths.send(names).unwrap();
                 send_event(
                     &mut stream,
                     json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"task","type":"function","function":{
@@ -257,10 +267,15 @@ async fn check(case: Case) {
     });
     let start=dispatch(&runtime,"session/start",json!({"approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":base_url,"capabilities":{"vision":"supported"}}})).response.unwrap();
     let session = &start["result"]["sessionId"];
+    let text = if case == Case::Success {
+        "Click the field, then type MAIN_SECRET in the desktop app"
+    } else {
+        "desktop MAIN_SECRET"
+    };
     let turn = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"desktop MAIN_SECRET","budget":if case==Case::Budget {json!({"tokens":16})}else{json!({})}}),
+        json!({"sessionId":session,"text":text,"budget":if case==Case::Budget {json!({"tokens":16})}else{json!({})}}),
     )
     .pending
     .unwrap();
@@ -334,6 +349,12 @@ async fn check(case: Case) {
         assert_eq!(done["params"]["usage"]["totalTokens"], 16);
     }
     model.join().unwrap();
+    let names = offered.recv().unwrap();
+    assert!(
+        names.iter().any(|name| name == "computer_observe")
+            && names.iter().any(|name| name == "computer_act"),
+        "{names:?}"
+    );
     assert_eq!(
         native.inputs.load(Ordering::SeqCst),
         usize::from(matches!(
@@ -354,6 +375,10 @@ async fn check(case: Case) {
 #[tokio::test]
 async fn freefall_task_checks_every_step_and_verifies_result() {
     check(Case::Success).await;
+}
+
+#[tokio::test]
+async fn freefall_rejects_unverified_completion() {
     check(Case::Unverified).await;
 }
 #[tokio::test]

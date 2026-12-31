@@ -50,6 +50,7 @@ use registry::{configuration_available, session_tools, tool_definitions};
 mod accounting;
 mod sampling;
 use sampling::*;
+mod batch;
 mod checkpoint;
 mod execution;
 use execution::run_tool;
@@ -536,7 +537,6 @@ impl Turn {
                 desktop_configuration,
                 policy,
                 direct_images,
-                text.unwrap_or_default(),
             )
             .into_iter()
             .chain(mounted.definitions())
@@ -594,14 +594,14 @@ impl Turn {
             budget: budget.clone(),
             discovery,
             command_credential: model.credential().map(str::to_owned),
-            desktop_model: tools
-                .computer
-                .as_ref()
-                .and_then(|host| host.brain())
-                .map(|_| model.command_review_client()),
-            command_review_model: tools
-                .supports_commands()
-                .then(|| model.command_review_client()),
+            auxiliary_model: (tools.supports_commands()
+                || (direct_images
+                    && tools
+                        .computer
+                        .as_ref()
+                        .and_then(|host| host.brain())
+                        .is_some()))
+            .then(|| model.tool_free_client()),
             command_review_requests,
             command_runtime: configuration_runtime,
             transport_notify,
@@ -625,6 +625,17 @@ impl Turn {
                 state,
                 cells: std::sync::Mutex::new(code_mode::Cells::default()),
             }),
+        };
+        let refresh_catalog = |tool_context: &mut ToolContext<'_>, model: &mut ChatModel| {
+            let catalog = update_mcp(
+                &tool_context.mcp,
+                model,
+                &tool_context.tools,
+                &mut tool_context.discovery,
+            );
+            if let Some((code, catalog)) = tool_context.code.as_mut().zip(catalog) {
+                code.catalog = catalog;
+            }
         };
         let meter = |model: &ChatModel, tokens: Tokens, window: u64| {
             let goal_budget = goal_clock
@@ -669,15 +680,7 @@ impl Turn {
                     refreshed = tool_context.mcp.refresh() => refreshed,
                 };
                 if refreshed {
-                    let catalog = update_mcp(
-                        &tool_context.mcp,
-                        &mut model,
-                        &tool_context.tools,
-                        &mut tool_context.discovery,
-                    );
-                    if let Some((code, catalog)) = tool_context.code.as_mut().zip(catalog) {
-                        code.catalog = catalog;
-                    }
+                    refresh_catalog(&mut tool_context, &mut model);
                 }
             }
             let hub = &configuration_runtime.collaboration;
@@ -780,32 +783,9 @@ impl Turn {
                     break Err(reason.into());
                 }
                 pressure.sampled_estimate = model.estimate();
-                let result = tokio::select! {
-                    biased;
-                    _ = &mut stop => Err("已中断".into()),
-                    result = model.stream_with_runtime(model_status, &mut attempt.usage, |event| {
-                        let delta = match event {
-                            StreamDelta::Text(text) => text,
-                            StreamDelta::ReasoningSummary(text) => {
-                                let remaining = MAX_REASONING_SUMMARY_BYTES - attempt.reasoning_summary.len();
-                                let text = &text[..text.floor_char_boundary(remaining)];
-                                if !text.is_empty() {
-                                    attempt.reasoning_summary.push_str(text);
-                                    emit("item/delta", json!({"itemId":attempt.item["id"],"delta":text}));
-                                }
-                                return;
-                            }
-                        };
-                        if reply_bytes + delta.len() > MAX_REPLY_BYTES { attempt.oversized = true; }
-                        if attempt.oversized { return; }
-                        if attempt.output.is_empty() {
-                            emit("item/started", json!({"item":{"id":attempt.id,"kind":"agentMessage","at":attempt.at}}));
-                        }
-                        reply_bytes += delta.len();
-                        attempt.output.push_str(delta);
-                        emit("item/delta", json!({"itemId":attempt.id,"delta":delta}));
-                    }) => result
-                };
+                let result = attempt
+                    .stream(&model, model_status, &mut stop, &mut reply_bytes, &emit)
+                    .await;
                 attempt.settle(&budget, &model_name, result.is_err());
                 let Err(error) = result else {
                     break result;
@@ -993,10 +973,10 @@ impl Turn {
                 Ok(round)
             });
             turn_tokens.add(model_usage.tokens());
-            let mut accounting = Vec::new();
+            let mut log = batch::SampleLog::default();
             if let Some(mut event) = attempt.receipt.take() {
                 event.failed |= result.is_err();
-                accounting.push(event);
+                log.accounting.push(event);
             }
             let output = &attempt.output;
             let mut assistant =
@@ -1013,140 +993,50 @@ impl Turn {
             attempt.complete(result.is_err(), &emit);
             assistant["sampling"] = attempt.item.clone();
             let output = &attempt.output;
-            let mut records = Vec::new();
             if !output.is_empty()
                 || !attempt.reasoning_summary.is_empty()
                 || assistant.get("ToolCalls").is_some()
             {
-                records.push(assistant);
+                log.records.push(assistant);
             }
 
             if let Ok(round) = &result
                 && !round.calls.is_empty()
             {
-                let mut outputs = Vec::with_capacity(round.calls.len());
-                let mut fingerprints = Vec::with_capacity(round.calls.len());
-                let mut previews = Vec::new();
-                let mut interrupted = false;
-                let mut context_changed = false;
-                let mut activated = Vec::new();
-                let mut all_failed = true;
-                tool_context.mcp.begin_sample();
-                for call in &round.calls {
-                    // Preserve a matching tool result for skipped calls in a multi-call batch.
-                    let mut skipped = budget.stopped().is_some();
-                    if !skipped
-                        && !interrupted
-                        && tool_context.mcp.has_pending()
-                        && (call.name != "exec" || tool_context.code.is_some())
-                    {
-                        let fallback = call.name == "tool_search"
-                            && serde_json::from_str::<Value>(&call.arguments)
-                                .ok()
-                                .is_some_and(|input| {
-                                    let query = input["query"].as_str().unwrap_or("").trim();
-                                    !query.is_empty()
-                                        && query.len() <= 512
-                                        && !tool_context
-                                            .code
-                                            .as_ref()
-                                            .is_some_and(|c| c.catalog.has_match(query))
-                                        && !tool_context
-                                            .discovery
-                                            .as_ref()
-                                            .is_some_and(|d| d.has_match(query))
-                                });
-                        let changed = tokio::select! {
-                            biased;
-                            _ = &mut stop => { interrupted = true; false }
-                            changed = tool_context.mcp.resolve(&call.name, &call.arguments, fallback) => changed,
-                        };
-                        if changed {
-                            let catalog = update_mcp(
-                                &tool_context.mcp,
-                                &mut model,
-                                &tool_context.tools,
-                                &mut tool_context.discovery,
-                            );
-                            if let Some((code, catalog)) = tool_context.code.as_mut().zip(catalog) {
-                                code.catalog = catalog;
-                            }
-                        }
-                    }
-                    let mut tool = run_tool(
-                        call,
-                        &tool_context,
+                let batch = tool_context
+                    .execute_batch(
+                        &mut log,
+                        &round.calls,
+                        &mut model,
                         &mut stop,
-                        if skipped {
-                            &mut skipped
-                        } else {
-                            &mut interrupted
-                        },
                         &mut sequence,
                         &emit,
-                        false,
+                        &refresh_catalog,
+                        &mut progress,
                     )
                     .await;
-                    tool.collect(&mut accounting, &mut turn_tokens, &mut previews);
-                    activated.extend(tool.activate);
-                    context_changed |= tool.context_changed;
-                    all_failed &= tool.failed;
-                    records.push(tool.record);
-                    fingerprints.push(tool.fingerprint);
-                    outputs.push(tool.output);
-                }
-                let tools_changed = !activated.is_empty()
-                    && tool_context
-                        .discovery
-                        .as_mut()
-                        .is_some_and(|index| index.activate(activated.clone()));
-                let pause = if interrupted {
-                    Some("已中断")
-                } else if let Some(reason) = budget.stopped() {
-                    Some(reason)
-                } else if !tools_changed {
-                    progress.observe(&round.calls, &fingerprints, all_failed)
-                } else {
-                    progress = limits::Progress::default();
-                    None
-                };
-                // A deliberate pause after all results were stored is safe to resume.
-                let state = pause.map(|_| {
-                    if interrupted {
-                        "uncertain"
-                    } else {
-                        "completed"
-                    }
-                });
-                final_result = finish_accounted(
-                    &data_home,
-                    &session_id,
-                    &turn_id,
-                    &records,
-                    state,
-                    &accounting,
-                )
-                .map_err(|error| format!("保存会话失败：{error}"));
+                turn_tokens.add(log.tokens);
+                final_result = log.commit(&tool_context, &turn_id, batch.state());
                 if final_result.is_err() {
                     break;
                 }
-                if let Some(reason) = pause {
+                if let Some(reason) = batch.pause {
                     final_result = Err(reason.into());
                     break;
                 }
-                if !activated.is_empty()
+                if !batch.activated.is_empty()
                     && let Some(index) = &mut tool_context.discovery
                 {
                     focused_mcp = round.calls.len() == 1
                         && !goal_was_active
-                        && activated.iter().all(|name| name.starts_with("mcp__"));
+                        && batch.activated.iter().all(|name| name.starts_with("mcp__"));
                     if focused_mcp {
-                        model.replace_tools(index.for_mcp_call(&activated));
-                    } else if tools_changed {
+                        model.replace_tools(index.for_mcp_call(&batch.activated));
+                    } else if batch.tools_changed {
                         model.replace_tools(tool_context.mcp.advertise(index.visible()));
                     }
                 }
-                if context_changed {
+                if batch.context_changed {
                     match checkpoint.project_context(&model, &tool_context, &user) {
                         Ok(body) => {
                             model.install_checkpoint(body);
@@ -1164,8 +1054,8 @@ impl Turn {
                         }
                     }
                 } else {
-                    model.follow_tools(output, round, &outputs);
-                    for preview in previews {
+                    model.follow_tools(output, round, &batch.outputs);
+                    for preview in batch.previews {
                         model.attach_generated_preview(&preview);
                     }
                 }
@@ -1189,15 +1079,7 @@ impl Turn {
                         Err(error) => final_result = Err(error.message),
                     }
                 } else {
-                    final_result = finish_accounted(
-                        &data_home,
-                        &session_id,
-                        &turn_id,
-                        &records,
-                        None,
-                        &accounting,
-                    )
-                    .map_err(|error| format!("保存会话失败：{error}"));
+                    final_result = log.commit(&tool_context, &turn_id, None);
                     if final_result.is_err() {
                         break;
                     }
@@ -1218,17 +1100,10 @@ impl Turn {
                 } else {
                     "uncertain"
                 };
-            final_result = finish_accounted(
-                &data_home,
-                &session_id,
-                &turn_id,
-                &records,
-                Some(state),
-                &accounting,
-            )
-            .map_err(|error| format!("保存会话失败：{error}"))
-            .and(final_result)
-            .and(result.map(|_| ()));
+            final_result = log
+                .commit(&tool_context, &turn_id, Some(state))
+                .and(final_result)
+                .and(result.map(|_| ()));
             break;
         }
         // Error and interruption paths may exit before writing the final sampling checkpoint.
@@ -1274,8 +1149,7 @@ struct ToolContext<'a> {
     budget: Ledger,
     discovery: Option<Discovery>,
     command_credential: Option<String>,
-    desktop_model: Option<ChatModel>,
-    command_review_model: Option<ChatModel>,
+    auxiliary_model: Option<ChatModel>,
     command_review_requests: Vec<String>,
     command_runtime: &'a Runtime,
     transport_notify: Notify,

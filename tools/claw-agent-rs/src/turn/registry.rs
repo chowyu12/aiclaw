@@ -45,7 +45,6 @@ pub(crate) fn context_tools(
             && configuration_available(services, config, policy),
         policy,
         vision::use_direct_images(config, &config["modelSeesImages"]),
-        "",
     )
 }
 
@@ -115,7 +114,6 @@ pub(super) struct BaseTools {
     host_index: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tool_definitions(
     cached: Option<&std::sync::OnceLock<BaseTools>>,
     capabilities: RuntimeCapabilities,
@@ -125,7 +123,6 @@ pub(super) fn tool_definitions(
     desktop_configuration: bool,
     policy: Policy,
     direct_images: bool,
-    request: &str,
 ) -> Vec<Value> {
     // MCP refreshes can change live host capabilities. Reuse only the
     // turn-local definitions whose inputs are fixed at admission.
@@ -177,7 +174,7 @@ pub(super) fn tool_definitions(
     if policy != Policy::Never
         && let Some(host) = tools.computer.as_ref().filter(|host| host.enabled())
     {
-        dynamic.extend(desktop_task::route(host.tools(), request, direct_images));
+        dynamic.extend(desktop_task::route(host.tools(), direct_images));
     }
     definitions.splice(host_index..host_index, dynamic);
     definitions.retain(|tool| {

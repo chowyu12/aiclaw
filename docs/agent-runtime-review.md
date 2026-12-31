@@ -51,3 +51,41 @@ codesign --verify --strict apps/desktop/src-tauri/freefall/libAIClawFreefall.dyl
 cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 cargo check --locked --manifest-path apps/mobile/src-tauri/Cargo.toml
 ```
+
+## 5A、5B、5C（基线 3b95eb0）
+
+### 5A 采样与工具批次
+
+流式文本、推理摘要和中断由 SamplingAttempt 处理。工具调用按模型返回顺序进入同一批次，普通刷新和延迟挂载 MCP 共用目录更新逻辑。SampleLog 在继续采样前一次性提交助手消息、配对的工具结果及用量。主动暂停标记为已完成，中断保留待核实状态。主循环文件从 1,438 行降到 1,312 行，部分代码移入 batch.rs 和 sampling.rs。
+
+### 5B 按需展示工具
+
+每次构建目录时按词匹配英文提示，保留连字符和下划线，按类别计算一次预加载条件。明确工具名、目标状态、引用、前一轮 Office 操作和已加载工具仍参与选择。未展示的工具可由 tool_search 或 tool_describe 加载，范围受宿主和权限限制。
+
+### 5C Freefall 由模型选择路径
+
+本节更新 3B 的路由规则。去掉基于引号、否定词、动作数量和连接词的强制分流。宿主提供 Brain 且当前模型可看图时，模型可以在直接观察、单步操作、单应用多步委托之间选择。没有新增分类请求。规划与命令审查复用同一会话的无工具客户端，各自独立构造输入。审批、目标校验、未确认操作防重放和本地 AX 核验仍在执行层。移动端与 CLI 复用主循环、目录和能力检查，未注册桌面宿主时不暴露 Freefall。
+
+### 同输入对比
+
+在独立副本运行同一套 18 项回放。基线通过 16 项，未通过的新断言分别检查三端误加载和多步桌面指令可选路径。新版本全部通过。两版都有 85 次主模型请求，按 AIClaw 本地估算器累计每次请求的 tools 字段。
+
+| 指标 | 3b95eb0 | 优化后 |
+| --- | ---: | ---: |
+| 全部回放的工具定义估算 Token | 98,328 | 94,988 |
+| 三端预加载与查询，12 次请求 | 20,148 | 16,814 |
+| Freefall，29 次主请求 | 25,990 | 25,984 |
+| 其中明确多步桌面操作，2 次主请求 | 1,312 | 1,792 |
+| 主动整理和超窗恢复长任务完成数 | 2/2 | 2/2 |
+| 归档派生恢复，前缀和完整会话 | 1/1、4/4 | 1/1、4/4 |
+| 同批读文件，先失败后成功，模拟用量 | 16 | 16 |
+
+三端预加载测试包括解释英文标识符、明确生成 report.docx、按需查找写文档工具三类输入。第一类使用 `Explain password validation in a user-agent header.`，桌面、移动、CLI 的首轮工具数分别从 24、16、17 降到 12、11、12。另两类的工具数量和模型请求次数均不变。多步桌面用例为保留直接操作选项多用 480 个估算 Token，整个 Freefall 组基本持平。
+
+在 tools/claw-agent-rs 下运行下列命令。对比时两版使用相同的 tests/tool_turn/continuity.rs 和 tests/tool_turn/desktop_task.rs。在测试副本的 ChatModel::stream_with_runtime 入口记录 `crate::context::estimate_value(&self.body["tools"])`，每次调用计一次，按测试名汇总。正式代码不输出这些计数。
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --offline --locked --test tool_turn -- continuity:: desktop_task:: --test-threads=1 --nocapture
+```
+
+回放使用本地模型响应与模拟桌面帧，执行真实的工具调度、文件读写和 SQLite 持久化。工具定义总量下降 3.4%，范围不包括正文、图片、摘要、规划和输出。固定响应无法衡量线上计费或模型自行选路的准确率。

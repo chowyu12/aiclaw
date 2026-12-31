@@ -10,7 +10,11 @@ impl ToolContext<'_> {
         emit: &(dyn Fn(&str, Value) + Sync),
     ) -> Result<bool, ToolError> {
         self.check_budget()?;
-        let Some(model) = &self.command_review_model else {
+        let Some(model) = self
+            .auxiliary_model
+            .as_ref()
+            .filter(|_| self.tools.supports_commands())
+        else {
             return Ok(false);
         };
         let Some(payload) = command_review::payload(

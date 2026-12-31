@@ -67,6 +67,42 @@ impl SamplingAttempt {
         }
     }
 
+    pub(super) async fn stream(
+        &mut self,
+        model: &ChatModel,
+        status: Option<&Value>,
+        stop: &mut oneshot::Receiver<()>,
+        reply_bytes: &mut usize,
+        emit: &impl Fn(&str, Value),
+    ) -> Result<crate::chat_model::Round, ModelError> {
+        tokio::select! {
+            biased;
+            _ = &mut *stop => Err("已中断".into()),
+            result = model.stream_with_runtime(status, &mut self.usage, |event| {
+                let delta = match event {
+                    StreamDelta::Text(text) => text,
+                    StreamDelta::ReasoningSummary(text) => {
+                        let remaining = MAX_REASONING_SUMMARY_BYTES - self.reasoning_summary.len();
+                        let text = &text[..text.floor_char_boundary(remaining)];
+                        if !text.is_empty() {
+                            self.reasoning_summary.push_str(text);
+                            emit("item/delta", json!({"itemId":self.item["id"],"delta":text}));
+                        }
+                        return;
+                    }
+                };
+                if *reply_bytes + delta.len() > MAX_REPLY_BYTES { self.oversized = true; }
+                if self.oversized { return; }
+                if self.output.is_empty() {
+                    emit("item/started", json!({"item":{"id":self.id,"kind":"agentMessage","at":self.at}}));
+                }
+                *reply_bytes += delta.len();
+                self.output.push_str(delta);
+                emit("item/delta", json!({"itemId":self.id,"delta":delta}));
+            }) => result
+        }
+    }
+
     pub(super) fn settle(&mut self, budget: &Ledger, model: &str, failed: bool) {
         self.duration_ms = self.started.elapsed().as_millis() as i64;
         self.receipt = Some(

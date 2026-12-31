@@ -5,6 +5,23 @@ async fn replay(
     runtime: &Runtime,
     workdir: &std::path::Path,
     window: u64,
+    respond: impl FnMut(usize, &Value, &mut TcpStream) + Send + 'static,
+) -> (String, Value, usize) {
+    replay_text(
+        runtime,
+        workdir,
+        window,
+        "Check retained observations",
+        respond,
+    )
+    .await
+}
+
+async fn replay_text(
+    runtime: &Runtime,
+    workdir: &std::path::Path,
+    window: u64,
+    text: &str,
     mut respond: impl FnMut(usize, &Value, &mut TcpStream) + Send + 'static,
 ) -> (String, Value, usize) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -32,11 +49,7 @@ async fn replay(
         }
         panic!("unexpected loop");
     });
-    let result = run_custom_turn(
-        runtime,
-        json!({"sessionId":session,"text":"Check retained observations"}),
-    )
-    .await;
+    let result = run_custom_turn(runtime, json!({"sessionId":session,"text":text})).await;
     stop.send(()).unwrap();
     TcpStream::connect(addr).unwrap();
     (session, result, fixture.join().unwrap())
@@ -411,4 +424,125 @@ async fn fresh_tool_output_allows_a_new_summary_after_rejection() {
     .await;
     assert!(result["params"]["error"].is_null(), "{result}");
     assert_eq!(count, 5);
+}
+
+#[tokio::test]
+async fn optional_tools_use_explicit_signals_and_remain_discoverable_on_all_hosts() {
+    let mut misses = Vec::new();
+    for host in ["desktop", "mobile", "cli"] {
+        let home = tempfile::tempdir().unwrap();
+        let work = home.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let runtime = Runtime::new(home.path().join("agent"), None);
+        let runtime = match host {
+            "desktop" => runtime.with_desktop_configuration(),
+            "mobile" => runtime.with_mobile_services(),
+            _ => runtime
+                .with_run_options(Default::default())
+                .with_cli_mcp_config(home.path().join("config.json"))
+                .with_user_input(),
+        };
+        runtime.set_desktop_policy("bypass").unwrap();
+        for (case, text) in [
+            (
+                "ordinary",
+                "Explain password validation in a user-agent header.",
+            ),
+            ("explicit", "生成 report.docx"),
+            ("discover", "Prepare a printable report"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let (_, result, count) = replay_text(&runtime, &work, 0, text, move |n, body, s| {
+                let tools = body["tools"].as_array().unwrap();
+                let has = |name| tools.iter().any(|t| t["function"]["name"] == name);
+                tx.send((
+                    tools.len(),
+                    body["tools"].to_string().len(),
+                    has("write_docx"),
+                    has("spawn_agent"),
+                    has("computer_run_task"),
+                ))
+                .unwrap();
+                start_sse(s);
+                if case == "discover" && n == 0 {
+                    send_goal_call(s, "tool_describe", json!({"name":"write_docx"}));
+                } else {
+                    send_goal_text(s, "ok", Some(8));
+                }
+            })
+            .await;
+            assert!(result["params"]["error"].is_null(), "{result}");
+            let samples = rx.into_iter().collect::<Vec<_>>();
+            eprintln!("ROUTING {host} {case} {samples:?} requests={count}");
+            assert_eq!(count, if case == "discover" { 2 } else { 1 });
+            if samples[0].2 != (case == "explicit")
+                || samples[0].3
+                || samples.iter().any(|s| s.4)
+                || (case == "discover" && !samples[1].2)
+            {
+                misses.push((host, case));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[tokio::test]
+async fn mixed_batch_keeps_order_ids_and_charges_each_sample_once() {
+    let home = tempfile::tempdir().unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("note.txt"), "visible-result").unwrap();
+    let runtime = Runtime::new(home.path().join("agent"), None);
+    runtime.set_desktop_policy("bypass").unwrap();
+    let (id, result, count) = replay(&runtime, &work, 0, |n, body, stream| {
+        start_sse(stream);
+        if n == 0 {
+            let calls = ["missing.txt", "note.txt"]
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    json!({"index":index,"id":format!("batch-{index}"),"type":"function",
+                    "function":{"name":"read_file","arguments":json!({"path":path}).to_string()}})
+                })
+                .collect::<Vec<_>>();
+            send_event(
+                stream,
+                json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+            );
+            send_goal_text(stream, "", Some(8));
+        } else {
+            let replies = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .collect::<Vec<_>>();
+            assert_eq!(replies.len(), 2);
+            assert_eq!(replies[0]["tool_call_id"], "batch-0");
+            assert_eq!(replies[1]["tool_call_id"], "batch-1");
+            assert!(replies[1]["content"].to_string().contains("visible-result"));
+            send_goal_text(stream, "finished", Some(8));
+        }
+    })
+    .await;
+    assert_eq!(count, 2);
+    assert!(result["params"]["error"].is_null(), "{result}");
+    assert_eq!(result["params"]["usage"]["totalTokens"], 16);
+    let db = rusqlite::Connection::open(home.path().join("agent/sessions.db")).unwrap();
+    let saved: String = db
+        .query_row("SELECT messages FROM sessions WHERE id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let messages: Vec<Value> = serde_json::from_str(&saved).unwrap();
+    let replies = messages
+        .iter()
+        .filter(|m| m["Role"] == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["ToolCallID"], "batch-0");
+    assert_eq!(replies[1]["ToolCallID"], "batch-1");
+    assert_eq!(replies[0]["sampling"]["toolFailed"], true);
+    assert_eq!(replies[1]["sampling"]["toolFailed"], false);
 }

@@ -96,90 +96,13 @@ fn resolve_click(frame: &Value, line: &str) -> Result<(String, String), ToolErro
     Ok((format!("click {x} {y}"), format!("控件 #{n} {label} · ")))
 }
 
-// Route only when both paths are installed. This is tool selection, never authorization.
-pub(super) fn route(mut tools: Vec<Value>, request: &str, vision: bool) -> Vec<Value> {
+// The current model chooses the path. A wording heuristic must never
+// remove an installed alternative from discovery or Code Mode.
+pub(super) fn route(mut tools: Vec<Value>, vision: bool) -> Vec<Value> {
     if !vision {
         tools.retain(|t| t["name"] != "computer_run_task");
-        return tools;
-    }
-    if !tools.iter().any(|t| t["name"] == "computer_run_task") || request.contains("computer_") {
-        return tools;
-    }
-    match classify(request) {
-        Route::Direct => tools.retain(|t| t["name"] != "computer_run_task"),
-        Route::Delegate => tools.retain(|t| {
-            !matches!(
-                t["name"].as_str(),
-                Some("computer_act" | "computer_observe")
-            )
-        }),
-        Route::Choice => {}
     }
     tools
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) enum Route {
-    Direct,
-    Delegate,
-    Choice,
-}
-
-pub(super) fn classify(request: &str) -> Route {
-    static ACTIONS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\b(click|double-click|type|press|scroll|select|paste|open|close|enable|disable)\b|点击|单击|双击|输入|按下|滚动|选择|粘贴|打开|关闭|启用|禁用").unwrap()
-    });
-    static AMBIGUOUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"解释|区别|如何|怎么|为什么|跨应用|切换应用|切换到|换到|在.{1,24}(?:里|中).{1,64}在.{1,24}(?:里|中)|复制.{0,80}粘贴|从.+到|另一个|两个应用|拖动|[?？]|\b(explain|difference|how|why|switch to|between|another app|from .+ to|drag|copy.+paste)\b").unwrap()
-    });
-    static QUOTED: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r#""[^"]*"|“[^”]*”|`[^`]*`"#).unwrap());
-    let text = request.to_ascii_lowercase().replace("输入框", "文本框");
-    let text = QUOTED.replace_all(&text, "…");
-    if AMBIGUOUS.is_match(&text) {
-        return Route::Choice;
-    }
-    let mut count = 0;
-    let mut click = false;
-    let mut negated = false;
-    for clause in text.split(['。', '，', ',', ';', '；', '.', '\n']) {
-        for action in ACTIONS.find_iter(clause) {
-            let before = &clause[..action.start()];
-            if [
-                "do not", "don't", "never", "不要", "不用", "禁止", "别再", "无需", "请勿",
-            ]
-            .iter()
-            .any(|neg| before.contains(neg))
-            {
-                negated = true;
-                break;
-            }
-            count += 1;
-            click = matches!(action.as_str(), "click" | "点击" | "单击");
-        }
-    }
-    let observe = [
-        "查看窗口",
-        "观察窗口",
-        "读取窗口",
-        "截图",
-        "observe the window",
-        "take a screenshot",
-    ]
-    .iter()
-    .any(|term| text.contains(term));
-    let sequence = [
-        "并", "然后", "接着", "再", "之后", "，", ",", ";", "；", " then ", " and ", "\n",
-    ]
-    .iter()
-    .any(|s| text.contains(s));
-    if count >= 2 && !negated && sequence {
-        Route::Delegate
-    } else if (count == 1 && click) || (observe && count == 0 && !negated) {
-        Route::Direct
-    } else {
-        Route::Choice
-    }
 }
 
 // Never queue remaining lines: every action needs a fresh frame and approval.
@@ -370,7 +293,7 @@ impl ToolContext<'_> {
             return Err(failed("委托桌面任务需要支持看图的当前对话模型"));
         }
         let model = self
-            .desktop_model
+            .auxiliary_model
             .as_ref()
             .ok_or_else(|| failed("当前渠道无法用于桌面任务"))?;
         let brain = host
@@ -560,7 +483,7 @@ mod freefall_tests {
     use super::*;
 
     #[test]
-    fn routes_by_intent_and_capabilities() {
+    fn routes_only_installed_capabilities() {
         let tools = || {
             [
                 "computer_observe",
@@ -571,41 +494,16 @@ mod freefall_tests {
             .map(|name| json!({"name":name}))
             .to_vec()
         };
-        for prompt in [
-            "点击输入框",
-            "点击搜索，不要再点击其他按钮",
-            "点击“输入并点击”",
-            "查看窗口",
-            "Click Search once. Do not type anything.",
-        ] {
-            assert_eq!(
-                route(tools(), prompt, true),
-                [tools()[0].clone(), tools()[1].clone(), tools()[3].clone()]
-            );
-        }
-        for prompt in [
-            "点击输入框，输入文本，再点击提交",
-            "打开设置并关闭通知",
-            "Click the field, type hello, then click Search",
-        ] {
-            assert_eq!(route(tools(), prompt, true), tools()[2..]);
-            assert_eq!(route(tools(), prompt, false).len(), 3);
-            assert_eq!(route(tools()[..2].to_vec(), prompt, true), tools()[..2]);
-        }
+        assert_eq!(route(tools(), true), tools());
         assert_eq!(
-            route(tools(), "computer_run_task click Search", true),
-            tools()
+            route(tools(), false),
+            [tools()[0].clone(), tools()[1].clone(), tools()[3].clone()]
         );
-        for prompt in [
-            "help",
-            "解释一下点击和输入有什么区别",
-            "点击或输入",
-            "从备忘录复制到邮件并点击发送",
-            "不要点击或输入",
-            "Click and switch to another app then type",
-        ] {
-            assert_eq!(route(tools(), prompt, true), tools());
-        }
+        assert_eq!(route(tools()[..2].to_vec(), true), tools()[..2]);
+    }
+
+    #[test]
+    fn pending_task_requires_observation_of_dispatched_target() {
         let pending = Dispatch::default();
         assert!(pending.begin().is_ok());
         assert!(pending.check().is_err() && pending.begin().is_err());

@@ -16,51 +16,74 @@ pub(super) fn office(name: &str) -> bool {
     )
 }
 
-fn eager(name: &str, request: &str, goal: bool, small_mcp: bool) -> bool {
-    let asks = |words: &[&str]| words.iter().any(|word| request.contains(word));
-    match name {
-        n if office(n) => asks(&[
-            "word",
-            "excel",
-            "powerpoint",
-            "docx",
-            "xlsx",
-            "ppt",
-            "office",
-            "文档",
-            "表格",
-            "幻灯片",
-            "演示文稿",
-        ]),
-        "spawn_agent" | "list_agent_models" | "list_agents" | "wait_agent" | "send_message"
-        | "followup_task" | "interrupt_agent" => asks(&[
-            "agent",
-            "delegate",
-            "子任务",
-            "委派",
-            "协作",
-            "并行",
-            "智能体",
-        ]),
-        "create_goal" | "update_goal" | "get_goal" => goal || asks(&["goal", "目标"]),
-        "list_threads" | "read_thread" => asks(&["thread", "conversation", "会话", "对话"]),
-        "remember" => asks(&["remember", "记住", "记忆"]),
-        "app_configure" | "app_config_list" => {
-            asks(&["config", "set up", "settings", "mcp", "设置", "配置"])
+// Compute hints once per inventory, not once per tool. Keep identifiers
+// intact so password, user-agent and message_id never match word/agent/mail.
+fn prefetch<'a>(
+    text: &'a str,
+    goal: bool,
+    previous_office: bool,
+    referenced: bool,
+    small_mcp: bool,
+) -> impl Fn(&str) -> bool + 'a {
+    let terms = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        .filter(|word| !word.is_empty());
+    let mut words = HashSet::new();
+    let mut previous = "";
+    let mut setup = false;
+    for term in terms {
+        setup |= previous == "set" && term == "up";
+        previous = term;
+        words.insert(term);
+    }
+    let has = |terms: &str| {
+        terms.split_ascii_whitespace().any(|term| {
+            if term.is_ascii() {
+                words.contains(term)
+            } else {
+                text.contains(term)
+            }
+        })
+    };
+    let docs = previous_office
+        || has("docx xlsx pptx ppt word excel powerpoint office 文档 表格 幻灯片 演示文稿");
+    let agents = has(
+        "agent agents sub-agent sub-agents subagent subagents delegate 子任务 委派 协作 并行 智能体",
+    );
+    let goals = goal || has("goal 目标");
+    let threads = has("thread conversation 会话 对话");
+    let memory = has("remember 记住 记忆");
+    let config = has("config settings mcp 设置 配置") || setup;
+    let schedules = has("schedule 定时 计划任务 提醒");
+    let mail = has("mail email 邮件 邮箱") || (words.contains("send") && words.contains("message"));
+    let browser = has("browser page http https 浏览器 网页");
+    let computer =
+        has("computer window desktop screenshot click 窗口 桌面 画面 电脑 截图 点击 单击 打开设置");
+    move |name| {
+        if words.contains(name) {
+            return true;
         }
-        n if n.starts_with("schedule_") => asks(&["schedule", "定时", "计划任务", "提醒"]),
-        n if n.starts_with("email_") => asks(&["mail", "message", "邮件", "邮箱"]),
-        n if n.starts_with("browser_") => asks(&["browser", "page", "http", "浏览器", "网页"]),
-        n if n.starts_with("computer_") => asks(&[
-            "computer", "window", "desktop", "窗口", "桌面", "画面", "电脑",
-        ]),
-        n if n.starts_with("mcp__") => small_mcp,
-        n if n.starts_with("skill__") => n
-            .trim_start_matches("skill__")
-            .rsplit_once('_')
-            .is_some_and(|(skill, _)| !skill.is_empty() && request.contains(&skill.to_lowercase())),
-        // Keep core tools, attachment handlers and recovery controls directly callable.
-        _ => true,
+        match name {
+            n if office(n) => docs,
+            "spawn_agent" | "list_agent_models" | "list_agents" | "wait_agent" | "send_message"
+            | "followup_task" | "interrupt_agent" => agents,
+            "create_goal" | "update_goal" | "get_goal" => goals,
+            "list_threads" | "read_thread" => threads || (referenced && name == "read_thread"),
+            "remember" => memory,
+            "app_configure" | "app_config_list" => config,
+            n if n.starts_with("schedule_") => schedules,
+            n if n.starts_with("email_") => mail,
+            n if n.starts_with("browser_") => browser,
+            n if n.starts_with("computer_") => computer,
+            n if n.starts_with("mcp__") => small_mcp,
+            n if n.starts_with("skill__") => n
+                .trim_start_matches("skill__")
+                .rsplit_once('_')
+                .is_some_and(|(skill, _)| {
+                    !skill.is_empty() && text.contains(&skill.to_lowercase())
+                }),
+            _ => true,
+        }
     }
 }
 
@@ -82,25 +105,11 @@ impl Discovery {
             && mcp
                 .try_fold(4096usize, |left, d| left.checked_sub(d.to_string().len()))
                 .is_some();
-        // Project a confidently routed desktop action on the first sample,
-        // even when the request does not literally say “desktop”.
-        let desktop = definitions.iter().any(|d| {
-            matches!(
-                d["name"].as_str(),
-                Some("computer_run_task" | "computer_act" | "computer_observe")
-            )
-        }) && super::desktop_task::classify(&request)
-            != super::desktop_task::Route::Choice;
+        let eager = prefetch(&request, goal, previous_office, referenced, small_mcp);
         let loaded = definitions
             .iter()
             .filter_map(|d| d["name"].as_str())
-            .filter(|n| {
-                (desktop && n.starts_with("computer_"))
-                    || (referenced && *n == "read_thread")
-                    || (previous_office && office(n))
-                    || eager(n, &request, goal, small_mcp)
-                    || previous.is_some_and(|old| old.loaded.contains(*n))
-            })
+            .filter(|n| eager(n) || previous.is_some_and(|old| old.loaded.contains(*n)))
             .map(str::to_owned)
             .collect();
         let catalog = Catalog::new(definitions, |_| false);
@@ -316,15 +325,61 @@ mod tests {
     }
 
     #[test]
-    fn routing_reaches_the_first_model_sample() {
-        let request = "打开设置并关闭通知";
-        let tools = crate::turn::desktop_task::route(
-            definitions(&["computer_run_task", "computer_act", "computer_observe"]),
-            request,
-            true,
+    fn compound_identifiers_and_explicit_names_do_not_expand_unrelated_groups() {
+        let tools = definitions(&[
+            "spawn_agent",
+            "list_agents",
+            "write_docx",
+            "email_list",
+            "email_read",
+            "app_configure",
+        ]);
+        let d = Discovery::new(
+            tools.clone(),
+            "password user-agent message_id email_read asset update",
+            false,
+            false,
+            false,
+            None,
         );
-        let d = Discovery::new(tools, request, false, false, false, None);
-        assert!(has(&d, "computer_run_task") && !has(&d, "computer_act"));
+        assert!(has(&d, "email_read"));
+        assert!(!has(&d, "app_configure"));
+        for name in ["email_list", "write_docx", "spawn_agent", "list_agents"] {
+            assert!(!has(&d, name));
+        }
+        for request in ["Use a sub-agent.", "subagent", "并行委派"] {
+            let d = Discovery::new(tools.clone(), request, false, false, false, None);
+            assert!(has(&d, "spawn_agent") && has(&d, "list_agents"));
+        }
+    }
+
+    #[test]
+    fn desktop_path_is_a_model_choice_and_not_a_keyword_permission() {
+        let names = ["computer_run_task", "computer_act", "computer_observe"];
+        for request in [
+            "打开设置并关闭通知",
+            "点击输入框",
+            "Click Search once. Do not type.",
+            "从桌面切换应用",
+        ] {
+            let d = Discovery::new(definitions(&names), request, false, false, false, None);
+            assert!(names.iter().all(|n| has(&d, n)));
+        }
+        let d = Discovery::new(definitions(&names), "help", false, false, false, None);
+        assert!(!has(&d, "computer_run_task"));
+        assert_eq!(
+            d.lookup("tool_search", &json!({"query":"computer"}))
+                .unwrap()
+                .len(),
+            3
+        );
+        let limited = super::super::desktop_task::route(definitions(&names), false);
+        let d = Discovery::new(limited, "computer_run_task", false, false, false, Some(&d));
+        assert!(
+            d.lookup("tool_describe", &json!({"name":"computer_run_task"}))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
