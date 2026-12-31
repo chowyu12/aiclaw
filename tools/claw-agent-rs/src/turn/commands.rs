@@ -51,41 +51,16 @@ impl ToolContext<'_> {
         item["text"] = json!(status);
         item["durationMs"] = json!(duration_ms);
         emit("item/completed", json!({"item":item}));
-        self.budget.charge(usage, !failed);
-        evidence.extra_tokens.add(usage.tokens());
-        evidence.accounting.push(usage::Event {
+        self.account_model_request(
+            evidence,
+            usage,
+            model.model_name(),
+            "approval-review",
             at,
-            operation: usage::Operation::Model {
-                name: model.model_name().into(),
-                tokens: usage.tokens(),
-            },
-            detail: "approval-review".into(),
-            failed,
             duration_ms,
-        });
-        if self.goal_clock.active() {
-            let state = self
-                .goal_clock
-                .account(
-                    self.data_home,
-                    self.session_id,
-                    usage.budget_tokens(),
-                    true,
-                    true,
-                )
-                .map_err(|error| ToolError::Failed(error.message))?;
-            if let Some(goal) = state {
-                (self.notify)(json!({
-                    "jsonrpc":"2.0","method":"session/workUpdated","params":{"sessionId":self.session_id,"goal":goal}
-                }));
-                if decision.is_ok()
-                    && let Some(reason) = goal.limit_message()
-                {
-                    return Err(ToolError::Failed(reason.into()));
-                }
-            }
-        }
-        self.check_budget()?;
+            failed,
+            decision.is_ok(),
+        )?;
         decision
     }
 

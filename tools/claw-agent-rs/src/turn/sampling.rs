@@ -10,6 +10,7 @@ pub(super) struct SamplingAttempt {
     pub(super) reasoning_summary: String,
     pub(super) item: Value,
     pub(super) oversized: bool,
+    pub(super) receipt: Option<usage::Event>,
     pub(super) charged: bool,
     pub(super) closed: bool,
 }
@@ -35,6 +36,7 @@ impl SamplingAttempt {
             reasoning_summary: String::new(),
             item,
             oversized: false,
+            receipt: None,
             charged: false,
             closed: false,
         }
@@ -65,17 +67,13 @@ impl SamplingAttempt {
         }
     }
 
-    pub(super) fn accounting(&self, model: &str, failed: bool) -> usage::Event {
-        usage::Event {
-            at: self.at,
-            operation: usage::Operation::Model {
-                name: model.into(),
-                tokens: self.usage.tokens(),
-            },
-            duration_ms: self.duration_ms,
-            failed,
-            detail: String::new(),
-        }
+    pub(super) fn settle(&mut self, budget: &Ledger, model: &str, failed: bool) {
+        self.duration_ms = self.started.elapsed().as_millis() as i64;
+        self.receipt = Some(
+            budget
+                .settle(self.usage, model, "", self.at, self.duration_ms, failed)
+                .0,
+        );
     }
 }
 

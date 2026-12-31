@@ -590,6 +590,7 @@ fn prepare_turn(
         None,
     )?;
     let checkpoint = Checkpoint {
+        rejected: None,
         instructions: instructions.clone(),
         current: current.clone(),
         configured_model: config["model"].clone(),
@@ -607,20 +608,8 @@ fn prepare_turn(
         wire,
         resolved.credential,
         resolved.allow_keyless,
-        if text_only {
-            external_definitions
-        } else {
-            tool_definitions(
-                capabilities,
-                &tools,
-                user_input,
-                services.schedules.is_some(),
-                desktop_configuration,
-                policy,
-                direct_images,
-                &input.text,
-            )
-        },
+        // The session inventory is installed once MCP has mounted.
+        external_definitions,
     )
     .map_err(TurnError::invalid)?;
     model.set_tool_previews(direct_images);

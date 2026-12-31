@@ -47,6 +47,7 @@ use prepare::{device_zone, wire_messages};
 mod registry;
 pub(crate) use registry::context_tools;
 use registry::{configuration_available, session_tools, tool_definitions};
+mod accounting;
 mod sampling;
 use sampling::*;
 mod checkpoint;
@@ -223,6 +224,7 @@ fn append_pending_mail(
 }
 
 struct Checkpoint {
+    rejected: Option<u64>,
     instructions: String,
     current: String,
     configured_model: Value,
@@ -432,21 +434,18 @@ impl Turn {
             };
             let duration_ms = started.elapsed().as_millis() as i64;
             item["durationMs"] = json!(duration_ms);
-            let exhausted = budget.charge(tokens, result.is_ok());
+            let (usage_event, exhausted) = budget.settle(
+                tokens,
+                vision.model(),
+                "vision",
+                at,
+                duration_ms,
+                result.is_err(),
+            );
             if tokens.reported() {
                 item["usage"] = json!(tokens.tokens());
                 turn_tokens.add(tokens.tokens());
             }
-            let usage_event = usage::Event {
-                at,
-                operation: usage::Operation::Model {
-                    name: vision.model().into(),
-                    tokens: tokens.tokens(),
-                },
-                duration_ms,
-                failed: result.is_err(),
-                detail: "vision".into(),
-            };
             if let Err(error) =
                 finish_accounted(&data_home, &session_id, &turn_id, &[], None, &[usage_event])
             {
@@ -523,11 +522,13 @@ impl Turn {
         let direct_images = checkpoint.direct_images;
         let code_enabled = code_state.is_some();
         let native_discovery = !external_text && !code_enabled && model.tools_enabled();
+        let base_tools = mcp.map(|_| std::sync::OnceLock::new());
         let update_mcp = |mounted: &Mounted,
                           model: &mut ChatModel,
                           tools: &Tools,
                           discovery: &mut Option<Discovery>| {
             let definitions = tool_definitions(
+                base_tools.as_ref(),
                 capabilities,
                 tools,
                 user_input,
@@ -642,17 +643,9 @@ impl Turn {
         let mut error_code = None;
         let mut last_revision = None;
         let mut stalls = 0;
-        let mut compactions = limits::Compaction::default();
         let mut agent_mail = Vec::<String>::new();
-        // Provider usage covers the previous sample only. Count newly appended
-        // input even when the local tokenizer underestimates the older history.
-        let mut sampled_estimate = model
-            .estimate()
-            .saturating_sub(model.latest_input_estimate());
         let mut focused_mcp = false;
-        let mut checkpoints_enabled = false;
-        let mut reminder = CheckpointReminder::default();
-        let local_window = context::auto::local_window(checkpoint.window);
+        let mut pressure = checkpoint::Pressure::new(&model, checkpoint.window);
         let mut progress = limits::Progress::default();
         let mut round_number = 0_u64;
         let fixed_limit = limits::sample_limit(external_text, scheduled);
@@ -688,47 +681,16 @@ impl Turn {
                 }
             }
             let hub = &configuration_runtime.collaboration;
-            let mut estimated = model.estimate();
-            // Avoid carrying the expanded schema on short, single-step requests.
-            checkpoints_enabled |= round_number >= 3
-                || goal_clock.active()
-                || estimated.max(checkpoint.previous_input)
-                    >= 8192.min(local_window.saturating_mul(3) / 4);
-            if !external_text && checkpoints_enabled && model.enable_checkpoints() {
-                estimated = model.estimate();
-            }
-            let load = estimated.max(
-                checkpoint
-                    .previous_input
-                    .saturating_add(estimated.saturating_sub(sampled_estimate)),
-            );
-            // Best effort. Failure to retain or encode leaves the original request intact.
             if !external_text
-                && model.tools_enabled()
-                && let Ok(Some(body)) = context::auto::project(
-                    &data_home,
-                    &session_id,
-                    load,
-                    checkpoint.window,
-                    |db, history| {
-                        let goal = goal::read_from(db, &session_id).map_err(|e| e.message)?;
-                        checkpoint.project_history(&model, goal, &user, history)
-                    },
+                && pressure.prepare(
+                    &mut checkpoint,
+                    &mut model,
+                    &tool_context,
+                    &user,
+                    &agent_mail,
+                    round_number,
+                    hub.pending_tokens(&session_id),
                 )
-            {
-                model.install_checkpoint(body);
-                for text in &agent_mail {
-                    model.append_agent_mail(text);
-                }
-                let reduced = model.estimate();
-                checkpoint.previous_input = load.saturating_sub(estimated.saturating_sub(reduced));
-                sampled_estimate = reduced;
-                estimated = reduced;
-            }
-            let estimated = estimated.saturating_add(hub.pending_tokens(&session_id));
-            if !external_text
-                && compactions.ready(model.estimate())
-                && checkpoint.due(estimated, estimated.saturating_sub(sampled_estimate))
             {
                 let before = model.estimate();
                 match checkpoint
@@ -746,7 +708,7 @@ impl Turn {
                         if let Some(item) = item {
                             emit("item/completed", json!({"item":item}));
                         }
-                        if let Err(reason) = compactions.record(before, model.estimate()) {
+                        if let Err(reason) = pressure.compactions.record(before, model.estimate()) {
                             final_result =
                                 finish(&data_home, &session_id, &turn_id, &[], Some("completed"))
                                     .map_err(|error| error.to_string())
@@ -779,12 +741,12 @@ impl Turn {
             if let Some(status) = &mut status
                 && model.tools_enabled()
                 && !focused_mcp
-                && reminder.due(
+                && pressure.reminder.due(
                     status["estimatedTokens"]
                         .as_u64()
                         .unwrap_or_default()
                         .max(checkpoint.previous_input),
-                    local_window,
+                    pressure.local_window,
                 )
             {
                 model.enable_checkpoints();
@@ -817,7 +779,7 @@ impl Turn {
                     stopped_by_policy = true;
                     break Err(reason.into());
                 }
-                sampled_estimate = model.estimate();
+                pressure.sampled_estimate = model.estimate();
                 let result = tokio::select! {
                     biased;
                     _ = &mut stop => Err("已中断".into()),
@@ -844,8 +806,7 @@ impl Turn {
                         emit("item/delta", json!({"itemId":attempt.id,"delta":delta}));
                     }) => result
                 };
-                budget.charge(attempt.usage, result.is_ok());
-                attempt.duration_ms = attempt.started.elapsed().as_millis() as i64;
+                attempt.settle(&budget, &model_name, result.is_err());
                 let Err(error) = result else {
                     break result;
                 };
@@ -896,7 +857,9 @@ impl Turn {
                     {
                         Ok(Some(item)) => {
                             recovered_context = true;
-                            if let Err(reason) = compactions.record(before, model.estimate()) {
+                            if let Err(reason) =
+                                pressure.compactions.record(before, model.estimate())
+                            {
                                 emit("item/completed", json!({"item":item}));
                                 stopped_by_policy = true;
                                 break Err(reason.into());
@@ -923,10 +886,15 @@ impl Turn {
                 }
 
                 attempt.complete(true, &emit);
-                let failed = attempt.accounting(&model_name, true);
-                if let Err(error) =
-                    finish_accounted(&data_home, &session_id, &turn_id, &[], None, &[failed])
-                {
+                let failed = attempt.receipt.as_ref().expect("retry follows a sample");
+                if let Err(error) = finish_accounted(
+                    &data_home,
+                    &session_id,
+                    &turn_id,
+                    &[],
+                    None,
+                    std::slice::from_ref(failed),
+                ) {
                     break Err(format!("保存会话失败：{error}").into());
                 }
                 turn_tokens.add(attempt.usage.tokens());
@@ -1025,7 +993,11 @@ impl Turn {
                 Ok(round)
             });
             turn_tokens.add(model_usage.tokens());
-            let mut accounting = vec![attempt.accounting(&model_name, result.is_err())];
+            let mut accounting = Vec::new();
+            if let Some(mut event) = attempt.receipt.take() {
+                event.failed |= result.is_err();
+                accounting.push(event);
+            }
             let output = &attempt.output;
             let mut assistant =
                 json!({"ID":attempt.id,"Role":"assistant","Content":output,"At":attempt.at});
@@ -1079,11 +1051,10 @@ impl Turn {
                                             .code
                                             .as_ref()
                                             .is_some_and(|c| c.catalog.has_match(query))
-                                        && !tool_context.discovery.as_ref().is_some_and(|d| {
-                                            d.has_match(query)
-                                                || d.lookup("tool_search", &input)
-                                                    .is_ok_and(|hits| !hits.is_empty())
-                                        })
+                                        && !tool_context
+                                            .discovery
+                                            .as_ref()
+                                            .is_some_and(|d| d.has_match(query))
                                 });
                         let changed = tokio::select! {
                             biased;
@@ -1394,6 +1365,7 @@ mod budget_tests {
         };
         let config = json!({"model":"fixture","baseUrl":"http://localhost/v1"});
         let checkpoint = Checkpoint {
+            rejected: None,
             instructions: String::new(),
             current: "latest".into(),
             configured_model: config.clone(),

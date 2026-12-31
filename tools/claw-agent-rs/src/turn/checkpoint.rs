@@ -115,6 +115,11 @@ impl Checkpoint {
         }) {
             return Ok(None);
         }
+        // Tool schema upgrades and runtime hints do not change summary input.
+        let key = limits::fingerprint(model.summary_input());
+        if self.rejected == Some(key) {
+            return Ok(None);
+        }
         let before = model.estimate();
         let charge_goal = tools.goal_clock.active();
         let maximum = if self.window == 0 {
@@ -136,21 +141,15 @@ impl Checkpoint {
                 _ = &mut *stop => Err("已中断".into()),
                 result = model.summarize(&mut tokens, maximum, excerpt.as_deref()) => result,
             };
-            let exhausted = tools.budget.charge(tokens, summary.is_ok());
-            turn_tokens.add(tokens.tokens());
-            let accounting = usage::Event {
+            let (accounting, exhausted) = tools.budget.settle(
+                tokens,
+                model.model_name(),
+                "compact",
                 at,
-                operation: usage::Operation::Model {
-                    name: self.effective_model["model"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .into(),
-                    tokens: tokens.tokens(),
-                },
-                duration_ms: started.elapsed().as_millis() as i64,
-                failed: summary.is_err(),
-                detail: "compact".into(),
-            };
+                started.elapsed().as_millis() as i64,
+                summary.is_err(),
+            );
+            turn_tokens.add(tokens.tokens());
             finish_accounted(home, session, turn, &[], None, &[accounting])
                 .map_err(|error| error.to_string())?;
             if charge_goal {
@@ -245,16 +244,94 @@ impl Checkpoint {
             }
         }
         if after >= before {
+            self.rejected = Some(key);
             return Ok(None);
         }
         prior.push(current.clone());
         context::save_compaction(home, session, &prior, before, after)
             .map_err(|error| error.message)?;
-        model.install_checkpoint(body);
+        self.rejected = None;
+        model.install_measured_checkpoint(body, after);
         self.previous_input = 0;
         Ok(Some(
             json!({"id":format!("notice_{}", Uuid::new_v4().simple()),"kind":"notice",
             "text":"上下文已压缩，保留近期用户消息与进度摘要。","at":Utc::now().timestamp_millis()}),
         ))
+    }
+}
+
+// One per turn. Project local archives before considering a paid summary.
+// Provider usage covers the last sample only, so add growth since that sample.
+pub(super) struct Pressure {
+    pub(super) compactions: limits::Compaction,
+    pub(super) reminder: CheckpointReminder,
+    pub(super) local_window: u64,
+    pub(super) sampled_estimate: u64,
+    checkpoints_enabled: bool,
+}
+
+impl Pressure {
+    pub(super) fn new(model: &ChatModel, window: u64) -> Self {
+        Self {
+            compactions: Default::default(),
+            reminder: Default::default(),
+            local_window: context::auto::local_window(window),
+            sampled_estimate: model
+                .estimate()
+                .saturating_sub(model.latest_input_estimate()),
+            checkpoints_enabled: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare(
+        &mut self,
+        checkpoint: &mut Checkpoint,
+        model: &mut ChatModel,
+        tools: &ToolContext<'_>,
+        user: &Value,
+        agent_mail: &[String],
+        round_number: u64,
+        pending: u64,
+    ) -> bool {
+        let mut estimated = model.estimate();
+        // Avoid carrying the expanded schema on short, single-step requests.
+        self.checkpoints_enabled |= round_number >= 3
+            || tools.goal_clock.active()
+            || estimated.max(checkpoint.previous_input)
+                >= 8192.min(self.local_window.saturating_mul(3) / 4);
+        if self.checkpoints_enabled && model.enable_checkpoints() {
+            estimated = model.estimate();
+        }
+        let load = estimated.max(
+            checkpoint
+                .previous_input
+                .saturating_add(estimated.saturating_sub(self.sampled_estimate)),
+        );
+        // Best effort. Failure to retain or encode leaves the original request intact.
+        if model.tools_enabled()
+            && let Ok(Some(body)) = context::auto::project(
+                tools.data_home,
+                tools.session_id,
+                load,
+                checkpoint.window,
+                |db, history| {
+                    let goal = goal::read_from(db, tools.session_id).map_err(|e| e.message)?;
+                    checkpoint.project_history(model, goal, user, history)
+                },
+            )
+        {
+            model.install_checkpoint(body);
+            for text in agent_mail {
+                model.append_agent_mail(text);
+            }
+            let reduced = model.estimate();
+            checkpoint.previous_input = load.saturating_sub(estimated.saturating_sub(reduced));
+            self.sampled_estimate = reduced;
+            estimated = reduced;
+        }
+        let estimated = estimated.saturating_add(pending);
+        self.compactions.ready(model.estimate())
+            && checkpoint.due(estimated, estimated.saturating_sub(self.sampled_estimate))
     }
 }

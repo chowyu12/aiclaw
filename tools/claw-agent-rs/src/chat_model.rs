@@ -70,6 +70,7 @@ pub(crate) struct ChatModel {
     key: Option<String>,
     google_cloud_auth: bool,
     chatgpt_account: Option<AccountReference>,
+    estimated: std::sync::OnceLock<u64>,
     body: Value,
     protocol: Protocol,
     tools_enabled: bool,
@@ -137,6 +138,7 @@ impl ChatModel {
         run: &crate::runtime::RunOptions,
         summary: &Value,
     ) -> Result<(), String> {
+        self.estimated.take();
         if let Some(level) = &run.verbosity {
             match self.protocol {
                 Protocol::Responses => self.body["text"]["verbosity"] = json!(level),
@@ -175,6 +177,7 @@ impl ChatModel {
             && matches!(preference.as_str(), Some("auto" | "concise" | "detailed"))
         {
             self.body["reasoning"]["summary"] = preference.clone();
+            self.estimated.take();
         }
     }
 
@@ -336,6 +339,7 @@ impl ChatModel {
             key,
             google_cloud_auth,
             chatgpt_account,
+            estimated: Default::default(),
             body,
             protocol,
             tools_enabled: model["capabilities"]["tools"] != "unsupported",
@@ -418,8 +422,14 @@ impl ChatModel {
     }
 
     pub(crate) fn install_checkpoint(&mut self, body: Value) {
+        self.estimated.take();
         self.body = body;
         self.generated_preview_bytes = self.generated_preview_bytes.map(|_| 0);
+    }
+
+    pub(crate) fn install_measured_checkpoint(&mut self, body: Value, estimate: u64) {
+        self.install_checkpoint(body);
+        self.estimated = std::sync::OnceLock::from(estimate);
     }
 
     fn input_field(&self) -> &'static str {
@@ -439,7 +449,11 @@ impl ChatModel {
     }
 
     pub(crate) fn estimate(&self) -> u64 {
-        crate::context::estimate_value(&self.body)
+        *self.estimated.get_or_init(|| crate::context::estimate_value(&self.body))
+    }
+
+    pub(crate) fn summary_input(&self) -> &Value {
+        &self.body[self.input_field()]
     }
 
     pub(crate) fn command_review_client(&self) -> Self {
@@ -449,6 +463,7 @@ impl ChatModel {
             key: self.key.clone(),
             google_cloud_auth: self.google_cloud_auth,
             chatgpt_account: self.chatgpt_account.clone(),
+            estimated: Default::default(),
             body: Value::Null,
             protocol: self.protocol,
             tools_enabled: false,
@@ -641,6 +656,7 @@ impl ChatModel {
     }
 
     pub(crate) fn follow_tools(&mut self, text: &str, round: &Round, results: &[String]) {
+        self.estimated.take();
         if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
             native::append_round(self.protocol, &mut self.body, round, results);
             return;
@@ -670,6 +686,7 @@ impl ChatModel {
     }
 
     pub(crate) fn follow_goal(&mut self, answer: &str, round: &Round, goal: &str) {
+        self.estimated.take();
         if matches!(self.protocol, Protocol::Anthropic | Protocol::Gemini) {
             native::append_round(self.protocol, &mut self.body, round, &[]);
             self.append_current_context(goal);
@@ -693,6 +710,7 @@ impl ChatModel {
     }
 
     pub(crate) fn append_agent_mail(&mut self, text: &str) {
+        self.estimated.take();
         let field = self.input_field();
         let Some(turns) = self.body[field].as_array_mut() else {
             return;
@@ -710,6 +728,7 @@ impl ChatModel {
     }
 
     pub(crate) fn append_current_context(&mut self, text: &str) {
+        self.estimated.take();
         let field = match self.protocol {
             Protocol::Gemini => "contents",
             Protocol::Responses => "input",
@@ -760,6 +779,7 @@ impl ChatModel {
             return;
         }
         *total += encoded.len();
+        self.estimated.take();
         let text = TOOL_PREVIEW_TEXT;
         match self.protocol {
             Protocol::Anthropic | Protocol::Gemini => {
@@ -792,6 +812,7 @@ impl ChatModel {
     }
 
     pub(crate) fn replace_tools(&mut self, definitions: Vec<Value>) {
+        self.estimated.take();
         if let Some(body) = self.body.as_object_mut() {
             body.remove("tools");
         }
@@ -820,6 +841,7 @@ impl ChatModel {
             let mut full = crate::context::checkpoint_definition();
             tool["description"] = full["description"].take();
             tool[key] = full["parameters"].take();
+            self.estimated.take();
             return true;
         }
         false
@@ -1306,6 +1328,34 @@ mod request_tests {
         state["usage"]["totalTokens"] = json!(101);
         state["window"] = json!(4096);
         assert_eq!(runtime_note(&state), "[AIClaw context≈420/4096 used=101 tokens elapsed=12ms remaining=0 tokens timeLeft=0ms]");
+    }
+
+    #[test]
+    fn estimates_follow_request_mutations_on_all_protocols() {
+        for protocol in ["chat-completions", "responses", "anthropic-messages", "gemini"] {
+            let config = json!({"model":"fixture","baseUrl":"http://localhost/v1","apiProtocol":protocol});
+            let mut model = ChatModel::prepare(&config, vec![], None, true, vec![]).unwrap();
+            let check = |model: &ChatModel| {
+                assert!(model.estimated.get().is_none());
+                assert_eq!(model.estimate(), crate::context::estimate_value(&model.body));
+                assert_eq!(model.estimated.get(), Some(&model.estimate()));
+            };
+            check(&model);
+            let original = model.body.clone();
+            let input = model.summary_input().clone();
+            model.replace_tools(vec![crate::context::archive_definition()]);
+            check(&model);
+            assert!(model.enable_checkpoints());
+            check(&model);
+            assert!(!model.enable_checkpoints());
+            assert!(model.estimated.get().is_some());
+            assert_eq!(model.summary_input(), &input);
+            model.append_agent_mail("new mail");
+            assert_ne!(model.summary_input(), &input);
+            check(&model);
+            model.install_checkpoint(original);
+            check(&model);
+        }
     }
 
     #[test]

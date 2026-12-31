@@ -345,14 +345,15 @@ impl ToolContext<'_> {
                 Err(_)=>Err(failed("桌面模型请求超时")),
             }
         };
-        self.account_image_request(
+        self.account_model_request(
             evidence,
             usage,
             model.model_name(),
             "freefall",
             at,
-            started,
+            started.elapsed().as_millis() as i64,
             result.is_err(),
+            result.is_ok(),
         )?;
         result
     }

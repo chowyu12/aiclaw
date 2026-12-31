@@ -89,14 +89,15 @@ impl ToolContext<'_> {
             _ = &mut *stop => Err(ToolError::Canceled),
             result = fallback.describe(&images, &mut usage) => result.map_err(ToolError::Failed),
         };
-        self.account_image_request(
+        self.account_model_request(
             evidence,
             usage,
             fallback.model(),
             "vision",
             at,
-            started,
+            started.elapsed().as_millis() as i64,
             result.is_err(),
+            result.is_ok(),
         )?;
         result.map(|description| format!("{note}\n{description}"))
     }
@@ -106,52 +107,6 @@ impl ToolContext<'_> {
             Some(reason) => Err(ToolError::Failed(reason.into())),
             None => Ok(()),
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn account_image_request(
-        &self,
-        evidence: &mut CodeEvidence,
-        usage: TokenUsage,
-        model: &str,
-        detail: &str,
-        at: i64,
-        started: Instant,
-        failed: bool,
-    ) -> Result<(), ToolError> {
-        self.budget.charge(usage, !failed);
-        evidence.extra_tokens.add(usage.tokens());
-        evidence.accounting.push(usage::Event {
-            at,
-            operation: usage::Operation::Model {
-                name: model.into(),
-                tokens: usage.tokens(),
-            },
-            detail: detail.into(),
-            failed,
-            duration_ms: started.elapsed().as_millis() as i64,
-        });
-        if self.goal_clock.active() {
-            let state = self
-                .goal_clock
-                .account(
-                    self.data_home,
-                    self.session_id,
-                    usage.budget_tokens(),
-                    true,
-                    true,
-                )
-                .map_err(|error| ToolError::Failed(error.message))?;
-            if let Some(goal) = state {
-                (self.notify)(json!({
-                    "jsonrpc":"2.0","method":"session/workUpdated","params":{"sessionId":self.session_id,"goal":goal}
-                }));
-                if !failed && let Some(reason) = goal.limit_message() {
-                    return Err(ToolError::Failed(reason.into()));
-                }
-            }
-        }
-        self.check_budget()
     }
 
     pub(super) async fn save_code_media(

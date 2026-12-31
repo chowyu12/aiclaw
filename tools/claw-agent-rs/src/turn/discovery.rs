@@ -140,51 +140,7 @@ impl Discovery {
     }
 
     pub(super) fn lookup(&self, name: &str, input: &Value) -> Result<Vec<String>, String> {
-        let describe = name == "tool_describe";
-        let field = if describe { "name" } else { "query" };
-        let query = input[field].as_str().unwrap_or("").trim();
-        if query.is_empty() || query.len() > 512 {
-            return Err("请输入工具名称或搜索关键词".into());
-        }
-        let limit = input["limit"].as_u64().unwrap_or(3).clamp(1, 8) as usize;
-        if describe {
-            return Ok(self
-                .catalog
-                .contains(query)
-                .then(|| query.to_owned())
-                .into_iter()
-                .collect());
-        }
-        let query = query.to_lowercase();
-        let query = match query.as_str() {
-            "office" | "办公" => "read_office write_docx write_xlsx write_pptx edit_docx",
-            "skills" => "skill",
-            "threads" => "thread",
-            "邮件" | "邮箱" => "email",
-            "浏览器" => "browser",
-            "电脑" | "桌面" => "computer",
-            "子代理" | "智能体" => "agent",
-            "目标" => "goal",
-            "计划任务" | "定时任务" => "schedule",
-            "记忆" | "memory" => "remember",
-            "会话" => "thread",
-            "配置" => "config",
-            "文档" | "word" => "docx",
-            "表格" | "excel" => "xlsx",
-            "幻灯片" | "powerpoint" => "pptx",
-            _ => &query,
-        };
-        let mut matches = self.catalog.native_matches(query, limit, &self.loaded);
-        if matches.is_empty() {
-            // Small remote catalogs can become visible during this very search.
-            matches = self
-                .catalog
-                .native_matches(query, limit, &HashSet::new())
-                .into_iter()
-                .filter(|name| name.starts_with("mcp__"))
-                .collect();
-        }
-        Ok(matches)
+        self.catalog.lookup(name, input, &self.loaded)
     }
 
     pub(super) fn activate(&mut self, names: Vec<String>) -> bool {
@@ -204,6 +160,43 @@ mod tests {
 
     fn has(index: &Discovery, name: &str) -> bool {
         index.visible().iter().any(|tool| tool["name"] == name)
+    }
+
+    #[test]
+    fn both_projections_share_aliases_and_query_limits() {
+        let index = Discovery::new(
+            definitions(&["write_docx", "email_list"]),
+            "",
+            false,
+            false,
+            false,
+            None,
+        );
+        for (query, expected) in [("文档", "write_docx"), ("邮箱", "email_list")] {
+            let input = json!({"query":query});
+            assert!(index.has_match(query));
+            assert_eq!(index.lookup("tool_search", &input).unwrap(), [expected]);
+            let output = index
+                .catalog
+                .discover("tool_search", &input)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&output).unwrap()["tools"][0]["rawName"],
+                expected
+            );
+        }
+        for query in [" ".to_string(), "a".repeat(513)] {
+            let input = json!({"query":query});
+            assert!(index.lookup("tool_search", &input).is_err());
+            assert!(
+                index
+                    .catalog
+                    .discover("tool_search", &input)
+                    .unwrap()
+                    .is_err()
+            );
+        }
     }
 
     #[test]

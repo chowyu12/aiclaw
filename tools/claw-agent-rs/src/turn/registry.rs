@@ -35,6 +35,7 @@ pub(crate) fn context_tools(
         return visible;
     }
     tool_definitions(
+        None,
         services.capabilities,
         &tools,
         services.user_input && policy != Policy::Never,
@@ -108,8 +109,15 @@ pub(super) fn session_tools(
     tools
 }
 
+#[derive(Clone)]
+pub(super) struct BaseTools {
+    definitions: Vec<Value>,
+    host_index: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tool_definitions(
+    cached: Option<&std::sync::OnceLock<BaseTools>>,
     capabilities: RuntimeCapabilities,
     tools: &Tools,
     user_input: bool,
@@ -119,9 +127,48 @@ pub(super) fn tool_definitions(
     direct_images: bool,
     request: &str,
 ) -> Vec<Value> {
-    let mut definitions = tools.definitions(user_input);
+    // MCP refreshes can change live host capabilities. Reuse only the
+    // turn-local definitions whose inputs are fixed at admission.
+    let build = || {
+        let mut definitions = tools.definitions(user_input);
+        let host_index = definitions.len();
+        definitions.push(tool_output::definition());
+        definitions.push(context::archive_definition());
+        if policy != Policy::Never {
+            definitions.extend(tools.skill_tools.definitions());
+            if tools.supports_commands() {
+                definitions.push(command_tool::definition());
+                definitions.extend(collaboration::definitions());
+            }
+        }
+        if tools.mailbox.is_some() {
+            definitions.extend(mail::definitions(
+                tools.workspace().is_ok(),
+                policy != Policy::Never,
+            ));
+        }
+        definitions.extend(goal::definitions(policy != Policy::Never));
+        if schedules {
+            definitions.extend(schedule::definitions(policy != Policy::Never));
+        }
+        if desktop_configuration {
+            definitions.extend(app_config::definitions(tools.app_db_path().is_some()));
+        }
+        BaseTools {
+            definitions,
+            host_index,
+        }
+    };
+    let BaseTools {
+        mut definitions,
+        host_index,
+    } = match cached {
+        Some(base) => base.get_or_init(build).clone(),
+        None => build(),
+    };
+    let mut dynamic = Vec::new();
     if let Some(host) = tools.browser.as_ref().filter(|host| host.enabled()) {
-        definitions.extend(browser::definitions(
+        dynamic.extend(browser::definitions(
             policy != Policy::Never,
             host.supports_capture(),
             host.extension_selected(),
@@ -130,30 +177,9 @@ pub(super) fn tool_definitions(
     if policy != Policy::Never
         && let Some(host) = tools.computer.as_ref().filter(|host| host.enabled())
     {
-        definitions.extend(desktop_task::route(host.tools(), request, direct_images));
+        dynamic.extend(desktop_task::route(host.tools(), request, direct_images));
     }
-    definitions.push(tool_output::definition());
-    definitions.push(context::archive_definition());
-    if policy != Policy::Never {
-        definitions.extend(tools.skill_tools.definitions());
-        if tools.supports_commands() {
-            definitions.push(command_tool::definition());
-            definitions.extend(collaboration::definitions());
-        }
-    }
-    if tools.mailbox.is_some() {
-        definitions.extend(mail::definitions(
-            tools.workspace().is_ok(),
-            policy != Policy::Never,
-        ));
-    }
-    definitions.extend(goal::definitions(policy != Policy::Never));
-    if schedules {
-        definitions.extend(schedule::definitions(policy != Policy::Never));
-    }
-    if desktop_configuration {
-        definitions.extend(app_config::definitions(tools.app_db_path().is_some()));
-    }
+    definitions.splice(host_index..host_index, dynamic);
     definitions.retain(|tool| {
         tool["name"]
             .as_str()

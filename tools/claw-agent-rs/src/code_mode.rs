@@ -72,6 +72,8 @@ impl State {
 pub(crate) struct Catalog(Arc<Vec<Entry>>);
 
 struct Entry {
+    label: String,
+    detail: String,
     ident: String,
     definition: Value,
     parallel_read: bool,
@@ -98,6 +100,8 @@ impl Catalog {
                 suffix += 1;
             }
             entries.push(Entry {
+                label: format!("{ident} {name}").to_lowercase(),
+                detail: definition["description"].as_str().unwrap_or_default().to_lowercase(),
                 ident,
                 parallel_read: parallel_read(name),
                 definition,
@@ -156,29 +160,65 @@ impl Catalog {
         self.0.iter().map(|entry| &entry.definition)
     }
 
-    pub(crate) fn has_match(&self, query: &str) -> bool {
-        !self.matches(&query.to_lowercase(), false, false).is_empty()
+    fn expand(query: &str) -> &str {
+        match query {
+            "office" | "办公" => "read_office write_docx write_xlsx write_pptx edit_docx",
+            "skills" => "skill",
+            "threads" => "thread",
+            "邮件" | "邮箱" => "email",
+            "浏览器" => "browser",
+            "电脑" | "桌面" => "computer",
+            "子代理" | "智能体" => "agent",
+            "目标" => "goal",
+            "计划任务" | "定时任务" => "schedule",
+            "记忆" | "memory" => "remember",
+            "会话" => "thread",
+            "配置" => "config",
+            "文档" | "word" => "docx",
+            "表格" | "excel" => "xlsx",
+            "幻灯片" | "powerpoint" => "pptx",
+            _ => query,
+        }
     }
 
-    pub(crate) fn native_matches(
-        &self,
-        query: &str,
-        limit: usize,
-        loaded: &HashSet<String>,
-    ) -> Vec<String> {
+    fn query(input: &Value, describe: bool) -> Result<&str, String> {
+        let field = if describe { "name" } else { "query" };
+        let query = input[field].as_str().unwrap_or("").trim();
+        if query.is_empty() || query.len() > 512 {
+            return Err("请输入工具名称或搜索关键词".into());
+        }
+        Ok(query)
+    }
+
+    pub(crate) fn has_match(&self, query: &str) -> bool {
+        !self.matches(query, false, false).is_empty()
+    }
+
+    pub(crate) fn lookup(&self, name: &str, input: &Value, loaded: &HashSet<String>) -> Result<Vec<String>, String> {
+        let describe = name == "tool_describe";
+        let query = Self::query(input, describe)?;
+        if describe {
+            return Ok(self.contains(query).then(|| query.to_owned()).into_iter().collect());
+        }
+        let limit = input["limit"].as_u64().unwrap_or(3).clamp(1, 8) as usize;
         let found = self.matches(query, false, true);
         let exact = found.first().is_some_and(|hit| hit.0);
-        found.into_iter()
-            .filter_map(|(_, _, entry, _)| entry.definition["name"].as_str())
-            .filter(|name| exact || !loaded.contains(*name))
-            .take(if exact { 1 } else { limit })
-            .map(str::to_owned)
-            .collect()
+        let names = found.iter().filter_map(|(_, _, entry, _)| entry.definition["name"].as_str());
+        let mut hits: Vec<_> = names.clone().filter(|name| exact || !loaded.contains(*name))
+            .take(if exact { 1 } else { limit }).map(str::to_owned).collect();
+        // Small remote catalogs can become visible during this very search.
+        if hits.is_empty() {
+            hits.extend(names.take(limit).filter(|name| name.starts_with("mcp__")).map(str::to_owned));
+        }
+        Ok(hits)
     }
 
     fn matches(&self, query: &str, describe: bool, native: bool) -> Vec<(bool, usize, &Entry, &str)> {
-        let words: Vec<_> = query.split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-')
-            .filter(|word| !word.is_empty()).collect();
+        let lower = query.to_lowercase();
+        let expanded = Self::expand(&lower);
+        let words: Vec<_> = expanded.split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-')
+            .filter(|word| !word.is_empty())
+            .chain((expanded != lower).then_some(lower.as_str())).collect();
         let mut found = Vec::new();
         for entry in self.0.iter() {
             let description = entry.definition["description"].as_str().unwrap_or_default();
@@ -190,10 +230,8 @@ impl Catalog {
             } else {
                 entry.ident.eq_ignore_ascii_case(query) || original.eq_ignore_ascii_case(query)
             };
-            let label = format!("{} {original}", entry.ident).to_lowercase();
-            let detail = description.to_lowercase();
             let score: usize = words.iter().map(|word| {
-                if label.contains(word) { 3 } else { usize::from(detail.contains(word)) }
+                if entry.label.contains(word) { 3 } else { usize::from(entry.detail.contains(word)) }
             }).sum();
             if exact || (!describe && score > 0) {
                 found.push((exact, score, entry, description));
@@ -204,17 +242,17 @@ impl Catalog {
     }
 
     pub(crate) fn discover(&self, name: &str, input: &Value) -> Option<Result<String, String>> {
-        let query = match name {
-            "tool_search" => input["query"].as_str().unwrap_or("").trim().to_lowercase(),
-            "tool_describe" => input["name"].as_str().unwrap_or("").trim().to_owned(),
+        let describe = match name {
+            "tool_search" => false,
+            "tool_describe" => true,
             _ => return None,
         };
-        if query.is_empty() || query.len() > 512 {
-            return Some(Err("请输入工具名称或搜索关键词".into()));
-        }
-        let describe = name == "tool_describe";
+        let query = match Self::query(input, describe) {
+            Ok(query) => query,
+            Err(error) => return Some(Err(error)),
+        };
         let limit = input["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
-        let found = self.matches(&query, describe, false);
+        let found = self.matches(query, describe, false);
         let tools = found.into_iter().take(if describe { 1 } else { limit }).map(|(_, _, entry, description)| {
             let mut tool = json!({
                 "name":entry.ident,"rawName":entry.definition["name"],

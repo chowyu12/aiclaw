@@ -336,3 +336,79 @@ async fn unsupported_commands_are_hidden_and_rejected_even_when_requested_direct
         assert!(result["params"]["error"].is_null(), "{result}");
     }
 }
+
+#[tokio::test]
+async fn rejected_handoff_is_not_generated_twice_for_the_same_context() {
+    let home = tempfile::tempdir().unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("note.txt"), "x".repeat(16000)).unwrap();
+    let runtime = Runtime::new(home.path().join("agent"), None);
+    runtime.set_desktop_policy("bypass").unwrap();
+    let (id, result, count) = replay(&runtime, &work, 4000, |n, body, s| {
+        if n == 0 {
+            start_sse(s);
+            send_goal_call(s, "read_file", json!({"path":"note.txt"}));
+        } else if !body["tools"].is_array() {
+            context_reply(s, &"y".repeat(24000), 100);
+        } else {
+            let error = r#"{"error":{"code":"context_length_exceeded","message":"maximum context length"}}"#;
+            return_http(s, "400 Bad Request", "application/json", &[], error);
+        }
+    }).await;
+    eprintln!(
+        "REJECT requests={count} usage={} error={}",
+        result["params"]["usage"], result["params"]["error"]
+    );
+    assert!(
+        result["params"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("上下文")
+    );
+    let status = dispatch(&runtime, "session/context", json!({"sessionId":id}))
+        .response
+        .unwrap();
+    assert_eq!(status["result"]["compactions"], 0);
+    let db = rusqlite::Connection::open(home.path().join("agent/sessions.db")).unwrap();
+    let saved: String = db
+        .query_row("SELECT messages FROM sessions WHERE id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(saved.contains(&"x".repeat(1000)) && !saved.contains(&"y".repeat(1000)));
+    assert_eq!(count, 3);
+    assert_eq!(result["params"]["usage"]["totalTokens"], 120);
+}
+
+#[tokio::test]
+async fn fresh_tool_output_allows_a_new_summary_after_rejection() {
+    let home = tempfile::tempdir().unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(work.join(name), name.repeat(3200)).unwrap();
+    }
+    let runtime = Runtime::new(home.path().join("agent"), None);
+    runtime.set_desktop_policy("bypass").unwrap();
+    let (_, result, count) = replay(&runtime, &work, 4000, |n, body, s| match n {
+        0 | 2 => {
+            start_sse(s);
+            let path = if n == 0 { "a.txt" } else { "b.txt" };
+            send_goal_call(s, "read_file", json!({"path":path}));
+        }
+        1 => context_reply(s, &"y".repeat(24000), 100),
+        3 => {
+            assert!(!body["tools"].is_array());
+            assert!(body["messages"].to_string().contains("b.txtb.txt"));
+            context_reply(s, "fresh summary", 100);
+        }
+        _ => {
+            assert!(body["messages"].to_string().contains("fresh summary"));
+            context_reply(s, "finished", 100);
+        }
+    })
+    .await;
+    assert!(result["params"]["error"].is_null(), "{result}");
+    assert_eq!(count, 5);
+}
