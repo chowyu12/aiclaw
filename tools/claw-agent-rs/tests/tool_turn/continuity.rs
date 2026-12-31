@@ -128,7 +128,14 @@ async fn large_command_stops_and_fork_keeps_only_selected_outputs() {
     let full = rpc("session/fork", json!({"sessionId":session}));
     rpc("session/delete", json!({"sessionId":session}));
     let bodies = |id: &Value| {
-        db.query_row("SELECT count(*) FROM work_state WHERE session_id=? AND kind LIKE 'tool-output:%' AND length(json_extract(body,'$.text'))>=21000",[id.as_str().unwrap()],|r|r.get::<_,usize>(0)).unwrap()
+        db.query_row(
+            "SELECT count(*) FROM work_state w JOIN tool_output_objects o
+            ON o.digest=json_extract(w.body,'$.object') WHERE w.session_id=?
+            AND w.kind LIKE 'tool-output:%' AND length(json_extract(o.body,'$.text'))>=21000",
+            [id.as_str().unwrap()],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap()
     };
     let prefix = bodies(&fork["sessionId"]);
     let all = bodies(&full["sessionId"]);
@@ -137,6 +144,17 @@ async fn large_command_stops_and_fork_keeps_only_selected_outputs() {
         result["params"]["usage"]
     );
     assert_eq!((count, prefix, all), (4, 1, 4));
+    let objects = || {
+        db.query_row("SELECT count(*) FROM tool_output_objects", [], |r| {
+            r.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(objects(), 1);
+    rpc("session/delete", json!({"sessionId":full["sessionId"]}));
+    assert_eq!(objects(), 1);
+    rpc("session/delete", json!({"sessionId":fork["sessionId"]}));
+    assert_eq!(objects(), 0);
     assert!(
         result["params"]["error"]
             .as_str()
@@ -276,4 +294,45 @@ async fn child_sample_consumes_the_same_turn_budget() {
         "{result}"
     );
     assert_eq!(result["params"]["usage"]["totalTokens"], 16);
+}
+
+#[tokio::test]
+async fn unsupported_commands_are_hidden_and_rejected_even_when_requested_directly() {
+    for mobile in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let work = home.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let runtime = Runtime::new(home.path().join("agent"), None);
+        let runtime = if mobile {
+            runtime.with_mobile_services()
+        } else {
+            runtime
+                .with_run_options(Default::default())
+                .with_user_input()
+        };
+        runtime.set_desktop_policy("bypass").unwrap();
+        let (_, result, count) = replay(&runtime, &work, 0, |n, request, stream| {
+            assert!(
+                !request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "run_command")
+            );
+            start_sse(stream);
+            if n == 0 {
+                send_goal_call(stream, "run_command", json!({"command":"echo fixture"}));
+            } else {
+                assert!(
+                    request["messages"]
+                        .to_string()
+                        .contains("当前客户端未启用此工具")
+                );
+                send_goal_text(stream, "unsupported", Some(8));
+            }
+        })
+        .await;
+        assert_eq!(count, 2);
+        assert!(result["params"]["error"].is_null(), "{result}");
+    }
 }

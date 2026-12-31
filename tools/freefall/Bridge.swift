@@ -1,5 +1,6 @@
 // Loaded by AIClaw itself. ScreenCaptureKit and AX see the host's code identity.
 import AppKit
+import CryptoKit
 import FreefallCore
 import FreefallClient
 
@@ -36,13 +37,37 @@ private func snapshot(_ pid: pid_t) -> CapturedFrame? {
 
 // Only a delegated, approved capture includes a bounded view of the target's AX tree.
 // Never serialize raw nodes, editable values, URLs or document metadata.
+private func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+    return value
+}
+
+// Local-only evidence. Rust removes these digests before constructing Brain
+// frames or model deltas. A missing title makes absence inconclusive.
+private func digest(_ text: String) -> String {
+    Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
+}
+
+private func windowNames(_ app: NSRunningApplication) -> [String]? {
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    guard let windows = attribute(root, "AXWindows") as? [AXUIElement],
+          !windows.isEmpty, windows.count <= 32 else { return nil }
+    var names: [String] = []
+    for window in windows {
+        guard let title = attribute(window, "AXTitle") as? String, !title.isEmpty else { return nil }
+        names.append(digest(title))
+    }
+    return names.sorted()
+}
+
 private func controls(_ app: NSRunningApplication, _ mapping: Mapping, _ focused: AXNode?) -> Data? {
     let table = ElementReader.table(of: app, mapping: mapping, limit: 80) { snap, info in
         snap.pid == app.processIdentifier && info.w > 0 && info.h > 0 &&
         info.x >= 0 && info.y >= 0 && info.x + info.w <= mapping.shotW &&
         info.y + info.h <= mapping.shotH
     }
-    let rows: [[String: Any]] = table.entries.compactMap { entry in
+    var rows: [[String: Any]] = table.entries.compactMap { entry in
         let e = entry.info
         guard let n = e.n else { return nil }
         var row: [String: Any] = ["n": n, "role": e.role, "x": e.x, "y": e.y,
@@ -51,6 +76,20 @@ private func controls(_ app: NSRunningApplication, _ mapping: Mapping, _ focused
         if e.role != "AXSecureTextField" && entry.ref.subrole != "AXSecureTextField" {
             if entry.ref.isText {
                 row["focused"] = focused.map { CFEqual($0.element, entry.ref.element) } ?? false
+            }
+            if row["focused"] as? Bool == true,
+               let text = attribute(entry.ref.element, "AXValue") as? String, text.utf8.count <= 4096 {
+                row["_inputHash"] = digest(text)
+            }
+            if ["AXSwitch", "AXCheckBox", "AXRadioButton", "AXTab", "AXButton"].contains(e.role) {
+                if let selected = attribute(entry.ref.element, "AXSelected") as? Bool {
+                    row["selected"] = selected
+                }
+                if let value = attribute(entry.ref.element, "AXValue") as? NSNumber,
+                   value == 0 || value == 1 { row["checked"] = value.boolValue }
+            }
+            if e.role == "AXPopUpButton", let value = attribute(entry.ref.element, "AXValue") as? String {
+                row["_choiceHash"] = digest(value)
             }
             if let name = [e.title, e.label, e.placeholder].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
                 row["title"] = String(name.prefix(96))
@@ -62,6 +101,7 @@ private func controls(_ app: NSRunningApplication, _ mapping: Mapping, _ focused
         }
         return row
     }
+    if !rows.isEmpty, let names = windowNames(app) { rows[0]["_windows"] = names }
     return try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
 }
 

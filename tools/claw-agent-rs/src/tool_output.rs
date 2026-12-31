@@ -3,6 +3,22 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+use sha2::{Digest, Sha256};
+
+// Handles stay random and session-scoped. The internal digest covers both
+// text and completeness and is never accepted from a model as a handle.
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS tool_output_objects (digest TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS tool_output_refs ON work_state(body)
+ WHERE kind GLOB 'tool-output:*' AND body GLOB '{\"object\":*';
+CREATE TRIGGER IF NOT EXISTS reclaim_output AFTER DELETE ON work_state
+ WHEN OLD.kind GLOB 'tool-output:*' AND OLD.body GLOB '{\"object\":*'
+BEGIN
+ DELETE FROM tool_output_objects WHERE digest=json_extract(OLD.body,'$.object')
+ AND NOT EXISTS (SELECT 1 FROM work_state WHERE kind GLOB 'tool-output:*'
+ AND body GLOB '{\"object\":*' AND body=OLD.body);
+END;";
+
 
 use crate::session_store::{open_existing_for_write, open_read};
 
@@ -43,12 +59,16 @@ pub(crate) fn retain(
     text: &str,
     complete: bool,
 ) -> Result<(String, bool), String> {
-    let db = open_existing_for_write(data_home)
+    let mut db = open_existing_for_write(data_home)
         .map_err(|error| error.to_string())?
         .ok_or("会话数据库不可用")?;
     db.pragma_update(None, "foreign_keys", true)
         .map_err(|error| error.to_string())?;
-    retain_in(&db, session, text, complete)
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let result = retain_in(&tx, session, text, complete)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 pub(crate) fn retain_in(
@@ -59,6 +79,12 @@ pub(crate) fn retain_in(
     let value = RetainedOutput { text: (&text[..boundary]).into(), complete };
     let id = Uuid::new_v4().simple().to_string();
     let body = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+    let body = if crate::history::has_table(db,"tool_output_objects").map_err(|e|e.to_string())? {
+        let digest = Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        db.execute("INSERT INTO tool_output_objects VALUES(?,?) ON CONFLICT(digest) DO NOTHING",
+            (&digest, &body)).map_err(|e| e.to_string())?;
+        json!({"object":digest}).to_string()
+    } else {body};
     db.execute(
         "INSERT INTO work_state(session_id,kind,body) VALUES(?,?,?)",
         (session, format!("tool-output:{id}"), body),
@@ -140,9 +166,15 @@ fn load(data_home: &Path, session: &str, output_id: &str) -> Result<RetainedOutp
     let db = open_read(data_home)
         .map_err(|_| unavailable)?
         .ok_or(unavailable)?;
+    let query = if crate::history::has_table(&db, "tool_output_objects").map_err(|_| unavailable)? {
+        "SELECT COALESCE(o.body,w.body) FROM work_state w LEFT JOIN tool_output_objects o
+         ON o.digest=json_extract(w.body,'$.object') WHERE w.session_id=? AND w.kind=?"
+    } else {
+        "SELECT body FROM work_state WHERE session_id=? AND kind=?"
+    };
     let body: String = db
         .query_row(
-            "SELECT body FROM work_state WHERE session_id=? AND kind=?",
+            query,
             (session, format!("tool-output:{output_id}")),
             |row| row.get(0),
         )

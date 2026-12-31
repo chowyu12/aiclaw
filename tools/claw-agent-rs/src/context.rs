@@ -100,6 +100,12 @@ pub(crate) fn snapshot(
     db: &Connection,
     session: &str,
 ) -> Result<(Value, Vec<Value>, String), TurnError> {
+    if db.is_autocommit() {
+        let tx = db.unchecked_transaction().map_err(TurnError::internal)?;
+        let result = snapshot(&tx, session)?;
+        tx.commit().map_err(TurnError::internal)?;
+        return Ok(result);
+    }
     let (config, messages, workdir): (String, String, String) = db
         .query_row(
             "SELECT config,messages,workdir FROM sessions WHERE id=?",
@@ -109,6 +115,8 @@ pub(crate) fn snapshot(
         .optional()
         .map_err(TurnError::internal)?
         .ok_or_else(|| TurnError::invalid("会话不存在"))?;
+    let messages = crate::session_store::checkpoint::merge(db, session, messages)
+        .map_err(TurnError::internal)?;
     Ok((
         serde_json::from_str(&config).map_err(TurnError::internal)?,
         serde_json::from_str::<Option<_>>(&messages)

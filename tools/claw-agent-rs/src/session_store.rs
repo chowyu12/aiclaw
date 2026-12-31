@@ -1,3 +1,4 @@
+pub(crate) mod checkpoint;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,

@@ -82,11 +82,21 @@ impl Discovery {
             && mcp
                 .try_fold(4096usize, |left, d| left.checked_sub(d.to_string().len()))
                 .is_some();
+        // Project a confidently routed desktop action on the first sample,
+        // even when the request does not literally say “desktop”.
+        let desktop = definitions.iter().any(|d| {
+            matches!(
+                d["name"].as_str(),
+                Some("computer_run_task" | "computer_act" | "computer_observe")
+            )
+        }) && super::desktop_task::classify(&request)
+            != super::desktop_task::Route::Choice;
         let loaded = definitions
             .iter()
             .filter_map(|d| d["name"].as_str())
             .filter(|n| {
-                (referenced && *n == "read_thread")
+                (desktop && n.starts_with("computer_"))
+                    || (referenced && *n == "read_thread")
                     || (previous_office && office(n))
                     || eager(n, &request, goal, small_mcp)
                     || previous.is_some_and(|old| old.loaded.contains(*n))
@@ -310,6 +320,18 @@ mod tests {
             ]
         );
         assert!(has(&d, "read_file") && has(&d, "mcp__b"));
+    }
+
+    #[test]
+    fn routing_reaches_the_first_model_sample() {
+        let request = "打开设置并关闭通知";
+        let tools = crate::turn::desktop_task::route(
+            definitions(&["computer_run_task", "computer_act", "computer_observe"]),
+            request,
+            true,
+        );
+        let d = Discovery::new(tools, request, false, false, false, None);
+        assert!(has(&d, "computer_run_task") && !has(&d, "computer_act"));
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub(crate) type Notify = Arc<dyn Fn(Value) + Send + Sync>;
 pub const MAX_ATTACHMENT_BYTES: usize = attachments::MAX_BYTES;
 pub const MAX_AUDIO_BYTES: usize = audio::MAX_AUDIO_BYTES;
 
+mod capabilities;
+pub use capabilities::RuntimeCapabilities;
 mod channel_reply;
 
 /// Per-process CLI overrides. Never store these on resumed desktop sessions.
@@ -538,6 +540,7 @@ impl Runtime {
 
     fn turn_services(&self) -> turn::Services<'_> {
         turn::Services {
+            capabilities: self.capabilities(),
             run_options: self.run_options.clone(),
             attachments: self.attachments.as_ref(),
             mail: self.mail.as_ref(),

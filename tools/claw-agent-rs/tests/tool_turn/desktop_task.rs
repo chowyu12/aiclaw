@@ -14,6 +14,7 @@ enum Case {
     CancelModel,
     Ax,
     Local,
+    Switch,
     NoChecker,
     Contradiction,
     Stale,
@@ -22,6 +23,9 @@ enum Case {
 }
 
 fn goal(case: Case) -> &'static str {
+    if case == Case::Switch {
+        return r#"Enable Sync. Expected AX: {"kind":"checked","title":"Sync","checked":true}"#;
+    }
     if matches!(case, Case::Local | Case::NoChecker | Case::Contradiction) {
         "search. Expected result: Saved"
     } else {
@@ -45,7 +49,8 @@ impl Brain for TestBrain {
                 }
             };
             for _ in 0..2 {
-                ask(json!({"op":"observe"})).await?;
+                let frame = ask(json!({"op":"observe"})).await?;
+                assert!(!frame.to_string().contains("private-marker"));
                 let plan = ask(json!({"op":"plan","prompt":"test planner"})).await?;
                 if plan["line"] == "press #7" {
                     ask(json!({"op":"act","line":"press #7"})).await?;
@@ -59,7 +64,7 @@ impl Brain for TestBrain {
                 }
             }
             ask(json!({
-                "op":"finish","status":if case == Case::Local { "done" } else { "unverified" },
+                "op":"finish","status":if matches!(case, Case::Local|Case::Switch) { "done" } else { "unverified" },
                 "noVisualChecker":case == Case::NoChecker, "summary":"done"
             }))
             .await
@@ -92,6 +97,15 @@ impl NativeFreefall for Native {
     fn task_capture(&self, app: &str) -> Result<(Vec<u8>, Vec<Value>), String> {
         let pixels = self.capture(app)?;
         let count = self.captures.load(Ordering::SeqCst);
+        if self.case == Case::Switch {
+            return Ok((
+                pixels,
+                vec![
+                    json!({"n":7,"role":"AXSwitch","title":"Sync","checked":count>2,
+                "_windows":["private-marker"],"x":0,"y":0,"w":2,"h":2,"enabled":true,"clickable":true}),
+                ],
+            ));
+        }
         let rows = if matches!(
             self.case,
             Case::Local
@@ -153,6 +167,7 @@ async fn check(case: Case) {
         loop {
             let (mut stream, _) = server.accept().unwrap();
             let body = request_body(&stream);
+            assert!(!body.to_string().contains("private-marker"));
             if body["tools"].is_array() {
                 assert!(!body.to_string().contains("data:image/jpeg"));
                 start_sse(&mut stream);
@@ -160,7 +175,7 @@ async fn check(case: Case) {
                     let expected = match case {
                         Case::Success => "modelRequests",
                         Case::Ax => "axClicks",
-                        Case::Local | Case::NoChecker => {
+                        Case::Switch | Case::Local | Case::NoChecker => {
                             assert_eq!(plans, 2);
                             "verification"
                         }
@@ -199,7 +214,7 @@ async fn check(case: Case) {
                 }
                 let answer = match plans {
                     0 if case == Case::Local => "click #7\nclick #8",
-                    2 if matches!(case, Case::Local | Case::NoChecker) => {
+                    2 if matches!(case, Case::Switch | Case::Local | Case::NoChecker) => {
                         panic!("unexpected verifier")
                     }
                     0 if matches!(
@@ -327,6 +342,7 @@ async fn check(case: Case) {
                 | Case::Unverified
                 | Case::ProcessChanged
                 | Case::Local
+                | Case::Switch
                 | Case::NoChecker
                 | Case::Contradiction
                 | Case::Ax
@@ -367,6 +383,7 @@ async fn freefall_ax_rejects_disabled_or_replaced_control_and_stops_without_prog
 #[tokio::test]
 async fn freefall_local_ax_verification_drops_queued_actions_and_skips_verifier() {
     check(Case::Local).await;
+    check(Case::Switch).await;
     check(Case::NoChecker).await;
     check(Case::Contradiction).await;
 }
