@@ -80,6 +80,14 @@ fn references(history: &[Value]) -> Vec<Value> {
         if let Some(saved) = message["contextRefs"].as_array() {
             refs.extend_from_slice(saved);
         }
+        // A preview can itself be archived. Preserve the original body as
+        // well as the archive of the preview when tool messages are dropped.
+        for id in message["retainedOutputs"].as_array().into_iter().flatten() {
+            if id.is_string() && id != &message["contextOutputId"] {
+                refs.push(json!({"call":message["ToolCallID"],
+                    "tool":message["sampling"]["toolName"],"output_id":id}));
+            }
+        }
         if let Some(id) = message["contextOutputId"].as_str() {
             let sampling = &message["sampling"];
             let mut reference =
@@ -310,4 +318,19 @@ pub(crate) fn restore_pins(
     }
     note["Content"] = json!(format!("{}{extra}", handoff_text(note)));
     true
+}
+
+#[test]
+fn retained_bodies_survive_repeated_handoffs_without_replaying_content() {
+    let history = [json!({"Role":"tool","ToolCallID":"call","sampling":{"toolName":"code"},
+        "Content":"secret preview", "retainedOutputs":["outer","child"], "contextOutputId":"archive"})];
+    let mut first = vec![];
+    carry(&history, &mut first);
+    let mut second = vec![];
+    carry(&first, &mut second);
+    assert!(!second[0]["Content"].as_str().unwrap().contains("secret preview"));
+    let saved = list(&second, 0);
+    let ids: Vec<_> = saved["saved"].as_array().unwrap().iter()
+        .map(|entry| entry["output_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["archive", "child", "outer"]);
 }

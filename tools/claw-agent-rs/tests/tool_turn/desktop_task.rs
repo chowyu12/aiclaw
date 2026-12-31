@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Case {
+    Budget,
     Success,
     Decline,
     Stop,
@@ -229,7 +230,14 @@ async fn check(case: Case) {
                     return;
                 }
             }
-            write!(stream, "data: [DONE]\n\n").unwrap();
+            if case == Case::Budget {
+                send_goal_text(&mut stream, "", Some(8));
+                if plans == 1 {
+                    return;
+                }
+            } else {
+                write!(stream, "data: [DONE]\n\n").unwrap();
+            }
         }
     });
     let start=dispatch(&runtime,"session/start",json!({"approvalPolicy":"bypass","model":{"model":"fixture","baseUrl":base_url,"capabilities":{"vision":"supported"}}})).response.unwrap();
@@ -237,7 +245,7 @@ async fn check(case: Case) {
     let turn = dispatch(
         &runtime,
         "turn/start",
-        json!({"sessionId":session,"text":"desktop MAIN_SECRET"}),
+        json!({"sessionId":session,"text":"desktop MAIN_SECRET","budget":if case==Case::Budget {json!({"tokens":16})}else{json!({})}}),
     )
     .pending
     .unwrap();
@@ -254,7 +262,7 @@ async fn check(case: Case) {
     .iter()
     .enumerate()
     {
-        if (index == 2 && matches!(case, Case::Altered | Case::Disabled))
+        if (index == 2 && matches!(case, Case::Altered | Case::Disabled | Case::Budget))
             || (index == 3 && case == Case::Stale)
         {
             break;
@@ -298,6 +306,17 @@ async fn check(case: Case) {
         .unwrap();
     if case == Case::CancelModel {
         release.send(()).unwrap()
+    }
+    if case == Case::Budget {
+        let done = wait_event(&mut events, "turn/completed").await;
+        assert!(
+            done["params"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("Token 预算"),
+            "{done}"
+        );
+        assert_eq!(done["params"]["usage"]["totalTokens"], 16);
     }
     model.join().unwrap();
     assert_eq!(
@@ -350,4 +369,9 @@ async fn freefall_local_ax_verification_drops_queued_actions_and_skips_verifier(
     check(Case::Local).await;
     check(Case::NoChecker).await;
     check(Case::Contradiction).await;
+}
+
+#[tokio::test]
+async fn freefall_planning_exhausts_budget_before_native_input() {
+    check(Case::Budget).await;
 }

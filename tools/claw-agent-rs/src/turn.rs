@@ -40,6 +40,7 @@ mod desktop_task;
 mod discovery;
 mod limits;
 use discovery::Discovery;
+pub(crate) use limits::Ledger;
 
 const WORK_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS work_state (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -154,7 +155,7 @@ pub enum Admission {
 }
 
 pub struct Turn {
-    budget: limits::Budget,
+    pub(crate) budget: Ledger,
     scheduled: bool,
     pub session_id: String,
     pub turn_id: String,
@@ -268,7 +269,6 @@ impl Checkpoint {
         tools: &ToolContext<'_>,
         stop: &mut oneshot::Receiver<()>,
         turn_tokens: &mut Tokens,
-        turn_budget: limits::Budget,
     ) -> Result<Option<Value>, String> {
         let home = tools.data_home;
         let session = tools.session_id;
@@ -307,11 +307,15 @@ impl Checkpoint {
             let at = Utc::now().timestamp_millis();
             let started = Instant::now();
             let mut tokens = TokenUsage::default();
+            if let Some(reason) = tools.budget.stopped() {
+                return Err(reason.into());
+            }
             let summary = tokio::select! {
                 biased;
                 _ = &mut *stop => Err("已中断".into()),
                 result = model.summarize(&mut tokens, maximum, excerpt.as_deref()) => result,
             };
+            let exhausted = tools.budget.charge(tokens, summary.is_ok());
             turn_tokens.add(tokens.tokens());
             let accounting = usage::Event {
                 at,
@@ -337,7 +341,7 @@ impl Checkpoint {
                     return Err(reason.into());
                 }
             }
-            if let Some(reason) = turn_budget.check(*turn_tokens, summary.is_ok().then_some(tokens)) {
+            if let Some(reason) = exhausted {
                 return Err(reason.into());
             }
             match summary {
@@ -701,12 +705,15 @@ pub(crate) fn prepare_child(
             .map_or(0, |(index, _)| index);
         history.drain(..start);
     }
+    crate::context::progress::migrate(&transaction, &node.parent, &mut history);
     let now = Utc::now().timestamp_millis();
     transaction.execute(
         "INSERT INTO sessions (id,title,created_at,updated_at,workdir,model,turn_count,config,messages)
         VALUES (?1,?2,?3,?3,?4,?5,0,?6,?7)",
         params![node.session,title,now,workdir,model,config.to_string(),json!(history).to_string()],
     ).map_err(TurnError::internal)?;
+    tool_output::inherit(&transaction, &node.parent, &node.session, &history)
+        .map_err(TurnError::internal)?;
     let request = Uuid::new_v4().simple().to_string();
     let turn = format!("turn_{}", Uuid::new_v4().simple());
     let text = format!(
@@ -1117,7 +1124,7 @@ fn prepare_turn(
         )
         .map_err(TurnError::internal)?;
     Ok(Box::new(Turn {
-        budget: input.budget,
+        budget: Ledger::new(input.budget),
         scheduled: input.scheduled || input.agent_assigned,
         data_home: data_home.to_owned(),
         session_id: input.session_id,
@@ -1534,7 +1541,7 @@ fn tool_definitions(
 
 impl Turn {
     pub(crate) fn time_limit(&self) -> Option<Duration> {
-        self.budget.seconds.map(Duration::from_secs)
+        self.budget.time_limit()
     }
 
     pub(crate) fn code_mode_enabled(&self) -> bool {
@@ -1620,6 +1627,15 @@ impl Turn {
         }
         emit("item/started", json!({"item":user_item}));
         emit("item/completed", json!({"item":user_item}));
+        if let Some(reason) = budget.stopped() {
+            let result = finish(&data_home, &session_id, &turn_id, &[], Some("completed"));
+            let message = result
+                .err()
+                .map_or_else(|| reason.to_owned(), |e| e.to_string());
+            return json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+                "sessionId":session_id,"turnId":turn_id,"error":message
+            }});
+        }
         if !audio_tokens.is_empty() {
             let at = Utc::now().timestamp_millis();
             let mut item = json!({"id":format!("audio_{}", Uuid::new_v4().simple()),"kind":"notice","text":"正在转写音频附件","startedAt":at});
@@ -1679,6 +1695,7 @@ impl Turn {
             };
             let duration_ms = started.elapsed().as_millis() as i64;
             item["durationMs"] = json!(duration_ms);
+            let exhausted = budget.charge(tokens, result.is_ok());
             if tokens.reported() {
                 item["usage"] = json!(tokens.tokens());
                 turn_tokens.add(tokens.tokens());
@@ -1710,7 +1727,7 @@ impl Turn {
                         }
                     }
                 }
-                if let Some(reason) = budget.check(turn_tokens, Some(tokens)) {
+                if let Some(reason) = exhausted {
                     return Err(reason.into());
                 }
                 remember_media_context(
@@ -1813,6 +1830,7 @@ impl Turn {
         };
         let attachments = attachments.filter(|_| tools.uses_host_attachments());
         let mut tool_context = ToolContext {
+            budget: budget.clone(),
             discovery,
             command_credential: model.credential().map(str::to_owned),
             desktop_model: tools.computer.as_ref().and_then(|host|host.brain()).map(|_|model.command_review_client()),
@@ -1846,7 +1864,7 @@ impl Turn {
                 .filter(|goal| goal.status == "active" || goal.status == "budget_exhausted").map(|goal| goal.remaining_budget());
             let elapsed = turn_started.elapsed().as_millis() as u64;
             json!({"estimatedTokens":model.estimate(),"window":window,"usage":tokens,
-                "elapsedMs":elapsed,"remainingBudget":budget.remaining(tokens, elapsed, goal_budget)})
+                "elapsedMs":elapsed,"remainingBudget":budget.remaining(goal_budget)})
         };
         let mut sequence = 0;
         let mut reply_bytes = 0;
@@ -1854,7 +1872,7 @@ impl Turn {
         let mut error_code = None;
         let mut last_revision = None;
         let mut stalls = 0;
-        let mut compactions = 0;
+        let mut compactions = limits::Compaction::default();
         let mut agent_mail = Vec::<String>::new();
         // Provider usage covers the previous sample only. Count newly appended
         // input even when the local tokenizer underestimates the older history.
@@ -1870,7 +1888,7 @@ impl Turn {
         let fixed_limit = limits::sample_limit(external_text, scheduled);
         loop {
             round_number += 1;
-            if let Some(reason) = budget.check(turn_tokens, None) {
+            if let Some(reason) = budget.stopped() {
                 final_result = finish(&data_home, &session_id, &turn_id, &[], Some("completed"))
                     .map_err(|e| e.to_string()).and(Err(reason.into()));
                 break;
@@ -1924,9 +1942,10 @@ impl Turn {
             }
             let estimated = estimated.saturating_add(hub.pending_tokens(&session_id));
             if !external_text
-                && compactions < 2
+                && compactions.ready(model.estimate())
                 && checkpoint.due(estimated, estimated.saturating_sub(sampled_estimate))
             {
+                let before = model.estimate();
                 match checkpoint
                     .compact(
                         &mut model,
@@ -1935,18 +1954,23 @@ impl Turn {
                         &tool_context,
                         &mut stop,
                         &mut turn_tokens,
-                        budget,
                     )
                     .await
                 {
-                    Ok(Some(item)) => {
-                        compactions += 1;
-                        emit("item/completed", json!({"item":item}));
+                    Ok(item) => {
+                        if let Some(item) = item {
+                            emit("item/completed", json!({"item":item}));
+                        }
+                        if let Err(reason) = compactions.record(before, model.estimate()) {
+                            final_result = finish(&data_home, &session_id, &turn_id, &[], Some("completed"))
+                                .map_err(|error| error.to_string()).and(Err(reason));
+                            break;
+                        }
                     }
-                    Ok(None) => {}
                     Err(error) => {
+                        let state = if budget.stopped().is_some() { "completed" } else { "uncertain" };
                         final_result =
-                            finish(&data_home, &session_id, &turn_id, &[], Some("uncertain"))
+                            finish(&data_home, &session_id, &turn_id, &[], Some(state))
                                 .map_err(|error| format!("保存会话失败：{error}"))
                                 .and(Err(error));
                         break;
@@ -1984,7 +2008,7 @@ impl Turn {
             let mut recovered_context = false;
             let mut attempt = SamplingAttempt::start(&model_name, sequence, round_number, &emit);
             let result = loop {
-                if let Some(reason) = budget.check(turn_tokens, None) {
+                if let Some(reason) = budget.stopped() {
                     stopped_by_policy = true;
                     break Err(reason.into());
                 }
@@ -2015,6 +2039,7 @@ impl Turn {
                         emit("item/delta", json!({"itemId":attempt.id,"delta":delta}));
                     }) => result
                 };
+                budget.charge(attempt.usage, result.is_ok());
                 attempt.duration_ms = attempt.started.elapsed().as_millis() as i64;
                 let Err(error) = result else {
                     break result;
@@ -2025,7 +2050,6 @@ impl Turn {
                 let compact = !external_text
                     && attempt.output.is_empty()
                     && !recovered_context
-                    && compactions < 2
                     && error.is_context();
                 let delay = if retries < MAX_MODEL_RETRIES {
                     retry_delay(&error, retries + 1)
@@ -2035,9 +2059,7 @@ impl Turn {
                 if !compact && delay.is_none() {
                     break Err(error);
                 }
-                let mut spent = turn_tokens;
-                spent.add(attempt.usage.tokens());
-                if let Some(reason) = budget.check(spent, None) {
+                if let Some(reason) = budget.stopped() {
                     stopped_by_policy = true;
                     break Err(reason.into());
                 }
@@ -2055,6 +2077,7 @@ impl Turn {
                 }
 
                 if compact {
+                    let before = model.estimate();
                     match checkpoint
                         .compact(
                             &mut model,
@@ -2063,13 +2086,16 @@ impl Turn {
                             &tool_context,
                             &mut stop,
                             &mut turn_tokens,
-                            budget,
                         )
                         .await
                     {
                         Ok(Some(item)) => {
                             recovered_context = true;
-                            compactions += 1;
+                            if let Err(reason) = compactions.record(before, model.estimate()) {
+                                emit("item/completed", json!({"item":item}));
+                                stopped_by_policy = true;
+                                break Err(reason.into());
+                            }
                             for text in &agent_mail[mail_start..] {
                                 model.append_agent_mail(text);
                             }
@@ -2177,9 +2203,7 @@ impl Turn {
                     .is_some_and(|goal| goal.status == "active" && model.tools_enabled());
                 let limit = fixed_limit.or(active_goal.then_some(GOAL_CHECKPOINT_SAMPLES));
                 if !round.calls.is_empty() {
-                    let mut spent = turn_tokens;
-                    spent.add(model_usage.tokens());
-                    if let Some(reason) = budget.check(spent, Some(model_usage)) {
+                    if let Some(reason) = budget.stopped() {
                         stopped_by_policy = true;
                         return Err(reason.into());
                     }
@@ -2219,6 +2243,7 @@ impl Turn {
                 && !round.calls.is_empty()
             {
                 let mut outputs = Vec::with_capacity(round.calls.len());
+                let mut fingerprints = Vec::with_capacity(round.calls.len());
                 let mut previews = Vec::new();
                 let mut interrupted = false;
                 let mut context_changed = false;
@@ -2227,7 +2252,7 @@ impl Turn {
                 tool_context.mcp.begin_sample();
                 for call in &round.calls {
                     // Preserve a matching tool result for skipped calls in a multi-call batch.
-                    let mut skipped = budget.check(turn_tokens, None).is_some();
+                    let mut skipped = budget.stopped().is_some();
                     if !skipped && !interrupted && tool_context.mcp.has_pending() && (call.name != "exec" || tool_context.code.is_some()) {
                         let fallback = call.name == "tool_search"
                             && serde_json::from_str::<Value>(&call.arguments).ok().is_some_and(|input| {
@@ -2263,6 +2288,7 @@ impl Turn {
                     context_changed |= tool.context_changed;
                     all_failed &= tool.record["sampling"]["toolFailed"] == true;
                     records.push(tool.record);
+                    fingerprints.push(tool.fingerprint);
                     outputs.push(tool.output);
                     accounting.extend(tool.usage);
                     accounting.extend(tool.child_usage);
@@ -2271,12 +2297,17 @@ impl Turn {
                         previews.extend(tool.previews.into_iter().take(2 - previews.len()));
                     }
                 }
+                let tools_changed = !activated.is_empty()
+                    && tool_context
+                        .discovery
+                        .as_mut()
+                        .is_some_and(|index| index.activate(activated.clone()));
                 let pause = if interrupted {
                     Some("已中断")
-                } else if let Some(reason) = budget.check(turn_tokens, None) {
+                } else if let Some(reason) = budget.stopped() {
                     Some(reason)
-                } else if !context_changed && activated.is_empty() {
-                    progress.observe(&round.calls, &outputs, all_failed)
+                } else if !tools_changed {
+                    progress.observe(&round.calls, &fingerprints, all_failed)
                 } else {
                     progress = limits::Progress::default();
                     None
@@ -2304,10 +2335,9 @@ impl Turn {
                 {
                     focused_mcp = round.calls.len() == 1 && !goal_was_active
                         && activated.iter().all(|name| name.starts_with("mcp__"));
-                    let changed = index.activate(activated.clone());
                     if focused_mcp {
                         model.replace_tools(index.for_mcp_call(&activated));
-                    } else if changed {
+                    } else if tools_changed {
                         model.replace_tools(tool_context.mcp.advertise(index.visible()));
                     }
                 }
@@ -2509,6 +2539,7 @@ async fn wait_to_retry(stop: &mut oneshot::Receiver<()>, delay: Duration) -> boo
 }
 
 struct ToolResult {
+    fingerprint: u64,
     activate: Vec<String>,
     record: Value,
     output: String,
@@ -2547,6 +2578,8 @@ async fn run_tool(
     let mut context_changed = false;
     let result = if *interrupted {
         Err("已中断".into())
+    } else if let Some(reason) = context.budget.stopped() {
+        Err(reason.to_string())
     } else if context.mcp.stale(&call.name) {
         Err("MCP 工具声明已更新或不可用，请根据最新目录重新选择工具".into())
     } else if !nested && call.name == "context_archive" {
@@ -2976,6 +3009,10 @@ async fn run_tool(
     } else {
         crate::history::sources(&call.name, &output, None)
     };
+    // Compare original results, not generated output handles or clipped previews.
+    let fingerprint = evidence
+        .code_fingerprint
+        .unwrap_or_else(|| limits::fingerprint(&output));
     let preview_limit = if nested {
         code_mode::TOOL_RESULT_BYTES
     } else if call.name == "run_command" {
@@ -3013,6 +3050,14 @@ async fn run_tool(
     item["durationMs"] = json!(elapsed);
     let mut record =
         json!({"ID":id,"Role":"tool","Content":output,"ToolCallID":call.id,"At":started_at});
+    let handles: Vec<_> = retained
+        .iter()
+        .chain(&evidence.code_output)
+        .chain(evidence.retained.iter().map(|(_, id)| id))
+        .collect();
+    if !handles.is_empty() {
+        record["retainedOutputs"] = json!(handles);
+    }
     if !evidence.artifacts.is_empty() {
         item["artifacts"] = json!(evidence.artifacts);
         record["artifacts"] = item["artifacts"].clone();
@@ -3055,6 +3100,7 @@ async fn run_tool(
         duration_ms: elapsed,
     });
     ToolResult {
+        fingerprint,
         activate,
         record,
         output,
@@ -3068,6 +3114,7 @@ async fn run_tool(
 }
 
 struct ToolContext<'a> {
+    budget: Ledger,
     discovery: Option<Discovery>,
     command_credential: Option<String>,
     desktop_model: Option<ChatModel>,
@@ -3107,6 +3154,9 @@ impl CodeContext {
 
 #[derive(Default)]
 struct CodeEvidence {
+    code_fingerprint: Option<u64>,
+    code_output: Option<String>,
+    child_fingerprints: Vec<u64>,
     children: Vec<Value>,
     accounting: Vec<usage::Event>,
     extra_tokens: Tokens,
@@ -3130,6 +3180,7 @@ fn parallel_code_read(name: &str, mounted: &Mounted, direct_images: bool) -> boo
 impl CodeEvidence {
     fn record_child(&mut self, tool: ToolResult) -> Result<String, String> {
         let mut child = tool.record["sampling"].clone();
+        self.child_fingerprints.push(tool.fingerprint);
         if let Some(id) = tool.retained {
             let name = child["toolName"].as_str().unwrap_or("tool");
             self.retained.push((name.to_owned(), id));
@@ -3417,7 +3468,12 @@ async fn run_code(
             }
         }
     };
-    let (mut output, _) = tokio::select! {
+    let mut stable = output.clone();
+    for (_, id) in &evidence.retained {
+        stable = stable.replace(id, "<retained>");
+    }
+    let signature = limits::fingerprint(&(stable, &evidence.child_fingerprints));
+    let (mut output, saved) = tokio::select! {
         biased;
         _ = &mut *stop => {
             *interrupted = true;
@@ -3427,6 +3483,10 @@ async fn run_code(
             context.data_home, context.session_id, output, limits.bytes, !truncated, false,
         ) => preview,
     };
+    evidence.code_output = saved;
+    if result.as_ref().is_some_and(Result::is_ok) {
+        evidence.code_fingerprint = Some(signature);
+    }
     for (name, id) in &evidence.retained {
         if !output.contains(id) {
             use std::fmt::Write as _;
@@ -3779,6 +3839,7 @@ impl ToolContext<'_> {
         let at = Utc::now().timestamp_millis();
         let started = Instant::now();
         let mut usage = TokenUsage::default();
+        self.check_budget()?;
         let images = [Value::String(image.base64)];
         let result = tokio::select! {
             biased;
@@ -3789,9 +3850,17 @@ impl ToolContext<'_> {
         result.map(|description| format!("{note}\n{description}"))
     }
 
+    fn check_budget(&self) -> Result<(), ToolError> {
+        match self.budget.stopped() {
+            Some(reason) => Err(ToolError::Failed(reason.into())),
+            None => Ok(()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn account_image_request(&self, evidence: &mut CodeEvidence, usage: TokenUsage, model: &str, detail: &str,
                              at: i64, started: Instant, failed: bool) -> Result<(), ToolError> {
+        self.budget.charge(usage, !failed);
         evidence.extra_tokens.add(usage.tokens());
         evidence.accounting.push(usage::Event {
             at,
@@ -3825,7 +3894,7 @@ impl ToolContext<'_> {
                 }
             }
         }
-        Ok(())
+        self.check_budget()
     }
 
     async fn save_code_media(
@@ -4334,6 +4403,7 @@ impl ToolContext<'_> {
         stop: &mut oneshot::Receiver<()>,
         emit: &(dyn Fn(&str, Value) + Sync),
     ) -> Result<bool, ToolError> {
+        self.check_budget()?;
         let Some(model) = &self.command_review_model else {
             return Ok(false);
         };
@@ -4375,6 +4445,7 @@ impl ToolContext<'_> {
         item["text"] = json!(status);
         item["durationMs"] = json!(duration_ms);
         emit("item/completed", json!({"item":item}));
+        self.budget.charge(usage, !failed);
         evidence.extra_tokens.add(usage.tokens());
         evidence.accounting.push(usage::Event {
             at,
@@ -4408,6 +4479,7 @@ impl ToolContext<'_> {
                 }
             }
         }
+        self.check_budget()?;
         decision
     }
 

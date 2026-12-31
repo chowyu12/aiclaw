@@ -59,6 +59,7 @@ pub(crate) fn fork(
     let history = history::read_messages::<Value>(&tx, source, &checkpoint)
         .map_err(|error| SessionError::Internal(error.to_string()))?;
     let mut messages = prefix(history, item)?;
+    crate::context::progress::migrate(&tx, source, &mut messages);
 
     let mut config: Map<String, Value> = serde_json::from_str(&config)?;
     let title = format!(
@@ -103,6 +104,7 @@ pub(crate) fn fork(
             insert.execute(params![id, message["ID"].as_str(), message.to_string()])?;
         }
     }
+    crate::tool_output::inherit(&tx, source, &id, &messages[..transcript_len])?;
     // The fork becomes visible only after its original attachments are readable.
     let grant = attachments
         .map(|store| store.grant_fork(source, &id))

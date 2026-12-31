@@ -9479,3 +9479,6 @@ async fn desktop_computer_freefall_gates_screen_and_action_even_in_bypass() {
 
 #[path = "tool_turn/desktop_task.rs"]
 mod desktop_task;
+
+#[path = "tool_turn/continuity.rs"]
+mod continuity;

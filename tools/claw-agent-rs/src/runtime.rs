@@ -82,6 +82,7 @@ pub struct Runtime {
 }
 
 struct ActiveTurn {
+    budget: turn::Ledger,
     turn_id: String,
     cancel: Option<oneshot::Sender<()>>,
     scheduled: VecDeque<String>,
@@ -1968,17 +1969,16 @@ impl Runtime {
     ) -> Result<Value, String> {
         let history_turns = task.history_turns()?;
         let _admission = self.admission.lock().unwrap();
-        let running = self
+        let budget = self
             .active
             .lock()
             .unwrap()
             .get(session)
-            .is_some_and(|active| {
+            .filter(|active| {
                 !active.stopped.load(Ordering::Acquire) && !active.retired.load(Ordering::Acquire)
-            });
-        if !running {
-            return Err("当前轮次已停止".into());
-        }
+            })
+            .map(|active| active.budget.clone())
+            .ok_or("当前轮次已停止")?;
         let node = self.collaboration.reserve(session, &task.task_name)?;
         let prepared = turn::prepare_child(
             &self.data_home,
@@ -1989,7 +1989,7 @@ impl Runtime {
             &task,
             history_turns,
         );
-        let turn = match prepared {
+        let mut turn = match prepared {
             Ok(turn) => turn,
             Err(error) => {
                 self.collaboration
@@ -1997,6 +1997,7 @@ impl Runtime {
                 return Err(error.message);
             }
         };
+        turn.budget = budget;
         self.launch_collaborator(turn, notify);
         Ok(json!({"task_name":node.path,"nickname":task.task_name,"sessionId":node.session}))
     }
@@ -2034,9 +2035,14 @@ impl Runtime {
         {
             return Err("当前轮次已停止".into());
         }
-        let running = active
-            .get(&node.session)
-            .map(|turn| !turn.stopped.load(Ordering::Acquire));
+        let budget = active[session].budget.clone();
+        let target_turn = active.get(&node.session);
+        // A running agent can consume a follow-up immediately, before its next
+        // turn. Do not let that silently bypass either caller's limits.
+        if followup && target_turn.is_some_and(|turn| !turn.budget.compatible(&budget)) {
+            return Err("子 Agent 正在执行另一轮预算下的任务，待本轮结束后再追加任务".into());
+        }
+        let running = target_turn.map(|turn| !turn.stopped.load(Ordering::Acquire));
         drop(active);
         let mail = collaboration::Mail {
             from: self.collaboration.path(session),
@@ -2049,7 +2055,7 @@ impl Runtime {
             return Err("子 Agent 正在停止，待本轮结束后再追加任务".into());
         } else {
             self.collaboration.check_followup_capacity(&node.session)?;
-            let turn = turn::prepare_agent_followup(
+            let mut turn = turn::prepare_agent_followup(
                 &self.data_home,
                 self.app_db.as_deref(),
                 self.turn_services(),
@@ -2057,6 +2063,7 @@ impl Runtime {
                 collaboration::Mail::context(&[mail]),
             )
             .map_err(|error| error.message)?;
+            turn.budget = budget;
             self.launch_collaborator(turn, notify);
         }
         Ok(json!({"target":node.path,"delivered":true}))
@@ -2064,6 +2071,7 @@ impl Runtime {
 
     fn queued_collaborator_turn(
         &self,
+        budget: turn::Ledger,
         session: &str,
     ) -> Option<(Box<Turn>, oneshot::Receiver<()>)> {
         if !self.collaboration.has_followup(session)
@@ -2073,7 +2081,7 @@ impl Runtime {
         }
         let mail = self.collaboration.take_mail(session);
         let context = collaboration::Mail::context(&mail);
-        let turn = match turn::prepare_agent_followup(
+        let mut turn = match turn::prepare_agent_followup(
             &self.data_home,
             self.app_db.as_deref(),
             self.turn_services(),
@@ -2090,6 +2098,7 @@ impl Runtime {
                 return None;
             }
         };
+        turn.budget = budget;
         let stop = self.reserve(&turn, VecDeque::new());
         Some((turn, stop))
     }
@@ -2122,6 +2131,7 @@ impl Runtime {
         self.active.lock().unwrap().insert(
             turn.session_id.clone(),
             ActiveTurn {
+                budget: turn.budget.clone(),
                 turn_id: turn.turn_id.clone(),
                 cancel: Some(cancel),
                 scheduled,
@@ -2457,7 +2467,7 @@ impl PendingTurn {
                 });
                 let next = next.or_else(|| {
                     if successful && !active.stopped.load(Ordering::Acquire) {
-                        runtime.queued_collaborator_turn(&session)
+                        runtime.queued_collaborator_turn(active.budget.clone(), &session)
                     } else {
                         runtime.collaboration.cancel_followups(&session);
                         None

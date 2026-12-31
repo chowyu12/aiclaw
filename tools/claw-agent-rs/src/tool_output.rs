@@ -67,6 +67,74 @@ pub(crate) fn retain_in(
     Ok((id, complete))
 }
 
+// Copy only bodies referenced by the selected transcript, in the transaction
+// that creates the destination. Handles remain scoped to their session.
+pub(crate) fn inherit(
+    db: &rusqlite::Transaction<'_>,
+    source: &str,
+    target: &str,
+    messages: &[Value],
+) -> rusqlite::Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    let mut add = |value: &Value| {
+        if let Some(id) = value
+            .as_str()
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            ids.insert(id.to_owned());
+        }
+    };
+    for message in messages {
+        for reference in message["contextRefs"].as_array().into_iter().flatten() {
+            add(&reference["output_id"]);
+        }
+        if message["Role"] != "tool" {
+            continue;
+        }
+        add(&message["contextOutputId"]);
+        let text = message["Content"].as_str().unwrap_or_default();
+        if let Some(saved) = message["retainedOutputs"].as_array() {
+            for id in saved {
+                add(id);
+            }
+        } else {
+            // Legacy previews have no structured metadata. Recognize only host
+            // markers, never arbitrary output_id strings in user/model text.
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Partial output: output_id=")
+                    && line.ends_with("then follow nextOffset.")
+                    && let Some((id, _)) = rest.split_once("; retained_complete=")
+                {
+                    add(&json!(id));
+                }
+                if line.starts_with("Retained ")
+                    && line.ends_with("Use read_tool_output to recover omitted content.")
+                    && let Some((_, rest)) = line.split_once(" output: output_id=")
+                    && let Some((id, _)) = rest.split_once(". ")
+                {
+                    add(&json!(id));
+                }
+            }
+        }
+        if message["sampling"]["toolName"] == "context_archive"
+            && let Ok(result) = serde_json::from_str::<Value>(text)
+        {
+            add(&result["output_id"]);
+            for reference in result["saved"].as_array().into_iter().flatten() {
+                add(&reference["output_id"]);
+            }
+        }
+    }
+    let mut copy = db.prepare(
+        "INSERT INTO work_state(session_id,kind,body)
+        SELECT ?1,kind,body FROM work_state WHERE session_id=?2 AND kind=?3",
+    )?;
+    for id in ids {
+        copy.execute((target, source, format!("tool-output:{id}")))?;
+    }
+    Ok(())
+}
+
 fn load(data_home: &Path, session: &str, output_id: &str) -> Result<RetainedOutput<'static>, String> {
     let unavailable = "此会话中找不到该输出";
     let db = open_read(data_home)
@@ -244,5 +312,43 @@ mod tests {
         assert_eq!(tail["text"], "文");
         assert_eq!(tail["complete"], false);
         assert_eq!(tail["hasMore"], false);
+    }
+}
+
+#[cfg(test)]
+mod inheritance_tests {
+    use super::*;
+    #[test]
+    fn legacy_forks_only_inherit_local_output_markers_and_rollback_with_session() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE work_state(session_id TEXT, kind TEXT, body TEXT,PRIMARY KEY(session_id,kind));").unwrap();
+        let save = |owner| retain_in(&db, owner, "payload", true).unwrap().0;
+        let own = save("source");
+        let ignored = save("source");
+        let foreign = save("different");
+        let marker = |id: &str| {
+            format!(
+                "...\n[输出已截断]\nPartial output: output_id={id}; retained_complete=true. Use read_tool_output with this output_id and offset=0, then follow nextOffset."
+            )
+        };
+        let messages = [
+            json!({"Role":"tool","Content":marker(&own)}),
+            json!({"Role":"tool","Content":format!("arbitrary output_id={ignored}")}),
+            json!({"Role":"user","Content":marker(&ignored)}),
+            json!({"Role":"tool","retainedOutputs":[foreign]}),
+        ];
+        let tx = db.transaction().unwrap();
+        inherit(&tx, "source", "fork", &messages).unwrap();
+        let query = "SELECT kind FROM work_state WHERE session_id='fork'";
+        let copied = tx
+            .prepare(query)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(copied, [format!("tool-output:{own}")]);
+        tx.rollback().unwrap();
+        assert!(!db.prepare(query).unwrap().exists([]).unwrap());
     }
 }

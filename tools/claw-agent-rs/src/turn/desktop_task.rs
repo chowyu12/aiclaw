@@ -226,6 +226,7 @@ impl ToolContext<'_> {
         if self.approval.stopped() {
             return Err(ToolError::Canceled);
         }
+        self.check_budget()?;
         activity.executing(phase);
         tokio::select! {
             biased;
@@ -243,6 +244,7 @@ impl ToolContext<'_> {
         evidence: &mut CodeEvidence,
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<String, ToolError> {
+        self.check_budget()?;
         let mut usage = TokenUsage::default();
         let at = Utc::now().timestamp_millis();
         let started = Instant::now();

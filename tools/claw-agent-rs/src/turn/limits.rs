@@ -88,6 +88,120 @@ impl Budget {
     }
 }
 
+// One ledger per submitted turn, shared with its delegated work. Usage events
+// remain local to each session and are never added twice to the UI totals.
+#[derive(Clone)]
+pub(crate) struct Ledger {
+    limits: Budget,
+    state: std::sync::Arc<std::sync::Mutex<Spend>>,
+}
+
+#[derive(Default)]
+struct Spend {
+    tokens: Tokens,
+    stopped: Option<&'static str>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Ledger {
+    pub(super) fn new(limits: Budget) -> Self {
+        Self {
+            limits,
+            state: Default::default(),
+        }
+    }
+
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
+        (!self.enabled() && !other.enabled()) || std::sync::Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub(super) fn time_limit(&self) -> Option<std::time::Duration> {
+        let duration = std::time::Duration::from_secs(self.limits.seconds?);
+        let mut state = self.state.lock().unwrap();
+        Some(
+            state
+                .deadline
+                .get_or_insert_with(|| std::time::Instant::now() + duration)
+                .saturating_duration_since(std::time::Instant::now()),
+        )
+    }
+
+    pub(super) fn charge(&self, usage: TokenUsage, success: bool) -> Option<&'static str> {
+        if !self.limits.enabled() {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.tokens.add(usage.tokens());
+        state.stopped = state
+            .stopped
+            .or_else(|| self.limits.check(state.tokens, success.then_some(usage)));
+        state.stopped
+    }
+
+    pub(super) fn stopped(&self) -> Option<&'static str> {
+        if !self.limits.enabled() {
+            return None;
+        }
+        let state = self.state.lock().unwrap();
+        state.stopped.or_else(|| {
+            state
+                .deadline
+                .filter(|t| *t <= std::time::Instant::now())
+                .map(|_| "本次时间预算已用尽")
+        })
+    }
+
+    pub(super) fn remaining(&self, goal: Option<Value>) -> Value {
+        let state = self.state.lock().unwrap();
+        let elapsed = state
+            .deadline
+            .zip(self.limits.seconds)
+            .map_or(0, |(deadline, seconds)| {
+                (seconds * 1000).saturating_sub(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64,
+                )
+            });
+        self.limits.remaining(state.tokens, elapsed, goal)
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.limits.enabled()
+    }
+}
+
+// Productive compactions can repeat throughout a long turn. Suppress retries
+// on a nearly unchanged prompt, but leave one reactive recovery per sample.
+#[derive(Default)]
+pub(super) struct Compaction {
+    retry_at: u64,
+    weak: u8,
+}
+
+impl Compaction {
+    pub(super) fn ready(&self, estimated: u64) -> bool {
+        estimated >= self.retry_at
+    }
+
+    pub(super) fn record(&mut self, before: u64, after: u64) -> Result<(), String> {
+        let margin = (before / 20).clamp(64, 4096);
+        if before.saturating_sub(after) >= margin {
+            *self = Self::default();
+        } else {
+            self.weak += 1;
+            self.retry_at = after.saturating_add(margin);
+            if self.weak >= 2 {
+                return Err(
+                    "连续两次整理未能释放足够的上下文空间，已暂停。请缩小任务范围或开始新会话。"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 // Only keep fingerprints. Call IDs change on every sample and outputs can be large.
 #[derive(Default)]
 pub(super) struct Progress {
@@ -95,11 +209,17 @@ pub(super) struct Progress {
     failures: usize,
 }
 
+pub(super) fn fingerprint(value: &impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
+}
+
 impl Progress {
     pub(super) fn observe(
         &mut self,
         calls: &[ToolCall],
-        outputs: &[String],
+        outputs: &[u64],
         failed: bool,
     ) -> Option<&'static str> {
         let mut hash = DefaultHasher::new();
@@ -196,7 +316,11 @@ mod tests {
                 name: "poll".into(),
                 arguments: "{}".into(),
             };
-            assert!(progress.observe(&[call], &[i.to_string()], false).is_none());
+            assert!(
+                progress
+                    .observe(&[call], &[fingerprint(&i)], false)
+                    .is_none()
+            );
         }
         for i in 0..6 {
             let call = ToolCall {
@@ -206,7 +330,7 @@ mod tests {
             };
             assert_eq!(
                 progress
-                    .observe(&[call], &["unchanged".into()], false)
+                    .observe(&[call], &[fingerprint(&"unchanged")], false)
                     .is_some(),
                 i == 5
             );
@@ -223,10 +347,51 @@ mod tests {
             };
             assert_eq!(
                 progress
-                    .observe(&[call], &[i.to_string()], i != 5)
+                    .observe(&[call], &[fingerprint(&i)], i != 5)
                     .is_some(),
                 i == 11
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_limits_are_sticky_and_deadline_is_not_restarted() {
+        let limits = serde_json::from_value(json!({"tokens": 20, "seconds": 30})).unwrap();
+        let root = Ledger::new(limits);
+        let child = root.clone();
+        assert!(child.compatible(&root));
+        assert!(!child.compatible(&Ledger::new(limits)));
+        let deadline = root.time_limit().unwrap();
+        assert!(child.time_limit().unwrap() <= deadline);
+        assert!(child.charge(TokenUsage::default(), false).is_none());
+        assert!(
+            child
+                .charge(TokenUsage::default(), true)
+                .unwrap()
+                .contains("完整用量")
+        );
+        assert_eq!(root.stopped(), child.stopped());
+        assert!(Ledger::new(limits).stopped().is_none());
+    }
+
+    #[test]
+    fn compaction_checks_space_not_an_absolute_count() {
+        let mut guard = Compaction::default();
+        for _ in 0..12 {
+            assert!(guard.ready(9000));
+            guard.record(9000, 3500).unwrap();
+        }
+        guard.record(9000, 8990).unwrap();
+        assert!(!guard.ready(9000));
+        assert!(guard.ready(9600));
+        guard.record(9600, 4000).unwrap();
+        guard.record(9000, 9000).unwrap();
+        assert!(guard.record(9600, 9599).is_err());
     }
 }
